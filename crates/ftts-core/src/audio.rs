@@ -27,6 +27,13 @@ pub const SAMPLE_RATE_HZ: u32 = 24_000;
 /// Samples the codec emits per 80 ms frame: `SAMPLE_RATE_HZ / 12.5`.
 pub const SAMPLES_PER_FRAME: usize = 1_920;
 
+/// Largest accepted codec packet, shared by native and browser synthesis.
+///
+/// Product profiles use one, two, or four 80 ms frames; conformance also exercises seven.
+/// This generous ceiling preserves those schedules while bounding packet allocations for
+/// callers that bypass the product presets.
+pub const MAX_CODEC_PACKET_FRAMES: usize = 1_024;
+
 /// Channel count. The model is mono; stereo would be a fabrication.
 pub const CHANNELS: u16 = 1;
 

@@ -14,16 +14,26 @@
 use ftts_model_qwen::checkpoint::CodecCheckpoint;
 use wasm_bindgen::prelude::*;
 
+#[cfg(any(not(unix), test))]
+use ftts_core::SynthesisLanguage;
+#[cfg(any(not(unix), test))]
+use ftts_core::admission::{
+    AdmissionPlan, AdmissionPolicy, AdmissionRejection, MAX_CONTEXT_TOKENS,
+};
+#[cfg(any(not(unix), test))]
+use ftts_core::audio::MAX_CODEC_PACKET_FRAMES;
+#[cfg(any(not(unix), test))]
+use ftts_model_qwen::checkpoint::TalkerCheckpoint;
+
 // The hydration-from-bytes and synthesis surface exists only where there is no filesystem
 // (everything `#[cfg(not(unix))]` below); these imports are gated with it so the workspace's
 // native `--all-targets` pass stays warning-free.
 #[cfg(not(unix))]
 use ftts_core::{
-    FrameGenerator, FrameStep, NormalizationOptions, PreparedText, SynthesisLanguage, TextPreparer,
-    UtteranceStart,
+    FrameGenerator, FrameStep, NormalizationOptions, PreparedText, TextPreparer, UtteranceStart,
 };
 #[cfg(not(unix))]
-use ftts_model_qwen::checkpoint::{TALKER_HIDDEN, TalkerCheckpoint, TextEmbeddingTable};
+use ftts_model_qwen::checkpoint::{TALKER_HIDDEN, TextEmbeddingTable};
 #[cfg(not(unix))]
 use ftts_model_qwen::generate::{QwenGenerator, QwenGeneratorConfig};
 #[cfg(not(unix))]
@@ -42,6 +52,118 @@ use ftts_model_qwen::tokenizer::{QwenTokenizer, TokenizerFiles};
 use std::path::Path;
 #[cfg(not(unix))]
 use std::sync::Arc;
+
+/// Controls belong to one synthesis call, never to the shared model. The browser worker
+/// awaits cold-row reads before entering Rust, so an engine-wide language setter could let
+/// another request change the first request's conditioning while those reads are pending.
+#[cfg(any(not(unix), test))]
+#[derive(Debug, PartialEq)]
+struct SynthesisOptions {
+    seed: u64,
+    max_frames: u32,
+    packet_frames: u32,
+    language: SynthesisLanguage,
+}
+
+#[cfg(any(not(unix), test))]
+impl SynthesisOptions {
+    fn new(
+        seed: u64,
+        max_frames: u32,
+        packet_frames: u32,
+        language: Option<&str>,
+    ) -> Result<Self, ftts_core::language::ParseSynthesisLanguageError> {
+        Ok(Self {
+            seed,
+            max_frames,
+            packet_frames,
+            language: language.map(str::parse).transpose()?.unwrap_or_default(),
+        })
+    }
+
+    fn packet_target(&self) -> Result<usize, ftts_core::GenerationError> {
+        let target = if self.packet_frames == 0 {
+            4
+        } else {
+            self.packet_frames as usize
+        };
+        if target > MAX_CODEC_PACKET_FRAMES {
+            return Err(ftts_core::GenerationError::new(format!(
+                "packet_frames must be 0 (default) or between 1 and {MAX_CODEC_PACKET_FRAMES}"
+            )));
+        }
+        Ok(target)
+    }
+
+    fn packet_code_capacity(&self, frame_cap: usize) -> Result<usize, ftts_core::GenerationError> {
+        self.packet_target()?
+            .min(frame_cap)
+            .checked_mul(ftts_model_qwen::talker::CODE_GROUP_COUNT)
+            .ok_or_else(|| ftts_core::GenerationError::new("codec packet capacity overflow"))
+    }
+
+    fn admit(
+        &self,
+        prompt_positions: u64,
+        text_tokens: u64,
+    ) -> Result<AdmissionPlan, AdmissionRejection> {
+        let mut policy = AdmissionPolicy::default();
+        if self.max_frames != 0 {
+            // Match native FTTS_MAX_FRAMES: an explicit cap replaces the default and
+            // disables the text heuristic, while context and memory limits still apply.
+            policy.max_new_tokens = u64::from(self.max_frames);
+            policy.heuristic_eos_backstop = false;
+        }
+        policy.admit_with_text_tokens(prompt_positions, text_tokens)
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn validate_text_tokens(text_tokens: u64) -> Result<(), AdmissionRejection> {
+    if text_tokens >= MAX_CONTEXT_TOKENS {
+        return Err(AdmissionRejection::TextExceedsLimit {
+            text_tokens,
+            ceiling: MAX_CONTEXT_TOKENS,
+        });
+    }
+    Ok(())
+}
+
+/// Reject before requesting cold rows or allocating projected text. Check the raw count
+/// first so an already oversized token buffer is not copied just to add its wrappers.
+#[cfg(any(not(unix), test))]
+fn checked_target_ids(token_ids: &[u32]) -> Result<Vec<u32>, AdmissionRejection> {
+    validate_text_tokens(token_ids.len() as u64)?;
+    let wrapped = TalkerCheckpoint::wrap_target_ids(token_ids);
+    validate_text_tokens(wrapped.len() as u64)?;
+    Ok(wrapped)
+}
+
+/// Whole-buffer browser calls may return PCM only after the model emitted EOS.
+/// A frame limit is a refusal, just as in native `SynthesizedAudio::into_complete`;
+/// otherwise a clipped utterance looks indistinguishable from successful speech.
+#[cfg(any(not(unix), test))]
+fn next_bounded_frame(
+    generator: &mut dyn ftts_core::FrameGenerator,
+    emitted: usize,
+    limit: usize,
+) -> Result<ftts_core::FrameStep, ftts_core::GenerationError> {
+    if emitted >= limit {
+        return Err(ftts_core::GenerationError::new(format!(
+            "frame_cap_reached: speech did not finish within {limit} frames; \
+             shorten the text or increase the frame limit"
+        )));
+    }
+    generator.next_frame()
+}
+
+/// Canonical target-language choices, including `auto`, as a JSON array.
+#[must_use]
+#[wasm_bindgen]
+pub fn synthesis_languages() -> String {
+    serde_json::json!(ftts_core::SynthesisLanguage::ALL.map(|language| language.as_str()))
+        .to_string()
+}
 
 /// The built-in voices, mirrored from the CLI's preset table (same files, same names).
 const PRESET_VOICES: &[(&str, &str, &[u8])] = &[
@@ -1000,19 +1122,29 @@ impl WasmEngine {
     ///
     /// The production sampling stack (seeded, deterministic per build+seed) drives both the
     /// talker and the subtalker, exactly as the CLI's `say`. `max_frames` bounds runaway
-    /// generation; 0 selects the CLI's text-proportional backstop.
+    /// generation; 0 selects the CLI's text-proportional backstop and default frame cap.
+    /// The native context ceiling and modeled allocation budget apply to every request.
+    /// `language` accepts a canonical name or two-letter ISO alias. Omission preserves
+    /// English; `auto` selects the model's automatic-language prompt. It conditions the
+    /// target text independently of the speaker vector's reference language.
     ///
     /// # Errors
     ///
-    /// Throws on an ill-shaped speaker vector, text preparation failure, or a decode error.
+    /// Throws on an unsupported language, ill-shaped speaker vector, text preparation
+    /// failure, an admission rejection, a decode error, or a frame limit reached before
+    /// end-of-speech.
+    /// Partial audio is never returned as success. Language validation precedes model work.
     pub fn synthesize(
         &self,
         text: &str,
         speaker: &[f32],
         seed: u64,
         max_frames: u32,
+        language: Option<String>,
     ) -> Result<Vec<f32>, JsValue> {
-        self.synthesize_inner(text, speaker, seed, max_frames, None, 0)
+        let options = SynthesisOptions::new(seed, max_frames, 0, language.as_deref())
+            .map_err(|error| js_error("synthesis request rejected", error))?;
+        self.synthesize_inner(text, speaker, None, options)
     }
 
     /// Enables the DISC-006 cross-target seam taps (frankentts-p16p): one `console.error` line
@@ -1038,13 +1170,14 @@ impl WasmEngine {
     ///
     /// # Errors
     ///
-    /// Throws when text preparation fails.
+    /// Throws when text preparation fails or the prepared text exceeds the utterance limit.
     pub fn text_row_ids(&self, text: &str) -> Result<Vec<u32>, JsValue> {
         let prepared_raw = self
             .tokenizer
             .prepare(text, &NormalizationOptions::default())
             .map_err(|error| js_error("text preparation failed", error))?;
-        let wrapped = TalkerCheckpoint::wrap_target_ids(&prepared_raw.token_ids);
+        let wrapped = checked_target_ids(&prepared_raw.token_ids)
+            .map_err(|error| js_error("synthesis request rejected", error))?;
         let mut ids = TalkerCheckpoint::utterance_text_ids(&wrapped);
         // Ascending-and-distinct is the wire contract: the caller reads rows in this order and
         // `from_provided_rows` rebuilds the same order independently. Sorting here means the
@@ -1062,7 +1195,11 @@ impl WasmEngine {
     ///
     /// # Errors
     ///
-    /// As [`WasmEngine::synthesize`], plus a refusal when the rows do not match the ids.
+    /// As [`WasmEngine::synthesize`], plus a refusal when the rows do not match the ids or
+    /// `packet_frames` exceeds the shared native/browser codec packet ceiling.
+    // The flat JS boundary retains its existing arguments, with one optional language.
+    // Internally the controls travel together as SynthesisOptions.
+    #[allow(clippy::too_many_arguments)]
     pub fn synthesize_with_text_rows(
         &self,
         text: &str,
@@ -1071,26 +1208,24 @@ impl WasmEngine {
         max_frames: u32,
         rows_bf16: &[u8],
         packet_frames: u32,
+        language: Option<String>,
     ) -> Result<Vec<f32>, JsValue> {
-        self.synthesize_inner(
-            text,
-            speaker,
-            seed,
-            max_frames,
-            Some(rows_bf16),
-            packet_frames,
-        )
+        let options = SynthesisOptions::new(seed, max_frames, packet_frames, language.as_deref())
+            .map_err(|error| js_error("synthesis request rejected", error))?;
+        self.synthesize_inner(text, speaker, Some(rows_bf16), options)
     }
 
     fn synthesize_inner(
         &self,
         text: &str,
         speaker: &[f32],
-        seed: u64,
-        max_frames: u32,
         provided_rows: Option<&[u8]>,
-        packet_frames: u32,
+        options: SynthesisOptions,
     ) -> Result<Vec<f32>, JsValue> {
+        // Validate the packet dial before tokenization, cold-row expansion, or model work.
+        let packet_target = options
+            .packet_target()
+            .map_err(|error| js_error("synthesis request rejected", error))?;
         if speaker.len() != TALKER_HIDDEN {
             return Err(js_error(
                 "speaker vector must be exactly 1,024 floats",
@@ -1102,7 +1237,8 @@ impl WasmEngine {
             .tokenizer
             .prepare(text, &NormalizationOptions::default())
             .map_err(|error| js_error("text preparation failed", error))?;
-        let wrapped = TalkerCheckpoint::wrap_target_ids(&prepared_raw.token_ids);
+        let wrapped = checked_target_ids(&prepared_raw.token_ids)
+            .map_err(|error| js_error("synthesis request rejected", error))?;
         let prepared = PreparedText::new(wrapped.clone(), prepared_raw.normalization_trace);
 
         let ids = TalkerCheckpoint::utterance_text_ids(&wrapped);
@@ -1129,8 +1265,31 @@ impl WasmEngine {
         };
         let header = self
             .talker
-            .xvector_header(&table, speaker, SynthesisLanguage::English)
+            .xvector_header(&table, speaker, options.language)
             .map_err(|error| js_error("prompt header derivation failed", error))?;
+        let prompt_mode = PromptMode {
+            clone_mode: CloneMode::XVector,
+            non_streaming_mode: false,
+        };
+        let prompt_positions = ftts_model_qwen::prompt::prefill_positions(
+            prompt_mode,
+            &header,
+            prepared_raw.token_ids.len(),
+            None,
+            None,
+            false,
+        )
+        .map_err(|error| js_error("prompt geometry rejected", error))?;
+        // Use the native admission model before constructing the generator or allocating KV.
+        // Streaming text is not part of prefill; its wrapped count controls the EOS backstop.
+        let admission = options
+            .admit(prompt_positions as u64, wrapped.len() as u64)
+            .map_err(|error| js_error("synthesis request rejected", error))?;
+        let cap = usize::try_from(admission.predicted_max_frames)
+            .map_err(|error| js_error("admitted frame limit is too large", error))?;
+        let packet_code_capacity = options
+            .packet_code_capacity(cap)
+            .map_err(|error| js_error("synthesis request rejected", error))?;
         let tts_eos = self.talker.tts_eos(&table);
 
         let talker_layers = self.talker.talker_layer_weights();
@@ -1151,15 +1310,12 @@ impl WasmEngine {
                     residual_source,
                     &heads,
                 ),
-                prompt_mode: PromptMode {
-                    clone_mode: CloneMode::XVector,
-                    non_streaming_mode: false,
-                },
+                prompt_mode,
                 header,
                 tts_eos,
                 reference: None,
                 sampling_mode: SamplingMode::Production,
-                seed,
+                seed: options.seed,
             },
             self.int8.clone(),
         );
@@ -1175,27 +1331,15 @@ impl WasmEngine {
         let mut frames_ms = 0.0f64;
         let mut codec_ms = 0.0f64;
 
-        // The CLI's text-proportional EOS backstop, so a runaway prompt cannot spin forever.
-        let cap = if max_frames == 0 {
-            wrapped.len() * 4 + 64
-        } else {
-            max_frames as usize
-        };
-
         // How many frames the codec decodes per call. Bigger packets mean a larger `m` in every
         // codec GEMM, which is the regime blocking pays off in; the cost is that a packet's
         // activations scale with it. Output does not change either way — the streaming==batch
         // gate holds under every packet schedule — so this is purely a speed/memory dial, and
         // `0` keeps the long-standing default rather than silently moving it.
-        let packet_target = if packet_frames == 0 {
-            4
-        } else {
-            packet_frames as usize
-        };
         let mut state = self.codec.stream_state();
         let mut pcm: Vec<f32> = Vec::new();
         let mut packet_pcm: Vec<f32> = Vec::new();
-        let mut packet: Vec<i32> = Vec::with_capacity(16 * packet_target);
+        let mut packet: Vec<i32> = Vec::with_capacity(packet_code_capacity);
         let mut emitted_in_packet = 0usize;
         let mut flush = |state: &mut _,
                          packet: &mut Vec<i32>,
@@ -1217,10 +1361,9 @@ impl WasmEngine {
         };
 
         let mut emitted = 0usize;
-        for _ in 0..cap {
+        loop {
             let frame_started = clock();
-            let step = generator
-                .next_frame()
+            let step = next_bounded_frame(&mut generator, emitted, cap)
                 .map_err(|error| js_error("generation failed", error))?;
             frames_ms += clock() - frame_started;
             match step {
@@ -1415,6 +1558,229 @@ pub fn bench_frame_kernels(rounds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FiniteGenerator {
+        remaining: usize,
+        calls: usize,
+    }
+
+    impl ftts_core::FrameGenerator for FiniteGenerator {
+        fn begin_utterance(
+            &mut self,
+            _text: &ftts_core::PreparedText,
+            _mode: ftts_core::UtteranceStart,
+        ) -> Result<(), ftts_core::GenerationError> {
+            Ok(())
+        }
+
+        fn append_text(
+            &mut self,
+            _text: &ftts_core::PreparedText,
+        ) -> Result<(), ftts_core::GenerationError> {
+            Err(ftts_core::GenerationError::new(
+                "the fresh-utterance fixture does not accept appended text",
+            ))
+        }
+
+        fn finish_text(&mut self) -> Result<(), ftts_core::GenerationError> {
+            Err(ftts_core::GenerationError::new(
+                "the fresh-utterance fixture has no open text stream",
+            ))
+        }
+
+        fn next_frame(&mut self) -> Result<ftts_core::FrameStep, ftts_core::GenerationError> {
+            self.calls += 1;
+            if self.remaining == 0 {
+                return Ok(ftts_core::FrameStep::Finished);
+            }
+            self.remaining -= 1;
+            Ok(ftts_core::FrameStep::Frame(ftts_core::CodeFrame {
+                codes: vec![0; 16],
+            }))
+        }
+    }
+
+    #[test]
+    fn browser_generation_requires_eos_before_returning_complete_audio() {
+        let mut generator = FiniteGenerator {
+            remaining: 3,
+            calls: 0,
+        };
+        for emitted in 0..3 {
+            assert!(matches!(
+                next_bounded_frame(&mut generator, emitted, 4).unwrap(),
+                ftts_core::FrameStep::Frame(_)
+            ));
+        }
+        assert_eq!(
+            next_bounded_frame(&mut generator, 3, 4).unwrap(),
+            ftts_core::FrameStep::Finished
+        );
+        assert_eq!(generator.calls, 4);
+    }
+
+    #[test]
+    fn browser_frame_limit_refuses_truncation_without_running_an_extra_frame() {
+        let mut generator = FiniteGenerator {
+            remaining: 10,
+            calls: 0,
+        };
+        for emitted in 0..3 {
+            next_bounded_frame(&mut generator, emitted, 3).unwrap();
+        }
+        let error = next_bounded_frame(&mut generator, 3, 3).unwrap_err();
+        assert!(error.to_string().contains("frame_cap_reached"));
+        assert_eq!(generator.calls, 3);
+        assert_eq!(generator.remaining, 7);
+    }
+
+    #[test]
+    fn browser_admission_preserves_short_text_defaults_and_bounds_long_utterances() {
+        let options = SynthesisOptions::new(0, 0, 0, None).unwrap();
+        assert_eq!(options.packet_target().unwrap(), 4);
+        let short = options.admit(10, 20).unwrap();
+        assert_eq!(short.predicted_max_frames, 20 * 4 + 64);
+        assert_eq!(
+            short.budget_bytes,
+            ftts_core::admission::DEFAULT_BUDGET_BYTES
+        );
+        let long = options.admit(10, MAX_CONTEXT_TOKENS - 1).unwrap();
+        assert_eq!(
+            long.predicted_max_frames,
+            ftts_core::admission::DEFAULT_MAX_NEW_TOKENS
+        );
+    }
+
+    #[test]
+    fn browser_explicit_cap_overrides_heuristic_but_not_memory_or_context() {
+        let options = SynthesisOptions::new(0, 300, 0, None).unwrap();
+        assert_eq!(options.admit(10, 20).unwrap().predicted_max_frames, 300);
+        let extreme = SynthesisOptions::new(0, u32::MAX, 0, None).unwrap();
+        let AdmissionRejection::BudgetExceeded { plan } = extreme.admit(10, 20).unwrap_err() else {
+            panic!("the context-sized f32 KV must exceed the native default budget");
+        };
+        assert_eq!(plan.predicted_max_frames, MAX_CONTEXT_TOKENS - 10);
+        assert!(matches!(
+            options.admit(MAX_CONTEXT_TOKENS, 20),
+            Err(AdmissionRejection::PromptExceedsContext { .. })
+        ));
+        let AdmissionRejection::BudgetExceeded { plan } =
+            options.admit(MAX_CONTEXT_TOKENS - 8, 20).unwrap_err()
+        else {
+            panic!("a nearly full context must exceed the default memory budget");
+        };
+        assert_eq!(plan.predicted_max_frames, 8);
+    }
+
+    #[test]
+    fn browser_text_guard_counts_wrappers_and_rejects_oversize_before_cold_rows() {
+        let overhead = TalkerCheckpoint::wrap_target_ids(&[]).len();
+        let last_admitted = vec![7; MAX_CONTEXT_TOKENS as usize - overhead - 1];
+        assert_eq!(
+            checked_target_ids(&last_admitted).unwrap().len() as u64,
+            MAX_CONTEXT_TOKENS - 1
+        );
+        let first_rejected = vec![7; MAX_CONTEXT_TOKENS as usize - overhead];
+        assert!(matches!(
+            checked_target_ids(&first_rejected),
+            Err(AdmissionRejection::TextExceedsLimit {
+                text_tokens: MAX_CONTEXT_TOKENS,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_text_tokens(u64::MAX),
+            Err(AdmissionRejection::TextExceedsLimit { .. })
+        ));
+        let options = SynthesisOptions::new(0, 0, 0, None).unwrap();
+        assert!(matches!(
+            options.admit(10, u64::MAX),
+            Err(AdmissionRejection::TextExceedsLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn browser_admission_uses_language_header_geometry_not_streaming_text_length() {
+        use ftts_model_qwen::prompt::{CloneMode, PromptHeader, PromptMode, prefill_positions};
+
+        let mode = PromptMode {
+            clone_mode: CloneMode::XVector,
+            non_streaming_mode: false,
+        };
+        for (codec_positions, expected_prefill) in [(6, 9), (7, 10)] {
+            let header = PromptHeader {
+                role: vec![vec![0.0]; 3],
+                codec_prefill: vec![vec![0.0]; codec_positions],
+                tts_bos: vec![0.0],
+                tts_pad: vec![0.0],
+            };
+            let positions = prefill_positions(mode, &header, 1_000, None, None, false).unwrap();
+            assert_eq!(positions, expected_prefill);
+            let options = SynthesisOptions::new(0, 0, 0, None).unwrap();
+            let admitted = options.admit(positions as u64, 1_008).unwrap();
+            assert_eq!(admitted.predicted_max_frames, 1_008 * 4 + 64);
+            assert_eq!(
+                admitted.kv_talker_bytes,
+                ftts_core::admission::talker_kv_bytes(
+                    expected_prefill as u64,
+                    admitted.predicted_max_frames,
+                    ftts_core::admission::KvDtype::F32,
+                )
+                .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn browser_codec_packets_are_bounded_before_allocation() {
+        for (requested, expected) in [(0, 4), (1, 1), (2, 2), (4, 4), (7, 7), (1_024, 1_024)] {
+            let options = SynthesisOptions::new(0, 0, requested, None).unwrap();
+            assert_eq!(options.packet_target().unwrap(), expected);
+            assert_eq!(options.packet_code_capacity(1).unwrap(), 16);
+            assert_eq!(options.packet_code_capacity(8_192).unwrap(), expected * 16);
+        }
+        for requested in [MAX_CODEC_PACKET_FRAMES as u32 + 1, u32::MAX] {
+            let options = SynthesisOptions::new(0, 0, requested, None).unwrap();
+            assert!(options.packet_target().is_err());
+            assert!(options.packet_code_capacity(usize::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn synthesis_language_is_per_request_and_omission_preserves_english() {
+        let japanese = SynthesisOptions::new(7, 25, 2, Some(" JA ")).unwrap();
+        assert_eq!(japanese.language, SynthesisLanguage::Japanese);
+        assert_eq!(japanese.seed, 7);
+        assert_eq!(japanese.max_frames, 25);
+        assert_eq!(japanese.packet_frames, 2);
+        let default_request = SynthesisOptions::new(0, 0, 0, None).unwrap();
+        assert_eq!(default_request.language, SynthesisLanguage::English);
+        assert_eq!(japanese.language, SynthesisLanguage::Japanese);
+    }
+
+    #[test]
+    fn advertised_languages_are_accepted_including_the_distinct_auto_mode() {
+        let languages: Vec<String> = serde_json::from_str(&synthesis_languages()).unwrap();
+        assert_eq!(languages.len(), 11);
+        for name in languages {
+            let request = SynthesisOptions::new(0, 0, 0, Some(&name)).unwrap();
+            assert_eq!(request.language.as_str(), name);
+        }
+        assert_eq!(
+            SynthesisOptions::new(0, 0, 0, Some("Auto"))
+                .unwrap()
+                .language,
+            SynthesisLanguage::Auto
+        );
+    }
+
+    #[test]
+    fn unsupported_language_never_silently_selects_english() {
+        for invalid in ["", "dutch", "en-US", "unknown"] {
+            let error = SynthesisOptions::new(0, 0, 0, Some(invalid)).unwrap_err();
+            assert!(error.to_string().contains("unsupported synthesis language"));
+        }
+    }
 
     #[test]
     fn wasm_int4_gate_status_reports_doctrine_2_revert() {

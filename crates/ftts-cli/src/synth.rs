@@ -24,6 +24,7 @@
 //! fabricated vector.
 
 use crate::error::FttsError;
+use ftts_core::audio::MAX_CODEC_PACKET_FRAMES;
 use ftts_core::{
     CancellationToken, EngineError, FrameGenerator, GenerationError, NormalizationOptions,
     NormalizationTrace, PreparedText, PromptGeometry, SynthesisObserver, SynthesisRequest,
@@ -2689,12 +2690,6 @@ fn synthesize_inner(
 /// choice within ±20 dB; it exists to stop leading SILENCE from flattering the metric,
 /// not to detect speech. Measurement-only — output samples are never altered.
 pub const AUDIBLE_FLOOR: f32 = 0.001;
-
-/// Product profiles use one, two, or four 80 ms frames per codec packet; conformance
-/// also exercises seven. Keeping a deliberately generous upper bound prevents an FFI
-/// caller from turning `16 * packet_frames` or a channel capacity into an allocator
-/// abort while preserving every meaningful packet schedule.
-const MAX_CODEC_PACKET_FRAMES: usize = 1_024;
 
 fn codec_packet_code_capacity(packet_frames: usize) -> Result<usize, FttsError> {
     if !(1..=MAX_CODEC_PACKET_FRAMES).contains(&packet_frames) {
