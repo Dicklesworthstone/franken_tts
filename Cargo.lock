@@ -799,6 +799,9 @@ name = "ftts-core"
 version = "0.1.12"
 dependencies = [
  "asupersync",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

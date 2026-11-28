@@ -89,7 +89,8 @@ impl FttsError {
                  reports the expected format"
             }
             Self::EnrollmentQualityRefusal(_) => {
-                "supply a cleaner reference, or pass --force to accept the warned-about quality"
+                "supply a cleaner reference or correct its transcript; --mode quick skips ICL, \
+                 while --force overrides audio-quality refusal only, never transcript verification"
             }
             Self::Cancelled(_) => {
                 "the run stopped because a signal asked it to; re-run the command to \

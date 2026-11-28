@@ -1,0 +1,293 @@
+//! Explicitly selected local transcript verifier: one JSON request on stdin, one response on
+//! stdout. No shell interprets paths/text, and no transcript or recording is staged to disk.
+//! Input, stdout, stderr and process exit all share one deadline.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use ftts_core::transcript::{VERIFIER_SCHEMA_VERSION, VerifierRequest, VerifierResponse};
+
+const MAX_REQUEST_BYTES: usize = 512 * 1024;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_STDERR_BYTES: usize = 16 * 1024;
+
+struct VerifierChild(Child);
+
+impl Drop for VerifierChild {
+    fn drop(&mut self) {
+        // Settle the direct helper on every early return. Helpers own their subprocesses and
+        // must not leave inherited pipes open; this is not process-tree containment.
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+enum PipeResult {
+    Input(io::Result<()>),
+    Output(io::Result<Vec<u8>>),
+    Error(io::Result<Vec<u8>>),
+}
+
+fn read_bounded(reader: impl Read, limit: usize, stream: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("verifier {stream} exceeds {limit} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn verify(
+    executable: &Path,
+    request: &VerifierRequest,
+    timeout: Duration,
+) -> Result<VerifierResponse, String> {
+    if timeout.is_zero() {
+        return Err("verifier timeout must be positive".to_owned());
+    }
+    let mut input = serde_json::to_vec(request)
+        .map_err(|error| format!("cannot serialize verifier request: {error}"))?;
+    input.push(b'\n');
+    if input.len() > MAX_REQUEST_BYTES {
+        return Err(format!(
+            "verifier request exceeds {MAX_REQUEST_BYTES} bytes"
+        ));
+    }
+    let started = Instant::now();
+    let child = Command::new(executable)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot start verifier {}: {error}", executable.display()))?;
+    let mut child = VerifierChild(child);
+    let mut stdin = child
+        .0
+        .stdin
+        .take()
+        .ok_or("verifier stdin is unavailable")?;
+    let stdout = child
+        .0
+        .stdout
+        .take()
+        .ok_or("verifier stdout is unavailable")?;
+    let stderr = child
+        .0
+        .stderr
+        .take()
+        .ok_or("verifier stderr is unavailable")?;
+    let (tx, rx) = mpsc::sync_channel(3);
+    let input_tx = tx.clone();
+    std::thread::Builder::new()
+        .name("ftts-verifier-input".to_owned())
+        .spawn(move || {
+            let result = stdin.write_all(&input);
+            drop(stdin);
+            let _ = input_tx.send(PipeResult::Input(result));
+        })
+        .map_err(|error| format!("cannot start verifier input writer: {error}"))?;
+    let output_tx = tx.clone();
+    std::thread::Builder::new()
+        .name("ftts-verifier-output".to_owned())
+        .spawn(move || {
+            let _ = output_tx.send(PipeResult::Output(read_bounded(
+                stdout,
+                MAX_RESPONSE_BYTES,
+                "stdout",
+            )));
+        })
+        .map_err(|error| format!("cannot start verifier output reader: {error}"))?;
+    std::thread::Builder::new()
+        .name("ftts-verifier-error".to_owned())
+        .spawn(move || {
+            let _ = tx.send(PipeResult::Error(read_bounded(
+                stderr,
+                MAX_STDERR_BYTES,
+                "stderr",
+            )));
+        })
+        .map_err(|error| format!("cannot start verifier error reader: {error}"))?;
+
+    let mut input_done = false;
+    let mut output = None;
+    let mut diagnostic = None;
+    let mut status = None;
+    loop {
+        if started.elapsed() >= timeout {
+            return Err(format!(
+                "verifier exceeded its {} ms deadline",
+                timeout.as_millis()
+            ));
+        }
+        if status.is_none() {
+            status = child
+                .0
+                .try_wait()
+                .map_err(|error| format!("cannot observe verifier exit: {error}"))?;
+        }
+        if input_done && output.is_some() && diagnostic.is_some() && status.is_some() {
+            break;
+        }
+        let wait = timeout
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_millis(10));
+        match rx.recv_timeout(wait) {
+            Ok(PipeResult::Input(result)) => {
+                result.map_err(|error| format!("cannot send verifier request: {error}"))?;
+                input_done = true;
+            }
+            Ok(PipeResult::Output(result)) => {
+                output = Some(result.map_err(|error| error.to_string())?);
+            }
+            Ok(PipeResult::Error(result)) => {
+                diagnostic = Some(result.map_err(|error| error.to_string())?);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !(input_done && output.is_some() && diagnostic.is_some()) {
+                    return Err(
+                        "verifier pipe worker stopped before completing its stream".to_owned()
+                    );
+                }
+                std::thread::sleep(wait);
+            }
+        }
+    }
+    let status = status.ok_or("verifier did not report an exit status")?;
+    if !status.success() {
+        return Err(format!(
+            "verifier failed ({status}): {}",
+            String::from_utf8_lossy(diagnostic.as_deref().unwrap_or_default()).trim()
+        ));
+    }
+    let response: VerifierResponse = serde_json::from_slice(output.as_deref().unwrap_or_default())
+        .map_err(|error| format!("invalid verifier JSON response: {error}"))?;
+    if response.schema_version != VERIFIER_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported verifier schema_version {}; expected {VERIFIER_SCHEMA_VERSION}",
+            response.schema_version
+        ));
+    }
+    Ok(response)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn request() -> VerifierRequest {
+        VerifierRequest {
+            schema_version: VERIFIER_SCHEMA_VERSION,
+            audio_path: "/a recording/with $shell; characters.wav".to_owned(),
+            sample_rate_hz: 24_000,
+            sample_count: 72_000,
+            transcript: "Please call Stella.".to_owned(),
+            language: None,
+        }
+    }
+
+    fn companion(body: &str) -> PathBuf {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ftts-verifier-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("verifier with spaces;literal");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn verifier_reads_one_request_and_returns_a_versioned_response() {
+        let path = companion(concat!(
+            "IFS= read -r request || exit 9\n",
+            "case \"$request\" in *'Please call Stella.'*) ;; *) exit 10 ;; esac\n",
+            "printf '%s\\n' '{\"schema_version\":1,\"recognized_transcript\":\"Please call Stella.\",\"confidence\":0.99}'"
+        ));
+        let response = verify(&path, &request(), Duration::from_secs(3)).unwrap();
+        assert_eq!(response.recognized_transcript, "Please call Stella.");
+    }
+
+    #[test]
+    fn verifier_rejects_malformed_versioned_and_failed_responses() {
+        for body in [
+            "cat >/dev/null\nprintf not-json",
+            "cat >/dev/null\nprintf '%s' '{\"schema_version\":99,\"recognized_transcript\":\"hello\",\"confidence\":0.99}'",
+            "cat >/dev/null\nprintf '%s' '{\"schema_version\":1,\"confidence\":0.99}'",
+            "cat >/dev/null\nprintf 'recognizer unavailable' >&2\nexit 7",
+        ] {
+            assert!(verify(&companion(body), &request(), Duration::from_secs(3)).is_err());
+        }
+    }
+
+    #[test]
+    fn verifier_deadline_includes_a_child_that_never_reads_stdin() {
+        let mut request = request();
+        request.transcript = "word ".repeat(12_000);
+        let started = Instant::now();
+        let error = verify(
+            &companion("while :; do :; done"),
+            &request,
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn valid_response_and_closed_pipes_still_require_the_helper_to_exit() {
+        let path = companion(concat!(
+            "cat >/dev/null\n",
+            "printf '%s\\n' '{\"schema_version\":1,\"recognized_transcript\":\"Please call Stella.\",\"confidence\":0.99}'\n",
+            "exec 1>&- 2>&-\n",
+            "while :; do :; done"
+        ));
+        let started = Instant::now();
+        let error = verify(&path, &request(), Duration::from_millis(100)).unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn oversized_requests_are_rejected_before_starting_a_helper() {
+        let mut request = request();
+        request.transcript = "x".repeat(MAX_REQUEST_BYTES + 1);
+        let error = verify(
+            Path::new("/definitely/missing/verifier"),
+            &request,
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert!(error.contains("request exceeds"), "{error}");
+        assert!(!error.contains("cannot start"), "{error}");
+    }
+
+    #[test]
+    fn verifier_output_and_diagnostics_have_independent_bounds() {
+        for (body, stream) in [
+            ("cat >/dev/null\nprintf '%300000s' x", "stdout"),
+            ("cat >/dev/null\nprintf '%20000s' x >&2", "stderr"),
+        ] {
+            let error = verify(&companion(body), &request(), Duration::from_secs(3)).unwrap_err();
+            assert!(
+                error.contains(stream) && error.contains("exceeds"),
+                "{error}"
+            );
+        }
+    }
+}

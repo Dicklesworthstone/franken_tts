@@ -12,6 +12,7 @@ pub mod session_protocol;
 pub mod style;
 pub mod synth;
 pub mod talk;
+mod transcript_verifier;
 
 pub use error::{FttsError, FttsExitCode};
 pub use robot::{EventType, validate_event, validate_ndjson};
@@ -33,6 +34,10 @@ use ftts_artifacts::converter::{
 };
 use ftts_artifacts::fttsq::{AccessClass, MappedFttsq};
 use ftts_artifacts::safetensors::Dtype;
+use ftts_core::transcript::{
+    MAX_TRANSCRIPT_BYTES, TranscriptEvidence, TranscriptIssue, TranscriptIssueCode,
+    TranscriptReport, VERIFIER_SCHEMA_VERSION, VerifierRequest, assess_transcript,
+};
 use ftts_core::{NormalizationMode, NormalizationOptions, SynthesisRequest};
 use ftts_kernels::mmap::MappedFile;
 use serde_json::{Value, json};
@@ -482,7 +487,7 @@ struct MakeVideoArgs {
 /// How enrollment chooses its conditioning path (bead frankentts-p4-enrollment-en6).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum EnrollMode {
-    /// Transcript-backed ICL: verified transcript + codec-encoder tokens land in the pack.
+    /// Transcript-backed ICL: locally checked or externally verified text plus codec tokens.
     Quality,
     /// x-vector embedding only; upstream documents possible quality reduction and this CLI
     /// says so in the enrollment output.
@@ -504,31 +509,48 @@ enum ResolvedEnrollMode {
 
 /// Pure mode resolution so the fallback policy is unit-testable without audio or models.
 ///
-/// QUALITY demands a transcript; AUTO degrades to QUICK (loudly) without one; an explicit
-/// QUICK never silently upgrades.
-fn resolve_enroll_mode(requested: EnrollMode, transcript: Option<&str>) -> ResolvedEnrollMode {
-    let verified = transcript.is_some_and(|text| !text.trim().is_empty());
+/// AUTO requires independent recognition; explicit QUALITY can accept a locally plausible,
+/// manually checked transcript, with a warning at the call site. Neither may ignore failures.
+fn resolve_enroll_mode(
+    requested: EnrollMode,
+    assessment: Option<&TranscriptReport>,
+) -> Result<ResolvedEnrollMode, FttsError> {
+    let failure = || match assessment {
+        None => "no transcript supplied; use --transcript-text or --transcript-file".to_owned(),
+        Some(report) if !report.accepted => report
+            .issues
+            .iter()
+            .map(|issue| issue.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; "),
+        Some(_) => "transcript passed local checks only; AUTO requires --transcript-verifier \
+                    before selecting ICL (or manually check the words and explicitly use \
+                    --mode quality)"
+            .to_owned(),
+    };
     match requested {
-        EnrollMode::Quality if verified => ResolvedEnrollMode::Quality,
-        EnrollMode::Quality => ResolvedEnrollMode::Quick {
-            reason: "--mode quality needs --transcript-text/--transcript-file; enrolled \
-                     x-vector only"
-                .to_owned(),
-        },
-        EnrollMode::Auto if verified => ResolvedEnrollMode::Quality,
-        EnrollMode::Auto => ResolvedEnrollMode::Quick {
-            reason: "no transcript supplied; AUTO fell back to QUICK (x-vector only)".to_owned(),
-        },
-        EnrollMode::Quick => ResolvedEnrollMode::Quick {
+        EnrollMode::Quality if assessment.is_some_and(|report| report.accepted) => {
+            Ok(ResolvedEnrollMode::Quality)
+        }
+        EnrollMode::Quality => Err(FttsError::EnrollmentQualityRefusal(format!(
+            "reference transcript cannot support QUALITY: {}; correct the transcript or explicitly \
+             select --mode quick. --force does not override transcript verification",
+            failure()
+        ))),
+        EnrollMode::Auto if assessment.is_some_and(TranscriptReport::is_recognition_verified) => {
+            Ok(ResolvedEnrollMode::Quality)
+        }
+        EnrollMode::Auto => Ok(ResolvedEnrollMode::Quick { reason: failure() }),
+        EnrollMode::Quick => Ok(ResolvedEnrollMode::Quick {
             reason: "--mode quick enrolls the x-vector only".to_owned(),
-        },
+        }),
     }
 }
 
 /// Privacy is a constraint on conditioning, not a label applied after expensive encoding.
 fn resolve_enroll_pack_mode(
     requested: EnrollMode,
-    transcript: Option<&str>,
+    assessment: Option<&TranscriptReport>,
     profile: VoicePackProfile,
 ) -> Result<ResolvedEnrollMode, FttsError> {
     if profile == VoicePackProfile::Minimal {
@@ -543,7 +565,96 @@ fn resolve_enroll_pack_mode(
             reason: "--voice-pack minimal retains only the embedding and provenance".to_owned(),
         });
     }
-    Ok(resolve_enroll_mode(requested, transcript))
+    resolve_enroll_mode(requested, assessment)
+}
+
+fn read_enrollment_transcript(
+    args: &EnrollArgs,
+    privacy: VoicePackProfile,
+) -> Result<Option<String>, FttsError> {
+    if args.mode == EnrollMode::Quick || privacy == VoicePackProfile::Minimal {
+        return Ok(None);
+    }
+    let transcript = match (&args.transcript_text, &args.transcript_file) {
+        (Some(text), _) => Some(text.clone()),
+        (None, Some(path)) => {
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .and_then(|file| {
+                    file.take(MAX_TRANSCRIPT_BYTES as u64 + 1)
+                        .read_to_string(&mut text)
+                })
+                .map_err(|error| {
+                    FttsError::Input(format!(
+                        "cannot read UTF-8 transcript {}: {error}",
+                        path.display()
+                    ))
+                })?;
+            Some(text)
+        }
+        (None, None) => None,
+    };
+    if transcript
+        .as_ref()
+        .is_some_and(|text| text.len() > MAX_TRANSCRIPT_BYTES)
+    {
+        return Err(FttsError::Input(format!(
+            "reference transcript exceeds {MAX_TRANSCRIPT_BYTES} UTF-8 bytes; use a shorter reference segment"
+        )));
+    }
+    Ok(transcript)
+}
+
+fn assess_enrollment_transcript(
+    args: &EnrollArgs,
+    text: &str,
+    sample_count: usize,
+    speech_duration_s: f64,
+) -> TranscriptReport {
+    let mut report = assess_transcript(text, speech_duration_s, None);
+    let Some(executable) = args.transcript_verifier.as_deref() else {
+        return report;
+    };
+    // Empty/oversized input cannot become a useful recognition request. The local assessment
+    // already carries the refusal; in particular, never invoke a companion in QUICK mode.
+    if report.unit_count == 0 {
+        return report;
+    }
+    let response = (|| {
+        let audio_path = args
+            .reference_audio
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve reference path for verifier: {error}"))?;
+        let audio_path = audio_path
+            .to_str()
+            .ok_or("verifier JSON requires a UTF-8 recording path")?
+            .to_owned();
+        let request = VerifierRequest {
+            schema_version: VERIFIER_SCHEMA_VERSION,
+            audio_path,
+            sample_rate_hz: 24_000,
+            sample_count: sample_count as u64,
+            transcript: text.to_owned(),
+            language: None,
+        };
+        transcript_verifier::verify(
+            executable,
+            &request,
+            std::time::Duration::from_millis(args.verifier_timeout_ms.unwrap_or(30_000)),
+        )
+    })();
+    match response {
+        Ok(response) => assess_transcript(text, speech_duration_s, Some(&response)),
+        Err(message) => {
+            report.accepted = false;
+            report.evidence = TranscriptEvidence::ExternalRecognition;
+            report.issues.push(TranscriptIssue {
+                code: TranscriptIssueCode::VerifierFailure,
+                message,
+            });
+            report
+        }
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -603,7 +714,7 @@ struct EnrollArgs {
     #[arg(long, overrides_with = "denoise")]
     no_denoise: bool,
     /// Conditioning path: quality (transcript-backed ICL), quick (x-vector only), or auto
-    /// (quality when a usable transcript is supplied, else quick with a loud warning).
+    /// (quality only after successful external recognition, else quick with a loud warning).
     /// The modes are NOT interchangeable equals: continuation-style cloning reproduces
     /// prompt-recording defects, so the quick path says what it skipped.
     #[arg(long, value_enum, default_value_t = EnrollMode::Auto)]
@@ -617,6 +728,16 @@ struct EnrollArgs {
     /// Read the reference transcript from a UTF-8 file (one alternative to --transcript-text).
     #[arg(long, value_name = "PATH")]
     transcript_file: Option<PathBuf>,
+
+    /// Local executable that verifies the reference transcript over versioned JSON stdin/stdout.
+    /// It receives the recording path; no shell or network service is invoked by ftts.
+    #[arg(long, value_name = "PATH")]
+    transcript_verifier: Option<PathBuf>,
+
+    /// Maximum verifier runtime, including input/output (default 30000 ms).
+    #[arg(long, value_name = "MILLISECONDS", requires = "transcript_verifier",
+          value_parser = clap::value_parser!(u64).range(1..=300_000))]
+    verifier_timeout_ms: Option<u64>,
 
     /// Affirm recording consent non-interactively; interactive runs are asked instead. The
     /// answer — yes or no — is recorded in the pack either way, because a pack that cannot
@@ -3073,6 +3194,9 @@ fn run_enroll(
     capabilities: IoCapabilities,
 ) -> Result<(), FttsError> {
     let started = std::time::Instant::now();
+    if privacy == VoicePackProfile::Minimal {
+        resolve_enroll_pack_mode(args.mode, None, privacy)?;
+    }
     let model = resolve_model(args.model.as_deref(), environment)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
     let output = match (&args.output, args.default) {
@@ -3087,19 +3211,8 @@ fn run_enroll(
         (Some(_), true) => unreachable!("clap enforces the conflict"),
     };
 
-    // Transcript source: inline text or a UTF-8 file. Read BEFORE any heavy work so a typo in
-    // the path fails fast rather than after a full decode + embed.
-    let transcript: Option<String> = match (&args.transcript_text, &args.transcript_file) {
-        (Some(text), _) => Some(text.clone()),
-        (None, Some(path)) => Some(std::fs::read_to_string(path).map_err(|error| {
-            FttsError::Input(format!(
-                "cannot read transcript {}: {error}",
-                path.display()
-            ))
-        })?),
-        (None, None) => None,
-    };
-    let resolved = resolve_enroll_pack_mode(args.mode, transcript.as_deref(), privacy)?;
+    // QUICK/minimal never read a transcript or invoke a verifier they cannot use.
+    let transcript = read_enrollment_transcript(args, privacy)?;
 
     let mut denoise_report = None;
     let mut dereverb_report = None;
@@ -3131,6 +3244,38 @@ fn run_enroll(
             )));
         }
     }
+
+    let speech_samples: usize = diagnostics::voice_activity_regions(&raw_pcm)
+        .into_iter()
+        .map(|(start, end)| end - start)
+        .sum();
+    let assessment = transcript.as_deref().map(|text| {
+        assess_enrollment_transcript(args, text, raw_pcm.len(), speech_samples as f64 / 24_000.0)
+    });
+    let resolved = resolve_enroll_pack_mode(args.mode, assessment.as_ref(), privacy)?;
+    match &resolved {
+        ResolvedEnrollMode::Quick { reason } => style::warn(
+            stdout,
+            &format!("QUICK mode — x-vector only, no ICL conditioning ({reason})"),
+        ),
+        ResolvedEnrollMode::Quality
+            if assessment
+                .as_ref()
+                .is_some_and(TranscriptReport::is_recognition_verified) =>
+        {
+            style::ok(
+                stdout,
+                "reference transcript agrees with external recognition",
+            )
+        }
+        ResolvedEnrollMode::Quality => style::warn(
+            stdout,
+            "QUALITY uses your supplied transcript after local text/duration checks only; \
+             no recognizer confirmed the words. Check the transcript against the recording \
+             or supply --transcript-verifier for independent recognition.",
+        ),
+    }
+    .map_err(|error| FttsError::Generic(format!("cannot write transcript assessment: {error}")))?;
 
     let source_bytes = std::fs::read(&args.reference_audio).map_err(|error| {
         FttsError::Input(format!(
@@ -3172,17 +3317,6 @@ fn run_enroll(
             ),
         )
         .map_err(|error| FttsError::Generic(format!("cannot write denoise report: {error}")))?;
-    }
-
-    // The fallback notice is LOUD on purpose: continuation-style cloners reproduce
-    // prompt-recording defects, and a quiet downgrade is how users end up with a worse
-    // clone than they thought they enrolled.
-    if let ResolvedEnrollMode::Quick { reason } = &resolved {
-        style::warn(
-            stdout,
-            &format!("QUICK mode — x-vector only, no ICL conditioning ({reason})"),
-        )
-        .map_err(|error| FttsError::Generic(format!("cannot write warning: {error}")))?;
     }
 
     // Consent: affirmed via flag or interactively; either way the ANSWER is what the pack
@@ -5970,29 +6104,56 @@ mod tests {
     #[test]
     fn enroll_mode_resolution_follows_the_documented_policy() {
         use EnrollMode::*;
-        // QUALITY demands a transcript; without one it refuses to pretend.
+        let text = "Please call Stella.";
+        let local = assess_transcript(text, 2.0, None);
+        let verified = assess_transcript(
+            text,
+            2.0,
+            Some(&ftts_core::transcript::VerifierResponse {
+                schema_version: VERIFIER_SCHEMA_VERSION,
+                recognized_transcript: text.to_owned(),
+                confidence: 0.99,
+                alignment_confidence: Some(0.95),
+            }),
+        );
+        let failed = assess_transcript(
+            text,
+            2.0,
+            Some(&ftts_core::transcript::VerifierResponse {
+                schema_version: VERIFIER_SCHEMA_VERSION,
+                recognized_transcript: "An entirely different recording.".to_owned(),
+                confidence: 0.99,
+                alignment_confidence: None,
+            }),
+        );
+        // Explicit QUALITY never silently becomes QUICK, and --force cannot affect this policy.
         assert_eq!(
-            resolve_enroll_mode(Quality, Some("Please call Stella.")),
+            resolve_enroll_mode(Quality, Some(&local)).unwrap(),
             ResolvedEnrollMode::Quality
         );
-        let missing = resolve_enroll_mode(Quality, None);
-        assert!(matches!(missing, ResolvedEnrollMode::Quick { .. }));
-        // Blank transcripts are not transcripts.
+        assert_eq!(
+            resolve_enroll_mode(Quality, None).unwrap_err().exit_code(),
+            FttsExitCode::EnrollmentQualityRefusal
+        );
+        assert!(resolve_enroll_mode(Quality, Some(&failed)).is_err());
+        // AUTO requires recognition evidence; local plausibility alone cannot confirm words.
+        for assessment in [None, Some(&local), Some(&failed)] {
+            let fallback = resolve_enroll_mode(Auto, assessment).unwrap();
+            let ResolvedEnrollMode::Quick { reason } = fallback else {
+                panic!("expected QUICK")
+            };
+            assert!(!reason.is_empty());
+        }
         assert!(matches!(
-            resolve_enroll_mode(Auto, Some("   ")),
-            ResolvedEnrollMode::Quick { .. }
-        ));
-        // AUTO degrades loudly; explicit QUICK never upgrades silently.
-        assert!(matches!(
-            resolve_enroll_mode(Auto, None),
-            ResolvedEnrollMode::Quick { .. }
-        ));
-        assert!(matches!(
-            resolve_enroll_mode(Quick, Some("words")),
+            resolve_enroll_mode(Quick, Some(&verified)).unwrap(),
             ResolvedEnrollMode::Quick { .. }
         ));
         assert_eq!(
-            resolve_enroll_mode(Quality, Some("Please call Stella.")),
+            resolve_enroll_mode(Auto, Some(&verified)).unwrap(),
+            ResolvedEnrollMode::Quality
+        );
+        assert_eq!(
+            resolve_enroll_mode(Quality, Some(&verified)).unwrap(),
             ResolvedEnrollMode::Quality
         );
     }
@@ -6019,6 +6180,139 @@ mod tests {
             ..silent
         };
         assert!(unusable_reference_reason(&healthy, 48_000).is_none());
+    }
+
+    #[test]
+    fn quick_and_minimal_enrollment_do_not_read_unused_transcripts() {
+        for (mode, privacy) in [
+            ("quick", VoicePackProfile::Private),
+            ("auto", VoicePackProfile::Minimal),
+        ] {
+            let cli = Cli::parse_from([
+                "ftts",
+                "enroll",
+                "unused.wav",
+                "-o",
+                "voice.ftvoice",
+                "--mode",
+                mode,
+                "--transcript-file",
+                "/missing/transcript.txt",
+                "--transcript-verifier",
+                "/missing/verifier",
+            ]);
+            let Command::Enroll(args) = cli.command else {
+                panic!("enroll args")
+            };
+            assert!(
+                read_enrollment_transcript(&args, privacy)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                resolve_enroll_pack_mode(args.mode, None, privacy).unwrap(),
+                ResolvedEnrollMode::Quick { .. }
+            ));
+        }
+        assert!(
+            Cli::try_parse_from([
+                "ftts",
+                "enroll",
+                "ref.wav",
+                "-o",
+                "voice.ftvoice",
+                "--verifier-timeout-ms",
+                "0",
+            ])
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enrollment_verifier_drives_auto_and_quality_before_model_inference() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ftts-enroll-verify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recording = dir.join("reference.wav");
+        std::fs::write(
+            &recording,
+            ftts_core::audio::encode_reference_wav(&vec![0.1; 48_000], 24_000).unwrap(),
+        )
+        .unwrap();
+        let verifier = dir.join("verify");
+        for (recognized, expected_quality) in [
+            ("Please call Stella.", true),
+            ("This is a different recording.", false),
+        ] {
+            let response = serde_json::json!({
+                "schema_version": VERIFIER_SCHEMA_VERSION,
+                "recognized_transcript": recognized,
+                "confidence": 0.99,
+            });
+            std::fs::write(
+                &verifier,
+                format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{response}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let cli = Cli::parse_from([
+                "ftts",
+                "enroll",
+                recording.to_str().unwrap(),
+                "-o",
+                "voice.ftvoice",
+                "--transcript-text",
+                "Please call Stella.",
+                "--transcript-verifier",
+                verifier.to_str().unwrap(),
+            ]);
+            let Command::Enroll(args) = cli.command else {
+                panic!("enroll args")
+            };
+            let text = read_enrollment_transcript(&args, VoicePackProfile::Private)
+                .unwrap()
+                .unwrap();
+            let report = assess_enrollment_transcript(&args, &text, 48_000, 2.0);
+            assert_eq!(report.is_recognition_verified(), expected_quality);
+            assert_eq!(
+                matches!(
+                    resolve_enroll_pack_mode(
+                        EnrollMode::Auto,
+                        Some(&report),
+                        VoicePackProfile::Private
+                    )
+                    .unwrap(),
+                    ResolvedEnrollMode::Quality
+                ),
+                expected_quality
+            );
+            assert_eq!(
+                resolve_enroll_mode(EnrollMode::Quality, Some(&report)).is_ok(),
+                expected_quality
+            );
+        }
+        let cli = Cli::parse_from([
+            "ftts",
+            "enroll",
+            recording.to_str().unwrap(),
+            "-o",
+            "voice.ftvoice",
+            "--transcript-verifier",
+            "/missing/verifier",
+        ]);
+        let Command::Enroll(args) = cli.command else {
+            panic!("enroll args")
+        };
+        let report = assess_enrollment_transcript(&args, "Please call Stella.", 48_000, 2.0);
+        assert!(!report.accepted);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.code == TranscriptIssueCode::VerifierFailure)
+        );
+        assert!(resolve_enroll_mode(EnrollMode::Quality, Some(&report)).is_err());
     }
 
     #[test]
@@ -6093,10 +6387,10 @@ mod tests {
             VoicePackProfile::Private,
             "a recording must only be embedded on explicit request"
         );
+        let assessment = assess_transcript("Please call Stella.", 2.0, None);
         for profile in [VoicePackProfile::Private, VoicePackProfile::Portable] {
             assert_eq!(
-                resolve_enroll_pack_mode(EnrollMode::Quality, Some("Please call Stella."), profile)
-                    .unwrap(),
+                resolve_enroll_pack_mode(EnrollMode::Quality, Some(&assessment), profile).unwrap(),
                 ResolvedEnrollMode::Quality,
                 "private packs must keep ICL features without keeping audio"
             );
@@ -6104,7 +6398,7 @@ mod tests {
         assert!(
             resolve_enroll_pack_mode(
                 EnrollMode::Quality,
-                Some("Please call Stella."),
+                Some(&assessment),
                 VoicePackProfile::Minimal
             )
             .is_err()
@@ -6112,7 +6406,7 @@ mod tests {
         assert!(matches!(
             resolve_enroll_pack_mode(
                 EnrollMode::Auto,
-                Some("Please call Stella."),
+                Some(&assessment),
                 VoicePackProfile::Minimal
             )
             .unwrap(),

@@ -80,14 +80,97 @@ that VM: TTFA 40.3 s cold → 7.2 s warm, WAV byte-identical. `FTTS_VOICE_CACHE=
 
 QUALITY / QUICK / AUTO are never presented as interchangeable equals:
 
-- **QUALITY** — transcript-backed ICL: verified transcript + codec-encoder tokens + cached prompt
-  state. The quality path.
+- **QUALITY** — transcript-backed ICL with a transcript that passes the available checks.
+  Without a verifier this is an explicit choice to trust manually checked text, accompanied by a
+  warning that local checks cannot confirm spoken words. Missing or rejected text refuses QUALITY;
+  it never silently changes the requested conditioning mode.
 - **QUICK** — x-vector only; upstream documents possible quality reduction and the CLI says so.
-- **AUTO** — ICL when the transcript verifies, else x-vector WITH A LOUD WARNING.
+- **AUTO** — ICL only when independent recognition supports the transcript, else x-vector WITH A
+  LOUD WARNING. Plausible text alone is not recognition evidence.
 
 Warnings are loud because continuation-style cloners reproduce prompt-recording defects — the user
-is told before they hear it. Refusal (exit 8) is reserved for unusable input, with `--force` for
-consenting adults. No acquisition features, ever (doctrine 10).
+is told before they hear it. Transcript refusal uses exit 8 and asks the caller to correct the text
+or explicitly choose QUICK. `--force` applies only to audio-usability checks, never transcript
+rejection. QUICK and minimal packs never read unused transcript files or run a verifier.
+
+## Transcript checks and the local verifier contract
+
+`ftts-core::transcript::assess_transcript` runs before speaker/codec inference. Local checks detect
+missing text, gross duration mismatch against VAD speech time, and repeated long passages. They
+are input screening, not proof of what a recording says. Comparison-only normalization uses Unicode
+NFKC, case and punctuation folding, and character units for unspaced CJK; ICL retains the original
+transcript unchanged.
+
+An explicitly selected `--transcript-verifier /path/to/executable` receives **one JSON object plus
+newline on stdin**, returns **one JSON object on stdout**, then exits. The executable is launched
+directly without a shell or extra arguments. A wrapper can supply a recognizer's configuration.
+`ftts` sends nothing to a service: the companion is caller-selected local code.
+
+Request version 1:
+
+```json
+{
+  "schema_version": 1,
+  "audio_path": "/absolute/path/reference.wav",
+  "sample_rate_hz": 24000,
+  "sample_count": 72000,
+  "transcript": "Please call Stella.",
+  "language": null
+}
+```
+
+The path names the original container; rate/count describe its decoded mono enrollment audio before
+cleanup. The helper opens the original container itself. `language` permits a library caller's hint;
+the current enrollment CLI sends null.
+
+Response version 1:
+
+```json
+{
+  "schema_version": 1,
+  "recognized_transcript": "Please call Stella.",
+  "confidence": 0.97,
+  "alignment_confidence": 0.95
+}
+```
+
+`alignment_confidence` may be omitted; no alignment evidence is then claimed. Both confidence values
+must be finite and within [0, 1]. Unknown fields, wrong versions, invalid JSON, failed processes,
+and unavailable helpers all fail verification. Confidence belongs to the recognizer; it is not an
+identity or naturalness score.
+
+Policy requires recognition confidence ≥0.8, provided alignment confidence ≥0.8, normalized edit
+distance ≤0.1, and no contiguous omitted/added passage longer than two comparison units. Local
+duration screening uses the broad 0.25–20 units per voiced second. These named thresholds are
+**conservative screening policies, not calibrated quality-equivalence bounds**. High-confidence
+exact recognition can substantiate intentional repetition that local checks would flag. Recognizers
+can be wrong; inspect rejected text instead of widening thresholds to force acceptance.
+
+Each supplied/recognized transcript is capped at 64 KiB and 2,048 comparison units. Edit comparison
+uses two bounded rows. Transport caps are 512 KiB request, 256 KiB stdout, 16 KiB stderr, and a
+30-second deadline (`--verifier-timeout-ms`, 1–300000). The deadline includes blocked input, output
+collection and process exit; failure kills/reaps the direct helper. Helpers own their subprocesses
+and must not leave inherited pipes open; this is not process-tree containment. The adapter stages
+neither recordings nor transcripts to disk.
+
+### Reference companion for precomputed recognition
+
+`scripts/transcript_verifier.py` consumes an **independently generated** ASR sidecar at
+`<audio_path>.asr.json`. It is not an ASR model and never echoes the request transcript as recognition.
+The sidecar contains `audio_sha256`, `recognized_transcript`, `confidence`, and optional
+`alignment_confidence`; the hash must match the exact source recording. `--recognition-json PATH`
+selects a different sidecar when used through a wrapper. Normal verification only reads its inputs
+and emits the response. `--self-test` exercises the protocol without neural weights.
+
+```bash
+ftts enroll reference.wav -o voice.ftvoice --mode auto \
+  --transcript-file reference.txt \
+  --transcript-verifier ./scripts/transcript_verifier.py
+```
+
+The seeded-defect, subprocess deadline/failure, and AUTO/QUALITY integration tests establish
+screening and fallback behavior. They do not establish audible clone quality; that still requires
+the enrollment campaign's oracle and listening evidence.
 
 ## Cache-key tuple
 
@@ -99,6 +182,5 @@ ref_codec_codes)` from OQ-10 §5.1. Every component invalidates; tested exhausti
 ## Open design records (fold in as beads land)
 
 - Segment discovery + audition ranking + loss model (`frankentts-p4-segment-discovery-qjc`)
-- Transcript verification + ASR plugin contract (`frankentts-p4-transcript-verify-8z7`)
 - Multi-reference policies
 - Runtime prefix-KV capture and admission integration (`frankentts-k-voice-cache-i4t`)

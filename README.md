@@ -226,6 +226,15 @@ Choose `--voice-pack minimal --mode quick` for just the embedding plus consent/p
 minimal packs omit the transcript, codec tokens, recording, and signal diagnostics. QUALITY needs
 ICL features, so `--mode quality --voice-pack minimal` is rejected before encoding.
 
+Transcript checks run before the enrollment encoders. Explicit `--mode quality` requires a
+nonempty, locally plausible transcript and warns when no recognizer checked it; correct a failed
+transcript or choose `--mode quick` explicitly. AUTO selects ICL only when an optional
+`--transcript-verifier /path/to/local-executable` confirms the text, otherwise it warns and uses
+QUICK. The verifier receives bounded, versioned JSON and has a 30-second deadline; see
+[the voice compiler contract](docs/VOICE_COMPILER_DESIGN.md#transcript-checks-and-the-local-verifier-contract)
+for the interface and an adapter for independent ASR sidecars. No recognizer is bundled, and
+`--force` cannot override a transcript mismatch.
+
 A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). ICL voices are synthesized in-process rather than through the resident engine. A listening-based comparison of ICL against x-vector cloning is still open.
 
 ## Robot mode

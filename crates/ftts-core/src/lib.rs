@@ -14,6 +14,7 @@ pub mod health;
 pub mod numa;
 pub mod ragged;
 pub mod server_admission;
+pub mod transcript;
 
 use std::{
     env, fmt,
