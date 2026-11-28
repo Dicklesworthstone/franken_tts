@@ -2339,14 +2339,10 @@ fn run_say_events(
     // can never stream live — and a warm run silently regressing to buffered delivery
     // while the cold run streams would be worse than either behavior alone. Raw streaming
     // therefore pays the in-process load; the warm+streaming surface is the talk session.
-    // ICL conditioning cannot ride the resident wire protocol (it carries vectors only);
-    // serving it through the daemon would silently strip the transcript+tokens quality
-    // path, so those runs pay the in-process load instead.
     // A trace describes artifacts loaded here, not older in-memory resident weights.
     // Opt-in trace therefore pays the inline load and never starts a daemon.
     let use_resident = resident::enabled(args.no_resident)
         && !raw_stream
-        && voice_conditioning.is_xvector()
         && generation_trace.is_none();
     let load_inline = || {
         if output.human_progress && !args.robot && !raw_stream {
@@ -2376,7 +2372,7 @@ fn run_say_events(
 
     emit_stage(run, emit, "synthesis", "begin", &mut seq)?;
     let resident_audio = if use_resident {
-        let audio = resident::try_synthesize_interruptible(
+        let audio = resident::try_synthesize_with_reference(
             &bundle,
             &resident::WireRequest {
                 text: &request.text,
@@ -2384,6 +2380,12 @@ fn run_say_events(
                 trace: request.trace_normalization,
                 speaker: voice_conditioning.embedding(),
                 seed,
+            },
+            match &voice_conditioning {
+                synth::VoiceConditioning::Icl { transcript, codec_codes, .. } => {
+                    Some((transcript.as_str(), codec_codes.as_slice()))
+                }
+                synth::VoiceConditioning::XVector(_) => None,
             },
             // Strike-one must land while the daemon still renders: the poll slice
             // turns the consumed SIGINT into Cancelled within ~100 ms instead of

@@ -235,7 +235,7 @@ QUICK. The verifier receives bounded, versioned JSON and has a 30-second deadlin
 for the interface and an adapter for independent ASR sidecars. No recognizer is bundled, and
 `--force` cannot override a transcript mismatch.
 
-A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). ICL voices are synthesized in-process rather than through the resident engine. A listening-based comparison of ICL against x-vector cloning is still open.
+A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). Buffered `ftts say` requests can reuse the resident model with quality packs. Raw streams and requests larger than the resident protocol’s 1 MiB limit synthesize in-process. A listening-based comparison of ICL against x-vector cloning is still open.
 
 ## Robot mode
 

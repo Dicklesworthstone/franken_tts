@@ -392,8 +392,7 @@ pub struct ReferenceCleanup<'a> {
 ///
 /// `say` resolves a `--voice` source to this enum BEFORE synthesis so an ICL-capable pack
 /// takes its quality path instead of silently degrading to embedding-only conditioning
-/// (bead frankentts-6hdc). The resident-daemon wire protocol carries only vectors, so ICL
-/// runs must bypass that fast path — callers decide via [`VoiceConditioning::is_xvector`].
+/// (bead frankentts-6hdc).
 #[derive(Clone, Debug)]
 pub enum VoiceConditioning {
     /// Embedding-only conditioning (legacy `.spk`, presets, cards, audio sources, and packs
@@ -414,7 +413,7 @@ pub enum VoiceConditioning {
 }
 
 impl VoiceConditioning {
-    /// True when this conditioning can ride the resident-daemon wire protocol.
+    /// True when the voice uses only a speaker embedding.
     #[must_use]
     pub fn is_xvector(&self) -> bool {
         matches!(self, Self::XVector(_))
@@ -2689,6 +2688,20 @@ fn prime_icl_codec_state(
     Ok(())
 }
 
+/// Location of the optional voice state cache for this process. A resident compares this
+/// policy with the client's before using the reference.
+pub(crate) fn icl_voice_cache_dir() -> Option<PathBuf> {
+    if matches!(
+        std::env::var("FTTS_VOICE_CACHE").as_deref(),
+        Ok("0" | "off" | "false")
+    ) {
+        return None;
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache/franken_tts/voice-cache"))
+}
+
 /// The cache file and key for one reference on this codec, or `None` when caching is disabled
 /// or there is no cache directory.
 fn icl_codec_cache_path(
@@ -2696,13 +2709,7 @@ fn icl_codec_cache_path(
     codes: &[i32],
 ) -> Result<Option<(PathBuf, ftts_artifacts::voice::FtVoiceCacheKey)>, FttsError> {
     use ftts_artifacts::sha256::{digest, hex_digest};
-    if matches!(
-        std::env::var("FTTS_VOICE_CACHE").as_deref(),
-        Ok("0" | "off" | "false")
-    ) {
-        return Ok(None);
-    }
-    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+    let Some(cache_dir) = icl_voice_cache_dir() else {
         return Ok(None);
     };
     // Numerics fingerprint: one all-zero frame through a fresh state.
@@ -2736,9 +2743,7 @@ fn icl_codec_cache_path(
         ref_transcript_tokens_sha256: None,
         ref_codec_codes_sha256: Some(codes_sha256),
     };
-    let path = PathBuf::from(home)
-        .join(".cache/franken_tts/voice-cache")
-        .join(format!("{}.ftvoice-cache", key.cache_key()));
+    let path = cache_dir.join(format!("{}.ftvoice-cache", key.cache_key()));
     Ok(Some((path, key)))
 }
 

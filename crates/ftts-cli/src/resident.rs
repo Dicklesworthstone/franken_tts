@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use crate::error::{FttsError, FttsExitCode};
-use crate::synth::{LoadedModel, ModelBundle, SynthesizedAudio};
+use crate::synth::{LoadedModel, ModelBundle, SynthesizedAudio, VoiceConditioning};
 use ftts_core::{NormalizationMode, NormalizationOptions, SynthesisRequest};
 
 /// Default idle unload period. Overridable through `FTTS_RESIDENT_IDLE_SECS`, mostly so
@@ -69,8 +69,9 @@ fn spawn_wait() -> Duration {
         .map_or(DEFAULT_SPAWN_WAIT, Duration::from_secs)
 }
 
-// v2 requires termination evidence; a v1 daemon must fall back inline, never certify a cap.
-const PROTOCOL: u64 = 2;
+// v3 carries ICL references. A v2 daemon would ignore them and speak with the wrong prompt.
+const PROTOCOL: u64 = 3;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 fn termination_from_reply(reply: &Value) -> Option<(ftts_core::admission::StopReason, u64)> {
     use ftts_core::admission::StopReason;
@@ -265,6 +266,16 @@ pub fn try_synthesize_interruptible(
     request: &WireRequest<'_>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
+    try_synthesize_with_reference(bundle, request, None, tripped)
+}
+
+/// Sends the optional transcript and reference frames alongside their enrolled embedding.
+pub(crate) fn try_synthesize_with_reference(
+    bundle: &ModelBundle,
+    request: &WireRequest<'_>,
+    reference: Option<(&str, &[u16])>,
+    tripped: &dyn Fn() -> bool,
+) -> Result<Option<SynthesizedAudio>, FttsError> {
     // JSON cannot carry NaN or infinity (serde_json writes null), so a speaker vector
     // containing one would silently shrink in transit. The inline path passes such a
     // vector through verbatim; parity therefore requires skipping the wire entirely.
@@ -279,7 +290,7 @@ pub fn try_synthesize_interruptible(
     // exit-latency budget, large enough to never matter for a healthy daemon.
     const REPLY_POLL: Duration = Duration::from_millis(100);
     stream.set_read_timeout(Some(REPLY_POLL)).ok();
-    roundtrip(stream, bundle, request, tripped)
+    roundtrip(stream, bundle, request, reference, tripped)
 }
 
 /// Why one connect attempt did not produce a stream — the removal decision needs the kind.
@@ -386,20 +397,27 @@ fn spawn_daemon(root: &Path) -> Option<()> {
     command.spawn().map(|_| ()).ok()
 }
 
-fn roundtrip(
-    mut stream: TcpStream,
+fn request_line(
     bundle: &ModelBundle,
     request: &WireRequest<'_>,
-    tripped: &dyn Fn() -> bool,
-) -> Result<Option<SynthesizedAudio>, FttsError> {
-    let state = match read_state(&bundle.root) {
-        Some(state) => state,
-        None => return Ok(None),
-    };
-    let header = json!({
+    reference: Option<(&str, &[u16])>,
+    token: &str,
+) -> Option<Vec<u8>> {
+    let (transcript, codes) = reference.unwrap_or_default();
+    // Bound the JSON representation before construction. An element takes at least
+    // one digit and a delimiter. The exact check below includes escaping and metadata.
+    if request.text.len()
+        .saturating_add(transcript.len())
+        .saturating_add(codes.len().saturating_mul(2))
+        .saturating_add(request.speaker.len().saturating_mul(2))
+        >= MAX_REQUEST_BYTES
+    {
+        return None;
+    }
+    let mut header = json!({
         "protocol": PROTOCOL,
         "op": "synthesize",
-        "token": state.token,
+        "token": token,
         "version": env!("CARGO_PKG_VERSION"),
         "bundle_root": bundle.root.to_string_lossy(),
         "text": request.text,
@@ -408,8 +426,42 @@ fn roundtrip(
         "speaker": request.speaker,
         "seed": request.seed,
     });
+    if reference.is_some() {
+        let cache_dir = crate::synth::icl_voice_cache_dir();
+        let cache_dir = match cache_dir.as_deref() {
+            Some(dir) => Some(dir.to_str()?),
+            None => None,
+        };
+        header["icl"] = json!({
+            "transcript": transcript,
+            "codec_codes": codes,
+            "cache_dir": cache_dir,
+        });
+    }
+    let mut bytes = serde_json::to_vec(&header).ok()?;
+    if bytes.len() >= MAX_REQUEST_BYTES {
+        return None;
+    }
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
+fn roundtrip(
+    mut stream: TcpStream,
+    bundle: &ModelBundle,
+    request: &WireRequest<'_>,
+    reference: Option<(&str, &[u16])>,
+    tripped: &dyn Fn() -> bool,
+) -> Result<Option<SynthesizedAudio>, FttsError> {
+    let state = match read_state(&bundle.root) {
+        Some(state) => state,
+        None => return Ok(None),
+    };
+    let Some(line) = request_line(bundle, request, reference, &state.token) else {
+        return Ok(None);
+    };
     if stream
-        .write_all(format!("{header}\n").as_bytes())
+        .write_all(&line)
         .and_then(|()| stream.flush())
         .is_err()
     {
@@ -610,6 +662,45 @@ fn remove_state_if_ours(state_file: &Path, port: u16) {
     }
 }
 
+/// An explicit ICL block must be complete. Reject references outside the pack codec
+/// vocabulary or frame geometry before loading the model.
+fn decode_voice(request: &Value, embedding: Vec<f32>) -> Result<VoiceConditioning, &'static str> {
+    use ftts_model_qwen::codec::{CODEBOOK_SIZE, CODEC_GROUPS};
+
+    let Some(reference) = request.get("icl") else {
+        return Ok(VoiceConditioning::XVector(embedding));
+    };
+    // The daemon may have inherited a different HOME or FTTS_VOICE_CACHE. A mismatched
+    // policy falls back inline, preserving the caller's cache opt-out and location.
+    let requested_dir = match reference.get("cache_dir") {
+        Some(Value::String(dir)) => Some(Path::new(dir)),
+        Some(Value::Null) => None,
+        _ => return Err("missing ICL cache policy"),
+    };
+    if requested_dir != crate::synth::icl_voice_cache_dir().as_deref() {
+        return Err("ICL cache policy differs from resident process");
+    }
+    let transcript = reference.get("transcript")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or("missing ICL reference transcript")?;
+    let codes = reference.get("codec_codes")
+        .and_then(Value::as_array)
+        .filter(|codes| !codes.is_empty() && codes.len().is_multiple_of(CODEC_GROUPS))
+        .ok_or("ICL reference must contain complete codec frames")?;
+    let codec_codes = codes.iter().map(|value| {
+        value.as_u64()
+            .and_then(|code| u16::try_from(code).ok())
+            .filter(|&code| usize::from(code) < CODEBOOK_SIZE)
+            .ok_or("ICL reference code outside codec vocabulary")
+    }).collect::<Result<_, _>>()?;
+    Ok(VoiceConditioning::Icl {
+        transcript: transcript.to_owned(),
+        codec_codes,
+        embedding,
+    })
+}
+
 #[allow(clippy::type_complexity)]
 fn handle_connection(
     stream: TcpStream,
@@ -637,9 +728,7 @@ fn handle_connection(
     // loops internally across syscalls and never surfaces between them, which is why this
     // is a manual chunk loop with the deadline checked at every hop.
     //
-    // The byte cap is generous against the largest legitimate request — a 1,024-float
-    // speaker vector serialized as JSON text runs on the order of 20 KB.
-    const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+    // Larger ICL requests run inline.
     const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
     let mut stream = stream;
     let deadline = Instant::now() + REQUEST_DEADLINE;
@@ -653,8 +742,11 @@ fn handle_connection(
             Ok(0) => return, // EOF without a terminated request
             Ok(count) => {
                 buffer.extend_from_slice(&chunk[..count]);
-                if let Some(position) = buffer.iter().position(|&byte| byte == b'\n') {
-                    break position;
+                if let Some(position) = chunk[..count].iter().position(|&byte| byte == b'\n') {
+                    let position = buffer.len() - count + position;
+                    if position < MAX_REQUEST_BYTES {
+                        break position;
+                    }
                 }
                 // A request that filled the cap without terminating is refused rather than
                 // parsed: the JSON would be truncated anyway, and saying so beats a silent
@@ -796,6 +888,14 @@ fn handle_connection(
         return;
     }
 
+    let voice = match decode_voice(&request, speaker) {
+        Ok(voice) => voice,
+        Err(message) => {
+            refuse(&mut stream, "request", message);
+            return;
+        }
+    };
+
     // Lazy hydration: the expensive part, done once and kept.
     if resident.is_none() {
         let loaded = match LoadedModel::load(bundle) {
@@ -838,8 +938,7 @@ fn handle_connection(
         loaded,
         engine,
         &synthesis_request,
-        // The wire carries vectors only; the daemon is x-vector by construction.
-        &crate::synth::VoiceConditioning::XVector(speaker),
+        &voice,
         seed,
         &cancellation,
         &observer,
@@ -944,6 +1043,60 @@ mod tests {
         );
         drop(reader);
         let _ = flood.join();
+    }
+
+    #[test]
+    fn icl_wire_preserves_voice_and_refuses_incomplete_or_oversize_inputs() {
+        let root = PathBuf::from("model");
+        let bundle = ModelBundle {
+            root: root.clone(),
+            main: root.join("main"),
+            canonical_main: None,
+            codec: root.join("codec"),
+        };
+        let speaker = [0.25, -0.5];
+        let request = WireRequest {
+            text: "Hello.", normalize: "verbatim", trace: false, speaker: &speaker, seed: 5,
+        };
+        let transcript = "  Où?\nAquí.  ";
+        let mut codes = [0_u16; 32];
+        codes[15] = 2047;
+        codes[16] = 317;
+        let line = request_line(&bundle, &request, Some((transcript, &codes)), "token").unwrap();
+        let wire: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(wire["protocol"], 3);
+        let VoiceConditioning::Icl { transcript: actual, codec_codes, embedding } =
+            decode_voice(&wire, speaker.to_vec()).unwrap()
+        else {
+            panic!("ICL reference was discarded");
+        };
+        assert_eq!(actual, transcript);
+        assert_eq!(codec_codes, codes);
+        assert_eq!(embedding, speaker);
+        let plain = request_line(&bundle, &request, None, "token").unwrap();
+        let plain: Value = serde_json::from_slice(&plain).unwrap();
+        assert!(decode_voice(&plain, speaker.to_vec()).unwrap().is_xvector());
+
+        for (field, invalid) in [
+            ("codec_codes", json!([0])),
+            ("codec_codes", json!(vec![-1; 16])),
+            ("codec_codes", json!(vec![2048; 16])),
+            ("transcript", Value::Null),
+            ("cache_dir", json!(false)),
+        ] {
+            let mut malformed = wire.clone();
+            malformed["icl"][field] = invalid;
+            assert!(decode_voice(&malformed, speaker.to_vec()).is_err(), "{field}");
+        }
+        let mut different_cache = wire.clone();
+        different_cache["icl"]["cache_dir"] = if wire["icl"]["cache_dir"].is_null() {
+            json!("different-cache")
+        } else {
+            Value::Null
+        };
+        assert!(decode_voice(&different_cache, speaker.to_vec()).is_err());
+        let oversized = "\u{0001}".repeat(MAX_REQUEST_BYTES / 5);
+        assert!(request_line(&bundle, &request, Some((&oversized, &codes)), "token").is_none());
     }
 
     /// Malformed speaker vectors are refused, never silently repaired.

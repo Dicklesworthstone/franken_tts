@@ -228,6 +228,36 @@ fn quality_pack_enrolls_inspects_and_synthesizes_end_to_end() {
         "output wav holds no data beyond RIFF header"
     );
     assert_eq!(&wav[..4], b"RIFF", "output must be a parseable WAV");
+
+    // Require an actual resident hit. The byte comparison catches a resident that drops
+    // the transcript or codec frames and uses only the speaker embedding.
+    let resident_wav = dir.join("icl_resident.wav");
+    let resident = run(
+        {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_ftts"));
+            c.arg("say")
+                .arg("--model").arg(&model)
+                .arg("--voice").arg(&pack)
+                .arg("-o").arg(&resident_wav)
+                .arg("Hello from the reference continuation.")
+                .env("FTTS_NO_RESIDENT", "0")
+                .env("FTTS_RESIDENT_DIR", dir.join("resident"))
+                .env("FTTS_RESIDENT_IDLE_SECS", "2")
+                .env("FTTS_RESIDENT_CLIENT_TIMEOUT_SECS", "1800");
+            c
+        },
+        "resident ICL say",
+    );
+    assert!(resident.status.success(), "{}", String::from_utf8_lossy(&resident.stderr));
+    assert!(
+        String::from_utf8_lossy(&resident.stdout).lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|event| event["name"] == "resident-hit" && event["state"] == "end")
+        }),
+        "ICL comparison requires an actual resident hit"
+    );
+    let resident_wav = std::fs::read(resident_wav).expect("resident output wav");
+    assert!(resident_wav == wav, "ICL resident and inline WAVs differ");
 }
 
 #[test]
