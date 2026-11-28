@@ -407,8 +407,8 @@ pub enum VoiceConditioning {
         transcript: String,
         /// 16 codes per frame, from the pack's identity block.
         codec_codes: Vec<u16>,
-        /// The x-vector from the same enrollment; label logic reads it even though
-        /// synthesis conditions through the reference continuation instead.
+        /// The x-vector from the same enrollment, included in the common prompt header
+        /// alongside the reference continuation (pinned source `M:2101-2104`).
         embedding: Vec<f32>,
     },
 }
@@ -421,7 +421,7 @@ impl VoiceConditioning {
     }
 
     /// The embedding half, whichever variant holds it. ICL still enrolls through the same
-    /// speaker encoder; non-synthesis consumers (label text, card export) read it here.
+    /// speaker encoder and includes this vector in its synthesis prompt header.
     #[must_use]
     pub fn embedding(&self) -> &[f32] {
         match self {
@@ -2171,9 +2171,9 @@ fn synthesize_inner(
         &owned_table
     };
 
-    // 3. The prompt header and reference block, per the resolved conditioning. ICL swaps the
-    // speaker slot for a reference continuation (OQ-10 §1: S=0 in ICL headers) and enters
-    // streaming mode — the only streaming-compatible ICL assembly. The wrapper is
+    // 3. The prompt header and reference block, per the resolved conditioning. Both clone
+    // modes include the speaker in the same common header (OQ-10 §1; M:2101-2104).
+    // ICL adds its reference continuation and uses streaming assembly. The wrapper is
     // added-token delimited, so encoding the WRAPPED transcript and using it whole is the
     // official path; `extract_prompt_text_ids` slices `[3..-2]` itself.
     let (header, prompt_mode, reference) = match voice {
@@ -2197,7 +2197,11 @@ fn synthesize_inner(
                 None,
             )
         }
-        VoiceConditioning::Icl { codec_codes, .. } => {
+        VoiceConditioning::Icl {
+            codec_codes,
+            embedding,
+            ..
+        } => {
             let wrapped_ids = {
                 // The FULL wrapped encoding: ReferencePrompt carries it whole and the
                 // prompt assembly slices [3..-2] itself (one contract, one slice).
@@ -2222,7 +2226,7 @@ fn synthesize_inner(
             (
                 model
                     .talker
-                    .icl_header(table, CODEC_LANGUAGE_ENGLISH_ID)
+                    .icl_header(table, embedding, CODEC_LANGUAGE_ENGLISH_ID)
                     .map_err(checkpoint_error)?,
                 PromptMode {
                     clone_mode: CloneMode::Icl,

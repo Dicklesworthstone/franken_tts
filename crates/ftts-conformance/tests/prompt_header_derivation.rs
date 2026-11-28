@@ -1,24 +1,27 @@
-//! The x-vector prompt header, derived from checkpoint tensors rather than stubbed.
+//! The x-vector and ICL prompt headers, derived from checkpoint tensors rather than stubbed.
 //!
 //! `engine_e2e_ft7` proves the decode loop by feeding it the oracle's *captured* prefill; its
 //! header is `vec![0.0; HIDDEN]` and it says so. That is the right scope for a decode-loop
 //! receipt, but it leaves the question `ftts say` actually has to answer unasked: can we build
 //! that prefill ourselves, from the pinned checkpoint, without a capture to copy?
 //!
-//! This test answers it. [`TalkerCheckpoint::xvector_header`] plus [`assemble_prompt`] must
+//! This test answers it. [`TalkerCheckpoint::xvector_header`] / [`TalkerCheckpoint::icl_header`]
+//! plus [`assemble_prompt`] must
 //! reproduce the reference's own `talker.input.input/kwargs.inputs_embeds`, row for row, given
 //! only:
 //!
 //! * pinned checkpoint tensors (`text_embedding`, `text_projection`, `codec_embedding`),
 //! * pinned token ids from `config.json`, and
 //! * the fixture's captured speaker embedding — the one input a checkpoint cannot supply, because
-//!   it is a property of the reference *voice*. The ECAPA encoder that computes it from audio is
-//!   `frankentts-p1-speaker-ga6` and is not implemented; until it is, a caller supplies the vector.
+//!   it is a property of the reference *voice*. ICL additionally uses the captured reference
+//!   transcript ids and codec codes, with their embeddings derived from the checkpoint.
 //!
 //! The header composition being checked is `[think, think_bos, language, think_eos, speaker,
 //! codec_pad, codec_bos]`. Each element was identified by solving the captured prefill against
 //! candidate atoms, not by reading it off a spec — so this test is the evidence for that claim and
-//! must fail if any element drifts.
+//! must fail if any element drifts. ICL uses the SAME header: pinned `M:2101-2104` selects
+//! the speaker for both cloning modes, and `M:2166-2186` retains PAD followed by BOS until
+//! prompt assembly splits BOS off. This catches either omitted conditioning slot.
 //!
 //! The trailing text stream is checked too. It is what feeds one hidden per generated frame; a
 //! prefill that matched while the trailing stream did not would produce a correct first frame and
@@ -42,10 +45,12 @@ use std::path::{Path, PathBuf};
 const TEST_NAME: &str = "prompt_header_derives_the_reference_prefill";
 const CASE: &str = "synthetic-tone-en";
 
-/// Both x-vector geometries: the header is shared, the tail differs.
-const MODES: [(&str, bool); 2] = [
-    ("xvector_streaming", false),
-    ("xvector_non_streaming", true),
+/// Every clone/streaming geometry shares a header but assembles a different tail.
+const MODES: [(&str, CloneMode, bool); 4] = [
+    ("xvector_streaming", CloneMode::XVector, false),
+    ("xvector_non_streaming", CloneMode::XVector, true),
+    ("icl_streaming", CloneMode::Icl, false),
+    ("icl_non_streaming", CloneMode::Icl, true),
 ];
 
 /// The reference's captured tensors are bf16-widened f32; our projection recomputes them in f32.
@@ -105,7 +110,7 @@ fn prompt_header_derives_the_reference_prefill() {
 
     let mut summaries = Vec::new();
 
-    for (mode_name, non_streaming) in MODES {
+    for (mode_name, clone_mode, non_streaming) in MODES {
         let ids_seam = SeamRef {
             case: CASE,
             mode: mode_name,
@@ -154,30 +159,81 @@ fn prompt_header_derives_the_reference_prefill() {
             .collect();
 
         // --- our derivation ---------------------------------------------------------------
+        let wrapped_reference = if clone_mode == CloneMode::Icl {
+            let reference_seam = SeamRef {
+                case: CASE,
+                mode: mode_name,
+                group: "prompt_build",
+                seam: "prompt.reference_ids",
+            };
+            Some(
+                npy::read_i64(&fixtures.seam_path(&reference_seam, "tensor", 0))
+                    .expect("reference transcript ids")
+                    .data
+                    .iter()
+                    .map(|id| u32::try_from(*id).expect("reference token id fits u32"))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let ids =
+            extract_prompt_text_ids(&wrapped, wrapped_reference.as_deref()).expect("wrapper strip");
         let table = checkpoint
-            .gather_text_rows(&TalkerCheckpoint::utterance_text_ids(&wrapped))
+            .gather_text_rows(&TalkerCheckpoint::utterance_text_ids_with_reference(
+                &wrapped,
+                ids.reference.as_deref().unwrap_or_default(),
+            ))
             .expect("gather text rows");
         assert!(
             table.covers(&wrapped),
             "every wrapped id must be materialized; an ungathered row reads as a zero embedding"
         );
-        let header = checkpoint
-            .xvector_header(&table, &speaker, CODEC_LANGUAGE_ENGLISH_ID)
-            .expect("x-vector header");
+        let header = match clone_mode {
+            CloneMode::XVector => {
+                checkpoint.xvector_header(&table, &speaker, CODEC_LANGUAGE_ENGLISH_ID)
+            }
+            CloneMode::Icl => checkpoint.icl_header(&table, &speaker, CODEC_LANGUAGE_ENGLISH_ID),
+        }
+        .expect("voice clone header");
         let tts_eos = checkpoint.tts_eos(&table);
 
-        let ids = extract_prompt_text_ids(&wrapped, None).expect("wrapper strip");
         let target_text = checkpoint.project_text_ids(&table, &ids.target);
+        let reference_text = ids
+            .reference
+            .as_ref()
+            .map(|ids| checkpoint.project_text_ids(&table, ids));
+        let reference_codec = if clone_mode == CloneMode::Icl {
+            let codec_seam = SeamRef {
+                case: CASE,
+                mode: mode_name,
+                group: "prompt_build",
+                seam: "prompt.reference_codec_codes",
+            };
+            let codes: Vec<u16> = npy::read_i64(&fixtures.seam_path(&codec_seam, "tensor", 0))
+                .expect("reference codec codes")
+                .data
+                .iter()
+                .map(|code| u16::try_from(*code).expect("reference codec code fits u16"))
+                .collect();
+            Some(
+                checkpoint
+                    .icl_reference_codec_frames(&codes)
+                    .expect("reference codec embeddings"),
+            )
+        } else {
+            None
+        };
 
         let assembly = assemble_prompt(PromptAssemblyInput {
             mode: PromptMode {
-                clone_mode: CloneMode::XVector,
+                clone_mode,
                 non_streaming_mode: non_streaming,
             },
             header,
             target_text,
-            reference_text: None,
-            reference_codec: None,
+            reference_text,
+            reference_codec,
             tts_eos,
             hold_tts_eos: false,
         })

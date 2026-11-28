@@ -1946,34 +1946,24 @@ impl TalkerCheckpoint {
         }
     }
 
-    /// Build the ICL-mode prompt header: the same `H` composition the x-vector header builds
-    /// (OQ-10 §1: identical across all four modes, `M:2126-2186`) minus the speaker slot —
-    /// ICL conditioning carries no speaker embedding — and holding `codec_bos` BACK, because
-    /// ICL's codec stream starts with it instead ([`crate::prompt`] documents the split).
+    /// Build the ICL-mode common prompt header, including the enrolled speaker.
+    ///
+    /// At the pinned source revision, `M:2101-2104` selects the speaker embedding for BOTH
+    /// x-vector and ICL cloning. `M:2166-2186` then builds the same
+    /// `[think, think_bos, language, think_eos, speaker, codec_pad, codec_bos]` sequence
+    /// (OQ-10 §1). The assembler holds the final BOS back exactly once for the ICL codec
+    /// stream; dropping it here would instead misidentify PAD as BOS and shorten the header.
     ///
     /// # Errors
     ///
-    /// Propagates [`Self::xvector_header`]'s width checks on the shared slots.
+    /// If `speaker` is not [`TALKER_HIDDEN`] floats wide.
     pub fn icl_header(
         &self,
         table: &TextEmbeddingTable,
+        speaker: &[f32],
         language_id: usize,
     ) -> Result<PromptHeader, CheckpointError> {
-        Ok(PromptHeader {
-            role: ROLE_PREFIX_IDS
-                .iter()
-                .map(|id| self.project_text_id(table, *id))
-                .collect(),
-            codec_prefill: vec![
-                self.codec_row(CODEC_THINK_ID),
-                self.codec_row(CODEC_THINK_BOS_ID),
-                self.codec_row(language_id),
-                self.codec_row(CODEC_THINK_EOS_ID),
-                self.codec_row(CODEC_PAD_ID),
-            ],
-            tts_bos: self.project_text_id(table, TTS_BOS_TOKEN_ID),
-            tts_pad: self.project_text_id(table, TTS_PAD_TOKEN_ID),
-        })
+        self.xvector_header(table, speaker, language_id)
     }
     /// Cold rows for continuation appends: the same gather the utterance setup uses,
     /// exposed through the generator's [`crate::generate::ColdTextRows`] seam so text
@@ -3004,6 +2994,120 @@ mod tests {
         };
         assert!(error.to_string().contains("512"));
         assert!(error.to_string().contains("1024"));
+    }
+
+    #[test]
+    fn icl_header_preserves_the_enrolled_speaker_and_consumes_codec_bos_once() {
+        use crate::prompt::{CloneMode, PromptAssemblyInput, PromptMode, assemble_prompt};
+
+        // Exercise the real checkpoint header builder without a model: distinguish every
+        // codec id and text row, while a one-neuron text projection keeps the fixture small.
+        let mut fc1_weight = vec![0.0; TEXT_EMBED_WIDTH];
+        fc1_weight[0] = 1.0;
+        let checkpoint = TalkerCheckpoint {
+            path: PathBuf::new(),
+            text_embedding_source: TextEmbeddingSource::Released,
+            talker_layers: Vec::new(),
+            talker_final_norm: Vec::new(),
+            codec_head: Vec::new(),
+            codec_embedding: (0..=CODEC_THINK_EOS_ID)
+                .flat_map(|id| std::iter::repeat_n(id as f32, TALKER_HIDDEN))
+                .collect(),
+            residual_embeddings: Vec::new(),
+            micro_layers: Vec::new(),
+            micro_final_norm: Vec::new(),
+            micro_heads: Vec::new(),
+            micro_heads_q8: None,
+            residual_embeddings_q8: None,
+            fc1_weight,
+            fc1_bias: vec![0.0],
+            fc2_weight: vec![1.0; TALKER_HIDDEN],
+            fc2_bias: vec![0.0; TALKER_HIDDEN],
+        };
+        let mut gathered = ROLE_PREFIX_IDS.to_vec();
+        gathered.extend([TTS_BOS_TOKEN_ID, TTS_PAD_TOKEN_ID]);
+        gathered.sort_unstable();
+        gathered.dedup();
+        let mut rows = vec![0.0; gathered.len() * TEXT_EMBED_WIDTH];
+        for (index, row) in rows.chunks_mut(TEXT_EMBED_WIDTH).enumerate() {
+            row[0] = (index + 1) as f32;
+        }
+        let table = TextEmbeddingTable { rows, gathered };
+        let speaker = vec![0.75; TALKER_HIDDEN];
+        let header = checkpoint
+            .icl_header(&table, &speaker, CODEC_LANGUAGE_ENGLISH_ID)
+            .expect("ICL carries the enrolled x-vector");
+
+        // Pinned M:2101-2104 and M:2166-2186: speaker is selected for ICL too, and
+        // PAD and BOS are BOTH present before the assembler splits off only BOS.
+        let codec_ids = [
+            CODEC_THINK_ID,
+            CODEC_THINK_BOS_ID,
+            CODEC_LANGUAGE_ENGLISH_ID,
+            CODEC_THINK_EOS_ID,
+        ];
+        assert_eq!(header.codec_prefill.len(), 7);
+        for (row, id) in header.codec_prefill.iter().zip(codec_ids) {
+            assert_eq!(row, &vec![id as f32; TALKER_HIDDEN]);
+        }
+        assert_eq!(header.codec_prefill[4], speaker);
+        assert_eq!(
+            header.codec_prefill[5],
+            vec![CODEC_PAD_ID as f32; TALKER_HIDDEN]
+        );
+        assert_eq!(
+            header.codec_prefill[6],
+            vec![CODEC_BOS_ID as f32; TALKER_HIDDEN]
+        );
+        assert!(matches!(
+            checkpoint.icl_header(&table, &speaker[..512], CODEC_LANGUAGE_ENGLISH_ID),
+            Err(CheckpointError::SpeakerWidth {
+                expected: TALKER_HIDDEN,
+                actual: 512
+            })
+        ));
+
+        let sum =
+            |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(a, b)| a + b).collect() };
+        for non_streaming_mode in [false, true] {
+            let output = assemble_prompt(PromptAssemblyInput {
+                mode: PromptMode {
+                    clone_mode: CloneMode::Icl,
+                    non_streaming_mode,
+                },
+                header: header.clone(),
+                target_text: vec![vec![20.0; TALKER_HIDDEN]],
+                reference_text: Some(vec![vec![10.0; TALKER_HIDDEN]]),
+                reference_codec: Some(vec![vec![30.0; TALKER_HIDDEN], vec![31.0; TALKER_HIDDEN]]),
+                tts_eos: vec![40.0; TALKER_HIDDEN],
+                hold_tts_eos: false,
+            })
+            .expect("valid ICL assembly");
+            // H = role 3 + codec header 6. Speaker stays at 7; PAD+TTS_BOS at 8.
+            assert_eq!(output.prefill[7], sum(&header.tts_pad, &speaker));
+            assert_eq!(
+                output.prefill[8],
+                sum(&header.tts_bos, &header.codec_prefill[5])
+            );
+            if non_streaming_mode {
+                assert_eq!(output.prefill.len(), 15); // H + ref/text/eos 3 + BOS/codes 3.
+                assert_eq!(
+                    output.prefill[9],
+                    vec![10.0 + CODEC_PAD_ID as f32; TALKER_HIDDEN]
+                );
+                assert_eq!(
+                    output.prefill[12],
+                    sum(&header.codec_prefill[6], &header.tts_pad)
+                );
+            } else {
+                assert_eq!(output.prefill.len(), 12); // H + exactly one BOS + two code frames.
+                assert_eq!(
+                    output.prefill[9],
+                    vec![10.0 + CODEC_BOS_ID as f32; TALKER_HIDDEN]
+                );
+                assert_eq!(output.prefill[10], vec![50.0; TALKER_HIDDEN]);
+            }
+        }
     }
 
     #[test]
