@@ -123,10 +123,15 @@ struct CollectingSink {
     samples: Vec<f32>,
     packet_frames: Vec<usize>,
     delay: Option<Duration>,
+    stream_only: bool,
     delivered: Option<Arc<AtomicUsize>>,
 }
 
 impl PcmPacketSink for CollectingSink {
+    fn retain_pcm(&self) -> bool {
+        !self.stream_only
+    }
+
     fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), ftts_cli::FttsError> {
         if let Some(delay) = self.delay {
             std::thread::sleep(delay);
@@ -213,6 +218,7 @@ fn a_slow_sink_backpressures_without_deadlock_or_corruption() {
     // the test slow. Identity against the reference proves the parked path corrupts nothing.
     let mut sink = CollectingSink {
         delay: Some(Duration::from_millis(25)),
+        stream_only: true,
         ..CollectingSink::default()
     };
     let cancellation = ftts_core::CancellationToken::new();
@@ -220,13 +226,14 @@ fn a_slow_sink_backpressures_without_deadlock_or_corruption() {
     let audio = run(&loaded, TEXT, SEED, &cancellation, 4, Some(&mut sink)).expect("slow-sink run");
     let elapsed = started.elapsed();
 
-    assert_eq!(sink.samples.len(), audio.pcm.len());
+    assert_eq!(audio.pcm.capacity(), 0);
+    assert_eq!(audio.frames, reference.frames);
     assert_eq!(
-        audio.pcm.len(),
+        sink.samples.len(),
         reference.pcm.len(),
         "slow sink changed output length"
     );
-    for (index, (a, b)) in audio.pcm.iter().zip(reference.pcm.iter()).enumerate() {
+    for (index, (a, b)) in sink.samples.iter().zip(reference.pcm.iter()).enumerate() {
         assert!(
             a.to_bits() == b.to_bits(),
             "slow-sink output diverges from reference at sample {index}"

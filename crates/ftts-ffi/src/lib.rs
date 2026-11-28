@@ -967,6 +967,10 @@ struct CallbackSink {
 unsafe impl Send for CallbackSink {}
 
 impl ftts_cli::synth::PcmPacketSink for CallbackSink {
+    fn retain_pcm(&self) -> bool {
+        false
+    }
+
     fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), ftts_cli::FttsError> {
         // SAFETY: `on_packet` and `ctx` are the caller's pair per the header contract;
         // the samples pointer/len describe this packet's slice, valid for the call.

@@ -1792,7 +1792,7 @@ pub struct SynthesizedAudio {
     pub frames: u64,
     /// Token ids that entered the model path, including the assistant wrapper.
     pub prepared_token_count: usize,
-    /// Mono 24 kHz samples in `[-1, 1]`.
+    /// Mono 24 kHz samples, or an empty vector if the packet sink opted out of retention.
     pub pcm: Vec<f32>,
     /// Time from synthesis start (prompt work + prefill + first frames) to the first decoded
     /// packet of PCM existing — and, when a [`PcmPacketSink`] is attached, to that packet
@@ -1936,6 +1936,12 @@ pub fn last_synthesis_profile() -> SynthesisProfile {
 /// carries it to its join exactly like a codec failure, and the engine loop aborts on the
 /// closed frame channel.
 pub trait PcmPacketSink: Send {
+    /// Whether the caller also needs a full waveform in [`SynthesizedAudio::pcm`].
+    /// A streaming consumer can disable this copy and still receive every packet.
+    fn retain_pcm(&self) -> bool {
+        true
+    }
+
     /// Consumes one decoded packet.
     ///
     /// # Errors
@@ -1944,11 +1950,27 @@ pub trait PcmPacketSink: Send {
     fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), FttsError>;
 }
 
+fn deliver_pcm_packet(
+    sink: &mut Option<&mut dyn PcmPacketSink>,
+    waveform: &mut Vec<f32>,
+    samples: &[f32],
+    frames: usize,
+) -> Result<(), FttsError> {
+    if let Some(sink) = sink {
+        sink.deliver(samples, frames)?;
+        if !sink.retain_pcm() {
+            return Ok(());
+        }
+    }
+    waveform.extend_from_slice(samples);
+    Ok(())
+}
+
 /// Run one utterance end to end: text, codes, PCM.
 ///
 /// `pcm_sink`, when present, receives every decoded packet during synthesis (see
-/// [`PcmPacketSink`]); the completed [`SynthesizedAudio`] is returned identically either
-/// way, so the sink is purely additive observation with backpressure.
+/// [`PcmPacketSink`]). The result also includes the completed waveform unless the sink
+/// opts out through [`PcmPacketSink::retain_pcm`].
 ///
 /// `packet_frames` is the codec packet size in 80 ms frames — an execution-policy
 /// parameter (profiles: interactive→1, balanced/strict→4), never silently equated with
@@ -2453,10 +2475,7 @@ fn synthesize_inner(
                                    first_audio_at: &mut Option<std::time::Duration>,
                                    first_audible_at: &mut Option<std::time::Duration>|
                  -> Result<(), FttsError> {
-                    if let Some(sink) = sink.as_mut() {
-                        sink.deliver(packet_pcm, frames)?;
-                    }
-                    pcm.extend_from_slice(packet_pcm);
+                    deliver_pcm_packet(sink, pcm, packet_pcm, frames)?;
                     observer.on_event(ftts_core::SynthesisEvent::PacketEmitted {
                         frame_count: frames,
                         sample_count: packet_pcm.len(),
@@ -2908,6 +2927,40 @@ pub fn generation_error(message: &str) -> GenerationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_packets_can_be_consumed_without_allocating_a_waveform() {
+        struct Sink {
+            retain: bool,
+            samples: usize,
+        }
+        impl PcmPacketSink for Sink {
+            fn retain_pcm(&self) -> bool {
+                self.retain
+            }
+
+            fn deliver(&mut self, samples: &[f32], _: usize) -> Result<(), FttsError> {
+                self.samples += samples.len();
+                Ok(())
+            }
+        }
+
+        let packet = [0.25; 1920];
+        for retain in [true, false] {
+            let mut sink = Sink { retain, samples: 0 };
+            let mut waveform = Vec::new();
+            for _ in 0..128 {
+                deliver_pcm_packet(&mut Some(&mut sink), &mut waveform, &packet, 1).unwrap();
+            }
+            assert_eq!(sink.samples, 128 * packet.len());
+            if retain {
+                assert_eq!(waveform.len(), sink.samples);
+                assert!(waveform.iter().all(|sample| *sample == 0.25));
+            } else {
+                assert_eq!(waveform.capacity(), 0);
+            }
+        }
+    }
 
     #[test]
     fn icl_preflight_refuses_long_reference_before_building_code_embeddings() {

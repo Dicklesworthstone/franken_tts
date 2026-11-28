@@ -157,6 +157,10 @@ struct QueueSink {
 }
 
 impl PcmPacketSink for QueueSink {
+    fn retain_pcm(&self) -> bool {
+        false
+    }
+
     fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), FttsError> {
         let ttfa_ms = if self.first_sent {
             None

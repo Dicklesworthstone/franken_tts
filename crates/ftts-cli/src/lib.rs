@@ -2460,6 +2460,10 @@ fn run_say_events(
             }
             struct ChannelSink(std::sync::mpsc::SyncSender<Live>);
             impl synth::PcmPacketSink for ChannelSink {
+                fn retain_pcm(&self) -> bool {
+                    false
+                }
+
                 fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), FttsError> {
                     self.0
                         .send(Live::Packet(samples.to_vec(), frames))
