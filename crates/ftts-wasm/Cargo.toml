@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ftts-artifacts = { path = "../ftts-artifacts", version = "0.1.12" }
-ftts-core = { path = "../ftts-core", version = "0.1.12" }
+ftts-core = { path = "../ftts-core", version = "0.1.12", default-features = false }
 ftts-kernels = { path = "../ftts-kernels", version = "0.1.12" }
 ftts-model-qwen = { path = "../ftts-model-qwen", version = "0.1.12" }
 js-sys = "0.3"

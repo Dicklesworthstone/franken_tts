@@ -9,8 +9,14 @@ description = "Engine core for franken_tts: admission, budgets, health, streamin
 keywords = ["tts", "speech", "qwen", "voice", "audio"]
 categories = ["multimedia::audio"]
 
+[features]
+default = ["engine-runtime"]
+# The synchronous frame loop needs no executor. Enable the owned blocking pool for
+# runtime-backed enrollment and CPU stages; browser/model consumers can omit it.
+engine-runtime = ["dep:asupersync"]
+
 [dependencies]
-asupersync.workspace = true
+asupersync = { workspace = true, optional = true }
 serde = { version = "1.0", features = ["derive"] }
 unicode-normalization = "0.1"
 
@@ -20,14 +26,14 @@ serde_json = "1.0"
 # Use the supported native runtime profile without unused service protocols or processes.
 # This profile enables native-runtime, which must not be selected for wasm32.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-asupersync = { workspace = true, features = ["slim-runtime-profile"] }
+asupersync = { workspace = true, optional = true, features = ["slim-runtime-profile"] }
 
 # wasm32 builds must pick exactly one asupersync canonical profile; `wasm-browser-prod`
 # is the canonical browser profile (the minimal profile currently fails its own dead-code
 # lint under wasm). Resolver v3
 # scopes this feature to wasm32 targets, so native builds are untouched.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-asupersync = { workspace = true, features = ["wasm-browser-prod"] }
+asupersync = { workspace = true, optional = true, features = ["wasm-browser-prod"] }
 
 [lints]
 workspace = true

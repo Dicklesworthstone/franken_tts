@@ -2,10 +2,11 @@
 
 //! Safe, blocking public engine primitives.
 //!
-//! `TtsEngine` owns the one async runtime used below the synchronous public
-//! facade. Model work is intentionally absent in Phase 0, but the admission,
-//! cancellation, budget, observer, and bounded-streaming contracts are real so
-//! later model stages cannot introduce a second orchestration path.
+//! `TtsEngine` runs synthesis on the calling thread, with admission, cancellation,
+//! budgets, observers, and bounded streaming. The default `engine-runtime` feature
+//! additionally owns the async runtime and blocking pool used by enrollment stages.
+//! Consumers that drive model frames directly, including the browser bindings, can
+//! disable default features without pulling an unused executor into their build.
 
 pub mod admission;
 pub mod audio;
@@ -31,6 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "engine-runtime")]
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 
 /// Identifies this crate's scaffold revision.
@@ -993,10 +995,13 @@ impl std::error::Error for EngineError {}
 
 /// Blocking public engine facade.
 ///
-/// The runtime is owned below this facade and is never exposed to callers.
+/// With the default `engine-runtime` feature, the runtime is owned below this facade
+/// and is never exposed to callers. Synchronous synthesis is available independently
+/// of that feature; its frame loop always runs on the calling thread.
 /// Admission uses an atomic lease, so no mutex is held across CPU work and one
 /// engine never runs more than one synthesis fanout at a time.
 pub struct TtsEngine {
+    #[cfg(feature = "engine-runtime")]
     runtime: Runtime,
     config: EngineConfig,
     synthesis_active: AtomicBool,
@@ -1006,11 +1011,13 @@ impl TtsEngine {
     /// Creates an engine with explicit, validated limits.
     pub fn new(config: EngineConfig) -> Result<Self, EngineError> {
         config.validate()?;
+        #[cfg(feature = "engine-runtime")]
         let runtime = RuntimeBuilder::current_thread()
             .blocking_threads(1, 1)
             .build()
             .map_err(|error| EngineError::Runtime(error.to_string()))?;
         Ok(Self {
+            #[cfg(feature = "engine-runtime")]
             runtime,
             config,
             synthesis_active: AtomicBool::new(false),
@@ -1040,7 +1047,7 @@ impl TtsEngine {
 
     /// Runs one blocking synthesis: text preparation, admission, then the model decode loop.
     ///
-    /// The decode loop runs on the calling thread rather than through [`Self::run_stage`]: frame
+    /// The decode loop runs on the calling thread rather than through the blocking pool: frame
     /// generators borrow model weights, so they cannot cross the `'static` spawn boundary, and a
     /// per-frame deadline check is the natural budget seam for an autoregressive loop anyway.
     pub fn synthesize<P: TextPreparer + ?Sized>(
@@ -1441,6 +1448,9 @@ impl TtsEngine {
     }
 
     /// Runs the Phase 0 enrollment shell through the owned runtime.
+    ///
+    /// Available with the default `engine-runtime` feature.
+    #[cfg(feature = "engine-runtime")]
     pub fn enroll(
         &self,
         request: EnrollmentRequest,
@@ -1481,6 +1491,7 @@ impl TtsEngine {
         }
     }
 
+    #[cfg(feature = "engine-runtime")]
     fn run_stage<R, F>(
         &self,
         stage: EngineStage,
@@ -2339,6 +2350,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "engine-runtime")]
     #[test]
     fn runtime_context_owned_stage_preserves_caller_and_explicit_cancellation() {
         use asupersync::{Budget, Cx, cx::cap, runtime::SpawnError};
@@ -2426,6 +2438,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "engine-runtime")]
     #[test]
     fn stage_budget_cancels_cooperative_cpu_work() {
         let engine = engine_with_budget(Duration::from_millis(5));
