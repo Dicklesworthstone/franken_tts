@@ -10,6 +10,7 @@ pub mod drafter_ladder;
 pub mod generate;
 pub mod microdecoder;
 pub mod prompt;
+mod pronunciation;
 pub mod sampler;
 pub mod speaker;
 pub mod speech_encoder;

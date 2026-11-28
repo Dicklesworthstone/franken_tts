@@ -6,6 +6,7 @@ mod audition;
 pub(crate) mod card;
 pub mod diagnostics;
 mod error;
+mod pronunciation;
 mod provenance;
 pub mod resident;
 pub mod robot;
@@ -42,6 +43,7 @@ use ftts_core::transcript::{
 };
 use ftts_core::{NormalizationMode, NormalizationOptions, SynthesisLanguage, SynthesisRequest};
 use ftts_kernels::mmap::MappedFile;
+use pronunciation::PronunciationOverride;
 use serde_json::{Value, json};
 
 const ROBOT_SCHEMA_VERSION: u8 = 1;
@@ -392,6 +394,12 @@ struct SayArgs {
     #[arg(long, value_name = "LANGUAGE", default_value = "english")]
     language: SynthesisLanguage,
 
+    /// Speak this literal surface as the supplied text; repeat for more rules.
+    /// Requires --normalize locale-aware. Matches are case-sensitive after NFC;
+    /// longest matches win and replacements never rewrite each other. Runs inline.
+    #[arg(long, value_name = "SURFACE=SPOKEN", requires = "normalize")]
+    pronounce: Vec<PronunciationOverride>,
+
     /// Text to synthesize. Use `-` to read UTF-8 text from stdin.
     #[arg(value_name = "TEXT")]
     text: Option<String>,
@@ -454,6 +462,16 @@ struct MakeVideoArgs {
     /// Target speech language, as a supported language name, ISO code, or auto.
     #[arg(long, value_name = "LANGUAGE", default_value = "english")]
     language: SynthesisLanguage,
+
+    /// Literal pronunciation override for synthesized speech; repeat for more rules.
+    /// Requires --normalize locale-aware and cannot be used with existing --audio.
+    #[arg(
+        long,
+        value_name = "SURFACE=SPOKEN",
+        requires = "normalize",
+        conflicts_with = "audio"
+    )]
+    pronounce: Vec<PronunciationOverride>,
 
     /// Text to synthesize. Use `-` to read UTF-8 text from stdin.
     #[arg(value_name = "TEXT")]
@@ -1133,6 +1151,75 @@ impl EffectiveSettings {
             ..NormalizationOptions::default()
         }
     }
+}
+
+fn normalization_for_say(
+    settings: &EffectiveSettings,
+    rules: &[PronunciationOverride],
+) -> Result<NormalizationOptions, FttsError> {
+    let mut options = settings.normalization_options();
+    if rules.is_empty() {
+        return Ok(options);
+    }
+    if options.mode != NormalizationMode::LocaleAware {
+        return Err(FttsError::Usage(
+            "--pronounce requires --normalize locale-aware".to_owned(),
+        ));
+    }
+    pronunciation::validate_rules(rules).map_err(|error| FttsError::Usage(error.to_string()))?;
+    let mut normalized = rules.to_vec();
+    for rule in &mut normalized {
+        rule.surface = ftts_model_qwen::tokenizer::normalize_text(
+            &rule.surface,
+            &NormalizationOptions::default(),
+        )
+        .map_err(|error| FttsError::Usage(format!("cannot normalize pronunciation: {error}")))?
+        .text;
+    }
+    pronunciation::validate_rules(&normalized)
+        .map_err(|error| FttsError::Usage(error.to_string()))?;
+    options.pronunciation_lexicon = normalized
+        .into_iter()
+        .map(|rule| ftts_core::PronunciationEntry {
+            // Target speech language is separate from explicit lexicon span matching.
+            language: "und".to_owned(),
+            surface: rule.surface,
+            spoken: rule.spoken,
+        })
+        .collect();
+    Ok(options)
+}
+
+fn preview_normalized_text(
+    text: &str,
+    options: &NormalizationOptions,
+) -> Result<String, FttsError> {
+    if text.len() > SCAFFOLD_ADMISSION_TEXT_LIMIT_BYTES {
+        return Err(FttsError::BudgetTimeout(format!(
+            "input exceeds the {}-byte text limit; split the utterance",
+            SCAFFOLD_ADMISSION_TEXT_LIMIT_BYTES
+        )));
+    }
+    ftts_model_qwen::tokenizer::normalize_text_bounded(
+        text,
+        options,
+        SCAFFOLD_ADMISSION_TEXT_LIMIT_BYTES,
+    )
+    .map(|normalized| normalized.text)
+    .map_err(|error| match error {
+        ftts_model_qwen::tokenizer::TokenizerError::NormalizedTextTooLarge { .. } => {
+            FttsError::BudgetTimeout(format!("normalized text exceeds the byte limit: {error}"))
+        }
+        _ => FttsError::Input(format!("cannot normalize text: {error}")),
+    })
+}
+
+fn resident_preserves_text_controls(request: &SynthesisRequest) -> bool {
+    request.normalization_options.language_spans.is_empty()
+        && request
+            .normalization_options
+            .pronunciation_lexicon
+            .is_empty()
 }
 
 fn parse_env_value<T>(
@@ -2069,6 +2156,7 @@ fn run_make_video(
     if let Some(staging_path) = &staging {
         let say_args = SayArgs {
             language: args.language,
+            pronounce: args.pronounce.clone(),
             text: args.text.clone(),
             output_positional: None,
             file: args.file.clone(),
@@ -2247,6 +2335,7 @@ fn run_say_events(
     emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
 ) -> Result<(), FttsError> {
     let settings = EffectiveSettings::resolve(cli, environment)?;
+    let normalization = normalization_for_say(&settings, &args.pronounce)?;
 
     let mut start = run.event(robot::EventType::RunStart);
     start.insert("command".to_owned(), json!("say"));
@@ -2269,13 +2358,14 @@ fn run_say_events(
 
     emit_stage(run, emit, "resolve", "begin", &mut seq)?;
     let text = read_text(args, stdin)?;
+    let normalized_text = preview_normalized_text(&text, &normalization)?;
     let model = resolve_model(args.model.as_deref(), environment)?;
     let voice = resolve_requested_voice(args.voice.as_deref(), environment)?;
     emit_stage(run, emit, "resolve", "end", &mut seq)?;
 
     let request = SynthesisRequest::new(text)
         .with_language(args.language)
-        .with_normalization_options(settings.normalization_options())
+        .with_normalization_options(normalization)
         .with_normalization_trace(cli.trace.is_some());
 
     // Privacy-safe by construction: shape and rule names only, never the text itself. The CLI
@@ -2287,7 +2377,10 @@ fn run_say_events(
         "unicode_version".to_owned(),
         json!(ftts_model_qwen::tokenizer::unicode_version()),
     );
-    prepared.insert("char_count".to_owned(), json!(request.text.chars().count()));
+    prepared.insert(
+        "char_count".to_owned(),
+        json!(normalized_text.chars().count()),
+    );
     prepared.insert(
         "trace_requested".to_owned(),
         json!(request.trace_normalization),
@@ -2305,7 +2398,8 @@ fn run_say_events(
         .transpose()?;
 
     emit_stage(run, emit, "admission", "begin", &mut seq)?;
-    let admission = admission_plan(&request.text, &settings)?;
+    let admission = admission_plan(&normalized_text, &settings)?;
+    drop(normalized_text);
     emit_stage(run, emit, "admission", "end", &mut seq)?;
 
     if args.check {
@@ -2412,8 +2506,12 @@ fn run_say_events(
     // therefore pays the in-process load; the warm+streaming surface is the talk session.
     // A trace describes artifacts loaded here, not older in-memory resident weights.
     // Opt-in trace therefore pays the inline load and never starts a daemon.
-    let use_resident =
-        resident::enabled(args.no_resident) && !raw_stream && generation_trace.is_none();
+    // Resident v5 carries the normalization mode but no explicit text controls.
+    // Such requests stay inline so the exact caller-supplied rules reach preparation.
+    let use_resident = resident::enabled(args.no_resident)
+        && !raw_stream
+        && generation_trace.is_none()
+        && resident_preserves_text_controls(&request);
     let load_inline = || {
         if output.human_progress && !args.robot && !raw_stream {
             synth::LoadedModel::load_with_human_progress(&bundle)
@@ -4348,6 +4446,7 @@ fn run_voices(
     }
     let say = SayArgs {
         language: SynthesisLanguage::English,
+        pronounce: Vec::new(),
         text: Some(PREVIEW_SENTENCE.to_owned()),
         output_positional: None,
         file: None,
@@ -4951,6 +5050,179 @@ mod tests {
     }
 
     #[test]
+    fn pronunciation_rules_require_explicit_mode_and_conflict_with_existing_video_audio() {
+        assert!(Cli::try_parse_from(["ftts", "say", "GPU", "--pronounce", "GPU=gee"]).is_err());
+        for mode in ["verbatim", "conservative"] {
+            let cli = Cli::parse_from([
+                "ftts",
+                "--normalize",
+                mode,
+                "say",
+                "GPU",
+                "--pronounce",
+                "GPU=gee",
+            ]);
+            let Command::Say(args) = &cli.command else {
+                panic!("say args")
+            };
+            let settings = EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
+            assert!(matches!(
+                normalization_for_say(&settings, &args.pronounce),
+                Err(FttsError::Usage(_))
+            ));
+        }
+        let cli = Cli::parse_from([
+            "ftts",
+            "--normalize",
+            "locale-aware",
+            "make-video",
+            "GPU",
+            "speech.y4m",
+            "--pronounce",
+            "GPU=gee pee you",
+        ]);
+        let Command::MakeVideo(args) = &cli.command else {
+            panic!("video args")
+        };
+        assert_eq!(args.pronounce.len(), 1);
+        assert_eq!(args.pronounce[0].surface, "GPU");
+        assert!(
+            Cli::try_parse_from([
+                "ftts",
+                "--normalize",
+                "locale-aware",
+                "make-video",
+                "--audio",
+                "recording.wav",
+                "-o",
+                "speech.y4m",
+                "--pronounce",
+                "GPU=gee",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pronunciation_preview_preserves_original_request_and_bypasses_resident() {
+        let cli = Cli::parse_from([
+            "ftts",
+            "--normalize",
+            "locale-aware",
+            "say",
+            "A B",
+            "--pronounce",
+            "A=B",
+            "--pronounce",
+            "B=C",
+        ]);
+        let Command::Say(args) = &cli.command else {
+            panic!("say args")
+        };
+        let settings = EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
+        let options = normalization_for_say(&settings, &args.pronounce).unwrap();
+        assert!(
+            options
+                .pronunciation_lexicon
+                .iter()
+                .all(|entry| entry.language == "und")
+        );
+        let request = SynthesisRequest::new("A B".to_owned()).with_normalization_options(options);
+        assert_eq!(
+            preview_normalized_text(&request.text, &request.normalization_options).unwrap(),
+            "B C"
+        );
+        assert_eq!(request.text, "A B");
+        assert!(!resident_preserves_text_controls(&request));
+        assert!(resident_preserves_text_controls(&SynthesisRequest::new(
+            "A B".to_owned()
+        )));
+
+        let keys = vec!["é=ay".parse().unwrap(), "e\u{301}=ee".parse().unwrap()];
+        assert!(normalization_for_say(&settings, &keys).is_err());
+        let decomposed = vec!["e\u{301}=ay".parse().unwrap()];
+        let options = normalization_for_say(&settings, &decomposed).unwrap();
+        assert_eq!(preview_normalized_text("é", &options).unwrap(), "ay");
+    }
+
+    #[test]
+    fn say_check_counts_spoken_replacements_without_logging_the_rules() {
+        let model = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let cli = Cli::parse_from([
+            "ftts",
+            "--normalize",
+            "locale-aware",
+            "say",
+            "GPU",
+            "--pronounce",
+            "GPU=gee pee you",
+            "--check",
+            "--model",
+            model.to_str().unwrap(),
+        ]);
+        let mut input: &[u8] = &[];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        dispatch(
+            cli,
+            &Environment::default(),
+            &mut input,
+            &mut stdout,
+            &mut stderr,
+            IoCapabilities::default(),
+        )
+        .unwrap();
+        assert!(stderr.is_empty());
+        let output = String::from_utf8(stdout).unwrap();
+        assert!(robot::validate_ndjson(&output).is_empty());
+        assert!(!output.contains("GPU"));
+        assert!(!output.contains("gee pee you"));
+        let check = output
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["event"] == "check_complete")
+            .unwrap();
+        assert_eq!(check["admission"]["text_bytes"], 11);
+        assert_eq!(check["admission"]["text_characters"], 11);
+    }
+
+    #[test]
+    fn oversized_pronunciation_expansion_fails_before_model_lookup() {
+        let text = "X".repeat(2_048);
+        let rule = format!("X={}", "spoken".repeat(170));
+        let cli = Cli::parse_from([
+            "ftts",
+            "--normalize",
+            "locale-aware",
+            "say",
+            &text,
+            "--pronounce",
+            &rule,
+            "--check",
+            "--model",
+            "missing-model.fttsq",
+        ]);
+        let mut input: &[u8] = &[];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let error = dispatch(
+            cli,
+            &Environment::default(),
+            &mut input,
+            &mut stdout,
+            &mut stderr,
+            IoCapabilities::default(),
+        )
+        .expect_err("bound must refuse expanded text before resolving the missing model");
+        assert!(matches!(error, FttsError::BudgetTimeout(_)));
+        assert!(
+            !String::from_utf8(stdout)
+                .unwrap()
+                .contains("check_complete")
+        );
+    }
+
+    #[test]
     fn preset_voices_are_valid_speaker_vectors() {
         assert!(
             PRESET_VOICES
@@ -4995,7 +5267,7 @@ mod tests {
     // updating this snapshot. The snapshot exists to make CLI-surface changes deliberate rather
     // than accidental, so it is re-baselined only alongside a real, intended command — never
     // widened to stop failing.
-    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,make-video,enroll,voice,voices,card,convert,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=language,file,model,voice,output,stream,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
+    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,make-video,enroll,voice,voices,card,convert,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=language,pronounce,file,model,voice,output,stream,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
 
     #[test]
     fn clap_surface_matches_snapshot() {
@@ -5048,6 +5320,7 @@ mod tests {
         let from_argument = read_text(
             &SayArgs {
                 language: SynthesisLanguage::English,
+                pronounce: Vec::new(),
                 output_positional: None,
                 text: Some(expected.clone()),
                 file: None,
@@ -5065,6 +5338,7 @@ mod tests {
         let from_file = read_text(
             &SayArgs {
                 language: SynthesisLanguage::English,
+                pronounce: Vec::new(),
                 output_positional: None,
                 text: None,
                 file: Some(root),
@@ -5082,6 +5356,7 @@ mod tests {
         let from_stdin = read_text(
             &SayArgs {
                 language: SynthesisLanguage::English,
+                pronounce: Vec::new(),
                 output_positional: None,
                 text: Some("-".to_owned()),
                 file: None,
@@ -5581,6 +5856,7 @@ mod tests {
         };
         let args = SayArgs {
             language: SynthesisLanguage::English,
+            pronounce: Vec::new(),
             text: Some("checked text".to_owned()),
             output_positional: None,
             file: None,

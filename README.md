@@ -229,6 +229,29 @@ not override a later synthesis request's target language. Prompt structure is co
 against the pinned source for all choices; multilingual listening quality is not yet
 certified by those structural checks.
 
+### Give an explicit pronunciation
+
+Use repeatable `--pronounce SURFACE=SPOKEN` rules with `--normalize locale-aware`
+on `say` or `make-video`:
+
+```bash
+ftts --normalize locale-aware say "Our GPU supports CUDA." \
+  --pronounce "GPU=gee pee you" --pronounce "CUDA=coo dah" -o explanation.wav
+```
+
+These are literal, case-sensitive spoken replacements. Surface keys match after Unicode
+NFC normalization; the longest match at each position wins, and inserted spoken text is
+never matched again. The rules apply only to the requested speech, including when using
+an ICL voice, and leave the reference transcript untouched. They do not automatically
+expand numbers, currencies, mathematics, or arbitrary locale conventions.
+
+The CLI rejects duplicate surface keys, accepts at most 64 rules with 1,024 UTF-8 bytes
+per surface/replacement, and bounds both input and rewritten text to 1 MiB before
+synthesis. `--check` estimates admission using the same rewritten text.
+Pronunciation requests run inline because the resident protocol does not yet carry
+explicit rules. They are unavailable with `make-video --audio`, which renders existing
+audio. Events report counts and rule names without logging the replacement text.
+
 ### The enrollment passage
 
 Any natural speech works, but a phonetically rich passage measurably beats casual filler; this is to voices what "the quick brown fox" is to fonts. The script below is the Speech Accent Archive's **"Please call Stella"** elicitation paragraph, which packs most English phonemes and the discriminative consonant clusters into four sentences, followed by the opening of the **Rainbow Passage** for connected, flowing prosody. The speaker encoder pools over the whole recording with no truncation, but the voice information it extracts saturates well before a minute, so the first few sentences already make a good clone and about thirty seconds of reading is the polished version:

@@ -5,7 +5,7 @@
 //! that Mistral pre-tokenizer, not the Qwen-native expression.  Keep the
 //! native expression available only as an explicit, visible experiment.
 
-use std::{cmp::Reverse, collections::HashMap, env, fmt, ops::Range, str::FromStr};
+use std::{collections::HashMap, env, fmt, ops::Range, str::FromStr};
 
 use fancy_regex::Regex;
 pub use ftts_core::{
@@ -118,6 +118,10 @@ pub enum TokenizerError {
     },
     OverlappingLanguageSpans,
     EmptyPronunciationSurface,
+    /// The NFC intermediate or rewritten text exceeds the caller's UTF-8 byte budget.
+    NormalizedTextTooLarge {
+        limit_bytes: usize,
+    },
 }
 
 impl fmt::Display for TokenizerError {
@@ -149,11 +153,88 @@ impl fmt::Display for TokenizerError {
             Self::EmptyPronunciationSurface => {
                 formatter.write_str("pronunciation entry surface is empty")
             }
+            Self::NormalizedTextTooLarge { limit_bytes } => write!(
+                formatter,
+                "normalized text exceeds the {limit_bytes}-byte limit"
+            ),
         }
     }
 }
 
 impl std::error::Error for TokenizerError {}
+
+/// Applies the exact tokenizer normalization path without loading vocabulary or model files.
+///
+/// This preserves the existing unbounded library behavior. Call
+/// [`normalize_text_bounded`] when a caller requires an output byte budget.
+pub fn normalize_text(
+    input: &str,
+    options: &NormalizationOptions,
+) -> Result<NormalizedText, TokenizerError> {
+    normalize_text_bounded(input, options, usize::MAX)
+}
+
+/// Normalizes without allowing either the NFC intermediate or final text to exceed a budget.
+///
+/// The limit counts UTF-8 bytes, including all unchanged text. A literal rewrite is
+/// measured before allocating its result; overflow is the same refusal as exceeding
+/// the limit. Spoken replacements remain literal and are never normalized or rewritten
+/// a second time. The trace contains one before/after entry per matched language segment.
+///
+/// # Errors
+///
+/// Refuses oversized text, invalid language spans, and empty pronunciation surfaces.
+/// Language-span offsets still refer to the NFC-normalized original input.
+pub fn normalize_text_bounded(
+    input: &str,
+    options: &NormalizationOptions,
+    max_output_bytes: usize,
+) -> Result<NormalizedText, TokenizerError> {
+    let nfc: String = if max_output_bytes == usize::MAX {
+        input.nfc().collect()
+    } else {
+        let mut normalized = String::new();
+        for character in input.nfc() {
+            if normalized
+                .len()
+                .checked_add(character.len_utf8())
+                .is_none_or(|length| length > max_output_bytes)
+            {
+                return Err(TokenizerError::NormalizedTextTooLarge {
+                    limit_bytes: max_output_bytes,
+                });
+            }
+            normalized.push(character);
+        }
+        normalized
+    };
+    let mut changes = Vec::new();
+    if nfc != input {
+        changes.push(NormalizationChange {
+            rule: "unicode_nfc",
+            before: input.to_owned(),
+            after: nfc.clone(),
+        });
+    }
+    let text = match options.mode {
+        NormalizationMode::Verbatim | NormalizationMode::Conservative => nfc,
+        NormalizationMode::LocaleAware => apply_locale_lexicon(
+            nfc,
+            &options.language_spans,
+            &options.pronunciation_lexicon,
+            &mut changes,
+            max_output_bytes,
+        )?,
+    };
+    Ok(NormalizedText {
+        text,
+        trace: NormalizationTrace {
+            mode: options.mode,
+            unicode_version: unicode_version(),
+            changes,
+        },
+    })
+}
 
 impl QwenTokenizer {
     /// Parses the three pinned source files.  This accepts the artifacts at runtime instead of
@@ -217,34 +298,7 @@ impl QwenTokenizer {
         input: &str,
         options: &NormalizationOptions,
     ) -> Result<NormalizedText, TokenizerError> {
-        let nfc: String = input.nfc().collect();
-        let mut changes = Vec::new();
-        if nfc != input {
-            changes.push(NormalizationChange {
-                rule: "unicode_nfc",
-                before: input.to_owned(),
-                after: nfc.clone(),
-            });
-        }
-
-        let text = match options.mode {
-            NormalizationMode::Verbatim | NormalizationMode::Conservative => nfc,
-            NormalizationMode::LocaleAware => apply_locale_lexicon(
-                nfc,
-                &options.language_spans,
-                &options.pronunciation_lexicon,
-                &mut changes,
-            )?,
-        };
-
-        Ok(NormalizedText {
-            text,
-            trace: NormalizationTrace {
-                mode: options.mode,
-                unicode_version: unicode_version(),
-                changes,
-            },
-        })
+        normalize_text(input, options)
     }
 
     /// Encodes under the pinned verbatim normalization contract.
@@ -472,31 +526,70 @@ fn apply_locale_lexicon(
     spans: &[LanguageSpan],
     lexicon: &[PronunciationEntry],
     changes: &mut Vec<NormalizationChange>,
+    max_output_bytes: usize,
 ) -> Result<String, TokenizerError> {
     validate_language_spans(&text, spans)?;
     if lexicon.iter().any(|entry| entry.surface.is_empty()) {
         return Err(TokenizerError::EmptyPronunciationSurface);
     }
 
-    let mut output = String::with_capacity(text.len());
+    let mut output = String::with_capacity(text.len().min(max_output_bytes));
     let mut cursor = 0;
     for span in spans {
-        output.push_str(&replace_entries(
+        append_locale_segment(
+            &mut output,
             &text[cursor..span.range.start],
             "und",
             lexicon,
             changes,
-        ));
-        output.push_str(&replace_entries(
+            max_output_bytes,
+        )?;
+        append_locale_segment(
+            &mut output,
             &text[span.range.clone()],
             &span.language,
             lexicon,
             changes,
-        ));
+            max_output_bytes,
+        )?;
         cursor = span.range.end;
     }
-    output.push_str(&replace_entries(&text[cursor..], "und", lexicon, changes));
+    append_locale_segment(
+        &mut output,
+        &text[cursor..],
+        "und",
+        lexicon,
+        changes,
+        max_output_bytes,
+    )?;
     Ok(output)
+}
+
+fn append_locale_segment(
+    output: &mut String,
+    text: &str,
+    language: &str,
+    lexicon: &[PronunciationEntry],
+    changes: &mut Vec<NormalizationChange>,
+    max_output_bytes: usize,
+) -> Result<(), TokenizerError> {
+    let remaining = max_output_bytes.checked_sub(output.len()).ok_or(
+        TokenizerError::NormalizedTextTooLarge {
+            limit_bytes: max_output_bytes,
+        },
+    )?;
+    let segment = replace_entries(text, language, lexicon, changes, remaining).map_err(
+        |error| match error {
+            TokenizerError::NormalizedTextTooLarge { .. } => {
+                TokenizerError::NormalizedTextTooLarge {
+                    limit_bytes: max_output_bytes,
+                }
+            }
+            other => other,
+        },
+    )?;
+    output.push_str(&segment);
+    Ok(())
 }
 
 fn validate_language_spans(text: &str, spans: &[LanguageSpan]) -> Result<(), TokenizerError> {
@@ -525,25 +618,32 @@ fn replace_entries(
     language: &str,
     lexicon: &[PronunciationEntry],
     changes: &mut Vec<NormalizationChange>,
-) -> String {
-    let mut output = text.to_owned();
-    let mut candidates: Vec<_> = lexicon
+    max_output_bytes: usize,
+) -> Result<String, TokenizerError> {
+    let candidates: Vec<_> = lexicon
         .iter()
         .filter(|entry| entry.language == language || entry.language == "und")
+        .map(|entry| (entry.surface.as_str(), entry.spoken.as_str()))
         .collect();
-    candidates.sort_unstable_by_key(|entry| Reverse(entry.surface.len()));
-    for entry in candidates {
-        if output.contains(&entry.surface) {
-            let before = output.clone();
-            output = output.replace(&entry.surface, &entry.spoken);
-            changes.push(NormalizationChange {
-                rule: "pronunciation_lexicon",
-                before,
-                after: output.clone(),
-            });
+    let replacement = crate::pronunciation::replace_literals(text, &candidates, max_output_bytes)
+        .map_err(|error| match error {
+        crate::pronunciation::ReplacementError::EmptySurface => {
+            TokenizerError::EmptyPronunciationSurface
         }
+        crate::pronunciation::ReplacementError::OutputTooLarge { limit_bytes } => {
+            TokenizerError::NormalizedTextTooLarge { limit_bytes }
+        }
+    })?;
+    if replacement.matched {
+        // One atomic rewrite of this original segment. Recording sequential
+        // intermediate states would imply the cascading semantics we prohibit.
+        changes.push(NormalizationChange {
+            rule: "pronunciation_lexicon",
+            before: text.to_owned(),
+            after: replacement.text.clone(),
+        });
     }
-    output
+    Ok(replacement.text)
 }
 
 #[cfg(test)]
@@ -665,6 +765,166 @@ mod tests {
             tokenizer.normalize("é", &options),
             Err(TokenizerError::InvalidLanguageSpan { .. })
         ));
+    }
+
+    fn pronunciation_options(rules: &[(&str, &str, &str)]) -> NormalizationOptions {
+        NormalizationOptions {
+            mode: NormalizationMode::LocaleAware,
+            language_spans: Vec::new(),
+            pronunciation_lexicon: rules
+                .iter()
+                .map(|&(language, surface, spoken)| PronunciationEntry {
+                    language: language.to_owned(),
+                    surface: surface.to_owned(),
+                    spoken: spoken.to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn preview_and_tokenizer_use_the_same_non_cascading_normalizer() {
+        let tokenizer = QwenTokenizer::from_files(fixture_files(), TokenizerRegex::Official)
+            .expect("fixture tokenizer");
+        let options = pronunciation_options(&[("und", "GPU", "gee pee you"), ("und", "you", "U")]);
+        let preview = normalize_text("GPU and you", &options).expect("model-free preview");
+        assert_eq!(preview.text, "gee pee you and U");
+        assert_eq!(
+            tokenizer.normalize("GPU and you", &options).unwrap(),
+            preview
+        );
+        assert_eq!(preview.trace.changes.len(), 1);
+        assert_eq!(preview.trace.changes[0].before, "GPU and you");
+        assert_eq!(preview.trace.changes[0].after, "gee pee you and U");
+        assert_eq!(preview.trace.summary().rules, ["pronunciation_lexicon"]);
+    }
+
+    #[test]
+    fn language_selection_still_uses_original_nfc_span_boundaries() {
+        let mut options = pronunciation_options(&[
+            ("fr", "GPU", "French"),
+            ("en", "GPU", "gee pee you"),
+            ("und", "CPU", "see pee you"),
+        ]);
+        // NFC changes the byte length before the span. The selected range is over
+        // "é GPU CPU GPU", not over the decomposed input or the expanded output.
+        options.language_spans.push(LanguageSpan {
+            range: 3..6,
+            language: "en".to_owned(),
+        });
+        let result = normalize_text("e\u{301} GPU CPU GPU", &options).unwrap();
+        assert_eq!(result.text, "é gee pee you see pee you GPU");
+        assert_eq!(result.trace.changes[0].rule, "unicode_nfc");
+        assert_eq!(
+            result.trace.summary().rules,
+            ["pronunciation_lexicon", "unicode_nfc"]
+        );
+
+        let mut separated = pronunciation_options(&[("und", "GPU", "changed")]);
+        separated.language_spans.push(LanguageSpan {
+            range: 0..1,
+            language: "en".to_owned(),
+        });
+        assert_eq!(
+            normalize_text("GPU", &separated).unwrap().text,
+            "GPU",
+            "a literal match cannot cross an explicit language boundary"
+        );
+    }
+
+    #[test]
+    fn equal_surfaces_keep_applicable_declaration_order() {
+        let mut options = pronunciation_options(&[
+            ("fr", "GPU", "inapplicable"),
+            ("und", "GPU", "first"),
+            ("en", "GPU", "second"),
+        ]);
+        options.language_spans.push(LanguageSpan {
+            range: 0..3,
+            language: "en".to_owned(),
+        });
+        assert_eq!(normalize_text("GPU", &options).unwrap().text, "first");
+    }
+
+    #[test]
+    fn bounded_normalization_accounts_for_all_spans_and_unchanged_text() {
+        let mut options =
+            pronunciation_options(&[("en", "A", "aaa"), ("fr", "B", "bbb"), ("und", "C", "ccc")]);
+        options.language_spans = vec![
+            LanguageSpan {
+                range: 0..1,
+                language: "en".to_owned(),
+            },
+            LanguageSpan {
+                range: 2..3,
+                language: "fr".to_owned(),
+            },
+        ];
+        assert_eq!(
+            normalize_text_bounded("A B C", &options, 11).unwrap().text,
+            "aaa bbb ccc"
+        );
+        assert_eq!(
+            normalize_text_bounded("A B C", &options, 10),
+            Err(TokenizerError::NormalizedTextTooLarge { limit_bytes: 10 })
+        );
+
+        let mut shrinking = pronunciation_options(&[("en", "A", "12345678"), ("und", "XYZ", "z")]);
+        shrinking.language_spans.push(LanguageSpan {
+            range: 0..1,
+            language: "en".to_owned(),
+        });
+        assert_eq!(
+            normalize_text_bounded("A XYZ", &shrinking, 10)
+                .unwrap()
+                .text,
+            "12345678 z",
+            "a later shrinking segment fits its exact remaining budget"
+        );
+    }
+
+    #[test]
+    fn byte_budget_covers_nfc_and_preserves_literal_spoken_unicode() {
+        assert_eq!(
+            normalize_text_bounded("Cafe\u{301}", &NormalizationOptions::default(), 5)
+                .unwrap()
+                .text,
+            "Café"
+        );
+        assert_eq!(
+            normalize_text_bounded("Cafe\u{301}", &NormalizationOptions::default(), 4),
+            Err(TokenizerError::NormalizedTextTooLarge { limit_bytes: 4 })
+        );
+        let options = pronunciation_options(&[("und", "x", "e\u{301}")]);
+        assert_eq!(
+            normalize_text_bounded("x", &options, 3).unwrap().text,
+            "e\u{301}",
+            "spoken replacements remain literal after the input's NFC stage"
+        );
+        assert_eq!(
+            normalize_text_bounded("x", &options, 2),
+            Err(TokenizerError::NormalizedTextTooLarge { limit_bytes: 2 })
+        );
+    }
+
+    #[test]
+    fn verbatim_and_conservative_keep_the_existing_nfc_only_behavior() {
+        for mode in [NormalizationMode::Verbatim, NormalizationMode::Conservative] {
+            let mut options = pronunciation_options(&[("und", "GPU", "changed")]);
+            options.mode = mode;
+            let result = normalize_text("GPU Cafe\u{301}", &options).unwrap();
+            assert_eq!(result.text, "GPU Café");
+            assert_eq!(result.trace.summary().rules, ["unicode_nfc"]);
+        }
+    }
+
+    #[test]
+    fn model_free_preview_preserves_empty_surface_validation() {
+        let options = pronunciation_options(&[("und", "", "spoken")]);
+        assert_eq!(
+            normalize_text("text", &options),
+            Err(TokenizerError::EmptyPronunciationSurface)
+        );
     }
 
     #[test]
