@@ -276,6 +276,73 @@ impl EnrollmentDiagnostics {
     }
 }
 
+/// One candidate interval on the resampled source timeline, before cleanup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReferenceSegment {
+    /// Inclusive start, in samples at the recipe's target rate.
+    pub start_sample: u64,
+    /// Exclusive end at the same rate.
+    pub end_sample: u64,
+    /// Signal-based ranking score, 0–10,000; uncalibrated for clone quality.
+    pub score_bps: u16,
+}
+
+impl ReferenceSegment {
+    /// Upper bound on the selected interval plus retained alternatives.
+    pub const MAX_CANDIDATES: usize = 3;
+
+    /// Stable representation used both in voice metadata and the CLI report.
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "start_sample": self.start_sample,
+            "end_sample": self.end_sample,
+            "score_bps": self.score_bps,
+        })
+    }
+
+    fn invalid() -> FtVoiceError {
+        FtVoiceError::Field {
+            path: "preprocessing.reference_segments".to_owned(),
+            expected: "up to three disjoint, nonempty intervals ranked by score (0..=10000)".to_owned(),
+        }
+    }
+
+    fn validate(segments: &[Self]) -> Result<(), FtVoiceError> {
+        if segments.len() > Self::MAX_CANDIDATES {
+            return Err(Self::invalid());
+        }
+        for (i, segment) in segments.iter().enumerate() {
+            if segment.start_sample >= segment.end_sample || segment.score_bps > 10_000
+                || segments[..i].iter().any(|other| {
+                    other.score_bps < segment.score_bps
+                        || (other.start_sample < segment.end_sample && segment.start_sample < other.end_sample)
+                })
+            {
+                return Err(Self::invalid());
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_list(value: Option<&serde_json::Value>) -> Result<Vec<Self>, FtVoiceError> {
+        let Some(value) = value else { return Ok(Vec::new()); };
+        let items = value.as_array().filter(|v| v.len() <= Self::MAX_CANDIDATES)
+            .ok_or_else(Self::invalid)?;
+        let mut segments = Vec::with_capacity(items.len());
+        for item in items {
+            let number = |field: &str| item.get(field).and_then(serde_json::Value::as_u64)
+                .ok_or_else(Self::invalid);
+            segments.push(Self {
+                start_sample: number("start_sample")?,
+                end_sample: number("end_sample")?,
+                score_bps: u16::try_from(number("score_bps")?).map_err(|_| Self::invalid())?,
+            });
+        }
+        Self::validate(&segments)?;
+        Ok(segments)
+    }
+}
+
 /// The reproducible preprocessing recipe: what happened to the raw recording before the embedding
 /// was computed. Re-enrollment applies the same recipe deterministically; the cache key digests
 /// this so a recipe change invalidates derived state.
@@ -285,6 +352,8 @@ pub struct PreprocessingRecipe {
     pub target_sample_rate_hz: u32,
     /// Resampler kernel identifier, e.g. `"lanczos6"`.
     pub resampler: String,
+    /// Chosen source interval first, followed by alternatives. Empty for whole-file enrollment.
+    pub reference_segments: Vec<ReferenceSegment>,
     /// Denoise pass record, when one ran.
     pub denoise: Option<CleanupRecord>,
     /// Dereverb pass record, when one ran.
@@ -312,12 +381,18 @@ impl PreprocessingRecipe {
                 "after": record.after,
             }),
         };
-        serde_json::json!({
+        let mut recipe = serde_json::json!({
             "target_sample_rate_hz": self.target_sample_rate_hz,
             "resampler": self.resampler,
             "denoise": cleanup(&self.denoise),
             "dereverb": cleanup(&self.dereverb),
-        })
+        });
+        // Keep existing packs and their recipe/cache hashes byte-for-byte stable.
+        if !self.reference_segments.is_empty() {
+            recipe["reference_segments"] = self.reference_segments.iter()
+                .copied().map(ReferenceSegment::to_json).collect();
+        }
+        recipe
     }
 
     fn parse_cleanup(
@@ -372,6 +447,7 @@ impl PreprocessingRecipe {
         Ok(Self {
             target_sample_rate_hz: rate as u32,
             resampler: resampler.to_owned(),
+            reference_segments: ReferenceSegment::parse_list(value.get("reference_segments"))?,
             denoise: Self::parse_cleanup(value.get("denoise"))?,
             dereverb: Self::parse_cleanup(value.get("dereverb"))?,
         })
@@ -1105,6 +1181,9 @@ pub fn serialize_voice_pack(pack: &VoicePack) -> Result<Vec<u8>, FtVoiceError> {
     if let Some(index) = pack.embedding.iter().position(|value| !value.is_finite()) {
         return Err(FtVoiceError::NonFiniteEmbedding { index });
     }
+    if let Some(recipe) = &pack.preprocessing {
+        ReferenceSegment::validate(&recipe.reference_segments)?;
+    }
     // Writer-side privacy enforcement mirrors the reader: a lie must not be writable.
     if !pack.profile.allows_transcript()
         && (pack.transcript.is_some() || pack.codec_codes.is_some())
@@ -1660,6 +1739,7 @@ mod tests {
             preprocessing: Some(PreprocessingRecipe {
                 target_sample_rate_hz: 24_000,
                 resampler: "lanczos6".to_owned(),
+                reference_segments: Vec::new(),
                 denoise: Some(CleanupRecord {
                     engine: "fastenhancer-s".to_owned(),
                     before: -51.8,
@@ -1677,6 +1757,25 @@ mod tests {
             reference_audio: (profile == VoiceProfile::Portable).then(|| vec![1u8, 2, 3, 4]),
             section_digests: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn ranked_reference_segments_roundtrip_and_validate_intervals() {
+        let mut pack = sample_pack(VoiceProfile::Private);
+        let segments = vec![
+            ReferenceSegment { start_sample: 144_000, end_sample: 288_000, score_bps: 9300 },
+            ReferenceSegment { start_sample: 0, end_sample: 144_000, score_bps: 4100 },
+        ];
+        pack.preprocessing.as_mut().unwrap().reference_segments = segments.clone();
+        let bytes = serialize_voice_pack(&pack).unwrap();
+        let parsed = parse_voice_pack(&bytes).unwrap();
+        assert_eq!(parsed.preprocessing.as_ref().unwrap().reference_segments, segments);
+        assert_eq!(serialize_voice_pack(&parsed).unwrap(), bytes);
+        pack.preprocessing.as_mut().unwrap().reference_segments[1].end_sample += 1;
+        assert!(serialize_voice_pack(&pack).is_err());
+        assert!(ReferenceSegment::parse_list(Some(&serde_json::json!([
+            {"start_sample": 20, "end_sample": 10, "score_bps": 0}
+        ]))).is_err());
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod error;
 mod provenance;
 pub mod resident;
 pub mod robot;
+mod segments;
 pub mod session_protocol;
 pub mod style;
 pub mod synth;
@@ -720,6 +721,12 @@ struct EnrollArgs {
     #[arg(long, value_enum, default_value_t = EnrollMode::Auto)]
     mode: EnrollMode,
 
+    /// Enroll the highest-ranked six-second excerpt for transcript-free conditioning.
+    /// Short recordings and recordings without a suitable window use the whole file.
+    /// Preview the candidates with `ftts voice segments REFERENCE_AUDIO`.
+    #[arg(long, conflicts_with_all = ["transcript_text", "transcript_file", "transcript_verifier"])]
+    select_segment: bool,
+
     /// Reference transcript text, verbatim (quality path / AUTO input). The ICL prompt
     /// conditions on exactly these words, so they must match the recording word for word.
     #[arg(long, conflicts_with = "transcript_file", value_name = "TEXT")]
@@ -756,6 +763,8 @@ struct VoiceArgs {
 enum VoiceCommand {
     /// Inspect a .ftvoice header without synthesizing.
     Inspect { path: PathBuf },
+    /// Rank reference excerpts by signal quality without loading a model. Prints JSON.
+    Segments { path: PathBuf },
 }
 
 #[derive(Debug, clap::Args)]
@@ -1158,6 +1167,19 @@ fn dispatch(
         Command::Voice(VoiceArgs {
             command: VoiceCommand::Inspect { path },
         }) => run_voice_inspect(path, stdout),
+        Command::Voice(VoiceArgs {
+            command: VoiceCommand::Segments { path },
+        }) => {
+            let pcm = synth::decode_reference_audio_any(path)?;
+            let candidates = segments::ranked(&pcm);
+            write_json_line(stdout, &json!({
+                "schema_version": 1,
+                "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
+                "source_samples": pcm.len(),
+                "selection": if candidates.is_empty() { "whole_file" } else { "ranked" },
+                "reference_segments": candidates.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+            }))
+        }
         Command::Voices(args) => {
             run_voices(&cli, args, environment, stdin, stdout, stderr, capabilities)
         }
@@ -3199,6 +3221,11 @@ fn run_enroll(
     stdout: &mut dyn Write,
     capabilities: IoCapabilities,
 ) -> Result<(), FttsError> {
+    if args.select_segment && args.mode == EnrollMode::Quality {
+        return Err(FttsError::Usage(
+            "--select-segment supports transcript-free enrollment; for QUALITY, supply the exact clip and its transcript".to_owned(),
+        ));
+    }
     let started = std::time::Instant::now();
     if privacy == VoicePackProfile::Minimal {
         resolve_enroll_pack_mode(args.mode, None, privacy)?;
@@ -3232,6 +3259,25 @@ fn run_enroll(
     // their clone; the usability gate refuses structurally unusable input (no speech at all)
     // with exit 8 unless --force says otherwise.
     let raw_pcm = synth::decode_reference_audio_any(Path::new(&args.reference_audio))?;
+    let candidates = if args.select_segment {
+        segments::ranked(&raw_pcm)
+    } else {
+        Vec::new()
+    };
+    let raw_pcm = if let Some(chosen) = candidates.first() {
+        let rate = f64::from(ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ);
+        style::info(stdout, &format!(
+            "selected reference excerpt {:.2}–{:.2} s (signal score {}/10000)",
+            chosen.start_sample as f64 / rate, chosen.end_sample as f64 / rate, chosen.score_bps
+        )).map_err(output_error)?;
+        raw_pcm[chosen.start_sample as usize..chosen.end_sample as usize].to_vec()
+    } else {
+        if args.select_segment {
+            style::info(stdout, "using the complete reference (short recording or no suitable excerpt)")
+                .map_err(output_error)?;
+        }
+        raw_pcm
+    };
     let dx = diagnostics::diagnose(&raw_pcm, synth::reverb_time_s(&raw_pcm).map(f64::from));
     for warning in dx.warnings() {
         style::warn(stdout, &warning)
@@ -3387,6 +3433,7 @@ fn run_enroll(
         preprocessing: ftts_artifacts::voice::PreprocessingRecipe {
             target_sample_rate_hz: 24_000,
             resampler: "lanczos6".to_owned(),
+            reference_segments: candidates,
             denoise: denoise_report.map(|report| ftts_artifacts::voice::CleanupRecord {
                 engine: if bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file()
                     && !args.no_denoise
@@ -4380,6 +4427,8 @@ fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsErro
                 "transcript_present": pack.transcript.is_some(),
                 "codec_codes_present": pack.codec_codes.is_some(),
                 "reference_audio_present": pack.reference_audio.is_some(),
+                "reference_segments": pack.preprocessing.as_ref().map(|recipe| recipe.reference_segments
+                    .iter().map(|c| c.to_json()).collect::<Vec<_>>()),
                 "diagnostics": pack.diagnostics
                     .as_ref()
                     .map(|dx| json!({
@@ -6000,6 +6049,40 @@ mod tests {
     }
 
     #[test]
+    fn segment_preview_uses_decoded_source_coordinates_without_a_model() {
+        let path = std::env::temp_dir().join(format!("ftts-segments-{}.wav", std::process::id()));
+        let rate = 16_000;
+        let samples: Vec<f32> = (0..rate * 12).map(|i| {
+            if i >= rate * 6 && i % rate < rate * 2 / 3 {
+                (i as f32 * 0.05).sin() * 0.3
+            } else {
+                0.0
+            }
+        }).collect();
+        std::fs::write(&path, ftts_core::audio::encode_reference_wav(&samples, rate).unwrap()).unwrap();
+        let cli = Cli::parse_from(["ftts", "voice", "segments", path.to_str().unwrap()]);
+        let mut output = Vec::new();
+        dispatch(cli, &Environment::default(), &mut &[][..], &mut output, &mut Vec::new(), IoCapabilities::default()).unwrap();
+        let report: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(report["sample_rate_hz"], 24_000);
+        assert_eq!(report["source_samples"], 288_000);
+        assert_eq!(report["reference_segments"][0]["start_sample"], 144_000);
+        assert_eq!(report["reference_segments"][0]["end_sample"], 288_000);
+    }
+
+    #[test]
+    fn selection_keeps_transcripts_aligned() {
+        for transcript in ["--transcript-text", "--transcript-file", "--transcript-verifier"] {
+            assert!(Cli::try_parse_from([
+                "ftts", "enroll", "ref.wav", "--select-segment", transcript, "some words"
+            ]).is_err());
+        }
+        let cli = Cli::parse_from(["ftts", "enroll", "ref.wav", "--select-segment", "--mode", "quality"]);
+        let err = dispatch(cli, &Environment::default(), &mut &[][..], &mut Vec::new(), &mut Vec::new(), IoCapabilities::default()).unwrap_err();
+        assert!(matches!(err, FttsError::Usage(_)));
+    }
+
+    #[test]
     fn voice_inspect_renders_a_real_pack_through_dispatch() {
         let dir = std::env::temp_dir().join(format!(
             "ftts-inspect-{}-{}",
@@ -6348,6 +6431,7 @@ mod tests {
             preprocessing: ftts_artifacts::voice::PreprocessingRecipe {
                 target_sample_rate_hz: 24_000,
                 resampler: "lanczos6".to_owned(),
+                reference_segments: Vec::new(),
                 denoise: None,
                 dereverb: None,
             },
@@ -6442,6 +6526,7 @@ mod tests {
                 preprocessing: ftts_artifacts::voice::PreprocessingRecipe {
                     target_sample_rate_hz: 24_000,
                     resampler: "lanczos6".to_owned(),
+                reference_segments: Vec::new(),
                     denoise: None,
                     dereverb: None,
                 },

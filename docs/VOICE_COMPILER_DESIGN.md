@@ -172,6 +172,28 @@ The seeded-defect, subprocess deadline/failure, and AUTO/QUALITY integration tes
 screening and fallback behavior. They do not establish audible clone quality; that still requires
 the enrollment campaign's oracle and listening evidence.
 
+## Selecting a transcript-free reference excerpt
+
+`ftts voice segments recording.wav` previews candidates without loading weights.
+`ftts enroll recording.wav --select-segment --mode quick -o speaker.ftvoice`
+uses the first candidate for diagnostics, cleanup, embedding extraction and, for a
+portable pack, embedded audio. The SHA-256 identifies the original file. Private and
+portable recipes retain the chosen source interval followed by up to two disjoint
+alternatives, also printed by `ftts voice inspect`. Coordinates are exclusive-end
+sample ranges on the decoded mono 24 kHz source timeline. The ordinary speech
+activity regions remain relative to the enrolled audio. Minimal packs omit the recipe.
+
+The selector scans six-second windows on a three-second hop and includes the final
+window at the end of the file. It requires two seconds of detected activity and
+excludes windows with at least 2% samples at the clipping rail. Remaining windows
+are ranked by active duration, clipping, estimated SNR, sustained tonality, and
+reverberation, with earlier windows winning tied scores. The score (0–10,000) ranks
+signal properties only. Speaker separation, synthesized auditions and calibration
+against listener preferences remain open. Short inputs and recordings with no
+eligible window use the existing whole-recording path and its diagnostics. QUALITY
+and whole-recording transcripts require an exact audio/text pair; use the preview
+to choose an excerpt and supply a matching transcript when preparing an ICL pack.
+
 ## Cache-key tuple
 
 `{voice_recipe_hash, model_hash, prompt_builder_version, streaming_mode, quant_recipe, math_mode,

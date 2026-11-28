@@ -836,6 +836,12 @@ pub const EVENTS: &[EventSpec] = &[
                 summary: "whether the pack embeds its normalized reference recording",
             },
             FieldSpec {
+                name: "reference_segments",
+                ty: "array|null",
+                required: false,
+                summary: "selected source interval and ranked alternatives at the recipe sample rate",
+            },
+            FieldSpec {
                 name: "diagnostics",
                 ty: "object|null",
                 required: false,

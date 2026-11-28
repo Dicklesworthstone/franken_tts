@@ -888,6 +888,12 @@
           "type": "bool"
         },
         {
+          "name": "reference_segments",
+          "required": false,
+          "summary": "selected source interval and ranked alternatives at the recipe sample rate",
+          "type": "array|null"
+        },
+        {
           "name": "diagnostics",
           "required": false,
           "summary": "signal-quality measurements taken at enrollment",
