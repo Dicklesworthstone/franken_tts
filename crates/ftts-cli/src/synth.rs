@@ -2377,7 +2377,7 @@ fn synthesize_inner(
         plan: prepared_xvector.and_then(|plan| plan.shared.as_ref()),
     };
     // 5. The engine owns admission, the budget, cancellation, and the frame loop — and the
-    // codec decodes IN PARALLEL with it: a tee on the generator feeds every produced frame
+    // codec decodes IN PARALLEL with it: the frame sink moves every produced frame
     // through a bounded channel to a scoped codec worker driving the streaming decoder.
     // Streamed output is bit-identical to offline decode under every packet schedule (the
     // standing streaming==batch gate), so this overlap changes wall time and nothing else.
@@ -2534,26 +2534,32 @@ fn synthesize_inner(
                 })
             });
 
-            let mut tee = TeeGenerator {
-                inner: &mut generator,
-                frames: frame_tx,
-                printed: 0,
-                channel_blocked: Duration::ZERO,
-            };
+            let mut printed = 0;
+            let mut codec_backpressure = Duration::ZERO;
             let generation_started = Instant::now();
             let result = engine
-                .synthesize(
+                .synthesize_to(
                     request.clone(),
                     &preparer,
-                    &mut tee as &mut dyn FrameGenerator,
+                    &mut generator,
                     cancellation,
                     observer,
                     text_feed,
+                    |frame| {
+                        log_debug_codes(&mut printed, &frame);
+                        let started = Instant::now();
+                        let sent = frame_tx.send(frame);
+                        codec_backpressure += started.elapsed();
+                        sent.map_err(|_| {
+                            GenerationError::new(
+                                "the codec worker stopped accepting frames; its error follows at join",
+                            )
+                        })
+                    },
                 )
                 .map_err(engine_error);
             let generation = generation_started.elapsed();
-            let codec_backpressure = tee.channel_blocked;
-            drop(tee); // closes the channel; the worker drains the tail packet and exits
+            drop(frame_tx); // the worker drains the last packet and exits
             let codec_tail_started = Instant::now();
             let worker_outcome = worker.join();
             let codec_tail = codec_tail_started.elapsed();
@@ -2583,7 +2589,7 @@ fn synthesize_inner(
         },
     )?;
 
-    if result.code_frames.is_empty() {
+    if result.generated_frames == 0 {
         return Err(FttsError::Generic(
             "the talker stopped before emitting a frame; there is no audio to write. This is a \
              model or prompt problem, not an output problem — check the speaker vector and the \
@@ -2859,90 +2865,24 @@ struct DecodedAudio {
     codec_user_initiated_qos: bool,
 }
 
-/// Forwards a generator's frames unchanged while teeing each one to the codec worker.
-///
-/// A send only fails when the worker has already died with its own error; surfacing a
-/// generation error here aborts the engine loop early, and the worker's real failure is
-/// reported at join.
-struct TeeGenerator<'a> {
-    inner: &'a mut dyn FrameGenerator,
-    frames: std::sync::mpsc::SyncSender<ftts_core::CodeFrame>,
-    printed: usize,
-    channel_blocked: Duration,
-}
-
-impl FrameGenerator for TeeGenerator<'_> {
-    fn prompt_geometry(
-        &self,
-        prepared: &PreparedText,
-        mode: UtteranceStart,
-    ) -> Result<PromptGeometry, GenerationError> {
-        self.inner.prompt_geometry(prepared, mode)
+fn log_debug_codes(printed: &mut usize, frame: &ftts_core::CodeFrame) {
+    if *printed >= 3 {
+        return;
     }
-
-    fn begin_utterance(
-        &mut self,
-        prepared: &PreparedText,
-        mode: UtteranceStart,
-    ) -> Result<(), GenerationError> {
-        self.inner.begin_utterance(prepared, mode)
+    let Some(requested) = std::env::var_os("FTTS_DEBUG_CODES") else {
+        return;
+    };
+    // Match the wasm frame tap without taking the stdio lock held by streaming callers.
+    let path = if requested.is_empty() || requested == "1" {
+        std::env::temp_dir().join(format!("ftts-codes-{}.log", std::process::id()))
+    } else {
+        PathBuf::from(requested)
+    };
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(file, "ftts-cli codes[{}]: {:?}", *printed, frame.codes);
     }
-
-    fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
-        self.inner.append_text(prepared)
-    }
-
-    fn finish_text(&mut self) -> Result<(), GenerationError> {
-        self.inner.finish_text()
-    }
-
-    fn next_frame(&mut self) -> Result<ftts_core::FrameStep, GenerationError> {
-        let step = self.inner.next_frame()?;
-        if let ftts_core::FrameStep::Frame(frame) = &step {
-            // Cross-target seam hunting (DISC-006): the wasm engine prints its first three
-            // frames' codes to the worker console (`ftts-wasm codes[N]`), and this is the
-            // native twin, so a divergence can be located upstream of the codec (codes
-            // differ) or inside it (codes agree, PCM differs). Gated off by default: normal
-            // runs neither pay nor print anything.
-            if self.printed < 3 && std::env::var_os("FTTS_DEBUG_CODES").is_some() {
-                // Same file-sink discipline as the generator taps (frankentts-p16p): an
-                // `eprintln!` here wedged release builds on the stdio ReentrantLock, so
-                // codes go to an O_APPEND file instead — `FTTS_DEBUG_CODES=1` picks
-                // `$TMPDIR/ftts-codes-<pid>.log`, any other value is the path.
-                let requested = std::env::var_os("FTTS_DEBUG_CODES");
-                let one = std::ffi::OsStr::new("1");
-                let path = match requested.as_deref() {
-                    Some(value) if !value.is_empty() && value != one => {
-                        std::path::PathBuf::from(value)
-                    }
-                    _ => {
-                        std::env::temp_dir().join(format!("ftts-codes-{}.log", std::process::id()))
-                    }
-                };
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                {
-                    use std::io::Write;
-                    let _ = writeln!(file, "ftts-cli codes[{}]: {:?}", self.printed, frame.codes);
-                }
-                self.printed += 1;
-            }
-            // Clone before the clock: the attribution is channel backpressure, not the fixed
-            // cost of duplicating sixteen small code integers for the codec worker.
-            let codec_frame = frame.clone();
-            let send_started = Instant::now();
-            let send_result = self.frames.send(codec_frame);
-            self.channel_blocked += send_started.elapsed();
-            if send_result.is_err() {
-                return Err(GenerationError::new(
-                    "the codec worker stopped accepting frames; its error follows at join",
-                ));
-            }
-        }
-        Ok(step)
-    }
+    *printed += 1;
 }
 
 /// Map an engine refusal onto the CLI's exit-code contract.

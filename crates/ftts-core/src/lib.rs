@@ -776,7 +776,7 @@ pub struct SynthesisResult {
     pub normalization: NormalizationTraceSummary,
     /// Number of generated codec frames.
     pub generated_frames: u64,
-    /// Every generated 16-code frame, in emission order, for the codec stage.
+    /// Frames collected by [`TtsEngine::synthesize`]. Empty when a frame sink took ownership.
     pub code_frames: Vec<CodeFrame>,
     /// Number of token ids produced by the request-local text preparer.
     pub prepared_token_count: usize,
@@ -1024,6 +1024,37 @@ impl TtsEngine {
         observer: &dyn SynthesisObserver,
         text_feed: Option<&BoundedReceiver<TextControl>>,
     ) -> Result<SynthesisResult, EngineError> {
+        let mut frames = Vec::new();
+        let mut result = self.synthesize_to(
+            request,
+            text_preparer,
+            frame_generator,
+            cancellation,
+            observer,
+            text_feed,
+            |frame| {
+                frames.push(frame);
+                Ok(())
+            },
+        )?;
+        result.code_frames = frames;
+        Ok(result)
+    }
+
+    /// Delivers each frame to a blocking consumer, transferring ownership before reporting
+    /// progress. A consumer error aborts generation. The result contains the same counters
+    /// and termination evidence as [`Self::synthesize`], with an empty `code_frames` vector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_to<P: TextPreparer + ?Sized>(
+        &self,
+        request: SynthesisRequest,
+        text_preparer: &P,
+        frame_generator: &mut dyn FrameGenerator,
+        cancellation: &CancellationToken,
+        observer: &dyn SynthesisObserver,
+        text_feed: Option<&BoundedReceiver<TextControl>>,
+        mut consume_frame: impl FnMut(CodeFrame) -> Result<(), GenerationError>,
+    ) -> Result<SynthesisResult, EngineError> {
         let _admission = self.acquire_synthesis_admission(observer)?;
         cancellation.checkpoint().inspect_err(|_| {
             observer.on_event(SynthesisEvent::Health {
@@ -1093,7 +1124,7 @@ impl TtsEngine {
         // dropping the flat whole-stage ceiling gives up no safety.
         let startup_budget = self.config.synthesis_stage_budget;
         let frame_budget = self.config.synthesis_frame_budget;
-        let mut code_frames: Vec<CodeFrame> = Vec::new();
+        let mut generated_frames = 0_u64;
         frame_generator
             .begin_utterance(&prepared, mode)
             .map_err(EngineError::Generation)?;
@@ -1107,7 +1138,7 @@ impl TtsEngine {
         let mut text_done = false;
         let mut feed_closed = text_feed.is_none();
         let mut stop_reason = admission::StopReason::FrameCapReached;
-        while (code_frames.len() as u64) < plan.predicted_max_frames {
+        while generated_frames < plan.predicted_max_frames {
             cancellation.checkpoint().inspect_err(|_| {
                 observer.on_event(SynthesisEvent::Health {
                     event: HealthEvent::Cancelled,
@@ -1154,7 +1185,7 @@ impl TtsEngine {
             // Saturating, because a caller-supplied frame budget times a large frame count can
             // overflow `Duration`; an unreachable deadline is the right answer there, not a panic.
             let deadline = frame_budget
-                .checked_mul(u32::try_from(code_frames.len()).unwrap_or(u32::MAX))
+                .checked_mul(u32::try_from(generated_frames).unwrap_or(u32::MAX))
                 .and_then(|earned| earned.checked_add(startup_budget))
                 .unwrap_or(Duration::MAX);
             if started.elapsed().saturating_sub(stalled_total) > deadline {
@@ -1168,10 +1199,11 @@ impl TtsEngine {
                 .map_err(EngineError::Generation)?
             {
                 FrameStep::Frame(frame) => {
+                    consume_frame(frame).map_err(EngineError::Generation)?;
                     observer.on_event(SynthesisEvent::FrameProgress {
-                        frame: code_frames.len() as u64,
+                        frame: generated_frames,
                     });
-                    code_frames.push(frame);
+                    generated_frames += 1;
                 }
                 FrameStep::Finished => {
                     stop_reason = admission::StopReason::EndOfSpeech;
@@ -1244,8 +1276,8 @@ impl TtsEngine {
             frame_limit: plan.predicted_max_frames,
             utterance_start: mode,
             normalization: prepared.normalization_trace.summary(),
-            generated_frames: code_frames.len() as u64,
-            code_frames,
+            generated_frames,
+            code_frames: Vec::new(),
             prepared_token_count: usize::try_from(utterance_admission.text_tokens)
                 .unwrap_or(prepared.token_ids.len()),
         })
@@ -1847,6 +1879,49 @@ mod tests {
         assert_eq!(
             generator.polls, 4,
             "the loop must poll once past the last frame to observe EOS, and then stop"
+        );
+    }
+
+    #[test]
+    fn a_streamed_frame_has_one_owner_and_is_counted_only_after_delivery() {
+        let engine = engine_with_frame_ceiling(64);
+        let run = |refuse_at, observer: &RecordingObserver| {
+            let mut frames = Vec::new();
+            let result = engine.synthesize_to(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut ScriptedFrameGenerator::emitting(3),
+                &CancellationToken::new(),
+                observer,
+                None,
+                |frame| {
+                    if frames.len() == refuse_at {
+                        return Err(GenerationError::new("sink closed"));
+                    }
+                    frames.push(frame);
+                    Ok(())
+                },
+            );
+            (result, frames)
+        };
+        let (result, accepted) = run(usize::MAX, &RecordingObserver::default());
+        let result = result.unwrap();
+        assert_eq!(result.generated_frames, accepted.len() as u64);
+        assert_eq!(accepted.len(), 3);
+        assert_eq!(result.code_frames.capacity(), 0);
+        assert_eq!(result.stop_reason, admission::StopReason::EndOfSpeech);
+
+        let observer = RecordingObserver::default();
+        let (refused, accepted) = run(1, &observer);
+        assert!(matches!(refused, Err(EngineError::Generation(_))));
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(
+            observer
+                .events()
+                .iter()
+                .filter(|event| matches!(event, SynthesisEvent::FrameProgress { .. }))
+                .count(),
+            1
         );
     }
 
