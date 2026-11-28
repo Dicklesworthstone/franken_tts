@@ -74,11 +74,26 @@ pub fn extract_prompt_text_ids(
     reference_wrapped: Option<&[u32]>,
 ) -> Result<PromptTextIds, PromptError> {
     Ok(PromptTextIds {
-        target: extract_wrapped(target_wrapped, &TARGET_SUFFIX_IDS, "target")?,
+        target: extract_wrapped(target_wrapped, &TARGET_SUFFIX_IDS, "target")?.to_vec(),
         reference: reference_wrapped
-            .map(|ids| extract_wrapped(ids, &REFERENCE_SUFFIX_IDS, "reference"))
+            .map(|ids| {
+                extract_wrapped(ids, &REFERENCE_SUFFIX_IDS, "reference").map(<[u32]>::to_vec)
+            })
             .transpose()?,
     })
+}
+
+/// Validates the same wrappers as [`extract_prompt_text_ids`] without copying token buffers.
+pub fn prompt_text_lengths(
+    target_wrapped: &[u32],
+    reference_wrapped: Option<&[u32]>,
+) -> Result<(usize, Option<usize>), PromptError> {
+    Ok((
+        extract_wrapped(target_wrapped, &TARGET_SUFFIX_IDS, "target")?.len(),
+        reference_wrapped
+            .map(|ids| extract_wrapped(ids, &REFERENCE_SUFFIX_IDS, "reference").map(<[u32]>::len))
+            .transpose()?,
+    ))
 }
 
 /// The common header's already-computed components.
@@ -134,6 +149,8 @@ pub enum PromptError {
     /// `hold_tts_eos` was requested for a prompt shape that cannot stream continuations
     /// (ICL mode, or any non-streaming assembly whose text is fully embedded in prefill).
     UnsupportedContinuation,
+    /// The prompt geometry cannot be represented without wrapping its position count.
+    PositionOverflow,
     WidthMismatch {
         expected: usize,
         actual: usize,
@@ -156,6 +173,7 @@ impl fmt::Display for PromptError {
                 formatter,
                 "continuations require streaming x-vector prompt assembly"
             ),
+            Self::PositionOverflow => formatter.write_str("prompt position count overflowed"),
             Self::WidthMismatch { expected, actual } => write!(
                 formatter,
                 "hidden-state width {actual} differs from {expected}"
@@ -165,6 +183,61 @@ impl fmt::Display for PromptError {
 }
 
 impl std::error::Error for PromptError {}
+
+/// Counts the exact prefill positions for each assembly branch, without allocating embeddings.
+///
+/// Reference codec frames and the common header consume KV even when the target is short.
+/// Streaming target text is added at generated positions; it is not an additional prefill.
+pub fn prefill_positions(
+    mode: PromptMode,
+    header: &PromptHeader,
+    target_text_tokens: usize,
+    reference_text_tokens: Option<usize>,
+    reference_codec_frames: Option<usize>,
+    hold_tts_eos: bool,
+) -> Result<usize, PromptError> {
+    if hold_tts_eos && (mode.clone_mode == CloneMode::Icl || !mode.streaming()) {
+        return Err(PromptError::UnsupportedContinuation);
+    }
+    if header.role.len() != ROLE_PREFIX_IDS.len() || header.codec_prefill.len() < 2 {
+        return Err(PromptError::InvalidHeader);
+    }
+    let header_positions = header
+        .role
+        .len()
+        .checked_add(header.codec_prefill.len() - 1)
+        .ok_or(PromptError::PositionOverflow)?;
+    let terms = match (mode.clone_mode, mode.non_streaming_mode) {
+        (CloneMode::XVector, false) => [
+            header_positions,
+            usize::from(target_text_tokens > 0),
+            0,
+            0,
+            0,
+        ],
+        (CloneMode::XVector, true) => [header_positions, target_text_tokens, 2, 0, 0],
+        (CloneMode::Icl, non_streaming) => {
+            let reference_text_tokens =
+                reference_text_tokens.ok_or(PromptError::MissingIclReferenceText)?;
+            let reference_codec_frames =
+                reference_codec_frames.ok_or(PromptError::MissingIclReferenceCodec)?;
+            if non_streaming {
+                [
+                    header_positions,
+                    reference_text_tokens,
+                    target_text_tokens,
+                    reference_codec_frames,
+                    2,
+                ]
+            } else {
+                [header_positions, reference_codec_frames, 1, 0, 0]
+            }
+        }
+    };
+    terms.into_iter().try_fold(0_usize, |sum, term| {
+        sum.checked_add(term).ok_or(PromptError::PositionOverflow)
+    })
+}
 
 /// Assembles one Base voice-clone prompt exactly as the pinned `generate` branches do.
 ///
@@ -377,11 +450,11 @@ fn validate_input(input: &PromptAssemblyInput) -> Result<(), PromptError> {
     Ok(())
 }
 
-fn extract_wrapped(
-    ids: &[u32],
+fn extract_wrapped<'a>(
+    ids: &'a [u32],
     suffix: &[u32],
     kind: &'static str,
-) -> Result<Vec<u32>, PromptError> {
+) -> Result<&'a [u32], PromptError> {
     if ids.len() < ROLE_PREFIX_IDS.len() + suffix.len()
         || !ids.starts_with(&ROLE_PREFIX_IDS)
         || !ids.ends_with(suffix)
@@ -390,7 +463,6 @@ fn extract_wrapped(
     }
     let body_end = ids.len() - suffix.len();
     ids.get(ROLE_PREFIX_IDS.len()..body_end)
-        .map(ToOwned::to_owned)
         .ok_or(PromptError::InvalidWrapper { kind })
 }
 
@@ -475,11 +547,78 @@ mod tests {
             ),
         ];
         for (mode, prompt_len, trailing_len, prefix_len) in cases {
-            let output = assemble_prompt(input(mode)).expect("valid shape fixture");
+            let fixture = input(mode);
+            let positions = prefill_positions(
+                mode,
+                &fixture.header,
+                fixture.target_text.len(),
+                fixture.reference_text.as_ref().map(Vec::len),
+                fixture.reference_codec.as_ref().map(Vec::len),
+                fixture.hold_tts_eos,
+            )
+            .expect("valid geometry");
+            let output = assemble_prompt(fixture).expect("valid shape fixture");
             assert_eq!(output.prefill.len(), prompt_len, "{mode:?}");
+            assert_eq!(
+                positions,
+                output.prefill.len(),
+                "allocation-free geometry must match assembly: {mode:?}"
+            );
             assert_eq!(output.trailing_text_hidden.len(), trailing_len, "{mode:?}");
             assert_eq!(output.target_independent_prefix_len, prefix_len, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn prompt_geometry_handles_empty_continuations_and_rejects_overflow() {
+        let mut fixture = input(PromptMode {
+            clone_mode: CloneMode::XVector,
+            non_streaming_mode: false,
+        });
+        fixture.target_text.clear();
+        fixture.hold_tts_eos = true;
+        assert_eq!(
+            prefill_positions(fixture.mode, &fixture.header, 0, None, None, true),
+            Ok(9)
+        );
+        assert_eq!(
+            assemble_prompt(fixture.clone())
+                .expect("empty continuation")
+                .prefill
+                .len(),
+            9
+        );
+        assert_eq!(
+            prefill_positions(
+                PromptMode::STREAMING_ICL,
+                &fixture.header,
+                1,
+                Some(1),
+                Some(usize::MAX),
+                false
+            ),
+            Err(PromptError::PositionOverflow)
+        );
+        assert_eq!(
+            prefill_positions(
+                PromptMode::STREAMING_ICL,
+                &fixture.header,
+                1,
+                Some(1),
+                Some(1),
+                true
+            ),
+            Err(PromptError::UnsupportedContinuation)
+        );
+        let target = [
+            151_644, 77_091, 198, 7, 8, 151_645, 198, 151_644, 77_091, 198,
+        ];
+        let reference = [151_644, 77_091, 198, 9, 151_645, 198];
+        assert_eq!(
+            prompt_text_lengths(&target, Some(&reference)),
+            Ok((2, Some(1)))
+        );
+        assert!(prompt_text_lengths(&target, Some(&target)).is_err());
     }
 
     #[test]

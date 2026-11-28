@@ -6,9 +6,11 @@
 //! # Reject before partial allocation
 //!
 //! The failure this prevents is dying halfway through a long generation, after the caller has
-//! waited a minute and after we have already committed hundreds of megabytes. Peak memory for an
-//! utterance is *predictable* from the prompt length and the frame cap, so it is computed up front
-//! and the request is refused whole or admitted whole. There is no middle state.
+//! waited a minute and after we have already committed hundreds of megabytes. The live KV payload
+//! is predictable from the assembled prompt length, cache precision, and frame cap, so it is
+//! computed before prefill. Configured weight and ring-buffer costs are added to that payload.
+//! This is a modeled allocation budget, not a process-RSS measurement: allocator spare capacity,
+//! temporary activations, and caller-owned audio are not included.
 //!
 //! # The rule (OQ-6, `docs/QWEN3_TTS_DECODE_AND_ADMISSION.md` §4–5)
 //!
@@ -51,11 +53,13 @@ pub use crate::server_admission::{
 /// why this is 8 KV heads and not 16 — the KV cache is half what the query head count suggests.
 pub const TALKER_KV_VALUES_PER_TOKEN: u64 = 57_344;
 
-/// Microdecoder KV footprint: 5 layers × ≤16 positions, reset every frame. Does **not** grow.
-pub const MICRODECODER_KV_BYTES: u64 = 320 * 1024;
+/// Microdecoder live KV payload: 5 layers × ≤16 positions, reset every frame, stored as f32.
+/// It does not grow with duration and is independent of the talker cache precision.
+pub const MICRODECODER_KV_BYTES: u64 = 640 * 1024;
 
-/// Codec decoder KV footprint: 8 layers × window 72 × 16 × 64 × 2. Fixed window, does **not** grow.
-pub const CODEC_DECODER_KV_BYTES: u64 = 2_359_296;
+/// Codec decoder live KV payload: 8 layers × window 72 × 16 × 64 × 2 × sizeof(f32).
+/// The fixed window does not grow with utterance duration.
+pub const CODEC_DECODER_KV_BYTES: u64 = 4_718_592;
 
 /// Hard context ceiling in tokens.
 ///
@@ -108,7 +112,7 @@ pub enum BindingConstraint {
     FrameCap,
     /// The context ceiling bound it — the prompt is long enough to crowd out generation.
     ContextCeiling,
-    /// The text-derived EOS backstop bound it (`prompt_tokens * 4 + 64` frames).
+    /// The text-derived EOS backstop bound it (`target_text_tokens * 4 + 64` frames).
     ///
     /// The sampled EOS is a stochastic stop (README: "EOS stop timing is sampling-dependent"),
     /// so a bare `ftts say` without `FTTS_MAX_FRAMES` needs a cap proportional to the text
@@ -142,7 +146,7 @@ pub const HEURISTIC_FRAME_HEADROOM: u64 = 64;
 /// Everything admission needs to know before any allocation happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionRequest {
-    /// Prompt length in tokens, after normalization and prompt assembly.
+    /// Actual talker prefill positions after prompt assembly, including reference conditioning.
     pub prompt_tokens: u64,
     /// Caller's frame cap.
     pub max_new_tokens: u64,
@@ -209,6 +213,13 @@ pub enum AdmissionRejection {
         /// The ceiling.
         ceiling: u64,
     },
+    /// Prepared target text exceeds the bounded utterance limit, even if streamed outside prefill.
+    TextExceedsLimit {
+        /// Total prepared target text tokens, including continuation appends.
+        text_tokens: u64,
+        /// The ceiling.
+        ceiling: u64,
+    },
     /// The caller asked for zero frames; there is nothing to synthesize.
     NoFramesRequested,
     /// Predicted peak memory exceeds the budget.
@@ -239,6 +250,14 @@ impl fmt::Display for AdmissionRejection {
                  no frames could be generated. Shorten the text or chunk it — raising the memory \
                  budget cannot help"
             ),
+            Self::TextExceedsLimit {
+                text_tokens,
+                ceiling,
+            } => write!(
+                f,
+                "target text is {text_tokens} tokens but the utterance ceiling is {ceiling}; \
+                 split the text into shorter utterances"
+            ),
             Self::NoFramesRequested => {
                 f.write_str("max_new_tokens is 0; there is nothing to synthesize")
             }
@@ -246,7 +265,7 @@ impl fmt::Display for AdmissionRejection {
                 f,
                 "predicted peak {} bytes exceeds the {} byte budget by {} \
                  (talker KV {} over {} frames, bounded state {}, weights {}; binding constraint: {}). \
-                 Rejected before allocating, so nothing was committed",
+                 Rejected before allocating generation state",
                 plan.predicted_peak_bytes,
                 plan.budget_bytes,
                 plan.shortfall_bytes(),
@@ -289,12 +308,11 @@ pub fn talker_kv_bytes(
 /// The engine-held half of an admission decision: everything known before the text arrives.
 ///
 /// Split from [`AdmissionRequest`] because the two halves are known at different times. The budget,
-/// frame cap, and resident footprint are properties of the *engine*; only `prompt_tokens` depends on
-/// the request, and it is not known until after tokenization. Keeping them apart is what lets the
-/// engine run admission at the one correct seam — after `prepare`, before any allocation.
+/// frame cap, and configured footprint are properties of the *engine*. The request contributes its
+/// actual prefill positions and target-text length after tokenization, before prompt allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionPolicy {
-    /// Ceiling on predicted peak memory for one utterance.
+    /// Ceiling on modeled live KV plus configured weights/rings for one utterance, not process RSS.
     pub budget_bytes: u64,
     /// Frame cap applied to every request.
     pub max_new_tokens: u64,
@@ -311,8 +329,9 @@ pub struct AdmissionPolicy {
 
 /// Default utterance memory budget: 2 GiB.
 ///
-/// Chosen so the common 8,192-frame cap (952 MiB of talker KV at a 512-token prompt) fits with
-/// room for weights, rather than as a round number. Override with `FTTS_MEMORY_BUDGET_MB`.
+/// The 8,192-frame cap at a 512-position prompt requires 1,904 MiB of f32 talker KV.
+/// Configured weights/rings share this budget; the default excludes their unmeasured costs.
+/// Override with `FTTS_MEMORY_BUDGET_MB`.
 pub const DEFAULT_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Default frame cap: 8,192 frames ≈ 655 seconds at 12.5 frames/s.
@@ -324,10 +343,9 @@ impl Default for AdmissionPolicy {
             budget_bytes: DEFAULT_BUDGET_BYTES,
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
             heuristic_eos_backstop: true,
-            kv_dtype: KvDtype::Bf16,
-            // Phase 0 has no codec rings and no resident weights yet. Zero is the honest value:
-            // an invented placeholder would make the prediction look complete while being wrong,
-            // and these terms are bounded, so they are added when the components that own them land.
+            kv_dtype: KvDtype::F32,
+            // No portable residency or scratch measurement is available here. Zero excludes
+            // these terms; it does not claim that the loaded engine has no weights or rings.
             ring_buffer_bytes: 0,
             weights_resident_bytes: 0,
         }
@@ -357,6 +375,16 @@ impl AdmissionPolicy {
     pub fn admit(&self, prompt_tokens: u64) -> Result<AdmissionPlan, AdmissionRejection> {
         admit(&self.request_for(prompt_tokens))
     }
+
+    /// Runs admission with actual prefill positions and a separate target-text EOS backstop.
+    /// Reference codec/transcript conditioning consumes KV but earns no additional speech frames.
+    pub fn admit_with_text_tokens(
+        &self,
+        prompt_positions: u64,
+        text_tokens: u64,
+    ) -> Result<AdmissionPlan, AdmissionRejection> {
+        admit_with_text_tokens(&self.request_for(prompt_positions), text_tokens)
+    }
 }
 
 /// Decides whether a request may proceed, computing the full prediction either way.
@@ -365,6 +393,18 @@ impl AdmissionPolicy {
 ///
 /// Returns the specific [`AdmissionRejection`]; the request must then allocate nothing.
 pub fn admit(request: &AdmissionRequest) -> Result<AdmissionPlan, AdmissionRejection> {
+    admit_with_text_tokens(request, request.prompt_tokens)
+}
+
+/// Computes the budget with the prompt's actual KV positions and the target text's frame backstop.
+///
+/// # Errors
+///
+/// Returns the specific refusal before any generation allocation should be performed.
+pub fn admit_with_text_tokens(
+    request: &AdmissionRequest,
+    text_tokens: u64,
+) -> Result<AdmissionPlan, AdmissionRejection> {
     if request.prompt_tokens >= MAX_CONTEXT_TOKENS {
         return Err(AdmissionRejection::PromptExceedsContext {
             prompt_tokens: request.prompt_tokens,
@@ -374,11 +414,16 @@ pub fn admit(request: &AdmissionRequest) -> Result<AdmissionPlan, AdmissionRejec
     if request.max_new_tokens == 0 {
         return Err(AdmissionRejection::NoFramesRequested);
     }
+    if text_tokens >= MAX_CONTEXT_TOKENS {
+        return Err(AdmissionRejection::TextExceedsLimit {
+            text_tokens,
+            ceiling: MAX_CONTEXT_TOKENS,
+        });
+    }
 
     let headroom = MAX_CONTEXT_TOKENS - request.prompt_tokens;
     let heuristic_cap = if request.heuristic_eos_backstop {
-        request
-            .prompt_tokens
+        text_tokens
             .saturating_mul(HEURISTIC_FRAMES_PER_PROMPT_TOKEN)
             .saturating_add(HEURISTIC_FRAME_HEADROOM)
     } else {
@@ -541,6 +586,42 @@ mod tests {
         let plan = admit(&explicit).expect("fits");
         assert_eq!(plan.predicted_max_frames, 2_000);
         assert_eq!(plan.binding_constraint, BindingConstraint::FrameCap);
+    }
+
+    #[test]
+    fn reference_prefix_consumes_kv_without_granting_more_output_frames() {
+        let policy = AdmissionPolicy {
+            budget_bytes: u64::MAX,
+            ..AdmissionPolicy::default()
+        };
+        assert_eq!(policy.kv_dtype, KvDtype::F32);
+        let short = policy.admit_with_text_tokens(10, 28).expect("short prompt");
+        let long = policy
+            .admit_with_text_tokens(1_210, 28)
+            .expect("long reference prompt");
+        assert_eq!(long.predicted_max_frames, short.predicted_max_frames);
+        assert_eq!(long.predicted_max_frames, 28 * 4 + 64);
+        assert_eq!(
+            long.kv_talker_bytes - short.kv_talker_bytes,
+            1_200 * TALKER_KV_VALUES_PER_TOKEN * 4
+        );
+        assert_eq!(long.bounded_state_bytes, 640 * 1024 + 4_718_592);
+    }
+
+    #[test]
+    fn streaming_target_text_remains_bounded_independently_of_prefill() {
+        let policy = AdmissionPolicy {
+            budget_bytes: u64::MAX,
+            ..AdmissionPolicy::default()
+        };
+        assert!(matches!(
+            policy.admit_with_text_tokens(10, MAX_CONTEXT_TOKENS),
+            Err(AdmissionRejection::TextExceedsLimit { .. })
+        ));
+        assert!(matches!(
+            policy.admit_with_text_tokens(10, u64::MAX),
+            Err(AdmissionRejection::TextExceedsLimit { .. })
+        ));
     }
 
     #[test]

@@ -635,12 +635,57 @@ pub enum UtteranceStart {
     Continuation,
 }
 
+/// Allocation-free description of the prompt the generator will actually prefill.
+///
+/// Prefill positions include codec/reference conditioning and may differ substantially from
+/// target text length. The EOS backstop still depends only on prepared target text tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptGeometry {
+    /// Talker positions retained before the first generated frame.
+    pub prefill_positions: u64,
+    /// Actual talker KV storage precision, when known by the generator.
+    /// `None` retains the engine's configured precision for generic generators.
+    pub kv_dtype: Option<admission::KvDtype>,
+    /// Whether appending target text also adds prefill KV positions.
+    /// Streaming Qwen consumes trailing text at generated frame positions, so this is false.
+    pub continuation_prefills_text: bool,
+}
+
+impl PromptGeometry {
+    /// Default geometry for generators whose prepared text is their complete prefill.
+    #[must_use]
+    pub const fn for_text_tokens(text_tokens: u64) -> Self {
+        Self {
+            prefill_positions: text_tokens,
+            kv_dtype: None,
+            continuation_prefills_text: true,
+        }
+    }
+}
+
+struct UtteranceAdmission {
+    geometry: PromptGeometry,
+    text_tokens: u64,
+}
+
 /// Model-specific autoregressive frame generation behind the blocking engine facade.
 ///
 /// Like [`TextPreparer`], `ftts-core` owns only the boundary: the model crate implements the
 /// prompt assembly, talker forward, and 15-step microdecoder behind these calls, and the
 /// engine owns admission, budgets, cancellation, and observer events around them.
 pub trait FrameGenerator {
+    /// Reports prompt requirements before allocating prompt embeddings or KV state.
+    /// Implementations with reference conditioning or different cache storage must override it.
+    fn prompt_geometry(
+        &self,
+        prepared: &PreparedText,
+        _mode: UtteranceStart,
+    ) -> Result<PromptGeometry, GenerationError> {
+        Ok(PromptGeometry::for_text_tokens(
+            prepared.token_ids.len() as u64
+        ))
+    }
+
     /// Prepares per-utterance state (prompt assembly and talker prefill) for one request.
     ///
     /// `Continuation` requires streaming x-vector assembly; ICL and non-streaming prompts
@@ -949,6 +994,22 @@ impl TtsEngine {
         Self::new(process_engine_config())
     }
 
+    /// Checks a known prompt shape without starting synthesis or acquiring its concurrency lease.
+    /// Callers can use this before materializing large reference embeddings or codec state.
+    pub fn admit_prompt(
+        &self,
+        geometry: PromptGeometry,
+        text_tokens: u64,
+    ) -> Result<admission::AdmissionPlan, EngineError> {
+        let mut policy = self.config.admission;
+        if let Some(dtype) = geometry.kv_dtype {
+            policy.kv_dtype = dtype;
+        }
+        policy
+            .admit_with_text_tokens(geometry.prefill_positions, text_tokens)
+            .map_err(EngineError::ResourceAdmission)
+    }
+
     /// Runs one blocking synthesis: text preparation, admission, then the model decode loop.
     ///
     /// The decode loop runs on the calling thread rather than through [`Self::run_stage`]: frame
@@ -979,12 +1040,22 @@ impl TtsEngine {
             });
         }
 
-        // Resource admission sits exactly here, and the position is the point: after tokenization
-        // (the prompt length is not knowable before it) and before any stage runs. A request that
-        // cannot fit is refused having allocated nothing — never discovered halfway through a long
-        // generation. See `admission` for the OQ-6 rule.
-        let prompt_tokens = prepared.token_ids.len() as u64;
-        let plan = match self.config.admission.admit(prompt_tokens) {
+        // Ask the generator for actual prefill geometry before any stage or model allocation.
+        // A long ICL reference consumes context even when its target text is only a few tokens.
+        // A text feed holds the terminal EOS until Finish, disconnect, or the stall cap.
+        let mode = if text_feed.is_some() {
+            UtteranceStart::Continuation
+        } else {
+            UtteranceStart::Fresh
+        };
+        let geometry = frame_generator
+            .prompt_geometry(&prepared, mode)
+            .map_err(EngineError::Generation)?;
+        let mut utterance_admission = UtteranceAdmission {
+            geometry,
+            text_tokens: prepared.token_ids.len() as u64,
+        };
+        let plan = match self.admit_prompt(geometry, utterance_admission.text_tokens) {
             Ok(plan) => {
                 observer.on_event(SynthesisEvent::ResourceAdmission {
                     admitted: true,
@@ -994,8 +1065,11 @@ impl TtsEngine {
                 });
                 plan
             }
-            Err(rejection) => {
-                if let admission::AdmissionRejection::BudgetExceeded { plan } = rejection {
+            Err(error) => {
+                if let EngineError::ResourceAdmission(
+                    admission::AdmissionRejection::BudgetExceeded { plan },
+                ) = &error
+                {
                     observer.on_event(SynthesisEvent::ResourceAdmission {
                         admitted: false,
                         predicted_max_frames: plan.predicted_max_frames,
@@ -1003,7 +1077,7 @@ impl TtsEngine {
                         budget_bytes: plan.budget_bytes,
                     });
                 }
-                return Err(EngineError::ResourceAdmission(rejection));
+                return Err(error);
             }
         };
 
@@ -1020,18 +1094,10 @@ impl TtsEngine {
         let startup_budget = self.config.synthesis_stage_budget;
         let frame_budget = self.config.synthesis_frame_budget;
         let mut code_frames: Vec<CodeFrame> = Vec::new();
-        // A text feed makes this a continuation: the terminal EOS is held back until the
-        // feed finishes (explicitly, by disconnect, or by the stall cap).
-        let mode = if text_feed.is_some() {
-            UtteranceStart::Continuation
-        } else {
-            UtteranceStart::Fresh
-        };
         frame_generator
             .begin_utterance(&prepared, mode)
             .map_err(EngineError::Generation)?;
         let mut plan = plan;
-        let mut total_prompt_tokens = prompt_tokens;
         // Stall time is a waiting caller, not a wedged generator: it is excluded from the
         // rolling deadline so a slow LLM cannot trip the wedge detector, while a generator
         // that stops moving OUTSIDE a stall is still caught within one frame budget.
@@ -1060,7 +1126,7 @@ impl TtsEngine {
                                 control,
                                 frame_generator,
                                 &mut plan,
-                                &mut total_prompt_tokens,
+                                &mut utterance_admission,
                                 &mut text_done,
                                 observer,
                             )? {
@@ -1137,7 +1203,7 @@ impl TtsEngine {
                                         control,
                                         frame_generator,
                                         &mut plan,
-                                        &mut total_prompt_tokens,
+                                        &mut utterance_admission,
                                         &mut text_done,
                                         observer,
                                     )?;
@@ -1180,7 +1246,7 @@ impl TtsEngine {
             normalization: prepared.normalization_trace.summary(),
             generated_frames: code_frames.len() as u64,
             code_frames,
-            prepared_token_count: usize::try_from(total_prompt_tokens)
+            prepared_token_count: usize::try_from(utterance_admission.text_tokens)
                 .unwrap_or(prepared.token_ids.len()),
         })
     }
@@ -1199,15 +1265,31 @@ impl TtsEngine {
         control: TextControl,
         frame_generator: &mut dyn FrameGenerator,
         plan: &mut admission::AdmissionPlan,
-        total_prompt_tokens: &mut u64,
+        utterance_admission: &mut UtteranceAdmission,
         text_done: &mut bool,
         observer: &dyn SynthesisObserver,
     ) -> Result<bool, EngineError> {
         match control {
             TextControl::Append(prepared) => {
                 let added = prepared.token_ids.len() as u64;
-                let requested = total_prompt_tokens.saturating_add(added);
-                match self.config.admission.admit(requested) {
+                let Some(requested) = utterance_admission.text_tokens.checked_add(added) else {
+                    observer.on_event(SynthesisEvent::TextAppendRejected {
+                        requested_tokens: u64::MAX,
+                    });
+                    return Ok(false);
+                };
+                let mut geometry = utterance_admission.geometry;
+                if geometry.continuation_prefills_text {
+                    let Some(prefill_positions) = geometry.prefill_positions.checked_add(added)
+                    else {
+                        observer.on_event(SynthesisEvent::TextAppendRejected {
+                            requested_tokens: requested,
+                        });
+                        return Ok(false);
+                    };
+                    geometry.prefill_positions = prefill_positions;
+                }
+                match self.admit_prompt(geometry, requested) {
                     Ok(new_plan) => {
                         frame_generator
                             .append_text(&prepared)
@@ -1219,7 +1301,8 @@ impl TtsEngine {
                             budget_bytes: new_plan.budget_bytes,
                         });
                         *plan = new_plan;
-                        *total_prompt_tokens = requested;
+                        utterance_admission.text_tokens = requested;
+                        utterance_admission.geometry = geometry;
                         Ok(false)
                     }
                     Err(_) => {
@@ -1642,6 +1725,41 @@ mod tests {
         }
     }
 
+    struct GeneratorWithGeometry<G> {
+        inner: G,
+        geometry: PromptGeometry,
+    }
+
+    impl<G: FrameGenerator> FrameGenerator for GeneratorWithGeometry<G> {
+        fn prompt_geometry(
+            &self,
+            _prepared: &PreparedText,
+            _mode: UtteranceStart,
+        ) -> Result<PromptGeometry, GenerationError> {
+            Ok(self.geometry)
+        }
+
+        fn begin_utterance(
+            &mut self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            self.inner.begin_utterance(prepared, mode)
+        }
+
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.inner.append_text(prepared)
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.inner.finish_text()
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            self.inner.next_frame()
+        }
+    }
+
     /// An engine whose admitted ceiling is exactly `max_new_tokens` frames.
     fn engine_with_frame_ceiling(max_new_tokens: u64) -> TtsEngine {
         TtsEngine::new(EngineConfig {
@@ -1901,6 +2019,105 @@ mod tests {
             )),
             "a capacity refusal must appear in the event stream: {events:?}"
         );
+    }
+
+    #[test]
+    fn a_long_reference_prefix_uses_actual_f32_kv_and_is_refused_before_prefill() {
+        let mut config = EngineConfig::default();
+        config.admission.max_new_tokens = 128;
+        config.admission.heuristic_eos_backstop = false;
+        config.admission.kv_dtype = admission::KvDtype::Bf16;
+        config.admission.budget_bytes = config
+            .admission
+            .admit_with_text_tokens(1_210, 2)
+            .expect("the incorrect bf16 estimate fits")
+            .predicted_peak_bytes;
+        let engine = TtsEngine::new(config).expect("engine");
+        let observer = RecordingObserver::default();
+        let mut generator = GeneratorWithGeometry {
+            inner: ScriptedFrameGenerator::emitting(1),
+            geometry: PromptGeometry {
+                prefill_positions: 1_210,
+                kv_dtype: Some(admission::KvDtype::F32),
+                continuation_prefills_text: false,
+            },
+        };
+        let error = engine
+            .synthesize(
+                SynthesisRequest::new("short target"),
+                &TestTextPreparer,
+                &mut generator,
+                &CancellationToken::new(),
+                &observer,
+                None,
+            )
+            .expect_err("the actual f32 reference prefix exceeds the budget");
+        assert!(matches!(
+            error,
+            EngineError::ResourceAdmission(admission::AdmissionRejection::BudgetExceeded { .. })
+        ));
+        assert!(
+            !generator.inner.began,
+            "rejection must precede generator startup"
+        );
+        assert_eq!(generator.inner.polls, 0);
+        assert!(
+            !observer
+                .events()
+                .iter()
+                .any(|event| matches!(event, SynthesisEvent::StageStarted { .. }))
+        );
+    }
+
+    #[test]
+    fn prefix_context_and_arithmetic_overflow_refuse_before_generator_start() {
+        for arithmetic_overflow in [false, true] {
+            let mut config = EngineConfig::default();
+            config.admission.budget_bytes = u64::MAX;
+            config.admission.max_new_tokens = 1;
+            config.admission.heuristic_eos_backstop = false;
+            if arithmetic_overflow {
+                config.admission.ring_buffer_bytes = u64::MAX;
+            }
+            let engine = TtsEngine::new(config).expect("engine");
+            let mut generator = GeneratorWithGeometry {
+                inner: ScriptedFrameGenerator::emitting(1),
+                geometry: PromptGeometry {
+                    prefill_positions: if arithmetic_overflow {
+                        10
+                    } else {
+                        admission::MAX_CONTEXT_TOKENS
+                    },
+                    kv_dtype: Some(admission::KvDtype::F32),
+                    continuation_prefills_text: false,
+                },
+            };
+            let error = engine
+                .synthesize(
+                    SynthesisRequest::new(""),
+                    &TestTextPreparer,
+                    &mut generator,
+                    &CancellationToken::new(),
+                    &RecordingObserver::default(),
+                    None,
+                )
+                .expect_err("invalid geometry or overflow must refuse before prefill");
+            if arithmetic_overflow {
+                assert!(matches!(
+                    error,
+                    EngineError::ResourceAdmission(admission::AdmissionRejection::Overflow { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    EngineError::ResourceAdmission(
+                        admission::AdmissionRejection::PromptExceedsContext { .. }
+                    )
+                ));
+            }
+            assert!(!generator.inner.began);
+            assert_eq!(generator.inner.polls, 0);
+        }
     }
 
     #[test]
@@ -2376,6 +2593,55 @@ mod tests {
             }
             Ok(FrameStep::Finished)
         }
+    }
+
+    #[test]
+    fn trailing_text_appends_do_not_charge_for_nonexistent_prefill_kv() {
+        let mut config = EngineConfig::default();
+        config.admission.max_new_tokens = 256;
+        config.admission.heuristic_eos_backstop = false;
+        config.admission.budget_bytes = config
+            .admission
+            .admit_with_text_tokens(10, 2)
+            .expect("initial geometry")
+            .predicted_peak_bytes;
+        let engine = TtsEngine::new(config).expect("engine");
+        let observer = RecordingObserver::default();
+        let mut generator = GeneratorWithGeometry {
+            inner: ContinuationFakeGenerator::starting_with(2, 0),
+            geometry: PromptGeometry {
+                prefill_positions: 10,
+                kv_dtype: Some(admission::KvDtype::F32),
+                continuation_prefills_text: false,
+            },
+        };
+        let (sender, receiver) = text_control_queue(8).expect("queue");
+        let cancellation = CancellationToken::new();
+        sender
+            .send(TextControl::Append(appended_text(100)), &cancellation)
+            .expect("append");
+        sender
+            .send(TextControl::Finish, &cancellation)
+            .expect("finish");
+        let result = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &cancellation,
+                &observer,
+                Some(&receiver),
+            )
+            .expect("appended text consumes already-budgeted frame positions");
+        assert_eq!(generator.inner.appends, 1);
+        assert_eq!(result.generated_frames, 102);
+        assert_eq!(result.prepared_token_count, 102);
+        assert!(
+            !observer
+                .events()
+                .iter()
+                .any(|event| matches!(event, SynthesisEvent::TextAppendRejected { .. }))
+        );
     }
 
     fn stall_engine(text_stall_timeout: Duration) -> TtsEngine {

@@ -26,8 +26,8 @@
 use crate::error::FttsError;
 use ftts_core::{
     CancellationToken, EngineError, FrameGenerator, GenerationError, NormalizationOptions,
-    NormalizationTrace, PreparedText, SynthesisObserver, SynthesisRequest, TextPreparationError,
-    TextPreparer, TtsEngine, UtteranceStart,
+    NormalizationTrace, PreparedText, PromptGeometry, SynthesisObserver, SynthesisRequest,
+    TextPreparationError, TextPreparer, TtsEngine, UtteranceStart,
 };
 use ftts_model_qwen::checkpoint::{
     CODEC_LANGUAGE_ENGLISH_ID, CheckpointError, CodecCheckpoint, TALKER_HIDDEN, TalkerCheckpoint,
@@ -38,7 +38,7 @@ use ftts_model_qwen::generate::{
     prepare_int8_route,
 };
 use ftts_model_qwen::microdecoder::MicrodecoderConfig;
-use ftts_model_qwen::prompt::{CloneMode, HiddenState, PromptMode};
+use ftts_model_qwen::prompt::{CloneMode, HiddenState, PromptHeader, PromptMode};
 use ftts_model_qwen::sampler::SamplingMode;
 use ftts_model_qwen::speaker::{
     Encoder as SpeakerEncoder, SPEAKER_SAMPLE_RATE_HZ, log_mel_from_24khz_pcm,
@@ -1729,6 +1729,14 @@ impl VoiceBatchGenerator<'_, '_> {
 }
 
 impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
+    fn prompt_geometry(
+        &self,
+        prepared: &PreparedText,
+        mode: UtteranceStart,
+    ) -> Result<PromptGeometry, GenerationError> {
+        self.inner.prompt_geometry(prepared, mode)
+    }
+
     fn begin_utterance(
         &mut self,
         prepared: &PreparedText,
@@ -2104,6 +2112,53 @@ fn ensure_prepared_model_identity(
     }
 }
 
+/// Rejects the full prompt footprint before materializing ICL frame embeddings or starting codec
+/// work. The engine repeats the same check at its generator boundary for non-CLI callers.
+fn admit_synthesis_prompt(
+    engine: &TtsEngine,
+    prepared: &PreparedText,
+    header: &PromptHeader,
+    mode: PromptMode,
+    reference: Option<(&[u32], usize)>,
+    continuation: bool,
+    observer: &dyn SynthesisObserver,
+) -> Result<(), FttsError> {
+    let (target_tokens, reference_tokens) = ftts_model_qwen::prompt::prompt_text_lengths(
+        &prepared.token_ids,
+        reference.map(|(ids, _)| ids),
+    )
+    .map_err(|error| FttsError::Input(error.to_string()))?;
+    let positions = ftts_model_qwen::prompt::prefill_positions(
+        mode,
+        header,
+        target_tokens,
+        reference_tokens,
+        reference.map(|(_, frames)| frames),
+        continuation,
+    )
+    .map_err(|error| FttsError::Input(error.to_string()))?;
+    let result = engine.admit_prompt(
+        PromptGeometry {
+            prefill_positions: positions as u64,
+            kv_dtype: Some(ftts_core::admission::KvDtype::F32),
+            continuation_prefills_text: false,
+        },
+        prepared.token_ids.len() as u64,
+    );
+    if let Err(EngineError::ResourceAdmission(
+        ftts_core::admission::AdmissionRejection::BudgetExceeded { plan },
+    )) = &result
+    {
+        observer.on_event(ftts_core::SynthesisEvent::ResourceAdmission {
+            admitted: false,
+            predicted_max_frames: plan.predicted_max_frames,
+            predicted_peak_bytes: plan.predicted_peak_bytes,
+            budget_bytes: plan.budget_bytes,
+        });
+    }
+    result.map(|_| ()).map_err(engine_error)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_inner(
     model: &LoadedModel,
@@ -2188,6 +2243,18 @@ fn synthesize_inner(
                     .xvector_header(table, speaker, CODEC_LANGUAGE_ENGLISH_ID)
                     .map_err(checkpoint_error)?,
             };
+            admit_synthesis_prompt(
+                engine,
+                &prepared,
+                &header,
+                PromptMode {
+                    clone_mode: CloneMode::XVector,
+                    non_streaming_mode: false,
+                },
+                None,
+                text_feed.is_some(),
+                observer,
+            )?;
             (
                 header,
                 PromptMode {
@@ -2219,15 +2286,28 @@ fn synthesize_inner(
                         ))
                     })?
             };
+            let header = model
+                .talker
+                .icl_header(table, embedding, CODEC_LANGUAGE_ENGLISH_ID)
+                .map_err(checkpoint_error)?;
+            admit_synthesis_prompt(
+                engine,
+                &prepared,
+                &header,
+                PromptMode::STREAMING_ICL,
+                Some((
+                    &wrapped_ids,
+                    codec_codes.len() / ftts_model_qwen::codec::CODEC_GROUPS,
+                )),
+                text_feed.is_some(),
+                observer,
+            )?;
             let codec = model
                 .talker
                 .icl_reference_codec_frames(codec_codes)
                 .map_err(checkpoint_error)?;
             (
-                model
-                    .talker
-                    .icl_header(table, embedding, CODEC_LANGUAGE_ENGLISH_ID)
-                    .map_err(checkpoint_error)?,
+                header,
                 PromptMode {
                     clone_mode: CloneMode::Icl,
                     non_streaming_mode: false,
@@ -2787,6 +2867,14 @@ struct TeeGenerator<'a> {
 }
 
 impl FrameGenerator for TeeGenerator<'_> {
+    fn prompt_geometry(
+        &self,
+        prepared: &PreparedText,
+        mode: UtteranceStart,
+    ) -> Result<PromptGeometry, GenerationError> {
+        self.inner.prompt_geometry(prepared, mode)
+    }
+
     fn begin_utterance(
         &mut self,
         prepared: &PreparedText,
@@ -2875,6 +2963,76 @@ pub fn generation_error(message: &str) -> GenerationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icl_preflight_refuses_long_reference_before_building_code_embeddings() {
+        #[derive(Default)]
+        struct Observer(std::sync::Mutex<Vec<ftts_core::SynthesisEvent>>);
+        impl SynthesisObserver for Observer {
+            fn on_event(&self, event: ftts_core::SynthesisEvent) {
+                self.0.lock().expect("events").push(event);
+            }
+        }
+        let mut config = ftts_core::EngineConfig::default();
+        config.admission.budget_bytes = 64 * 1024 * 1024;
+        config.admission.max_new_tokens = 128;
+        config.admission.heuristic_eos_backstop = false;
+        let engine = TtsEngine::new(config).expect("engine");
+        let prepared = PreparedText::new(
+            TalkerCheckpoint::wrap_target_ids(&[9707]),
+            NormalizationTrace {
+                mode: ftts_core::NormalizationMode::Verbatim,
+                unicode_version: "15.1.0".to_owned(),
+                changes: Vec::new(),
+            },
+        );
+        let header = PromptHeader {
+            role: vec![vec![0.0]; 3],
+            codec_prefill: vec![vec![0.0]; 7],
+            tts_bos: vec![0.0],
+            tts_pad: vec![0.0],
+        };
+        let observer = Observer::default();
+        admit_synthesis_prompt(
+            &engine,
+            &prepared,
+            &header,
+            PromptMode {
+                clone_mode: CloneMode::XVector,
+                non_streaming_mode: false,
+            },
+            None,
+            false,
+            &observer,
+        )
+        .expect("short target alone fits");
+        let reference_ids = [151_644, 77_091, 198, 9707, 151_645, 198];
+        let error = admit_synthesis_prompt(
+            &engine,
+            &prepared,
+            &header,
+            PromptMode::STREAMING_ICL,
+            Some((&reference_ids, 1_000)),
+            false,
+            &observer,
+        )
+        .expect_err("reference frame count must enter admission without embedding those frames");
+        assert!(matches!(error, FttsError::BudgetTimeout(_)));
+        assert!(
+            observer
+                .0
+                .lock()
+                .expect("events")
+                .iter()
+                .any(|event| matches!(
+                    event,
+                    ftts_core::SynthesisEvent::ResourceAdmission {
+                        admitted: false,
+                        ..
+                    }
+                ))
+        );
+    }
 
     #[test]
     fn codec_queue_defaults_to_one_packet_and_stays_bounded() {

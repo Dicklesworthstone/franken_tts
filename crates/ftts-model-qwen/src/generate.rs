@@ -11,7 +11,8 @@
 //! views, so an utterance never clones a weight table.
 
 use ftts_core::{
-    CodeFrame, FrameGenerator, FrameStep, GenerationError, PreparedText, UtteranceStart,
+    CodeFrame, FrameGenerator, FrameStep, GenerationError, PreparedText, PromptGeometry,
+    UtteranceStart,
 };
 
 use crate::microdecoder::{
@@ -1293,6 +1294,37 @@ fn causal_mask_with_prefix(past: usize, seq: usize) -> Vec<f32> {
 }
 
 impl FrameGenerator for QwenGenerator<'_> {
+    fn prompt_geometry(
+        &self,
+        prepared: &PreparedText,
+        mode: UtteranceStart,
+    ) -> Result<PromptGeometry, GenerationError> {
+        let (target_tokens, reference_tokens) = prompt::prompt_text_lengths(
+            &prepared.token_ids,
+            self.reference
+                .as_ref()
+                .map(|reference| reference.wrapped_ids.as_slice()),
+        )
+        .map_err(generation_error)?;
+        let positions = prompt::prefill_positions(
+            self.prompt_mode,
+            &self.header,
+            target_tokens,
+            reference_tokens,
+            self.reference
+                .as_ref()
+                .map(|reference| reference.codec.len()),
+            matches!(mode, UtteranceStart::Continuation),
+        )
+        .map_err(generation_error)?;
+        Ok(PromptGeometry {
+            prefill_positions: positions as u64,
+            // Weight quantization does not change the Vec<f32> talker KV buffers.
+            kv_dtype: Some(ftts_core::admission::KvDtype::F32),
+            continuation_prefills_text: false,
+        })
+    }
+
     fn begin_utterance(
         &mut self,
         prepared: &PreparedText,
@@ -2024,7 +2056,7 @@ mod tests {
     }
 
     #[test]
-    fn next_frame_before_begin_utterance_is_an_error_not_a_panic() {
+    fn prompt_geometry_counts_icl_prefix_without_starting_generation() {
         let weights = TinyWeights::new(0.0);
         let micro_layers = vec![weights.micro_layer(); 2];
         let micro_residual: Vec<&[f32]> = weights
@@ -2046,6 +2078,33 @@ mod tests {
             residual_feedback,
             1,
             SamplingMode::CanonicalGreedy,
+        );
+        let text = prepared(&[10]);
+        let geometry = generator
+            .prompt_geometry(&text, UtteranceStart::Fresh)
+            .expect("x-vector geometry");
+        assert_eq!(geometry.prefill_positions, 6); // Tiny header H=5 plus first target/BOS.
+        assert_eq!(geometry.kv_dtype, Some(ftts_core::admission::KvDtype::F32));
+        assert!(!geometry.continuation_prefills_text);
+        assert_eq!(generator.cached_positions(), 0);
+        generator.prompt_mode = PromptMode::STREAMING_ICL;
+        generator.reference = Some(ReferencePrompt {
+            wrapped_ids: vec![151_644, 77_091, 198, 10, 151_645, 198],
+            codec: vec![vec![0.25; HIDDEN]; 1_200],
+        });
+        let geometry = generator
+            .prompt_geometry(&text, UtteranceStart::Fresh)
+            .expect("ICL geometry");
+        assert_eq!(geometry.prefill_positions, 1_206); // Header + BOS + all reference frames.
+        assert!(
+            generator
+                .prompt_geometry(&text, UtteranceStart::Continuation)
+                .is_err()
+        );
+        assert_eq!(
+            generator.cached_positions(),
+            0,
+            "geometry must not run prefill"
         );
         assert!(generator.next_frame().is_err());
     }
