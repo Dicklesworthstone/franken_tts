@@ -39,7 +39,7 @@ use ftts_core::transcript::{
     MAX_TRANSCRIPT_BYTES, TranscriptEvidence, TranscriptIssue, TranscriptIssueCode,
     TranscriptReport, VERIFIER_SCHEMA_VERSION, VerifierRequest, assess_transcript,
 };
-use ftts_core::{NormalizationMode, NormalizationOptions, SynthesisRequest};
+use ftts_core::{NormalizationMode, NormalizationOptions, SynthesisLanguage, SynthesisRequest};
 use ftts_kernels::mmap::MappedFile;
 use serde_json::{Value, json};
 
@@ -386,6 +386,11 @@ struct ResidentDaemonArgs {
 
 #[derive(Debug, clap::Args)]
 struct SayArgs {
+    /// Target speech language: auto, English, Chinese, German, Spanish, Japanese,
+    /// Korean, French, Russian, Italian, or Portuguese. ISO language codes also work.
+    #[arg(long, value_name = "LANGUAGE", default_value = "english")]
+    language: SynthesisLanguage,
+
     /// Text to synthesize. Use `-` to read UTF-8 text from stdin.
     #[arg(value_name = "TEXT")]
     text: Option<String>,
@@ -445,6 +450,10 @@ struct SayArgs {
 
 #[derive(Debug, clap::Args)]
 struct MakeVideoArgs {
+    /// Target speech language, as a supported language name, ISO code, or auto.
+    #[arg(long, value_name = "LANGUAGE", default_value = "english")]
+    language: SynthesisLanguage,
+
     /// Text to synthesize. Use `-` to read UTF-8 text from stdin.
     #[arg(value_name = "TEXT")]
     text: Option<String>,
@@ -606,6 +615,12 @@ fn read_enrollment_transcript(
     Ok(transcript)
 }
 
+fn reference_language(args: &EnrollArgs) -> Option<String> {
+    args.language
+        .filter(|language| *language != SynthesisLanguage::Auto)
+        .map(|language| language.as_str().to_owned())
+}
+
 fn assess_enrollment_transcript(
     args: &EnrollArgs,
     text: &str,
@@ -636,7 +651,7 @@ fn assess_enrollment_transcript(
             sample_rate_hz: 24_000,
             sample_count: sample_count as u64,
             transcript: text.to_owned(),
-            language: None,
+            language: reference_language(args),
         };
         transcript_verifier::verify(
             executable,
@@ -660,6 +675,12 @@ fn assess_enrollment_transcript(
 
 #[derive(Debug, clap::Args)]
 struct EnrollArgs {
+    /// Language spoken in the reference: a supported name, ISO code, or auto.
+    /// Passed to the verifier and retained as reference metadata; choose the target
+    /// speech language separately with `say --language` for cross-language cloning.
+    #[arg(long, value_name = "LANGUAGE")]
+    language: Option<SynthesisLanguage>,
+
     /// Reference audio: WAV/FLAC decode natively; m4a/mp3/aac/ogg/opus route through the first
     /// system decoder found (afconvert on macOS, ffmpeg).
     #[arg(value_name = "REFERENCE_AUDIO")]
@@ -1172,13 +1193,16 @@ fn dispatch(
         }) => {
             let pcm = synth::decode_reference_audio_any(path)?;
             let candidates = segments::ranked(&pcm);
-            write_json_line(stdout, &json!({
-                "schema_version": 1,
-                "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
-                "source_samples": pcm.len(),
-                "selection": if candidates.is_empty() { "whole_file" } else { "ranked" },
-                "reference_segments": candidates.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
-            }))
+            write_json_line(
+                stdout,
+                &json!({
+                    "schema_version": 1,
+                    "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
+                    "source_samples": pcm.len(),
+                    "selection": if candidates.is_empty() { "whole_file" } else { "ranked" },
+                    "reference_segments": candidates.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+                }),
+            )
         }
         Command::Voices(args) => {
             run_voices(&cli, args, environment, stdin, stdout, stderr, capabilities)
@@ -1226,11 +1250,16 @@ fn run_talk_command(
         &voices,
         settings.normalization_options(),
         cli.seed.unwrap_or(0),
+        args.language,
     )
 }
 
 #[derive(Debug, clap::Args)]
 struct TalkArgs {
+    /// Target speech language for this session, as a supported name, ISO code, or auto.
+    #[arg(long, value_name = "LANGUAGE", default_value = "english")]
+    language: SynthesisLanguage,
+
     /// Model directory (defaults to the standard cache location).
     #[arg(long, value_name = "DIR")]
     model: Option<PathBuf>,
@@ -2021,6 +2050,7 @@ fn run_make_video(
     };
     if let Some(staging_path) = &staging {
         let say_args = SayArgs {
+            language: args.language,
             text: args.text.clone(),
             output_positional: None,
             file: args.file.clone(),
@@ -2226,6 +2256,7 @@ fn run_say_events(
     emit_stage(run, emit, "resolve", "end", &mut seq)?;
 
     let request = SynthesisRequest::new(text)
+        .with_language(args.language)
         .with_normalization_options(settings.normalization_options())
         .with_normalization_trace(cli.trace.is_some());
 
@@ -2363,9 +2394,8 @@ fn run_say_events(
     // therefore pays the in-process load; the warm+streaming surface is the talk session.
     // A trace describes artifacts loaded here, not older in-memory resident weights.
     // Opt-in trace therefore pays the inline load and never starts a daemon.
-    let use_resident = resident::enabled(args.no_resident)
-        && !raw_stream
-        && generation_trace.is_none();
+    let use_resident =
+        resident::enabled(args.no_resident) && !raw_stream && generation_trace.is_none();
     let load_inline = || {
         if output.human_progress && !args.robot && !raw_stream {
             synth::LoadedModel::load_with_human_progress(&bundle)
@@ -2397,6 +2427,7 @@ fn run_say_events(
         let audio = resident::try_synthesize_with_reference(
             &bundle,
             &resident::WireRequest {
+                language: request.language,
                 text: &request.text,
                 normalize: settings.normalize.as_str(),
                 trace: request.trace_normalization,
@@ -2404,9 +2435,11 @@ fn run_say_events(
                 seed,
             },
             match &voice_conditioning {
-                synth::VoiceConditioning::Icl { transcript, codec_codes, .. } => {
-                    Some((transcript.as_str(), codec_codes.as_slice()))
-                }
+                synth::VoiceConditioning::Icl {
+                    transcript,
+                    codec_codes,
+                    ..
+                } => Some((transcript.as_str(), codec_codes.as_slice())),
                 synth::VoiceConditioning::XVector(_) => None,
             },
             // Strike-one must land while the daemon still renders: the poll slice
@@ -3266,15 +3299,24 @@ fn run_enroll(
     };
     let raw_pcm = if let Some(chosen) = candidates.first() {
         let rate = f64::from(ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ);
-        style::info(stdout, &format!(
-            "selected reference excerpt {:.2}–{:.2} s (signal score {}/10000)",
-            chosen.start_sample as f64 / rate, chosen.end_sample as f64 / rate, chosen.score_bps
-        )).map_err(output_error)?;
+        style::info(
+            stdout,
+            &format!(
+                "selected reference excerpt {:.2}–{:.2} s (signal score {}/10000)",
+                chosen.start_sample as f64 / rate,
+                chosen.end_sample as f64 / rate,
+                chosen.score_bps
+            ),
+        )
+        .map_err(output_error)?;
         raw_pcm[chosen.start_sample as usize..chosen.end_sample as usize].to_vec()
     } else {
         if args.select_segment {
-            style::info(stdout, "using the complete reference (short recording or no suitable excerpt)")
-                .map_err(output_error)?;
+            style::info(
+                stdout,
+                "using the complete reference (short recording or no suitable excerpt)",
+            )
+            .map_err(output_error)?;
         }
         raw_pcm
     };
@@ -3418,6 +3460,7 @@ fn run_enroll(
         .map(|(start, end)| (start as u64, end as u64))
         .collect();
     let pack = assemble_enrollment_pack(AssemblePackInput {
+        language: reference_language(args),
         profile: match privacy {
             VoicePackProfile::Portable => ftts_artifacts::voice::VoiceProfile::Portable,
             VoicePackProfile::Private => ftts_artifacts::voice::VoiceProfile::Private,
@@ -3606,6 +3649,7 @@ fn mirror_diagnostics(
 /// Everything `run_enroll` hands to pack construction; a named struct keeps the constructor
 /// callable from tests without audio fixtures or a model bundle.
 struct AssemblePackInput {
+    language: Option<String>,
     profile: ftts_artifacts::voice::VoiceProfile,
     consent: ftts_artifacts::voice::ConsentAttestation,
     transcript: Option<String>,
@@ -3623,7 +3667,7 @@ fn assemble_enrollment_pack(input: AssemblePackInput) -> ftts_artifacts::voice::
     ftts_artifacts::voice::VoicePack {
         profile: input.profile,
         consent: input.consent,
-        language: None,
+        language: if minimal { None } else { input.language },
         transcript: if minimal { None } else { input.transcript },
         speech_regions: if minimal {
             Vec::new()
@@ -4293,6 +4337,7 @@ fn run_voices(
         )));
     }
     let say = SayArgs {
+        language: SynthesisLanguage::English,
         text: Some(PREVIEW_SENTENCE.to_owned()),
         output_positional: None,
         file: None,
@@ -4751,6 +4796,58 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn language_flags_preserve_default_and_reach_synthesis_and_enrollment_inputs() {
+        let cli = Cli::parse_from(["ftts", "say", "Hello."]);
+        let Command::Say(args) = cli.command else {
+            panic!("say args")
+        };
+        assert_eq!(args.language, SynthesisLanguage::English);
+        let cli = Cli::parse_from(["ftts", "say", "Bonjour.", "--language", "FR"]);
+        let Command::Say(args) = cli.command else {
+            panic!("say args")
+        };
+        let request = SynthesisRequest::new(args.text.unwrap()).with_language(args.language);
+        assert_eq!(request.language, SynthesisLanguage::French);
+
+        let cli = Cli::parse_from([
+            "ftts",
+            "make-video",
+            "Olá.",
+            "speech.y4m",
+            "--language",
+            "pt",
+        ]);
+        let Command::MakeVideo(args) = cli.command else {
+            panic!("video args")
+        };
+        assert_eq!(args.language, SynthesisLanguage::Portuguese);
+        let cli = Cli::parse_from(["ftts", "talk", "--language", "auto"]);
+        let Command::Talk(args) = cli.command else {
+            panic!("talk args")
+        };
+        assert_eq!(args.language, SynthesisLanguage::Auto);
+
+        for (label, expected) in [("de", Some("german")), ("auto", None)] {
+            let cli = Cli::parse_from([
+                "ftts",
+                "enroll",
+                "reference.wav",
+                "-o",
+                "voice.ftvoice",
+                "--language",
+                label,
+            ]);
+            let Command::Enroll(args) = cli.command else {
+                panic!("enroll args")
+            };
+            assert_eq!(reference_language(&args).as_deref(), expected);
+        }
+        assert!(
+            Cli::try_parse_from(["ftts", "say", "Hello.", "--language", "unsupported"]).is_err()
+        );
+    }
+
+    #[test]
     fn seed_help_describes_the_active_sampler_and_unsupported_flags_still_fail() {
         let help = Cli::command().render_long_help().to_string();
         assert!(help.contains("Production sampling seed (default 0)"));
@@ -4803,7 +4900,7 @@ mod tests {
     // updating this snapshot. The snapshot exists to make CLI-surface changes deliberate rather
     // than accidental, so it is re-baselined only alongside a real, intended command — never
     // widened to stop failing.
-    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,make-video,enroll,voice,voices,card,convert,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=file,model,voice,output,stream,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
+    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,make-video,enroll,voice,voices,card,convert,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=language,file,model,voice,output,stream,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
 
     #[test]
     fn clap_surface_matches_snapshot() {
@@ -4855,6 +4952,7 @@ mod tests {
         let expected = fs::read_to_string(&root).expect("checked-in README");
         let from_argument = read_text(
             &SayArgs {
+                language: SynthesisLanguage::English,
                 output_positional: None,
                 text: Some(expected.clone()),
                 file: None,
@@ -4871,6 +4969,7 @@ mod tests {
         .expect("argument text");
         let from_file = read_text(
             &SayArgs {
+                language: SynthesisLanguage::English,
                 output_positional: None,
                 text: None,
                 file: Some(root),
@@ -4887,6 +4986,7 @@ mod tests {
         .expect("file text");
         let from_stdin = read_text(
             &SayArgs {
+                language: SynthesisLanguage::English,
                 output_positional: None,
                 text: Some("-".to_owned()),
                 file: None,
@@ -5385,6 +5485,7 @@ mod tests {
             }),
         };
         let args = SayArgs {
+            language: SynthesisLanguage::English,
             text: Some("checked text".to_owned()),
             output_positional: None,
             file: None,
@@ -6052,17 +6153,31 @@ mod tests {
     fn segment_preview_uses_decoded_source_coordinates_without_a_model() {
         let path = std::env::temp_dir().join(format!("ftts-segments-{}.wav", std::process::id()));
         let rate = 16_000;
-        let samples: Vec<f32> = (0..rate * 12).map(|i| {
-            if i >= rate * 6 && i % rate < rate * 2 / 3 {
-                (i as f32 * 0.05).sin() * 0.3
-            } else {
-                0.0
-            }
-        }).collect();
-        std::fs::write(&path, ftts_core::audio::encode_reference_wav(&samples, rate).unwrap()).unwrap();
+        let samples: Vec<f32> = (0..rate * 12)
+            .map(|i| {
+                if i >= rate * 6 && i % rate < rate * 2 / 3 {
+                    (i as f32 * 0.05).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        std::fs::write(
+            &path,
+            ftts_core::audio::encode_reference_wav(&samples, rate).unwrap(),
+        )
+        .unwrap();
         let cli = Cli::parse_from(["ftts", "voice", "segments", path.to_str().unwrap()]);
         let mut output = Vec::new();
-        dispatch(cli, &Environment::default(), &mut &[][..], &mut output, &mut Vec::new(), IoCapabilities::default()).unwrap();
+        dispatch(
+            cli,
+            &Environment::default(),
+            &mut &[][..],
+            &mut output,
+            &mut Vec::new(),
+            IoCapabilities::default(),
+        )
+        .unwrap();
         let report: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(report["sample_rate_hz"], 24_000);
         assert_eq!(report["source_samples"], 288_000);
@@ -6072,13 +6187,40 @@ mod tests {
 
     #[test]
     fn selection_keeps_transcripts_aligned() {
-        for transcript in ["--transcript-text", "--transcript-file", "--transcript-verifier"] {
-            assert!(Cli::try_parse_from([
-                "ftts", "enroll", "ref.wav", "--select-segment", transcript, "some words"
-            ]).is_err());
+        for transcript in [
+            "--transcript-text",
+            "--transcript-file",
+            "--transcript-verifier",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "ftts",
+                    "enroll",
+                    "ref.wav",
+                    "--select-segment",
+                    transcript,
+                    "some words"
+                ])
+                .is_err()
+            );
         }
-        let cli = Cli::parse_from(["ftts", "enroll", "ref.wav", "--select-segment", "--mode", "quality"]);
-        let err = dispatch(cli, &Environment::default(), &mut &[][..], &mut Vec::new(), &mut Vec::new(), IoCapabilities::default()).unwrap_err();
+        let cli = Cli::parse_from([
+            "ftts",
+            "enroll",
+            "ref.wav",
+            "--select-segment",
+            "--mode",
+            "quality",
+        ]);
+        let err = dispatch(
+            cli,
+            &Environment::default(),
+            &mut &[][..],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            IoCapabilities::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, FttsError::Usage(_)));
     }
 
@@ -6420,6 +6562,7 @@ mod tests {
             voice_activity_ratio: 0.9,
         };
         let quick = assemble_enrollment_pack(AssemblePackInput {
+            language: Some("french".to_owned()),
             profile: ftts_artifacts::voice::VoiceProfile::Private,
             consent: ftts_artifacts::voice::ConsentAttestation {
                 attested: true,
@@ -6443,12 +6586,14 @@ mod tests {
         assert_eq!(quick.profile.as_str(), "private");
         let parsed = parse_pack_ok(&quick);
         assert!(parsed.transcript.is_none());
+        assert_eq!(parsed.language.as_deref(), Some("french"));
 
         let quality = assemble_enrollment_pack(AssemblePackInput {
             profile: ftts_artifacts::voice::VoiceProfile::Portable,
             transcript: Some("Please call Stella.".to_owned()),
             codec_codes: Some(vec![3, 1, 4]),
             ..AssemblePackInput {
+                language: quick.language.clone(),
                 profile: quick.profile,
                 consent: quick.consent,
                 transcript: None,
@@ -6465,6 +6610,7 @@ mod tests {
         assert_eq!(parsed_q.transcript.as_deref(), Some("Please call Stella."));
         assert_eq!(parsed_q.codec_codes.as_deref(), Some(&[3u32, 1, 4][..]));
         assert_eq!(parsed_q.profile.as_str(), "portable");
+        assert_eq!(parsed_q.language.as_deref(), Some("french"));
     }
 
     #[test]
@@ -6515,6 +6661,7 @@ mod tests {
             VoiceProfile::Minimal,
         ] {
             let pack = assemble_enrollment_pack(AssemblePackInput {
+                language: Some("french".to_owned()),
                 profile,
                 consent: ftts_artifacts::voice::ConsentAttestation {
                     attested: true,
@@ -6526,7 +6673,7 @@ mod tests {
                 preprocessing: ftts_artifacts::voice::PreprocessingRecipe {
                     target_sample_rate_hz: 24_000,
                     resampler: "lanczos6".to_owned(),
-                reference_segments: Vec::new(),
+                    reference_segments: Vec::new(),
                     denoise: None,
                     dereverb: None,
                 },
@@ -6537,6 +6684,10 @@ mod tests {
             });
             let parsed = parse_pack_ok(&pack);
             assert_eq!(parsed.profile, profile);
+            assert_eq!(
+                parsed.language.as_deref(),
+                (profile != VoiceProfile::Minimal).then_some("french")
+            );
             assert_eq!(parsed.embedding, vec![0.25; 1024]);
             assert!(parsed.consent.attested);
             assert_eq!(

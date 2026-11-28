@@ -204,6 +204,31 @@ Weights are not bundled with the binary; `ftts pull` fetches this project's pre-
    ftts say "Hello from my cloned voice" hello.m4a
    ```
 
+### Choose a synthesis language
+
+`say`, `talk`, and `make-video` accept `--language`. The choices are English, Chinese,
+German, Italian, Portuguese, Spanish, Japanese, Korean, French, Russian, and `auto`.
+Names and two-letter ISO aliases are case-insensitive; English remains the default.
+`auto` selects the model's automatic-language prompt rather than an English prompt.
+
+```bash
+ftts say "Bonjour, comment allez-vous ?" --language fr -o bonjour.wav
+ftts say "こんにちは。" --language japanese --voice me.ftvoice -o hello.wav
+ftts talk --language auto
+```
+
+This conditions synthesis; it does not translate the supplied text. The selected language
+reaches both inline and resident synthesis and is recorded in opt-in generation receipts.
+Rust callers use `SynthesisRequest::new(text).with_language(SynthesisLanguage::French)`.
+The C and browser entrypoints currently retain their English default.
+
+For enrollment, `--language` instead describes the **reference recording** and supplies
+an optional hint to the transcript verifier. It is retained in private/portable packs;
+minimal packs omit it, and `auto` leaves the hint unset. A pack's reference language does
+not override a later synthesis request's target language. Prompt structure is covered
+against the pinned source for all choices; multilingual listening quality is not yet
+certified by those structural checks.
+
 ### The enrollment passage
 
 Any natural speech works, but a phonetically rich passage measurably beats casual filler; this is to voices what "the quick brown fox" is to fonts. The script below is the Speech Accent Archive's **"Please call Stella"** elicitation paragraph, which packs most English phonemes and the discriminative consonant clusters into four sentences, followed by the opening of the **Rainbow Passage** for connected, flowing prosody. The speaker encoder pools over the whole recording with no truncation, but the voice information it extracts saturates well before a minute, so the first few sentences already make a good clone and about thirty seconds of reading is the polished version:

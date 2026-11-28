@@ -13,8 +13,10 @@
 //! diff f32.codes int8.codes
 //! ```
 
-use ftts_core::{FrameGenerator, NormalizationOptions, PreparedText, TextPreparer};
-use ftts_model_qwen::checkpoint::{CODEC_LANGUAGE_ENGLISH_ID, TalkerCheckpoint};
+use ftts_core::{
+    FrameGenerator, NormalizationOptions, PreparedText, SynthesisLanguage, TextPreparer,
+};
+use ftts_model_qwen::checkpoint::TalkerCheckpoint;
 use ftts_model_qwen::generate::{QwenGenerator, QwenGeneratorConfig};
 use ftts_model_qwen::microdecoder::MicrodecoderConfig;
 use ftts_model_qwen::prompt::{CloneMode, PromptMode};
@@ -74,7 +76,7 @@ fn main() {
     let ids = TalkerCheckpoint::utterance_text_ids(&wrapped);
     let table = talker.gather_text_rows(&ids).expect("text rows");
     let header = talker
-        .xvector_header(&table, &speaker, CODEC_LANGUAGE_ENGLISH_ID)
+        .xvector_header(&table, &speaker, SynthesisLanguage::English)
         .expect("header");
     let tts_eos = talker.tts_eos(&table);
 

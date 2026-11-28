@@ -310,6 +310,7 @@ pub fn run_talk(
     voices: &(dyn Fn(&str) -> Result<Vec<f32>, FttsError> + Sync),
     normalization: ftts_core::NormalizationOptions,
     default_context_seed: u64,
+    language: ftts_core::SynthesisLanguage,
 ) -> Result<(), FttsError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -495,6 +496,7 @@ pub fn run_talk(
                     let _ = emit(&events, object, true);
                 };
                 let request = SynthesisRequest::new(job.text.clone())
+                    .with_language(language)
                     .with_normalization_options(job.normalization.clone());
                 let result = synth::synthesize(
                     loaded_ref,

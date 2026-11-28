@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use crate::error::{FttsError, FttsExitCode};
 use crate::synth::{LoadedModel, ModelBundle, SynthesizedAudio, VoiceConditioning};
-use ftts_core::{NormalizationMode, NormalizationOptions, SynthesisRequest};
+use ftts_core::{NormalizationMode, NormalizationOptions, SynthesisLanguage, SynthesisRequest};
 
 /// Default idle unload period. Overridable through `FTTS_RESIDENT_IDLE_SECS`, mostly so
 /// tests can use sub-second daemons.
@@ -69,8 +69,9 @@ fn spawn_wait() -> Duration {
         .map_or(DEFAULT_SPAWN_WAIT, Duration::from_secs)
 }
 
-// v4 makes synthesis limits part of the request. Older daemons could ignore a caller's cap.
-const PROTOCOL: u64 = 4;
+// v5 carries explicit target language in requests and successful replies. A v4 daemon
+// would silently synthesize every language request with its English header.
+const PROTOCOL: u64 = 5;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 fn termination_from_reply(reply: &Value) -> Option<(ftts_core::admission::StopReason, u64)> {
@@ -87,12 +88,17 @@ fn termination_from_reply(reply: &Value) -> Option<(ftts_core::admission::StopRe
 /// One synthesis request as it crosses the wire. Everything the daemon needs to rebuild
 /// the exact [`SynthesisRequest`] the client would have run inline.
 pub struct WireRequest<'a> {
+    pub language: SynthesisLanguage,
     pub text: &'a str,
     /// `NormalizeMode::as_str` form; parsed back with [`parse_normalize`].
     pub normalize: &'a str,
     pub trace: bool,
     pub speaker: &'a [f32],
     pub seed: u64,
+}
+
+fn language_from_wire(value: &Value) -> Option<SynthesisLanguage> {
+    value.get("language")?.as_str()?.parse().ok()
 }
 
 fn parse_normalize(label: &str) -> Option<NormalizationMode> {
@@ -418,7 +424,9 @@ fn request_line(
     let (transcript, codes) = reference.unwrap_or_default();
     // Bound the JSON representation before construction. An element takes at least
     // one digit and a delimiter. The exact check below includes escaping and metadata.
-    if request.text.len()
+    if request
+        .text
+        .len()
         .saturating_add(transcript.len())
         .saturating_add(codes.len().saturating_mul(2))
         .saturating_add(request.speaker.len().saturating_mul(2))
@@ -434,6 +442,7 @@ fn request_line(
         "version": env!("CARGO_PKG_VERSION"),
         "bundle_root": bundle.root.to_string_lossy(),
         "text": request.text,
+        "language": request.language.as_str(),
         "normalize": request.normalize,
         "trace": request.trace,
         "speaker": request.speaker,
@@ -511,6 +520,9 @@ fn roundtrip(
         return Ok(None);
     };
     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        if language_from_wire(&reply) != Some(request.language) {
+            return Ok(None);
+        }
         let Some((stop_reason, frame_limit)) = termination_from_reply(&reply) else {
             return Ok(None);
         };
@@ -535,6 +547,7 @@ fn roundtrip(
             .map(|chunk| f32::from_le_bytes(*chunk))
             .collect();
         return Ok(Some(SynthesizedAudio {
+            language: request.language,
             stop_reason,
             frame_limit,
             // The resident handles whole one-shot requests only, with no text feed.
@@ -693,20 +706,26 @@ fn decode_voice(request: &Value, embedding: Vec<f32>) -> Result<VoiceConditionin
     if requested_dir != crate::synth::icl_voice_cache_dir().as_deref() {
         return Err("ICL cache policy differs from resident process");
     }
-    let transcript = reference.get("transcript")
+    let transcript = reference
+        .get("transcript")
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
         .ok_or("missing ICL reference transcript")?;
-    let codes = reference.get("codec_codes")
+    let codes = reference
+        .get("codec_codes")
         .and_then(Value::as_array)
         .filter(|codes| !codes.is_empty() && codes.len().is_multiple_of(CODEC_GROUPS))
         .ok_or("ICL reference must contain complete codec frames")?;
-    let codec_codes = codes.iter().map(|value| {
-        value.as_u64()
-            .and_then(|code| u16::try_from(code).ok())
-            .filter(|&code| usize::from(code) < CODEBOOK_SIZE)
-            .ok_or("ICL reference code outside codec vocabulary")
-    }).collect::<Result<_, _>>()?;
+    let codec_codes = codes
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|code| u16::try_from(code).ok())
+                .filter(|&code| usize::from(code) < CODEBOOK_SIZE)
+                .ok_or("ICL reference code outside codec vocabulary")
+        })
+        .collect::<Result<_, _>>()?;
     Ok(VoiceConditioning::Icl {
         transcript: transcript.to_owned(),
         codec_codes,
@@ -817,8 +836,14 @@ fn handle_connection(
 
     // A daemon inherits its limits when it starts. An inline fallback uses the caller's
     // current policy, leaving the warm daemon available to clients whose policies match.
-    if request.get("synthesis_limits") != Some(&synthesis_limits(&ftts_core::process_engine_config())) {
-        refuse(&mut stream, "policy", "resident synthesis limits differ from the client's");
+    if request.get("synthesis_limits")
+        != Some(&synthesis_limits(&ftts_core::process_engine_config()))
+    {
+        refuse(
+            &mut stream,
+            "policy",
+            "resident synthesis limits differ from the client's",
+        );
         return;
     }
 
@@ -851,6 +876,14 @@ fn handle_connection(
         std::process::exit(0);
     }
 
+    let Some(language) = language_from_wire(&request) else {
+        refuse(
+            &mut stream,
+            "request",
+            "missing or unsupported synthesis language",
+        );
+        return;
+    };
     let text = request.get("text").and_then(Value::as_str).unwrap_or("");
     let normalize = request
         .get("normalize")
@@ -947,6 +980,7 @@ fn handle_connection(
     let (loaded, engine, _) = resident.as_ref().expect("hydrated just above");
 
     let synthesis_request = SynthesisRequest::new(text.to_owned())
+        .with_language(language)
         .with_normalization_options(NormalizationOptions {
             mode,
             ..NormalizationOptions::default()
@@ -972,6 +1006,7 @@ fn handle_connection(
         Ok(audio) => {
             let header = json!({
                 "ok": true,
+                "language": audio.language.as_str(),
                 "samples": audio.pcm.len(),
                 "frames": audio.frames,
                 "stop_reason": audio.stop_reason.as_str(),
@@ -1004,6 +1039,29 @@ fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_is_required_on_the_resident_wire() {
+        for value in [
+            json!({}),
+            json!({"language": null}),
+            json!({"language": 7}),
+            json!({"language": "unsupported"}),
+        ] {
+            assert_eq!(language_from_wire(&value), None);
+        }
+        for (label, language) in [
+            ("english", SynthesisLanguage::English),
+            ("french", SynthesisLanguage::French),
+            ("ja", SynthesisLanguage::Japanese),
+            ("auto", SynthesisLanguage::Auto),
+        ] {
+            assert_eq!(
+                language_from_wire(&json!({"language": label})),
+                Some(language)
+            );
+        }
+    }
 
     #[test]
     fn legacy_or_unknown_termination_is_not_clean_completion() {
@@ -1076,7 +1134,12 @@ mod tests {
         };
         let speaker = [0.25, -0.5];
         let request = WireRequest {
-            text: "Hello.", normalize: "verbatim", trace: false, speaker: &speaker, seed: 5,
+            language: SynthesisLanguage::French,
+            text: "Hello.",
+            normalize: "verbatim",
+            trace: false,
+            speaker: &speaker,
+            seed: 5,
         };
         let transcript = "  Où?\nAquí.  ";
         let mut codes = [0_u16; 32];
@@ -1085,8 +1148,12 @@ mod tests {
         let line = request_line(&bundle, &request, Some((transcript, &codes)), "token").unwrap();
         let wire: Value = serde_json::from_slice(&line).unwrap();
         assert_eq!(wire["protocol"], PROTOCOL);
-        let VoiceConditioning::Icl { transcript: actual, codec_codes, embedding } =
-            decode_voice(&wire, speaker.to_vec()).unwrap()
+        assert_eq!(language_from_wire(&wire), Some(SynthesisLanguage::French));
+        let VoiceConditioning::Icl {
+            transcript: actual,
+            codec_codes,
+            embedding,
+        } = decode_voice(&wire, speaker.to_vec()).unwrap()
         else {
             panic!("ICL reference was discarded");
         };
@@ -1106,7 +1173,10 @@ mod tests {
         ] {
             let mut malformed = wire.clone();
             malformed["icl"][field] = invalid;
-            assert!(decode_voice(&malformed, speaker.to_vec()).is_err(), "{field}");
+            assert!(
+                decode_voice(&malformed, speaker.to_vec()).is_err(),
+                "{field}"
+            );
         }
         let mut different_cache = wire.clone();
         different_cache["icl"]["cache_dir"] = if wire["icl"]["cache_dir"].is_null() {

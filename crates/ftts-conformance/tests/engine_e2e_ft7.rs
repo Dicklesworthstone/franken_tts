@@ -60,8 +60,8 @@ use ftts_conformance::oracle::{FixtureError, OracleFixtures, SeamRef};
 use ftts_conformance::report::{OracleTier, Outcome, Receipt};
 use ftts_core::{
     CancellationToken, EngineConfig, FrameGenerator, FrameStep, GenerationError,
-    NormalizationOptions, NormalizationTrace, PreparedText, SynthesisEvent, SynthesisRequest,
-    TextPreparationError, TextPreparer, TtsEngine,
+    NormalizationOptions, NormalizationTrace, PreparedText, SynthesisEvent, SynthesisLanguage,
+    SynthesisRequest, TextPreparationError, TextPreparer, TtsEngine,
 };
 use ftts_model_qwen::generate::{
     FeedbackResidual, FeedbackTables, QwenGenerator, QwenGeneratorConfig, TextEmbeddingWeights,
@@ -546,6 +546,7 @@ fn engine_synthesize_reproduces_the_whole_oracle_utterance_exactly() {
         .synthesize(
             SynthesisRequest {
                 text: String::new(),
+                language: SynthesisLanguage::English,
                 normalization_options: NormalizationOptions::default(),
                 trace_normalization: false,
             },

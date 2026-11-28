@@ -43,7 +43,9 @@ pub(crate) fn ranked(pcm: &[f32]) -> Vec<ReferenceSegment> {
         let music = diagnostics::music_bed_likelihood(clip);
         let reverb = f64::from(synth::reverb_time_s(clip).unwrap_or(0.0));
         let dryness = 1.0 - (reverb - 0.3).clamp(0.0, 1.0);
-        let score = coverage * (1.0 - rail_penalty) * (0.5 + 0.25 * clarity + 0.15 * (1.0 - music) + 0.10 * dryness);
+        let score = coverage
+            * (1.0 - rail_penalty)
+            * (0.5 + 0.25 * clarity + 0.15 * (1.0 - music) + 0.10 * dryness);
         candidates.push(ReferenceSegment {
             start_sample: start as u64,
             end_sample: (start + WINDOW) as u64,
@@ -75,7 +77,11 @@ mod tests {
         for i in 0..WINDOW {
             if i % RATE < RATE * 2 / 3 {
                 let sample = (i as f32 * 0.04).sin();
-                pcm[i] = if i % 100 < 2 { sample.signum() } else { sample * 0.3 };
+                pcm[i] = if i % 100 < 2 {
+                    sample.signum()
+                } else {
+                    sample * 0.3
+                };
                 pcm[i + WINDOW * 2] = sample * 0.3;
             }
         }

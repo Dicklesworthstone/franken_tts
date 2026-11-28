@@ -1,0 +1,368 @@
+{
+  "schema": 1,
+  "capture_kind": "pinned-source-structural-synthetic-rows",
+  "tensor_backend": "standard-library uniform row markers; no PyTorch",
+  "scope": "token choice and header placement only; no model weights or audio quality claim",
+  "source_pin": "022e286b98fbec7e1e916cb940cdf532cd9f488e",
+  "source_sha256": "25c42656bcf810f06ef6bc1839bd7083f3c8cfedac3a147c4060b4262b1c96a0",
+  "source_lines": [
+    2108,
+    2187
+  ],
+  "config_pin": "5d83992436eae1d760afd27aff78a71d676296fc",
+  "config_sha256": "2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011",
+  "hidden": 1024,
+  "text_row": 8.0,
+  "speaker_row": 0.75,
+  "cases": [
+    {
+      "language": "auto",
+      "language_id": null,
+      "codec_tag_ids": [
+        2155,
+        2156,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2155.0,
+        2156.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2163.0,
+        2164.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 3,
+      "speaker_independent_prefix_len": 6
+    },
+    {
+      "language": "chinese",
+      "language_id": 2055,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2055,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2055.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2063.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "english",
+      "language_id": 2050,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2050,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2050.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2058.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "german",
+      "language_id": 2053,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2053,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2053.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2061.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "italian",
+      "language_id": 2070,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2070,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2070.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2078.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "portuguese",
+      "language_id": 2071,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2071,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2071.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2079.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "spanish",
+      "language_id": 2054,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2054,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2054.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2062.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "japanese",
+      "language_id": 2058,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2058,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2058.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2066.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "korean",
+      "language_id": 2064,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2064,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2064.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2072.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "french",
+      "language_id": 2061,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2061,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2061.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2069.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    },
+    {
+      "language": "russian",
+      "language_id": 2069,
+      "codec_tag_ids": [
+        2154,
+        2156,
+        2069,
+        2157
+      ],
+      "codec_prefill_rows": [
+        2154.0,
+        2156.0,
+        2069.0,
+        2157.0,
+        0.75,
+        2148.0,
+        2149.0
+      ],
+      "common_header_rows": [
+        8.0,
+        8.0,
+        8.0,
+        2162.0,
+        2164.0,
+        2077.0,
+        2165.0,
+        8.75,
+        2156.0
+      ],
+      "speaker_codec_index": 4,
+      "speaker_independent_prefix_len": 7
+    }
+  ]
+}

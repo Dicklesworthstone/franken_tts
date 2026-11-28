@@ -36,7 +36,8 @@ use ftts_conformance::{
     oracle::{CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE, OracleFixtures, SeamRef},
     report::{OracleTier, Outcome, Receipt},
 };
-use ftts_model_qwen::checkpoint::{CODEC_LANGUAGE_ENGLISH_ID, TALKER_HIDDEN, TalkerCheckpoint};
+use ftts_core::SynthesisLanguage;
+use ftts_model_qwen::checkpoint::{TALKER_HIDDEN, TalkerCheckpoint};
 use ftts_model_qwen::prompt::{
     CloneMode, PromptAssemblyInput, PromptMode, assemble_prompt, extract_prompt_text_ids,
 };
@@ -191,9 +192,9 @@ fn prompt_header_derives_the_reference_prefill() {
         );
         let header = match clone_mode {
             CloneMode::XVector => {
-                checkpoint.xvector_header(&table, &speaker, CODEC_LANGUAGE_ENGLISH_ID)
+                checkpoint.xvector_header(&table, &speaker, SynthesisLanguage::English)
             }
-            CloneMode::Icl => checkpoint.icl_header(&table, &speaker, CODEC_LANGUAGE_ENGLISH_ID),
+            CloneMode::Icl => checkpoint.icl_header(&table, &speaker, SynthesisLanguage::English),
         }
         .expect("voice clone header");
         let tts_eos = checkpoint.tts_eos(&table);

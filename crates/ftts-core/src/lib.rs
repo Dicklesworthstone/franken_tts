@@ -11,10 +11,13 @@ pub mod admission;
 pub mod audio;
 pub mod batching;
 pub mod health;
+pub mod language;
 pub mod numa;
 pub mod ragged;
 pub mod server_admission;
 pub mod transcript;
+
+pub use language::SynthesisLanguage;
 
 use std::{
     env, fmt,
@@ -721,6 +724,8 @@ pub trait FrameGenerator {
 pub struct SynthesisRequest {
     /// Text to synthesize. The Phase 0 shell accepts an empty request.
     pub text: String,
+    /// Target-language conditioning, independent of the reference voice's language.
+    pub language: SynthesisLanguage,
     /// Caller-owned policy passed unchanged to the model-specific tokenizer.
     pub normalization_options: NormalizationOptions,
     /// Whether the observer may receive a privacy-safe normalization summary.
@@ -733,9 +738,17 @@ impl SynthesisRequest {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            language: SynthesisLanguage::default(),
             normalization_options: NormalizationOptions::default(),
             trace_normalization: false,
         }
+    }
+
+    /// Selects the target language used when constructing the model's prompt header.
+    #[must_use]
+    pub const fn with_language(mut self, language: SynthesisLanguage) -> Self {
+        self.language = language;
+        self
     }
 
     /// Replaces the default verbatim normalization policy for this request.
@@ -1486,6 +1499,19 @@ impl Drop for SynthesisAdmission<'_> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn synthesis_request_language_is_explicit_and_defaults_to_english() {
+        let request = SynthesisRequest::new("こんにちは");
+        assert_eq!(request.language, SynthesisLanguage::English);
+        let request = request.with_language(SynthesisLanguage::Japanese);
+        assert_eq!(request.language, SynthesisLanguage::Japanese);
+        assert_eq!(request.text, "こんにちは");
+        assert_eq!(
+            request.normalization_options,
+            NormalizationOptions::default()
+        );
+    }
 
     #[derive(Default)]
     struct RecordingObserver {

@@ -130,6 +130,7 @@ fn effective(audio: &SynthesizedAudio) -> Value {
         })
     });
     json!({
+        "language": audio.language.as_str(),
         "seed": audio.seed,
         "sampling": {"mode": match audio.sampling_mode {
             SamplingMode::Production => "production", SamplingMode::CanonicalGreedy => "canonical_greedy" },
@@ -176,6 +177,7 @@ mod tests {
                 .as_nanos()
         ));
         let audio = SynthesizedAudio {
+            language: ftts_core::SynthesisLanguage::French,
             stop_reason: ftts_core::admission::StopReason::FrameCapReached,
             frame_limit: 8,
             utterance_start: UtteranceStart::Fresh,
@@ -206,6 +208,7 @@ mod tests {
         assert_eq!(parsed["state"], "truncated");
         assert_eq!(parsed["requested"]["seed"], Value::Null);
         assert_eq!(parsed["effective"]["seed"], 0);
+        assert_eq!(parsed["effective"]["language"], "french");
         assert_eq!(parsed["output"]["stop_reason"], "frame_cap_reached");
         assert_eq!(
             parsed["effective"]["normalization"]["rules"],

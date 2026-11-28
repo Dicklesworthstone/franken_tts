@@ -30,8 +30,8 @@ use ftts_core::{
     TextPreparationError, TextPreparer, TtsEngine, UtteranceStart,
 };
 use ftts_model_qwen::checkpoint::{
-    CODEC_LANGUAGE_ENGLISH_ID, CheckpointError, CodecCheckpoint, TALKER_HIDDEN, TalkerCheckpoint,
-    TextEmbeddingTable, XVectorPromptTemplate,
+    CheckpointError, CodecCheckpoint, TALKER_HIDDEN, TalkerCheckpoint, TextEmbeddingTable,
+    XVectorPromptTemplate,
 };
 use ftts_model_qwen::generate::{
     Int8Route, QwenGenerator, QwenGeneratorConfig, ReferencePrompt, TalkerPromptPrefix,
@@ -1781,6 +1781,8 @@ impl LoadedModel {
 
 /// A completed synthesis: the codes the talker produced and the audio they decode to.
 pub struct SynthesizedAudio {
+    /// Target language that selected the common prompt header, including explicit Auto.
+    pub language: ftts_core::SynthesisLanguage,
     /// Observed model termination and effective admission ceiling.
     pub stop_reason: ftts_core::admission::StopReason,
     pub frame_limit: u64,
@@ -1827,7 +1829,9 @@ impl SynthesizedAudio {
                     "{reason} after {} frames (limit {}); {}",
                     self.frames,
                     self.frame_limit,
-                    reason.remedy().unwrap_or("split the text into shorter chunks"),
+                    reason
+                        .remedy()
+                        .unwrap_or("split the text into shorter chunks"),
                 )))
             }
         }
@@ -2091,7 +2095,7 @@ pub fn prepare_xvector_synthesis(
             projected_target: model.talker.project_text_ids(&table, &prompt_ids.target),
             header_template: model
                 .talker
-                .xvector_header_template(&table, CODEC_LANGUAGE_ENGLISH_ID),
+                .xvector_header_template(&table, request.language),
             tts_eos: model.talker.tts_eos(&table),
             shared_prefix: std::sync::OnceLock::new(),
         })
@@ -2286,7 +2290,7 @@ fn synthesize_inner(
                     .map_err(checkpoint_error)?,
                 None => model
                     .talker
-                    .xvector_header(table, speaker, CODEC_LANGUAGE_ENGLISH_ID)
+                    .xvector_header(table, speaker, request.language)
                     .map_err(checkpoint_error)?,
             };
             admit_synthesis_prompt(
@@ -2334,7 +2338,7 @@ fn synthesize_inner(
             };
             let header = model
                 .talker
-                .icl_header(table, embedding, CODEC_LANGUAGE_ENGLISH_ID)
+                .icl_header(table, embedding, request.language)
                 .map_err(checkpoint_error)?;
             admit_synthesis_prompt(
                 engine,
@@ -2661,6 +2665,7 @@ fn synthesize_inner(
     append_synth_profile_report(&profile);
 
     Ok(SynthesizedAudio {
+        language: request.language,
         stop_reason: result.stop_reason,
         frame_limit: result.frame_limit,
         utterance_start: result.utterance_start,
@@ -3062,6 +3067,7 @@ mod tests {
         use ftts_core::admission::StopReason;
 
         let result = |stop_reason| SynthesizedAudio {
+            language: ftts_core::SynthesisLanguage::English,
             stop_reason,
             frame_limit: 16,
             utterance_start: ftts_core::UtteranceStart::Fresh,
@@ -3076,7 +3082,10 @@ mod tests {
         };
         let clean = result(StopReason::EndOfSpeech).into_complete().unwrap();
         assert_eq!(clean.pcm, [0.25]);
-        for reason in [StopReason::FrameCapReached, StopReason::DurationLimitReached] {
+        for reason in [
+            StopReason::FrameCapReached,
+            StopReason::DurationLimitReached,
+        ] {
             let Err(FttsError::BudgetTimeout(message)) = result(reason).into_complete() else {
                 panic!("a truncated take was accepted or misclassified");
             };

@@ -19,12 +19,11 @@ use wasm_bindgen::prelude::*;
 // native `--all-targets` pass stays warning-free.
 #[cfg(not(unix))]
 use ftts_core::{
-    FrameGenerator, FrameStep, NormalizationOptions, PreparedText, TextPreparer, UtteranceStart,
+    FrameGenerator, FrameStep, NormalizationOptions, PreparedText, SynthesisLanguage, TextPreparer,
+    UtteranceStart,
 };
 #[cfg(not(unix))]
-use ftts_model_qwen::checkpoint::{
-    CODEC_LANGUAGE_ENGLISH_ID, TALKER_HIDDEN, TalkerCheckpoint, TextEmbeddingTable,
-};
+use ftts_model_qwen::checkpoint::{TALKER_HIDDEN, TalkerCheckpoint, TextEmbeddingTable};
 #[cfg(not(unix))]
 use ftts_model_qwen::generate::{QwenGenerator, QwenGeneratorConfig};
 #[cfg(not(unix))]
@@ -1130,7 +1129,7 @@ impl WasmEngine {
         };
         let header = self
             .talker
-            .xvector_header(&table, speaker, CODEC_LANGUAGE_ENGLISH_ID)
+            .xvector_header(&table, speaker, SynthesisLanguage::English)
             .map_err(|error| js_error("prompt header derivation failed", error))?;
         let tts_eos = self.talker.tts_eos(&table);
 
