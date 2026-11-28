@@ -44,6 +44,65 @@ final class ModelStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testInstallFinishingInBackgroundOnlyWarmsAfterForegroundReturn() {
+        let model = LabModel()
+        model.prepareForBackground()
+        model.store.phase = .ready
+        model.warmEngineIfPossible()
+        XCTAssertFalse(model.isLoadingModel)
+
+        model.prepareForForeground()
+        model.warmEngineIfPossible()
+        XCTAssertTrue(model.isLoadingModel)
+        model.unloadEngineForMemoryPressure()
+        XCTAssertFalse(model.isLoadingModel)
+    }
+
+    @MainActor
+    func testMemoryPressureCancelsSpeculativeWarmAndPreventsImmediateRetry() {
+        let model = LabModel()
+        model.store.phase = .ready
+        model.warmEngineIfPossible()
+        XCTAssertTrue(model.isLoadingModel)
+
+        model.unloadEngineForMemoryPressure()
+        XCTAssertFalse(model.isLoadingModel)
+        model.warmEngineIfPossible()
+        XCTAssertFalse(model.isLoadingModel)
+        XCTAssertTrue(model.canSynthesizeFromCommand)
+    }
+
+    @MainActor
+    func testSynthesisClaimsTheWarmupAndCanCancelBeforeItStarts() async throws {
+        let model = LabModel()
+        model.text = "A quiet room."
+        model.store.phase = .ready
+        model.warmEngineIfPossible()
+        XCTAssertTrue(model.isLoadingModel)
+        XCTAssertTrue(model.canSynthesizeFromCommand)
+
+        model.synthesize()
+        XCTAssertTrue(model.isSynthesizing)
+        XCTAssertFalse(model.canSynthesizeFromCommand)
+        model.unloadEngineForMemoryPressure()
+        XCTAssertTrue(model.isLoadingModel)
+
+        // All calls above run in one main-actor turn, so cancellation happens
+        // before the native load starts and the test needs no model weights.
+        model.cancelSynthesis()
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while model.isSynthesizing && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.isSynthesizing)
+        XCTAssertFalse(model.isLoadingModel)
+        XCTAssertFalse(model.isEngineWarm)
+        XCTAssertNil(model.lastError)
+        XCTAssertNil(model.lastAudio)
+    }
+
+    @MainActor
     func testBriefBackgroundIntervalKeepsWarmEngineMarker() async throws {
         let model = LabModel(backgroundRetentionDuration: .milliseconds(10))
         model.isEngineWarm = true

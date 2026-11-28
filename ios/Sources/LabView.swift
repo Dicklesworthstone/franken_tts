@@ -499,10 +499,11 @@ final class LabModel {
     private var importTask: Task<Void, Never>?
     private var cancellationRequested = false
     private var completedSynthesisFrames: UInt64 = 0
-    private var engineWarmTask: Task<Void, Never>?
+    private var engineWarmTask: Task<Void, Error>?
     private var backgroundEvictionTask: Task<Void, Never>?
     private var backgroundTaskIdentifier: UIBackgroundTaskIdentifier = .invalid
     private var warmRetentionFence = EngineWarmRetentionFence()
+    private var automaticWarmPaused = false
     private var pendingMemoryPressureUnload = false
     private var pendingBackgroundUnload = false
     private let backgroundRetentionDuration: Duration
@@ -535,7 +536,10 @@ final class LabModel {
         !isSynthesizing
             && !isComparingVoices
             && !isClearingModel
-            && !isLoadingModel
+            && !isEnrolling
+            && !isProfilingBenchmark
+            && !recorder.isRecording
+            && (!isLoadingModel || engineWarmTask != nil)
             && store.phase == .ready
             && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -594,8 +598,11 @@ final class LabModel {
             return
         }
         player?.pause()
+        // Take ownership of any foreground warm-up, including its progress callbacks.
+        // A tap during hydration must use that load's result, even when it fails.
+        let warmTask = engineWarmTask
         isSynthesizing = true
-        progressGeneration &+= 1
+        if warmTask == nil { progressGeneration &+= 1 }
         let progressRun = progressGeneration
         cancellationRequested = false
         completedSynthesisFrames = 0
@@ -605,13 +612,15 @@ final class LabModel {
         lastProfile = nil
         synthesisSeconds = 0
         estimatedRemainingSeconds = nil
-        nativeProgressEvents.removeAll(keepingCapacity: true)
         let beganWarm = isEngineWarm
-        forge.reset(for: beganWarm ? .checkingMemory : .readingBundle)
+        if warmTask == nil {
+            nativeProgressEvents.removeAll(keepingCapacity: true)
+            forge.reset(for: beganWarm ? .checkingMemory : .readingBundle)
+        }
         eta.reset(text: text, warm: beganWarm)
         activity.begin()
         let seed = self.seed
-        let lifecycleToken = nextEngineLifecycleToken()
+        let lifecycleToken = warmTask == nil ? nextEngineLifecycleToken() : engineLifecycleToken
         let runStartedAt = ProcessInfo.processInfo.systemUptime
         let ticker = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -631,13 +640,18 @@ final class LabModel {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
             do {
-                isLoadingModel = await !engine.isLoaded
-                try await engine.load(
-                    modelDirectory: store.modelDirectory,
-                    lifecycleToken: lifecycleToken
-                ) { [weak self] event in
-                    DispatchQueue.main.async {
-                        self?.receive(event, generation: progressRun)
+                if let warmTask {
+                    try await warmTask.value
+                } else {
+                    isLoadingModel = await !engine.isLoaded
+                    guard !cancellationRequested else { throw EngineError.cancelled }
+                    try await engine.load(
+                        modelDirectory: store.modelDirectory,
+                        lifecycleToken: lifecycleToken
+                    ) { [weak self] event in
+                        DispatchQueue.main.async {
+                            self?.receive(event, generation: progressRun)
+                        }
                     }
                 }
                 isEngineWarm = true
@@ -741,6 +755,7 @@ final class LabModel {
                 )
             } catch EngineError.cancelled {
                 progressGeneration &+= 1
+                isEngineWarm = await engine.isLoaded
                 forge.phase = .cancelled
                 activity.finish(
                     status: .cancelled,
@@ -880,6 +895,7 @@ final class LabModel {
                 modelDirectory: store.modelDirectory,
                 lifecycleToken: lifecycleToken
             )
+            isEngineWarm = true
             try appendReceipt([
                 "event": "engine_loaded",
                 "load_ms": (ProcessInfo.processInfo.systemUptime - loadStartedUptime) * 1_000,
@@ -1003,6 +1019,7 @@ final class LabModel {
         guard isSynthesizing else { return }
         cancellationRequested = true
         forge.phase = .cancelling
+        engineWarmTask?.cancel()
         engine.cancelCurrentWork()
     }
 
@@ -1178,6 +1195,7 @@ final class LabModel {
                     modelDirectory: store.modelDirectory,
                     lifecycleToken: lifecycleToken
                 )
+                isEngineWarm = true
                 // The denoiser is not optional: a profile built from un-denoised audio
                 // carries the recording's noise into every synthesis. Its absence
                 // means the model download is incomplete — refuse and say so.
@@ -1186,7 +1204,6 @@ final class LabModel {
                         "the noise-removal file is missing; it downloads automatically — check the connection, relaunch, and try again")
                 }
                 let vector = try await engine.enroll(pcm: pcm)
-                isEngineWarm = true
                 let selected: UUID
                 if let target = enrollmentTarget {
                     try library.update(id: target, name: trimmedName, vector: vector)
@@ -1230,6 +1247,7 @@ final class LabModel {
     /// Requests release of the ~2.3 GB engine heap. Work already using the native
     /// handle owns it until completion; the pending request drains immediately after.
     func unloadEngineForMemoryPressure() {
+        automaticWarmPaused = true
         pendingMemoryPressureUnload = true
         warmRetentionFence.invalidateEvictionToken()
         cancelBackgroundEvictionTask()
@@ -1245,16 +1263,15 @@ final class LabModel {
               !isComparingVoices,
               !isEnrolling,
               !isClearingModel,
-              !isProfilingBenchmark,
-              !isLoadingModel
+              !isProfilingBenchmark
         else { return }
         pendingMemoryPressureUnload = false
         pendingBackgroundUnload = false
         // A callback already queued onto the main actor can outlive cancellation of
         // the warm task. Fence it before changing the visible warm/loading state.
         progressGeneration &+= 1
-        engine.cancelCurrentWork()
         engineWarmTask?.cancel()
+        engine.cancelCurrentWork()
         engineWarmTask = nil
         isEngineWarm = false
         isLoadingModel = false
@@ -1269,6 +1286,9 @@ final class LabModel {
         guard store.phase == .ready,
               !isEngineWarm,
               engineWarmTask == nil,
+              !automaticWarmPaused,
+              !warmRetentionFence.isBackground,
+              !isProfilingBenchmark,
               !isSynthesizing,
               !isComparingVoices,
               !isEnrolling,
@@ -1280,17 +1300,20 @@ final class LabModel {
         progressGeneration &+= 1
         let progressRun = progressGeneration
         let lifecycleToken = nextEngineLifecycleToken()
+        forge.reset(for: .readingBundle)
         engineWarmTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self else { throw EngineError.cancelled }
             defer {
-                self.isLoadingModel = false
-                self.engineWarmTask = nil
-                self.drainPendingEngineUnloadIfIdle()
+                // An eviction can cancel this task and admit a new load before
+                // this completion runs. Only the current owner may publish state.
+                if self.progressGeneration == progressRun {
+                    self.isLoadingModel = false
+                    self.engineWarmTask = nil
+                    if !self.isSynthesizing { self.progressGeneration &+= 1 }
+                    self.drainPendingEngineUnloadIfIdle()
+                }
             }
             do {
-                if await !self.engine.isLoaded {
-                    self.forge.reset(for: .readingBundle)
-                }
                 try await self.engine.load(
                     modelDirectory: self.store.modelDirectory,
                     lifecycleToken: lifecycleToken
@@ -1299,23 +1322,25 @@ final class LabModel {
                         self?.receive(event, generation: progressRun)
                     }
                 }
-                try Task.checkCancellation()
-                self.progressGeneration &+= 1
+                guard !Task.isCancelled, self.progressGeneration == progressRun else {
+                    throw EngineError.cancelled
+                }
                 self.isEngineWarm = true
                 if !self.isSynthesizing { self.forge.phase = .idle }
-            } catch EngineError.cancelled {
-                self.progressGeneration &+= 1
-                self.isEngineWarm = false
-                self.forge.phase = .cancelled
-            } catch is CancellationError {
-                self.progressGeneration &+= 1
-                self.isEngineWarm = false
-                self.forge.phase = .cancelled
             } catch {
-                self.progressGeneration &+= 1
-                self.isEngineWarm = false
-                self.forge.phase = .failed
-                self.lastError = "Could not warm the model: \(error.localizedDescription)"
+                guard self.progressGeneration == progressRun, !Task.isCancelled else {
+                    throw EngineError.cancelled
+                }
+                if !self.isSynthesizing {
+                    self.isEngineWarm = false
+                    if case EngineError.cancelled = error {
+                        self.forge.phase = .cancelled
+                    } else {
+                        self.forge.phase = .failed
+                        self.lastError = "Could not warm the model: \(error.localizedDescription)"
+                    }
+                }
+                throw error
             }
         }
     }
@@ -1332,8 +1357,8 @@ final class LabModel {
         cancelBackgroundEvictionTask()
         isClearingModel = true
         progressGeneration &+= 1
-        engine.cancelCurrentWork()
         engineWarmTask?.cancel()
+        engine.cancelCurrentWork()
         engineWarmTask = nil
         isEngineWarm = false
         isLoadingModel = false
@@ -1382,6 +1407,7 @@ final class LabModel {
 
     func prepareForForeground() {
         warmRetentionFence.enterForeground()
+        automaticWarmPaused = false
         pendingBackgroundUnload = false
         cancelBackgroundEvictionTask()
     }
@@ -1892,7 +1918,7 @@ struct LabView: View {
             }
         }
         .onChange(of: model.store.phase) { _, phase in
-            if phase == .ready, !automaticWarmSuppressed {
+            if phase == .ready, scenePhase == .active, !automaticWarmSuppressed {
                 model.warmEngineIfPossible()
             }
         }
@@ -1920,7 +1946,7 @@ struct LabView: View {
         .task {
             if profilingRequested {
                 await model.runProfilingBenchmarkIfRequested()
-            } else if !automaticWarmSuppressed {
+            } else if scenePhase == .active, !automaticWarmSuppressed {
                 model.warmEngineIfPossible()
             }
         }
@@ -2079,7 +2105,7 @@ struct LabView: View {
     private var modelStatusDetail: String {
         switch model.store.phase {
         case .ready:
-            model.isEngineWarm ? "Private · ready to synthesize" : "Private · warming automatically"
+            model.isLoadingModel ? "Private · warming the voice core" : "Private · ready to synthesize"
         case .downloading(_, let done, let total, _):
             "\(Self.gigabytes(done)) of \(Self.gigabytes(total)) GB"
         case .verifying(let asset): "Checking \(asset)"
@@ -2299,10 +2325,10 @@ struct LabView: View {
                             }
                             Text(
                                 model.isLoadingModel
-                                    ? "Warming automatically…"
+                                    ? "Warming the voice core…"
                                     : (model.isEngineWarm
                                        ? "Engine warm · ready to synthesize"
-                                       : "Engine will warm automatically")
+                                       : "Synthesize to wake the engine")
                             )
                             .font(.system(size: Lab.typeSize(11), design: .monospaced))
                             .foregroundStyle(model.isEngineWarm
@@ -2810,7 +2836,7 @@ struct LabView: View {
                             Text(
                                 model.isSynthesizing
                                     ? "Synthesizing"
-                                    : (model.isLoadingModel ? "Warming model…" : "⚡ Synthesize")
+                                    : "⚡ Synthesize"
                             )
                             .lineLimit(1)
                             .minimumScaleFactor(0.72)

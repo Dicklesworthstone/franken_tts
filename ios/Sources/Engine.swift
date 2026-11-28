@@ -473,6 +473,8 @@ actor Engine {
         let callback = ProgressCallbackBox(publish: onProgress)
         cancellationController.begin(callback)
         defer { cancellationController.end(callback) }
+        // Cover cancellation between the entry check and registration of this box.
+        guard !Task.isCancelled else { throw EngineError.cancelled }
         let context = Unmanaged.passUnretained(callback).toOpaque()
         guard let opened = ftts_engine_open_with_progress(
             modelDirectory.path,
