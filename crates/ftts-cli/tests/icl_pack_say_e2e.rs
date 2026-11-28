@@ -236,9 +236,12 @@ fn quality_pack_enrolls_inspects_and_synthesizes_end_to_end() {
         {
             let mut c = Command::new(env!("CARGO_BIN_EXE_ftts"));
             c.arg("say")
-                .arg("--model").arg(&model)
-                .arg("--voice").arg(&pack)
-                .arg("-o").arg(&resident_wav)
+                .arg("--model")
+                .arg(&model)
+                .arg("--voice")
+                .arg(&pack)
+                .arg("-o")
+                .arg(&resident_wav)
                 .arg("Hello from the reference continuation.")
                 .env("FTTS_NO_RESIDENT", "0")
                 .env("FTTS_RESIDENT_DIR", dir.join("resident"))
@@ -248,12 +251,18 @@ fn quality_pack_enrolls_inspects_and_synthesizes_end_to_end() {
         },
         "resident ICL say",
     );
-    assert!(resident.status.success(), "{}", String::from_utf8_lossy(&resident.stderr));
     assert!(
-        String::from_utf8_lossy(&resident.stdout).lines().any(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .is_ok_and(|event| event["name"] == "resident-hit" && event["state"] == "end")
-        }),
+        resident.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resident.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&resident.stdout)
+            .lines()
+            .any(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .is_ok_and(|event| event["name"] == "resident-hit" && event["state"] == "end")
+            }),
         "ICL comparison requires an actual resident hit"
     );
     let resident_wav = std::fs::read(resident_wav).expect("resident output wav");

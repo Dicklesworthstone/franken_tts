@@ -2,6 +2,7 @@
 
 //! Shared, stateless command-line dispatch for both FrankenTTS binaries.
 
+mod audition;
 pub(crate) mod card;
 pub mod diagnostics;
 mod error;
@@ -786,6 +787,9 @@ enum VoiceCommand {
     Inspect { path: PathBuf },
     /// Rank reference excerpts by signal quality without loading a model. Prints JSON.
     Segments { path: PathBuf },
+    /// Enroll candidate excerpts and compare them with the same fixed English speech probe.
+    /// Writes independent QUICK packs and generated WAVs; listen to choose a voice.
+    Audition(audition::AuditionArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -1202,6 +1206,20 @@ fn dispatch(
                     "selection": if candidates.is_empty() { "whole_file" } else { "ranked" },
                     "reference_segments": candidates.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
                 }),
+            )
+        }
+        Command::Voice(VoiceArgs {
+            command: VoiceCommand::Audition(args),
+        }) => {
+            args.validate()?;
+            let model = resolve_model(args.model.as_deref(), environment)?;
+            let settings = EffectiveSettings::resolve(&cli, environment)?;
+            audition::run(
+                args,
+                Path::new(&model),
+                &settings,
+                cli.seed.unwrap_or(0),
+                stdout,
             )
         }
         Command::Voices(args) => {
@@ -3478,13 +3496,7 @@ fn run_enroll(
             resampler: "lanczos6".to_owned(),
             reference_segments: candidates,
             denoise: denoise_report.map(|report| ftts_artifacts::voice::CleanupRecord {
-                engine: if bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file()
-                    && !args.no_denoise
-                {
-                    "fastenhancer-s".to_owned()
-                } else {
-                    "omlsa".to_owned()
-                },
+                engine: report.engine.to_owned(),
                 before: f64::from(report.before_dbfs),
                 after: f64::from(report.after_dbfs),
             }),
@@ -3496,9 +3508,7 @@ fn run_enroll(
         },
         provenance: ftts_artifacts::voice::Provenance {
             engine: format!("ftts {}", env!("CARGO_PKG_VERSION")),
-            source_audio_sha256: Some(ftts_artifacts::sha256::hex_digest(
-                &ftts_artifacts::sha256::digest(&source_bytes),
-            )),
+            source_audio_sha256: Some(ftts_artifacts::sha256::hex_digest(&source_bytes)),
             source_frames: None,
         },
         embedding: speaker,
@@ -4489,12 +4499,13 @@ fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsErro
                         "voice_activity_ratio": dx.voice_activity_ratio,
                     })),
                 "recipe_hash": pack.recipe_hash().ok(),
-                "embedding_sha256": ftts_artifacts::sha256::hex_digest(
-                    &ftts_artifacts::sha256::digest(&{
-                        let mut b = Vec::with_capacity(pack.embedding.len() * 4);
-                        for v in &pack.embedding { b.extend_from_slice(&v.to_le_bytes()); }
-                        b
-                    })),
+                "embedding_sha256": ftts_artifacts::sha256::hex_digest(&{
+                    let mut bytes = Vec::with_capacity(pack.embedding.len() * 4);
+                    for value in &pack.embedding {
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
+                    bytes
+                }),
                 "provenance_engine": pack.provenance.engine,
             }),
         )
@@ -4845,6 +4856,90 @@ mod tests {
         assert!(
             Cli::try_parse_from(["ftts", "say", "Hello.", "--language", "unsupported"]).is_err()
         );
+    }
+
+    #[test]
+    fn audition_cli_requires_paths_and_preserves_global_pack_profile() {
+        for (profile, expected) in [
+            ("private", VoicePackProfile::Private),
+            ("portable", VoicePackProfile::Portable),
+            ("minimal", VoicePackProfile::Minimal),
+        ] {
+            let cli = Cli::parse_from([
+                "ftts",
+                "--voice-pack",
+                profile,
+                "voice",
+                "audition",
+                "reference.wav",
+                "--output-dir",
+                "auditions",
+                "--consent-attest",
+                "--model",
+                "model",
+                "--export-references",
+                "--no-denoise",
+            ]);
+            let Command::Voice(VoiceArgs {
+                command: VoiceCommand::Audition(args),
+            }) = &cli.command
+            else {
+                panic!("audition args")
+            };
+            assert_eq!(args.model.as_deref(), Some(Path::new("model")));
+            assert_eq!(
+                EffectiveSettings::resolve(&cli, environment())
+                    .unwrap()
+                    .voice_pack,
+                expected
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["ftts", "voice", "audition", "--output-dir", "auditions"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["ftts", "voice", "audition", "reference.wav"]).is_err());
+    }
+
+    #[test]
+    fn audition_dispatch_refuses_missing_consent_or_occupied_output_before_model_lookup() {
+        for consent in [false, true] {
+            let mut arguments = vec![
+                "ftts",
+                "voice",
+                "audition",
+                "missing-reference.wav",
+                "--output-dir",
+                ".",
+                "--model",
+                "missing-model",
+            ];
+            if consent {
+                arguments.push("--consent-attest");
+            }
+            let cli = Cli::parse_from(arguments);
+            let mut stdin: &[u8] = &[];
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let error = dispatch(
+                cli,
+                environment(),
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+                IoCapabilities::default(),
+            )
+            .expect_err("preflight must fail before any model or source read");
+            if consent {
+                assert!(matches!(error, FttsError::Input(_)));
+                assert!(error.to_string().contains("already exists"));
+            } else {
+                assert!(matches!(error, FttsError::Usage(_)));
+                assert!(error.to_string().contains("--consent-attest"));
+            }
+            assert!(stdout.is_empty());
+            assert!(stderr.is_empty());
+        }
     }
 
     #[test]
@@ -6235,7 +6330,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let embedding: Vec<f32> = (0..1024).map(|i| i as f32 * 0.001).collect();
+        let embedding = vec![0.25_f32; 1024];
         let pack = ftts_artifacts::voice::VoicePack {
             profile: ftts_artifacts::voice::VoiceProfile::Portable,
             consent: ftts_artifacts::voice::ConsentAttestation {
@@ -6286,6 +6381,11 @@ mod tests {
         assert_eq!(event["transcript_present"], true);
         assert_eq!(event["codec_codes_present"], true);
         assert_eq!(event["reference_audio_present"], false);
+        // SHA256 of (00 00 80 3e) repeated 1,024 times, not SHA256 of a digest.
+        assert_eq!(
+            event["embedding_sha256"],
+            "e72bf0fc4428836d51d35ca01b7490e47d33879194b5790ec5c94c6d57001123"
+        );
         assert!(
             event["recipe_hash"].as_str().is_some_and(|h| h.len() == 64),
             "recipe hash must be a sha256 hex digest"

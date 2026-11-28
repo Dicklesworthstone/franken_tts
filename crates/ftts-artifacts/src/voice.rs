@@ -303,7 +303,8 @@ impl ReferenceSegment {
     fn invalid() -> FtVoiceError {
         FtVoiceError::Field {
             path: "preprocessing.reference_segments".to_owned(),
-            expected: "up to three disjoint, nonempty intervals ranked by score (0..=10000)".to_owned(),
+            expected: "up to three disjoint, nonempty intervals ranked by score (0..=10000)"
+                .to_owned(),
         }
     }
 
@@ -312,10 +313,12 @@ impl ReferenceSegment {
             return Err(Self::invalid());
         }
         for (i, segment) in segments.iter().enumerate() {
-            if segment.start_sample >= segment.end_sample || segment.score_bps > 10_000
+            if segment.start_sample >= segment.end_sample
+                || segment.score_bps > 10_000
                 || segments[..i].iter().any(|other| {
                     other.score_bps < segment.score_bps
-                        || (other.start_sample < segment.end_sample && segment.start_sample < other.end_sample)
+                        || (other.start_sample < segment.end_sample
+                            && segment.start_sample < other.end_sample)
                 })
             {
                 return Err(Self::invalid());
@@ -325,13 +328,20 @@ impl ReferenceSegment {
     }
 
     fn parse_list(value: Option<&serde_json::Value>) -> Result<Vec<Self>, FtVoiceError> {
-        let Some(value) = value else { return Ok(Vec::new()); };
-        let items = value.as_array().filter(|v| v.len() <= Self::MAX_CANDIDATES)
+        let Some(value) = value else {
+            return Ok(Vec::new());
+        };
+        let items = value
+            .as_array()
+            .filter(|v| v.len() <= Self::MAX_CANDIDATES)
             .ok_or_else(Self::invalid)?;
         let mut segments = Vec::with_capacity(items.len());
         for item in items {
-            let number = |field: &str| item.get(field).and_then(serde_json::Value::as_u64)
-                .ok_or_else(Self::invalid);
+            let number = |field: &str| {
+                item.get(field)
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(Self::invalid)
+            };
             segments.push(Self {
                 start_sample: number("start_sample")?,
                 end_sample: number("end_sample")?,
@@ -389,8 +399,12 @@ impl PreprocessingRecipe {
         });
         // Keep existing packs and their recipe/cache hashes byte-for-byte stable.
         if !self.reference_segments.is_empty() {
-            recipe["reference_segments"] = self.reference_segments.iter()
-                .copied().map(ReferenceSegment::to_json).collect();
+            recipe["reference_segments"] = self
+                .reference_segments
+                .iter()
+                .copied()
+                .map(ReferenceSegment::to_json)
+                .collect();
         }
         recipe
     }
@@ -1763,19 +1777,33 @@ mod tests {
     fn ranked_reference_segments_roundtrip_and_validate_intervals() {
         let mut pack = sample_pack(VoiceProfile::Private);
         let segments = vec![
-            ReferenceSegment { start_sample: 144_000, end_sample: 288_000, score_bps: 9300 },
-            ReferenceSegment { start_sample: 0, end_sample: 144_000, score_bps: 4100 },
+            ReferenceSegment {
+                start_sample: 144_000,
+                end_sample: 288_000,
+                score_bps: 9300,
+            },
+            ReferenceSegment {
+                start_sample: 0,
+                end_sample: 144_000,
+                score_bps: 4100,
+            },
         ];
         pack.preprocessing.as_mut().unwrap().reference_segments = segments.clone();
         let bytes = serialize_voice_pack(&pack).unwrap();
         let parsed = parse_voice_pack(&bytes).unwrap();
-        assert_eq!(parsed.preprocessing.as_ref().unwrap().reference_segments, segments);
+        assert_eq!(
+            parsed.preprocessing.as_ref().unwrap().reference_segments,
+            segments
+        );
         assert_eq!(serialize_voice_pack(&parsed).unwrap(), bytes);
         pack.preprocessing.as_mut().unwrap().reference_segments[1].end_sample += 1;
         assert!(serialize_voice_pack(&pack).is_err());
-        assert!(ReferenceSegment::parse_list(Some(&serde_json::json!([
-            {"start_sample": 20, "end_sample": 10, "score_bps": 0}
-        ]))).is_err());
+        assert!(
+            ReferenceSegment::parse_list(Some(&serde_json::json!([
+                {"start_sample": 20, "end_sample": 10, "score_bps": 0}
+            ])))
+            .is_err()
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use ftts_artifacts::sha256::{digest, hex_digest, hex_digest_file};
+use ftts_artifacts::sha256::{hex_digest, hex_digest_file};
 use ftts_core::UtteranceStart;
 use ftts_model_qwen::sampler::{self, SamplingMode};
 use serde_json::{Value, json};
@@ -29,7 +29,7 @@ fn voice_identity(voice: &VoiceConditioning) -> Value {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let mut identity = json!({"embedding_sha256": hex_digest(&digest(&embedding))});
+    let mut identity = json!({"embedding_sha256": hex_digest(&embedding)});
     match voice {
         VoiceConditioning::XVector(_) => identity["route"] = json!("xvector"),
         VoiceConditioning::Icl {
@@ -39,9 +39,8 @@ fn voice_identity(voice: &VoiceConditioning) -> Value {
         } => {
             let codes: Vec<u8> = codec_codes.iter().flat_map(|v| v.to_le_bytes()).collect();
             identity["route"] = json!("icl");
-            identity["reference_transcript_sha256"] =
-                json!(hex_digest(&digest(transcript.as_bytes())));
-            identity["reference_codec_sha256"] = json!(hex_digest(&digest(&codes)));
+            identity["reference_transcript_sha256"] = json!(hex_digest(transcript.as_bytes()));
+            identity["reference_codec_sha256"] = json!(hex_digest(&codes));
             identity["reference_codec_frames"] = json!(codec_codes.len() / 16);
         }
     }
@@ -164,6 +163,29 @@ mod tests {
         assert!(icl["reference_transcript_sha256"].as_str().unwrap().len() == 64);
         assert!(!icl.to_string().contains("private reference sentence"));
         assert!(!icl.to_string().contains("/Users/"));
+    }
+
+    #[test]
+    fn public_conditioning_hashes_are_standard_sha256_of_original_bytes() {
+        let identity = voice_identity(&VoiceConditioning::Icl {
+            embedding: vec![0.25],
+            transcript: "abc".to_owned(),
+            codec_codes: vec![7; 16],
+        });
+        // Independent SHA256 vectors pin the public receipt contract: little-endian
+        // f32 embedding bytes, UTF-8 transcript bytes, and little-endian u16 codes.
+        assert_eq!(
+            identity["embedding_sha256"],
+            "75e253f50979177eba47b2d0805ad36038789108924514d2a761a70de057d16f"
+        );
+        assert_eq!(
+            identity["reference_transcript_sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            identity["reference_codec_sha256"],
+            "8b6309400ef308d53bd07d0375534a6962a70142afc735c6d4174ef325cd58e0"
+        );
     }
 
     #[test]

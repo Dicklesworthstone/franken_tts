@@ -370,6 +370,8 @@ pub fn read_speaker_vector(path: &Path) -> Result<Vec<f32>, FttsError> {
 /// What a `--denoise` enrollment measured, so the CLI can report the effect rather than assert it.
 #[derive(Clone, Copy, Debug)]
 pub struct DenoiseReport {
+    /// The engine that actually cleaned this recording.
+    pub engine: &'static str,
     /// Pause floor of the decoded reference, before denoising.
     pub before_dbfs: f32,
     /// Pause floor after denoising.
@@ -596,11 +598,12 @@ pub fn enroll_outputs_from_reference_pcm(
     let pcm = match denoise {
         Some(report) => {
             let before = pause_floor_dbfs(&pcm);
-            let cleaned = match neural_denoise_reference(bundle, &pcm)? {
-                Some(cleaned) => cleaned,
-                None => denoise_reference(&pcm),
+            let (cleaned, engine) = match neural_denoise_reference(bundle, &pcm)? {
+                Some(cleaned) => (cleaned, "fastenhancer-s"),
+                None => (denoise_reference(&pcm), "omlsa"),
             };
             *report = Some(DenoiseReport {
+                engine,
                 before_dbfs: before,
                 after_dbfs: pause_floor_dbfs(&cleaned),
             });
@@ -838,7 +841,7 @@ pub(crate) fn decode_reference_audio_any(path: &Path) -> Result<Vec<f32>, FttsEr
     decoded
 }
 
-fn decode_reference_audio(path: &Path) -> Result<Vec<f32>, FttsError> {
+pub(crate) fn decode_reference_audio(path: &Path) -> Result<Vec<f32>, FttsError> {
     let file = fs::File::open(path).map_err(|error| {
         FttsError::Input(format!(
             "cannot open reference audio {}: {error}",

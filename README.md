@@ -262,6 +262,35 @@ for the interface and an adapter for independent ASR sidecars. No recognizer is 
 
 A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). Buffered `ftts say` requests can reuse the resident model with quality packs. Raw streams and requests larger than the resident protocol’s 1 MiB limit synthesize in-process. A listening-based comparison of ICL against x-vector cloning is still open.
 
+### Compare reference excerpts by listening
+
+```bash
+ftts voice audition recording.wav --output-dir auditions --consent-attest
+ftts say "Your own test sentence." --voice auditions/candidate-2.ftvoice -o chosen.wav
+```
+
+`voice audition` accepts local WAV/FLAC and offers up to three disjoint, signal-ranked
+excerpts. It independently enrolls each candidate and synthesizes the same fixed English
+probe with the same seed, reusing one loaded synthesis model. Short recordings or recordings
+without eligible windows use the whole recording. Each completed candidate produces a
+QUICK `.ftvoice` pack and `candidate-N.audition.wav`; `auditions.json` records source hashes,
+intervals, signal scores and artifact hashes. Listen to choose: signal scores are not a
+calibrated identity or naturalness ranking, and speaker separation is not performed.
+
+The command requires `--consent-attest` and a **new output directory whose parent already
+exists**. It never overwrites a destination. The default private profile writes no source
+recording; minimal packs retain only the embedding and consent/provenance, while
+`--voice-pack portable` embeds each cleaned reference inside its pack.
+`--export-references` explicitly adds lossless `candidate-N.reference.wav` files containing
+the original decoded excerpts before cleanup. The comparison probe is always English with
+verbatim normalization; use the resulting packs with `say --language` for another language.
+
+A cancelled, truncated or failed synthesis is an error. Artifacts already written are
+retained, and `auditions.json` is published only after every candidate completes. Use a
+new directory when retrying. Cleanup flags match enrollment: automatic neural denoising
+when available, `--no-denoise` to disable it, `--denoise` for an explicit fallback, and
+opt-in `--dereverb`.
+
 ## Robot mode
 
 `ftts say --trace DIR` writes a separate `ftts.generation` schema-v1 receipt named

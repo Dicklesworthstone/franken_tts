@@ -1,0 +1,777 @@
+//! Listen to the same generated probe from independently enrolled reference candidates.
+//!
+//! Signal scores decide which excerpts are offered, never which clone sounds best.
+//! Each completed candidate is a usable QUICK pack; there is no embedding averaging.
+//! The caller explicitly chooses a directory, and nothing is overwritten or deleted.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ftts_artifacts::sha256;
+use ftts_artifacts::voice::{
+    CleanupRecord, ConsentAttestation, ConsentMethod, PreprocessingRecipe, Provenance,
+    ReferenceSegment, VoicePack, VoiceProfile, parse_voice_pack, serialize_voice_pack,
+};
+use ftts_core::{NormalizationOptions, SynthesisRequest, TtsEngine};
+use serde_json::{Value, json};
+
+use crate::{
+    AssemblePackInput, CancelState, EffectiveSettings, FttsError, VoicePackProfile,
+    assemble_enrollment_pack, diagnostics, install_cancel_handler, mirror_diagnostics, segments,
+    synth, unusable_reference_reason,
+};
+
+const RATE: u32 = ftts_core::audio::SAMPLE_RATE_HZ;
+const PROBE_ID: &str = "english-reference-audition-v1";
+const PROBE_TEXT: &str =
+    "The morning light filled the room. Could you read the next sentence clearly?";
+const REPORT_NAME: &str = "auditions.json";
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct AuditionArgs {
+    /// Local WAV/FLAC recording whose best signal-ranked excerpts will be auditioned.
+    /// Decodes natively without staging another recording on disk.
+    #[arg(value_name = "REFERENCE_AUDIO")]
+    reference_audio: PathBuf,
+
+    /// Explicit local model directory or .fttsq model artifact.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) model: Option<PathBuf>,
+
+    /// New directory for candidate packs, generated WAVs and auditions.json.
+    /// Its parent must exist; an existing destination is never overwritten.
+    #[arg(long, value_name = "DIR")]
+    output_dir: PathBuf,
+
+    /// Affirm the right to clone this recording. Required before creating auditions.
+    #[arg(long)]
+    consent_attest: bool,
+
+    /// Also export each original decoded excerpt before cleanup as a lossless WAV.
+    /// Private/minimal packs otherwise export no source recording; portable packs
+    /// embed the cleaned reference inside the pack itself.
+    #[arg(long)]
+    export_references: bool,
+
+    /// Explicitly denoise candidates, using spectral cleanup if neural weights are absent.
+    /// With neural weights present, denoising is on by default, as in enroll.
+    #[arg(long, overrides_with = "no_denoise")]
+    denoise: bool,
+
+    /// Skip the automatic reference denoiser.
+    #[arg(long, overrides_with = "denoise")]
+    no_denoise: bool,
+
+    /// Remove late reverberation before extracting each speaker embedding.
+    #[arg(long)]
+    dereverb: bool,
+}
+
+impl AuditionArgs {
+    /// Call before model resolution so missing consent and occupied destinations
+    /// fail before reading any source or loading any model.
+    pub(crate) fn validate(&self) -> Result<(), FttsError> {
+        if !self.consent_attest {
+            return Err(FttsError::Usage(
+                "voice audition requires --consent-attest to affirm the right to clone the recording"
+                    .to_owned(),
+            ));
+        }
+        require_new_destination(&self.output_dir)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Candidate {
+    rank: usize,
+    start_sample: usize,
+    end_sample: usize,
+    signal_score_bps: Option<u16>,
+}
+
+impl Candidate {
+    fn reference_segment(self) -> Option<ReferenceSegment> {
+        self.signal_score_bps.map(|score_bps| ReferenceSegment {
+            start_sample: self.start_sample as u64,
+            end_sample: self.end_sample as u64,
+            score_bps,
+        })
+    }
+
+    fn slice(self, pcm: &[f32]) -> Result<&[f32], FttsError> {
+        pcm.get(self.start_sample..self.end_sample)
+            .filter(|clip| !clip.is_empty())
+            .ok_or_else(|| {
+                FttsError::Input("candidate interval is outside the decoded recording".to_owned())
+            })
+    }
+}
+
+#[derive(Default)]
+struct CleanupRecords {
+    denoise: Option<CleanupRecord>,
+    dereverb: Option<CleanupRecord>,
+}
+
+struct PreparedCandidate {
+    candidate: Candidate,
+    pack: VoicePack,
+    warnings: Vec<String>,
+    exported_reference: Option<Vec<u8>>,
+}
+
+/// Compile and synthesize at most three independent candidates, using one loaded
+/// synthesis model and one prepared probe. The fixed English/verbatim probe is
+/// intentionally separate from any reference-language or target-language option.
+pub(crate) fn run(
+    args: &AuditionArgs,
+    model_path: &Path,
+    settings: &EffectiveSettings,
+    seed: u64,
+    stdout: &mut dyn Write,
+) -> Result<(), FttsError> {
+    args.validate()?;
+    let cancellation = Arc::new(CancelState::new());
+    install_cancel_handler(Arc::clone(&cancellation));
+
+    let source_metadata = fs::metadata(&args.reference_audio).map_err(|error| {
+        FttsError::Input(format!("cannot inspect reference recording: {error}"))
+    })?;
+    if !source_metadata.is_file() {
+        return Err(FttsError::Input(
+            "audition reference must be a local regular file".to_owned(),
+        ));
+    }
+    let source_hash = source_digest(&args.reference_audio)?;
+    let pcm = synth::decode_reference_audio(&args.reference_audio)?;
+    // The decoder opens the container separately. Refuse a source changed while
+    // decoding rather than recording a hash for audio that was not enrolled.
+    if source_digest(&args.reference_audio)? != source_hash {
+        return Err(FttsError::Input(
+            "reference recording changed while decoding; retry with an unchanged file".to_owned(),
+        ));
+    }
+    check_cancelled(&cancellation)?;
+    let candidates = discover_candidates(&pcm)?;
+    let source_sample_count = pcm.len();
+    let bundle = synth::ModelBundle::resolve(model_path)?;
+    let neural_denoise = bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file();
+    let denoise = !args.no_denoise && (args.denoise || neural_denoise);
+    let profile = match settings.voice_pack {
+        VoicePackProfile::Portable => VoiceProfile::Portable,
+        VoicePackProfile::Private => VoiceProfile::Private,
+        VoicePackProfile::Minimal => VoiceProfile::Minimal,
+    };
+
+    // Exclusive directory creation is also the writable-destination check, before
+    // any encoder or synthesis model is loaded. On failure completed files stay
+    // available; only a complete run publishes auditions.json.
+    create_output_directory(&args.output_dir)?;
+    let mut prepared = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        check_cancelled(&cancellation)?;
+        let clip = candidate.slice(&pcm)?;
+        let dx = diagnostics::diagnose(clip, synth::reverb_time_s(clip).map(f64::from));
+        if let Some(reason) = unusable_reference_reason(&dx, clip.len()) {
+            return Err(FttsError::EnrollmentQualityRefusal(format!(
+                "candidate {} cannot be auditioned: {reason}",
+                candidate.rank
+            )));
+        }
+        let warnings = dx.warnings();
+        let exported_reference = args
+            .export_references
+            .then(|| encode_reference(clip))
+            .transpose()?;
+        let mut denoise_report = None;
+        let mut dereverb_report = None;
+        let (embedding, cleaned_pcm) = synth::enroll_outputs_from_reference_pcm(
+            &bundle,
+            clip.to_vec(),
+            synth::ReferenceCleanup {
+                denoise: denoise.then_some(&mut denoise_report),
+                dereverb: args.dereverb.then_some(&mut dereverb_report),
+            },
+        )?;
+        let cleanup = CleanupRecords {
+            denoise: denoise_report.map(|report| CleanupRecord {
+                engine: report.engine.to_owned(),
+                before: f64::from(report.before_dbfs),
+                after: f64::from(report.after_dbfs),
+            }),
+            dereverb: dereverb_report.map(|report| CleanupRecord {
+                engine: "spectral-dereverb".to_owned(),
+                before: f64::from(report.before_rt60_s),
+                after: f64::from(report.after_rt60_s),
+            }),
+        };
+        let pack = package_candidate(
+            profile,
+            &source_hash,
+            candidate,
+            embedding,
+            &cleaned_pcm,
+            &dx,
+            cleanup,
+        )?;
+        prepared.push(PreparedCandidate {
+            candidate,
+            pack,
+            warnings,
+            exported_reference,
+        });
+    }
+    drop(pcm);
+    check_cancelled(&cancellation)?;
+
+    let loaded = synth::LoadedModel::load(&bundle)?;
+    check_cancelled(&cancellation)?;
+    let engine = TtsEngine::from_process_environment()
+        .map_err(|error| FttsError::Generic(format!("cannot start audition engine: {error}")))?;
+    let request = probe_request();
+    let plan = synth::prepare_xvector_synthesis(&loaded, &request)?;
+    let observer = |_: ftts_core::SynthesisEvent| {};
+    let mut entries = Vec::with_capacity(prepared.len());
+    for candidate in prepared {
+        check_cancelled(&cancellation)?;
+        let audio = synth::synthesize_prepared_xvector(
+            &loaded,
+            &engine,
+            &plan,
+            &candidate.pack.embedding,
+            seed,
+            &cancellation.token,
+            &observer,
+            usize::from(settings.packet_frames.frames_per_packet()),
+            None,
+        )?;
+        check_cancelled(&cancellation)?;
+        entries.push(publish_candidate(&args.output_dir, candidate, audio)?);
+    }
+    check_cancelled(&cancellation)?;
+    let report = completion_report(
+        &source_hash,
+        source_sample_count,
+        profile,
+        seed,
+        args.export_references,
+        entries,
+    );
+    let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
+        FttsError::Generic(format!("cannot serialize audition report: {error}"))
+    })?;
+    bytes.push(b'\n');
+    write_new(&args.output_dir.join(REPORT_NAME), &bytes)?;
+    crate::write_json_line(stdout, &report)
+}
+
+fn probe_request() -> SynthesisRequest {
+    SynthesisRequest::new(PROBE_TEXT.to_owned())
+        .with_normalization_options(NormalizationOptions::default())
+}
+
+fn check_cancelled(state: &CancelState) -> Result<(), FttsError> {
+    if state.was_tripped() {
+        Err(FttsError::Cancelled("voice audition cancelled".to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
+fn source_digest(path: &Path) -> Result<String, FttsError> {
+    sha256::hex_digest_file(path)
+        .map_err(|error| FttsError::Input(format!("cannot hash reference recording: {error}")))
+}
+
+fn discover_candidates(pcm: &[f32]) -> Result<Vec<Candidate>, FttsError> {
+    if pcm.is_empty() || pcm.iter().any(|sample| !sample.is_finite()) {
+        return Err(FttsError::Input(
+            "reference must contain nonempty, finite decoded audio".to_owned(),
+        ));
+    }
+    let ranked = segments::ranked(pcm);
+    if ranked.is_empty() {
+        return Ok(vec![Candidate {
+            rank: 1,
+            start_sample: 0,
+            end_sample: pcm.len(),
+            signal_score_bps: None,
+        }]);
+    }
+    ranked
+        .into_iter()
+        .take(ReferenceSegment::MAX_CANDIDATES)
+        .enumerate()
+        .map(|(index, segment)| {
+            let candidate = Candidate {
+                rank: index + 1,
+                start_sample: usize::try_from(segment.start_sample).map_err(|_| {
+                    FttsError::Input("candidate start is too large for this platform".to_owned())
+                })?,
+                end_sample: usize::try_from(segment.end_sample).map_err(|_| {
+                    FttsError::Input("candidate end is too large for this platform".to_owned())
+                })?,
+                signal_score_bps: Some(segment.score_bps),
+            };
+            candidate.slice(pcm)?;
+            Ok(candidate)
+        })
+        .collect()
+}
+
+fn encode_reference(pcm: &[f32]) -> Result<Vec<u8>, FttsError> {
+    ftts_core::audio::encode_reference_wav(pcm, RATE)
+        .map_err(|error| FttsError::Input(format!("cannot preserve reference excerpt: {error}")))
+}
+
+fn package_candidate(
+    profile: VoiceProfile,
+    source_hash: &str,
+    candidate: Candidate,
+    embedding: Vec<f32>,
+    cleaned_pcm: &[f32],
+    dx: &diagnostics::AudioDiagnostics,
+    cleanup: CleanupRecords,
+) -> Result<VoicePack, FttsError> {
+    let reference_audio = (profile == VoiceProfile::Portable)
+        .then(|| encode_reference(cleaned_pcm))
+        .transpose()?;
+    Ok(assemble_enrollment_pack(AssemblePackInput {
+        profile,
+        consent: ConsentAttestation {
+            attested: true,
+            method: ConsentMethod::Flag,
+        },
+        language: None,
+        transcript: None,
+        speech_regions: diagnostics::voice_activity_regions(cleaned_pcm)
+            .into_iter()
+            .map(|(start, end)| (start as u64, end as u64))
+            .collect(),
+        diagnostics: mirror_diagnostics(dx),
+        preprocessing: PreprocessingRecipe {
+            target_sample_rate_hz: RATE,
+            resampler: "lanczos6".to_owned(),
+            // Alternatives remain in the report. Each independent pack names its
+            // own selected interval, even when it was not the highest-ranked one.
+            reference_segments: candidate.reference_segment().into_iter().collect(),
+            denoise: cleanup.denoise,
+            dereverb: cleanup.dereverb,
+        },
+        provenance: Provenance {
+            engine: format!("ftts {}", env!("CARGO_PKG_VERSION")),
+            source_audio_sha256: Some(source_hash.to_owned()),
+            source_frames: None,
+        },
+        embedding,
+        codec_codes: None,
+        reference_audio,
+    }))
+}
+
+fn publish_candidate(
+    directory: &Path,
+    candidate: PreparedCandidate,
+    audio: synth::SynthesizedAudio,
+) -> Result<Value, FttsError> {
+    // Do this before any pack/reference/audio write: a generated prefix is not a
+    // completed audition, even if it contains many plausible-sounding samples.
+    let audio = audio.into_complete()?;
+    if audio.frames == 0
+        || audio.pcm.is_empty()
+        || audio.pcm.iter().any(|sample| !sample.is_finite())
+        || audio
+            .pcm
+            .iter()
+            .all(|&sample| ftts_core::audio::sample_to_i16(sample) == 0)
+    {
+        return Err(FttsError::Generic(
+            "audition synthesis produced no finite, nonzero PCM16 audio".to_owned(),
+        ));
+    }
+    let stem = format!("candidate-{}", candidate.candidate.rank);
+    let pack_name = format!("{stem}.ftvoice");
+    let audio_name = format!("{stem}.audition.wav");
+    let pack_bytes = serialize_voice_pack(&candidate.pack)
+        .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
+    // Reader validation also checks the serialized metadata; do not publish a
+    // nominally written pack that a later --voice invocation cannot open.
+    parse_voice_pack(&pack_bytes).map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
+    let audio_bytes = ftts_core::audio::encode_wav(&audio.pcm, RATE);
+    let pack_sha256 = write_new(&directory.join(&pack_name), &pack_bytes)?;
+    let audio_sha256 = write_new(&directory.join(&audio_name), &audio_bytes)?;
+    let reference = candidate
+        .exported_reference
+        .as_deref()
+        .map(|bytes| {
+            let name = format!("{stem}.reference.wav");
+            let digest = write_new(&directory.join(&name), bytes)?;
+            Ok::<Value, FttsError>(json!({
+                "file": name,
+                "sha256": digest,
+                "stage": "decoded_source_before_cleanup",
+            }))
+        })
+        .transpose()?;
+    Ok(json!({
+        "candidate": candidate.candidate.rank,
+        "source_interval": {
+            "start_sample": candidate.candidate.start_sample,
+            "end_sample": candidate.candidate.end_sample,
+        },
+        "signal_score_bps": candidate.candidate.signal_score_bps,
+        "voice_pack": { "file": pack_name, "sha256": pack_sha256 },
+        "audition": {
+            "file": audio_name,
+            "sha256": audio_sha256,
+            "stop_reason": audio.stop_reason.as_str(),
+            "codec_frames": audio.frames,
+            "sample_count": audio.pcm.len(),
+        },
+        "reference": reference,
+        "warnings": candidate.warnings,
+    }))
+}
+
+fn completion_report(
+    source_hash: &str,
+    sample_count: usize,
+    profile: VoiceProfile,
+    seed: u64,
+    references_exported: bool,
+    entries: Vec<Value>,
+) -> Value {
+    json!({
+        "schema_version": 1,
+        "command": "voice audition",
+        "status": "complete",
+        "engine": format!("ftts {}", env!("CARGO_PKG_VERSION")),
+        "conditioning": "quick_xvector",
+        "voice_profile": profile.as_str(),
+        "source_audio_sha256": source_hash,
+        "source_sample_rate_hz": RATE,
+        "source_sample_count": sample_count,
+        "source_intervals": "decoded_mono_24000_hz_exclusive_end_before_cleanup",
+        "references_exported": references_exported,
+        "probe": {
+            "id": PROBE_ID,
+            "text": PROBE_TEXT,
+            "language": "english",
+            "normalization": "verbatim",
+            "seed": seed,
+        },
+        "ranking": "signal_properties_only",
+        "selected_candidate": Value::Null,
+        "limitations": [
+            "Signal scores do not measure synthesized speaker identity or naturalness; listen to choose.",
+            "QUICK packs use x-vector conditioning without a transcript or ICL reference tokens.",
+            "Candidate discovery does not separate multiple speakers.",
+        ],
+        "candidates": entries,
+    })
+}
+
+fn require_new_destination(path: &Path) -> Result<(), FttsError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(FttsError::Input(format!(
+            "audition destination {} already exists; choose a new directory",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(FttsError::Input(format!(
+            "cannot inspect audition destination {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn create_output_directory(path: &Path) -> Result<(), FttsError> {
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    builder.create(path).map_err(|error| {
+        FttsError::Input(format!(
+            "cannot create new audition directory {} (its parent must exist): {error}",
+            path.display()
+        ))
+    })
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<String, FttsError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| {
+        FttsError::Input(format!(
+            "cannot create audition artifact {} without overwriting: {error}",
+            path.display()
+        ))
+    })?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            FttsError::Input(format!(
+                "cannot finish audition artifact {}: {error}; partial files were retained",
+                path.display()
+            ))
+        })?;
+    Ok(sha256::hex_digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ftts_artifacts::voice::SPEAKER_EMBEDDING_LEN;
+    use ftts_core::admission::StopReason;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn scratch_directory(label: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ftts-audition-{label}-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Test artifacts are intentionally retained; this repository forbids deletion.
+        create_output_directory(&path).expect("new test directory");
+        path
+    }
+
+    fn prepared(profile: VoiceProfile, export: bool) -> PreparedCandidate {
+        let pcm = vec![0.125; 1_920];
+        let dx = diagnostics::diagnose(&pcm, None);
+        let candidate = Candidate {
+            rank: 2,
+            start_sample: 144_000,
+            end_sample: 145_920,
+            signal_score_bps: Some(7_500),
+        };
+        PreparedCandidate {
+            candidate,
+            pack: package_candidate(
+                profile,
+                &"a".repeat(64),
+                candidate,
+                vec![0.01; SPEAKER_EMBEDDING_LEN],
+                &pcm,
+                &dx,
+                CleanupRecords::default(),
+            )
+            .expect("candidate pack"),
+            warnings: vec!["fixture warning".to_owned()],
+            exported_reference: export.then(|| encode_reference(&pcm).expect("reference WAV")),
+        }
+    }
+
+    fn rendered(stop_reason: StopReason) -> synth::SynthesizedAudio {
+        synth::SynthesizedAudio {
+            stop_reason,
+            frame_limit: 16,
+            utterance_start: ftts_core::UtteranceStart::Fresh,
+            normalization: None,
+            seed: 17,
+            language: ftts_core::SynthesisLanguage::English,
+            sampling_mode: ftts_model_qwen::sampler::SamplingMode::Production,
+            frames: 1,
+            prepared_token_count: 10,
+            pcm: vec![0.125; 1_920],
+            ttfa: None,
+            ttfa_audible: None,
+        }
+    }
+
+    #[test]
+    fn candidate_discovery_is_bounded_disjoint_and_uses_source_coordinates() {
+        let rate = RATE as usize;
+        let mut pcm = vec![0.0; rate * 30];
+        for (index, sample) in pcm.iter_mut().enumerate() {
+            if index % rate < rate * 2 / 3 {
+                *sample = (index as f32 * 0.04).sin() * 0.3;
+            }
+        }
+        let candidates = discover_candidates(&pcm).expect("valid recording");
+        assert_eq!(candidates.len(), ReferenceSegment::MAX_CANDIDATES);
+        for (index, candidate) in candidates.iter().enumerate() {
+            assert_eq!(candidate.rank, index + 1);
+            assert_eq!(candidate.slice(&pcm).unwrap().len(), rate * 6);
+            assert!(candidate.signal_score_bps.is_some());
+            for previous in &candidates[..index] {
+                assert!(
+                    previous.end_sample <= candidate.start_sample
+                        || candidate.end_sample <= previous.start_sample
+                );
+            }
+        }
+        assert_eq!(candidates, discover_candidates(&pcm).unwrap());
+        let short = discover_candidates(&[0.125; 200]).unwrap();
+        assert_eq!(short[0].start_sample, 0);
+        assert_eq!(short[0].end_sample, 200);
+        assert_eq!(short[0].signal_score_bps, None);
+        assert!(discover_candidates(&[]).is_err());
+        assert!(discover_candidates(&[f32::NAN]).is_err());
+    }
+
+    #[test]
+    fn independent_packs_keep_selection_consent_and_profile_boundaries() {
+        for profile in [
+            VoiceProfile::Private,
+            VoiceProfile::Portable,
+            VoiceProfile::Minimal,
+        ] {
+            let candidate = prepared(profile, false);
+            let bytes = serialize_voice_pack(&candidate.pack).unwrap();
+            let pack = parse_voice_pack(&bytes).unwrap();
+            assert_eq!(pack.profile, profile);
+            assert!(pack.consent.attested);
+            assert_eq!(pack.consent.method, ConsentMethod::Flag);
+            assert_eq!(pack.provenance.source_audio_sha256, Some("a".repeat(64)));
+            assert!(pack.codec_codes.is_none());
+            assert!(pack.transcript.is_none());
+            assert_eq!(
+                pack.reference_audio.is_some(),
+                profile == VoiceProfile::Portable
+            );
+            assert!(candidate.exported_reference.is_none());
+            if profile == VoiceProfile::Minimal {
+                assert!(pack.preprocessing.is_none());
+                assert!(pack.diagnostics.is_none());
+                assert!(pack.speech_regions.is_empty());
+            } else {
+                let selected = pack.preprocessing.unwrap().reference_segments;
+                assert_eq!(selected.len(), 1);
+                assert_eq!(selected[0].start_sample, 144_000);
+                assert_eq!(selected[0].end_sample, 145_920);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_consent_refuses_before_examining_an_occupied_destination() {
+        let directory = scratch_directory("consent");
+        let args = AuditionArgs {
+            reference_audio: directory.join("nonexistent-source.wav"),
+            model: None,
+            output_dir: directory.clone(),
+            consent_attest: false,
+            export_references: false,
+            denoise: false,
+            no_denoise: false,
+            dereverb: false,
+        };
+        assert!(matches!(args.validate(), Err(FttsError::Usage(_))));
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn source_hash_is_one_standard_sha256_and_outputs_never_overwrite() {
+        let directory = scratch_directory("exclusive");
+        let path = directory.join("source");
+        let digest = write_new(&path, b"abc").unwrap();
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(source_digest(&path).unwrap(), digest);
+        assert!(write_new(&path, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
+        assert!(require_new_destination(&directory).is_err());
+        assert!(create_output_directory(&directory).is_err());
+    }
+
+    #[test]
+    fn only_complete_auditions_publish_artifacts_and_reference_export_is_explicit() {
+        for reason in [
+            StopReason::FrameCapReached,
+            StopReason::DurationLimitReached,
+            StopReason::Cancelled,
+        ] {
+            let directory = scratch_directory(reason.as_str());
+            assert!(
+                publish_candidate(
+                    &directory,
+                    prepared(VoiceProfile::Private, true),
+                    rendered(reason),
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+        for sample in [0.0, 0.000_001, f32::NAN] {
+            let directory = scratch_directory("invalid-audio");
+            let mut audio = rendered(StopReason::EndOfSpeech);
+            audio.pcm.fill(sample);
+            assert!(
+                publish_candidate(&directory, prepared(VoiceProfile::Private, false), audio)
+                    .is_err()
+            );
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+        for export in [false, true] {
+            let directory = scratch_directory(if export { "export" } else { "private" });
+            let entry = publish_candidate(
+                &directory,
+                prepared(VoiceProfile::Private, export),
+                rendered(StopReason::EndOfSpeech),
+            )
+            .unwrap();
+            assert_eq!(entry["candidate"], 2);
+            assert_eq!(entry["audition"]["stop_reason"], "end_of_speech");
+            assert_eq!(entry["reference"].is_null(), !export);
+            assert_eq!(
+                fs::read_dir(&directory).unwrap().count(),
+                if export { 3 } else { 2 }
+            );
+            let bytes = fs::read(directory.join("candidate-2.ftvoice")).unwrap();
+            assert!(parse_voice_pack(&bytes).unwrap().reference_audio.is_none());
+            let audio = fs::read(directory.join("candidate-2.audition.wav")).unwrap();
+            assert_eq!(&audio[..4], b"RIFF");
+            assert_eq!(entry["audition"]["sha256"], sha256::hex_digest(&audio));
+        }
+    }
+
+    #[test]
+    fn report_is_deterministic_without_claiming_a_winner_or_retaining_source_paths() {
+        let entry = json!({ "candidate": 1, "signal_score_bps": 7_500 });
+        let report = completion_report(
+            &"a".repeat(64),
+            240_000,
+            VoiceProfile::Private,
+            17,
+            false,
+            vec![entry.clone()],
+        );
+        assert_eq!(
+            report,
+            completion_report(
+                &"a".repeat(64),
+                240_000,
+                VoiceProfile::Private,
+                17,
+                false,
+                vec![entry],
+            )
+        );
+        assert!(report["selected_candidate"].is_null());
+        assert_eq!(report["ranking"], "signal_properties_only");
+        assert_eq!(report["probe"]["seed"], 17);
+        assert_eq!(report["probe"]["text"], probe_request().text);
+        assert!(report.get("source_path").is_none());
+        assert!(report.get("output_directory").is_none());
+        assert_eq!(report["references_exported"], false);
+    }
+}

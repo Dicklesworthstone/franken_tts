@@ -34,9 +34,8 @@ use std::sync::{Arc, OnceLock};
 
 use ftts_cli::synth::{
     DENOISE_ARTIFACT_RELPATH, LoadedModel, ModelBundle, ReferenceCleanup, SynthesizedAudio,
-    VoiceConditioning,
-    denoise_pcm_24k, last_synthesis_profile, prepare_xvector_synthesis, speaker_from_reference_pcm,
-    synthesize, synthesize_prepared_xvector,
+    VoiceConditioning, denoise_pcm_24k, last_synthesis_profile, prepare_xvector_synthesis,
+    speaker_from_reference_pcm, synthesize, synthesize_prepared_xvector,
 };
 use ftts_core::{CancellationToken, SynthesisRequest, TtsEngine};
 
