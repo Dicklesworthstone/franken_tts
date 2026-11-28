@@ -4,6 +4,13 @@ The website playground as a native SwiftUI app: download the model once, pick or
 voice, synthesize on device, listen, share. Design and constraints are in
 [`docs/IOS_APP_PLAN.md`](../docs/IOS_APP_PLAN.md).
 
+The utterance's **Speech language** menu supports English (the default), Chinese,
+German, Italian, Portuguese, Spanish, Japanese, Korean, French, Russian, and
+**Automatic** language inference. The choice conditions the generated speech; it
+does not translate the text or change the reference voice's language metadata.
+Long utterances keep the choice captured when synthesis starts, and Voice Lab
+comparisons use the same language for every candidate.
+
 ## Building
 
 ```bash

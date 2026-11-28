@@ -37,7 +37,7 @@ use ftts_cli::synth::{
     VoiceConditioning, denoise_pcm_24k, last_synthesis_profile, prepare_xvector_synthesis,
     speaker_from_reference_pcm, synthesize, synthesize_prepared_xvector,
 };
-use ftts_core::{CancellationToken, SynthesisRequest, TtsEngine};
+use ftts_core::{CancellationToken, SynthesisLanguage, SynthesisRequest, TtsEngine};
 
 /// Floats in a speaker x-vector; the fixed width of every `.spk` file and enroll output.
 pub const SPEAKER_WIDTH: usize = 1024;
@@ -382,7 +382,19 @@ pub struct FttsEngine {
     loaded: LoadedModel,
     engine: TtsEngine,
     bundle: ModelBundle,
+    language: SynthesisLanguage,
     last_profile_json: CString,
+}
+
+fn update_synthesis_language(current: &mut SynthesisLanguage, value: &CStr) -> Result<(), String> {
+    let value = value
+        .to_str()
+        .map_err(|_| "synthesis language is not UTF-8".to_owned())?;
+    let language = value
+        .parse::<SynthesisLanguage>()
+        .map_err(|error| error.to_string())?;
+    *current = language;
+    Ok(())
 }
 
 fn synthesis_profile_json() -> CString {
@@ -590,6 +602,7 @@ pub unsafe extern "C" fn ftts_engine_open_with_progress(
             loaded,
             engine,
             bundle,
+            language: SynthesisLanguage::default(),
             last_profile_json: CString::new("{}").expect("static JSON"),
         }))
     })
@@ -608,6 +621,41 @@ pub unsafe extern "C" fn ftts_engine_close(engine: *mut FttsEngine) {
     // reconstituting the Box drops the engine and its model.
     #[allow(unsafe_code)]
     drop(unsafe { Box::from_raw(engine) });
+}
+
+/// Selects target-language conditioning for subsequent synthesis calls on this engine.
+///
+/// A new engine uses English. All synthesis entrypoints, including streaming and
+/// multi-voice comparison, use this setting until it is changed. Enrollment is
+/// unaffected. Accepts the canonical language names or two-letter ISO aliases from
+/// [`SynthesisLanguage`]; `auto` uses the model's automatic-language prompt.
+/// Invalid UTF-8 or an unsupported name returns an error and preserves the setting.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// `engine` is from [`ftts_engine_open`] and access is serialized by the caller.
+/// `language` is a NUL-terminated string, valid for this synchronous call.
+pub unsafe extern "C" fn ftts_engine_set_language(
+    engine: *mut FttsEngine,
+    language: *const c_char,
+) -> i32 {
+    guarded(1, || {
+        if engine.is_null() || language.is_null() {
+            set_error("null pointer to ftts_engine_set_language");
+            return 1;
+        }
+        // SAFETY: the caller serializes the live engine and supplies a readable
+        // NUL-terminated string; both pointers were checked non-null above.
+        #[allow(unsafe_code)]
+        let (engine, language) = unsafe { (&mut *engine, CStr::from_ptr(language)) };
+        match update_synthesis_language(&mut engine.language, language) {
+            Ok(()) => 0,
+            Err(error) => {
+                set_error(error);
+                1
+            }
+        }
+    })
 }
 
 /// Synthesizes `text` with the given speaker vector. 0 on success, with `out_pcm`/`out_len`
@@ -711,7 +759,7 @@ pub unsafe extern "C" fn ftts_synthesize_with_progress(
             ));
             return 1;
         }
-        let request = SynthesisRequest::new(text.to_owned());
+        let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
         let cancellation = CancellationToken::new();
         let progress = ProgressEmitter {
             callback: on_progress,
@@ -848,7 +896,7 @@ pub unsafe extern "C" fn ftts_synthesize_many_with_progress(
             return 1;
         }
 
-        let request = SynthesisRequest::new(text.to_owned());
+        let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
         let plan = match prepare_xvector_synthesis(&engine.loaded, &request) {
             Ok(plan) => plan,
             Err(error) => {
@@ -1068,7 +1116,7 @@ pub unsafe extern "C" fn ftts_synthesize_streaming(
             ));
             return 1;
         }
-        let request = SynthesisRequest::new(text.to_owned());
+        let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
         let cancellation = CancellationToken::new();
         let observer = |_event: ftts_core::SynthesisEvent| {};
         let mut sink = CallbackSink {
@@ -1450,6 +1498,57 @@ pub unsafe extern "C" fn ftts_video_close(renderer: *mut FttsVideoRenderer) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn language_selection_accepts_all_model_choices_and_iso_aliases() {
+        let mut selected = SynthesisLanguage::default();
+        assert_eq!(selected, SynthesisLanguage::English);
+        for language in SynthesisLanguage::ALL {
+            let value = CString::new(language.as_str()).unwrap();
+            update_synthesis_language(&mut selected, &value).unwrap();
+            assert_eq!(selected, language);
+        }
+        for (alias, expected) in [
+            (" ZH ", SynthesisLanguage::Chinese),
+            ("EN", SynthesisLanguage::English),
+            ("de", SynthesisLanguage::German),
+            ("it", SynthesisLanguage::Italian),
+            ("pt", SynthesisLanguage::Portuguese),
+            ("es", SynthesisLanguage::Spanish),
+            ("ja", SynthesisLanguage::Japanese),
+            ("ko", SynthesisLanguage::Korean),
+            ("fr", SynthesisLanguage::French),
+            ("ru", SynthesisLanguage::Russian),
+        ] {
+            let value = CString::new(alias).unwrap();
+            update_synthesis_language(&mut selected, &value).unwrap();
+            assert_eq!(selected, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_language_never_replaces_the_selected_conditioning() {
+        let mut selected = SynthesisLanguage::Japanese;
+        for invalid in ["", "dutch", "en-US", "自动"] {
+            let value = CString::new(invalid).unwrap();
+            let error = update_synthesis_language(&mut selected, &value).unwrap_err();
+            assert!(error.contains("unsupported synthesis language"));
+            assert_eq!(selected, SynthesisLanguage::Japanese);
+        }
+        let invalid_utf8 = CString::new([0xff]).unwrap();
+        let error = update_synthesis_language(&mut selected, &invalid_utf8).unwrap_err();
+        assert!(error.contains("not UTF-8"));
+        assert_eq!(selected, SynthesisLanguage::Japanese);
+    }
+
+    #[test]
+    fn language_setter_refuses_null_inputs_before_dereferencing() {
+        // SAFETY: null input pointers exercise the documented checked-error path;
+        // no input is dereferenced, and no model is loaded for a rejected call.
+        let status = unsafe { ftts_engine_set_language(std::ptr::null_mut(), std::ptr::null()) };
+        assert_eq!(status, 1);
+        assert!(last_error().contains("null pointer to ftts_engine_set_language"));
+    }
+
     #[cfg(feature = "ultra-tests")]
     #[derive(Default)]
     struct BatchReceipt {
@@ -1722,6 +1821,171 @@ mod tests {
             .unwrap();
         assert!(!message.is_empty());
         // SAFETY: closing a null handle is explicitly a no-op, which is what is being asserted.
+        unsafe { ftts_engine_close(engine) };
+    }
+
+    /// Every ABI route must use the explicit language, including Auto's shorter
+    /// header and a later return to English on the same resident engine.
+    #[cfg(feature = "ultra-tests")]
+    #[test]
+    fn language_conditioning_matches_direct_synthesis_across_all_abi_routes() {
+        let dir = std::env::var_os("FTTS_MODEL_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                #[allow(deprecated)]
+                std::env::home_dir().map(|home| home.join(".cache/franken_tts/model"))
+            });
+        let Some(dir) = dir.filter(|dir| dir.join("vocab.json").is_file()) else {
+            eprintln!(
+                "receipt: {{\"test\":\"ffi_language_routes\",\"outcome\":\"skipped\",\"reason\":\"model directory unavailable\"}}"
+            );
+            return;
+        };
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        // SAFETY: the model directory is a live NUL-terminated string.
+        let engine = unsafe { ftts_engine_open(c_dir.as_ptr()) };
+        assert!(!engine.is_null(), "open failed: {}", last_error());
+        let mut speaker = vec![0.0; SPEAKER_WIDTH];
+        // SAFETY: the preset name is static and the output has the required width.
+        assert_eq!(
+            unsafe { ftts_preset_vector(c"matt".as_ptr(), speaker.as_mut_ptr()) },
+            0
+        );
+        let text = c"Bonjour.";
+        const SEED: u64 = 4711;
+
+        unsafe extern "C" fn record_packet(
+            ctx: *mut c_void,
+            samples: *const f32,
+            len: usize,
+            _frame_index: u64,
+        ) -> i32 {
+            // SAFETY: the caller keeps the mutex alive for this synchronous call;
+            // the packet slice is borrowed only for the callback's duration.
+            let (output, samples) = unsafe {
+                (
+                    &*ctx.cast::<std::sync::Mutex<Vec<f32>>>(),
+                    std::slice::from_raw_parts(samples, len),
+                )
+            };
+            output.lock().unwrap().extend_from_slice(samples);
+            0
+        }
+
+        fn assert_pcm_equal(actual: &[f32], expected: &[f32], route: &str) {
+            assert_eq!(actual.len(), expected.len(), "{route}: sample count");
+            let mismatch = actual
+                .iter()
+                .zip(expected)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(mismatch, None, "{route}: first divergent sample");
+        }
+
+        for language in [
+            SynthesisLanguage::English,
+            SynthesisLanguage::Auto,
+            SynthesisLanguage::French,
+            SynthesisLanguage::English,
+        ] {
+            let language_name = CString::new(language.as_str()).unwrap();
+            // SAFETY: both pointers are live, and every engine call is serialized.
+            assert_eq!(
+                unsafe { ftts_engine_set_language(engine, language_name.as_ptr()) },
+                0
+            );
+            let expected = {
+                // SAFETY: no ABI call mutates the engine while this shared borrow lives.
+                let native = unsafe { &*engine };
+                let request = SynthesisRequest::new("Bonjour.").with_language(language);
+                synthesize(
+                    &native.loaded,
+                    &native.engine,
+                    &request,
+                    &VoiceConditioning::XVector(speaker.clone()),
+                    SEED,
+                    &CancellationToken::new(),
+                    &|_event: ftts_core::SynthesisEvent| {},
+                    4,
+                    None,
+                    None,
+                )
+                .and_then(SynthesizedAudio::into_complete)
+                .unwrap()
+                .pcm
+            };
+            assert!(!expected.is_empty(), "{language}: no direct-synthesis PCM");
+
+            let mut pcm = std::ptr::null_mut();
+            let mut len = 0;
+            // SAFETY: the text/speaker/output slots remain live throughout the call.
+            assert_eq!(
+                unsafe {
+                    ftts_synthesize(
+                        engine,
+                        text.as_ptr(),
+                        speaker.as_ptr(),
+                        speaker.len(),
+                        SEED,
+                        &raw mut pcm,
+                        &raw mut len,
+                    )
+                },
+                0,
+                "{language}: {}",
+                last_error()
+            );
+            // SAFETY: the successful call owns exactly this output buffer.
+            let whole = unsafe { std::slice::from_raw_parts(pcm, len) };
+            assert_pcm_equal(whole, &expected, "whole buffer");
+            // SAFETY: release the returned pair exactly once.
+            unsafe { ftts_pcm_free(pcm, len) };
+
+            let streamed = std::sync::Mutex::new(Vec::<f32>::new());
+            // SAFETY: the callback/context pair and inputs remain live for the call.
+            assert_eq!(
+                unsafe {
+                    ftts_synthesize_streaming(
+                        engine,
+                        text.as_ptr(),
+                        speaker.as_ptr(),
+                        speaker.len(),
+                        SEED,
+                        4,
+                        Some(record_packet),
+                        (&raw const streamed).cast_mut().cast(),
+                    )
+                },
+                0,
+                "{language}: {}",
+                last_error()
+            );
+            assert_pcm_equal(&streamed.lock().unwrap(), &expected, "streaming");
+
+            let batch = BatchReceipt::default();
+            // SAFETY: one live speaker row and the existing synchronous batch callback.
+            assert_eq!(
+                unsafe {
+                    ftts_synthesize_many_with_progress(
+                        engine,
+                        text.as_ptr(),
+                        speaker.as_ptr(),
+                        speaker.len(),
+                        1,
+                        SEED,
+                        None,
+                        Some(record_voice_result),
+                        (&raw const batch).cast_mut().cast(),
+                    )
+                },
+                0,
+                "{language}: {}",
+                last_error()
+            );
+            let outputs = batch.outputs.lock().unwrap();
+            assert_eq!(outputs.len(), 1);
+            assert_pcm_equal(&outputs[0].1, &expected, "multi-voice");
+        }
+        // SAFETY: the live engine has no outstanding callbacks and is closed once.
         unsafe { ftts_engine_close(engine) };
     }
 

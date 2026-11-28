@@ -85,6 +85,17 @@ FttsEngine *ftts_engine_open_with_progress(const char *model_dir,
 /* Releases an engine. NULL is a no-op. */
 void ftts_engine_close(FttsEngine *engine);
 
+/* Selects the target language for ALL subsequent synthesis calls on this handle,
+ * including progress, streaming, and multi-voice comparison. New engines default
+ * to English. Enrollment/reference metadata is unaffected. The caller serializes
+ * this setter with synthesis and must not call it from an engine callback.
+ *
+ * Accepts auto, chinese/zh, english/en, german/de, italian/it, portuguese/pt,
+ * spanish/es, japanese/ja, korean/ko, french/fr, russian/ru (case-insensitive).
+ * auto asks the model to infer the language. Unsupported names, invalid UTF-8,
+ * and NULL pointers fail; failure preserves the previous language. */
+int32_t ftts_engine_set_language(FttsEngine *engine, const char *language);
+
 /* Synthesizes text with the given speaker vector (must be FTTS_SPEAKER_WIDTH floats).
  * On end-of-speech writes a caller-owned buffer to *out_pcm / *out_len. If a generation
  * limit cuts the utterance short, returns failure with NULL / 0 outputs. */

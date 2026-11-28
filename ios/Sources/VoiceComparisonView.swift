@@ -201,6 +201,7 @@ final class VoiceComparisonSession {
         let text = excerpt
         let inputs = candidates.map { MultiVoiceSynthesisInput(speaker: $0.speaker) }
         let seed = model.seed
+        let language = model.synthesisLanguage
         let lifecycleToken = model.nextEngineLifecycleToken()
         let progressRelay = progressRelay
         UIApplication.shared.isIdleTimerDisabled = true
@@ -242,6 +243,7 @@ final class VoiceComparisonSession {
                     text: text,
                     voices: inputs,
                     seed: seed,
+                    language: language,
                     onProgress: { index, event in
                         progressRelay.offer(index: index, event: event, runID: thisRun)
                     },

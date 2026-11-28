@@ -10,6 +10,40 @@ struct Preset: Identifiable, Decodable {
     var id: String { name }
 }
 
+/// Target-language conditioning, independent of the selected voice's reference language.
+/// Raw values are the canonical names accepted by the native engine.
+enum SynthesisLanguage: String, CaseIterable, Identifiable, Sendable {
+    case english
+    case auto
+    case chinese
+    case german
+    case italian
+    case portuguese
+    case spanish
+    case japanese
+    case korean
+    case french
+    case russian
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: "Automatic"
+        case .chinese: "Chinese"
+        case .english: "English"
+        case .german: "German"
+        case .italian: "Italian"
+        case .portuguese: "Portuguese"
+        case .spanish: "Spanish"
+        case .japanese: "Japanese"
+        case .korean: "Korean"
+        case .french: "French"
+        case .russian: "Russian"
+        }
+    }
+}
+
 struct SynthesisProfile: Decodable, Sendable {
     let totalMs: Double
     let generationMs: Double
@@ -503,6 +537,7 @@ actor Engine {
         text: String,
         speaker: [Float],
         seed: UInt64,
+        language: SynthesisLanguage = .english,
         onProgress: @escaping @Sendable (EngineProgress) -> Void = { _ in }
     ) throws -> SynthesisOutput {
         guard !Task.isCancelled else { throw EngineError.cancelled }
@@ -512,6 +547,9 @@ actor Engine {
         guard let handle else { throw EngineError.native("engine not loaded") }
         guard speaker.count == Self.speakerWidth else {
             throw EngineError.native("speaker vector has wrong width")
+        }
+        guard ftts_engine_set_language(handle, language.rawValue) == 0 else {
+            throw EngineError.lastFromNative()
         }
         var pcm: UnsafeMutablePointer<Float>?
         var length = 0
@@ -554,7 +592,8 @@ actor Engine {
         text: String,
         speaker: [Float],
         seed: UInt64,
-        packetFrames: Int
+        packetFrames: Int,
+        language: SynthesisLanguage = .english
     ) throws -> (pcm: [Float], firstAudioNanos: UInt64) {
         guard !Task.isCancelled else { throw EngineError.cancelled }
         guard !text.utf8.contains(0) else {
@@ -563,6 +602,9 @@ actor Engine {
         guard let handle else { throw EngineError.native("engine not loaded") }
         guard speaker.count == Self.speakerWidth else {
             throw EngineError.native("speaker vector has wrong width")
+        }
+        guard ftts_engine_set_language(handle, language.rawValue) == 0 else {
+            throw EngineError.lastFromNative()
         }
         let box = StreamingPacketBox()
         cancellationController.begin(box)
@@ -600,6 +642,7 @@ actor Engine {
         text: String,
         voices: [MultiVoiceSynthesisInput],
         seed: UInt64,
+        language: SynthesisLanguage = .english,
         onProgress: @escaping @Sendable (Int, EngineProgress) -> Void = { _, _ in },
         onVoice: @escaping @Sendable (Int, SynthesisOutput) -> Void
     ) throws {
@@ -615,6 +658,9 @@ actor Engine {
             input.speaker.count == Self.speakerWidth && input.speaker.allSatisfy(\.isFinite)
         }) else {
             throw EngineError.native("a comparison voice has a damaged speaker vector")
+        }
+        guard ftts_engine_set_language(handle, language.rawValue) == 0 else {
+            throw EngineError.lastFromNative()
         }
 
         let flatSpeakers = voices.flatMap(\.speaker)

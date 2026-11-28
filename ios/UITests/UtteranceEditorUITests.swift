@@ -10,6 +10,24 @@ final class UtteranceEditorUITests: XCTestCase {
         keepScreenshot(named: "recent-voices-history")
     }
 
+    func testSpeechLanguagePickerExposesAllModelLanguagesAndAutomatic() throws {
+        let picker = app.buttons["synthesis-language-picker"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 4))
+        XCTAssertEqual(picker.value as? String, "English")
+        picker.tap()
+        for name in [
+            "Automatic", "Chinese", "English", "German", "Italian", "Portuguese",
+            "Spanish", "Japanese", "Korean", "French", "Russian",
+        ] {
+            XCTAssertTrue(app.buttons[name].exists, "Missing speech language: \(name)")
+        }
+        app.buttons["Japanese"].tap()
+        XCTAssertEqual(picker.value as? String, "Japanese")
+        picker.tap()
+        app.buttons["Automatic"].tap()
+        XCTAssertEqual(picker.value as? String, "Automatic")
+    }
+
     private var app: XCUIApplication!
 
     override func setUpWithError() throws {

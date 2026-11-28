@@ -454,6 +454,7 @@ final class LabModel {
     /// an explicit Clear/import/joke from an ordinary delegate-driven keystroke.
     var utteranceExternalRevision = 0
     var seed: UInt64 = 0
+    var synthesisLanguage: SynthesisLanguage = .english
 
     var isSynthesizing = false
     /// True while Voice Lab owns the engine for an all-voice comparison run.
@@ -585,6 +586,7 @@ final class LabModel {
     func synthesize() {
         guard canSynthesizeFromCommand else { return }
         let text = self.text
+        let language = synthesisLanguage
         let chunks = UtteranceChunker.split(text)
         guard !chunks.isEmpty else { return }
         let speaker: [Float]
@@ -672,7 +674,8 @@ final class LabModel {
                     let output = try await engine.synthesize(
                         text: chunk.text,
                         speaker: speaker,
-                        seed: seed &+ UInt64(index)
+                        seed: seed &+ UInt64(index),
+                        language: language
                     ) { [weak self] event in
                         DispatchQueue.main.async {
                             self?.receive(
@@ -2759,6 +2762,23 @@ struct LabView: View {
                             lineWidth: 1
                         )
                 )
+                HStack {
+                    Label("Speech language", systemImage: "globe")
+                        .font(.system(size: Lab.typeSize(12)))
+                        .foregroundStyle(Lab.textSecondary)
+                    Spacer()
+                    Picker("Speech language", selection: $model.synthesisLanguage) {
+                        ForEach(SynthesisLanguage.allCases) { language in
+                            Text(language.displayName).tag(language)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(Lab.emerald)
+                    .accessibilityIdentifier("synthesis-language-picker")
+                    .accessibilityLabel("Speech language")
+                    .accessibilityValue(model.synthesisLanguage.displayName)
+                    .accessibilityHint("Choose the language of the text, or Automatic to let the model infer it")
+                }
                 HStack {
                     Text("\(model.text.count) / 50k")
                         .font(.system(size: Lab.typeSize(11), design: .monospaced))
