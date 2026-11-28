@@ -33,7 +33,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ftts_cli::synth::{
-    DENOISE_ARTIFACT_RELPATH, LoadedModel, ModelBundle, ReferenceCleanup, VoiceConditioning,
+    DENOISE_ARTIFACT_RELPATH, LoadedModel, ModelBundle, ReferenceCleanup, SynthesizedAudio,
+    VoiceConditioning,
     denoise_pcm_24k, last_synthesis_profile, prepare_xvector_synthesis, speaker_from_reference_pcm,
     synthesize, synthesize_prepared_xvector,
 };
@@ -745,7 +746,9 @@ pub unsafe extern "C" fn ftts_synthesize_with_progress(
             4,
             None,
             None,
-        ) {
+        )
+        .and_then(SynthesizedAudio::into_complete)
+        {
             Ok(audio) => {
                 if cancellation.is_cancelled() {
                     return FTTS_SYNTH_CANCELLED;
@@ -764,6 +767,7 @@ pub unsafe extern "C" fn ftts_synthesize_with_progress(
                 0
             }
             Err(_) if cancellation.is_cancelled() => FTTS_SYNTH_CANCELLED,
+            Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
             Err(error) => {
                 set_error(error.to_string());
                 1
@@ -890,13 +894,16 @@ pub unsafe extern "C" fn ftts_synthesize_many_with_progress(
                 &observer,
                 4,
                 None,
-            ) {
+            )
+            .and_then(SynthesizedAudio::into_complete)
+            {
                 Ok(audio) => {
                     if cancellation.is_cancelled() {
                         return FTTS_SYNTH_CANCELLED;
                     }
                     audio
                 }
+                Err(ftts_cli::FttsError::Cancelled(_)) => return FTTS_SYNTH_CANCELLED,
                 Err(error) => {
                     if cancellation.is_cancelled() {
                         return FTTS_SYNTH_CANCELLED;
@@ -1084,11 +1091,12 @@ pub unsafe extern "C" fn ftts_synthesize_streaming(
             None,
             Some(&mut sink),
         );
-        match result {
+        match result.and_then(SynthesizedAudio::into_complete) {
             // A callback request owns the outcome even if it arrived on the final
             // packet and the generator had no later checkpoint at which to turn its
             // otherwise-successful return into a cancellation error.
             _ if sink.cancelled_by_callback => FTTS_SYNTH_CANCELLED,
+            Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
             Ok(_) => {
                 engine.last_profile_json = synthesis_profile_json();
                 0

@@ -1809,6 +1809,31 @@ pub struct SynthesizedAudio {
     pub ttfa_audible: Option<std::time::Duration>,
 }
 
+impl SynthesizedAudio {
+    /// Accept only an utterance that reached model end-of-speech. Use this after draining
+    /// streaming packets and before publishing a completed take.
+    ///
+    /// # Errors
+    ///
+    /// Reports cancellation or the generation limit that cut the utterance short.
+    pub fn into_complete(self) -> Result<Self, FttsError> {
+        use ftts_core::admission::StopReason;
+
+        match self.stop_reason {
+            StopReason::EndOfSpeech => Ok(self),
+            StopReason::Cancelled => Err(FttsError::Cancelled("synthesis cancelled".to_owned())),
+            reason @ (StopReason::FrameCapReached | StopReason::DurationLimitReached) => {
+                Err(FttsError::BudgetTimeout(format!(
+                    "{reason} after {} frames (limit {}); {}",
+                    self.frames,
+                    self.frame_limit,
+                    reason.remedy().unwrap_or("split the text into shorter chunks"),
+                )))
+            }
+        }
+    }
+}
+
 /// Low-overhead attribution for the most recent synthesis on this thread.
 ///
 /// `codec_active` overlaps `generation`: the codec runs concurrently on its own worker, so these
@@ -3030,6 +3055,38 @@ mod tests {
                     }
                 ))
         );
+    }
+
+    #[test]
+    fn only_model_eos_can_publish_a_complete_take() {
+        use ftts_core::admission::StopReason;
+
+        let result = |stop_reason| SynthesizedAudio {
+            stop_reason,
+            frame_limit: 16,
+            utterance_start: ftts_core::UtteranceStart::Fresh,
+            normalization: None,
+            seed: 0,
+            sampling_mode: SamplingMode::Production,
+            frames: 16,
+            prepared_token_count: 5,
+            pcm: vec![0.25],
+            ttfa: None,
+            ttfa_audible: None,
+        };
+        let clean = result(StopReason::EndOfSpeech).into_complete().unwrap();
+        assert_eq!(clean.pcm, [0.25]);
+        for reason in [StopReason::FrameCapReached, StopReason::DurationLimitReached] {
+            let Err(FttsError::BudgetTimeout(message)) = result(reason).into_complete() else {
+                panic!("a truncated take was accepted or misclassified");
+            };
+            assert!(message.contains(reason.as_str()));
+            assert!(message.contains("16 frames (limit 16)"));
+        }
+        assert!(matches!(
+            result(StopReason::Cancelled).into_complete(),
+            Err(FttsError::Cancelled(_))
+        ));
     }
 
     #[test]

@@ -86,7 +86,8 @@ FttsEngine *ftts_engine_open_with_progress(const char *model_dir,
 void ftts_engine_close(FttsEngine *engine);
 
 /* Synthesizes text with the given speaker vector (must be FTTS_SPEAKER_WIDTH floats).
- * On success writes a caller-owned buffer to *out_pcm / *out_len. */
+ * On end-of-speech writes a caller-owned buffer to *out_pcm / *out_len. If a generation
+ * limit cuts the utterance short, returns failure with NULL / 0 outputs. */
 int32_t ftts_synthesize(FttsEngine *engine, const char *text, const float *speaker,
                         size_t speaker_len, uint64_t seed, float **out_pcm,
                         size_t *out_len);
@@ -108,6 +109,8 @@ int32_t ftts_synthesize_with_progress(FttsEngine *engine, const char *text,
  * the zero-based voice index. `on_voice` receives borrowed mono 24 kHz f32 PCM and
  * profile JSON valid only during that callback; copy anything retained. Returning
  * nonzero from either callback cooperatively cancels the batch before another voice.
+ * A generation limit stops the batch with an error before on_voice for the truncated take.
+ * Previously delivered voices remain valid under the callback ownership contract.
  * Callbacks may run on engine threads, must return promptly, must not unwind, and must
  * not call back into the same engine. `on_voice` is required; progress may be NULL. */
 typedef int32_t (*FttsVoiceProgressFn)(void *ctx, size_t voice_index,
@@ -139,7 +142,8 @@ void ftts_pcm_free(float *pcm, size_t len);
  * call returns FTTS_SYNTH_CANCELLED. The callback must not throw/unwind (C contract).
  * `on_packet` is required; a NULL callback is rejected without reading other inputs.
  * Returns 0 on success, FTTS_SYNTH_CANCELLED (6) when the callback cancelled,
- * any other nonzero on failure (see ftts_last_error_message). The engine handle
+ * any other nonzero on failure (see ftts_last_error_message). A generation limit
+ * reports failure after delivery of the available partial packets. The engine handle
  * stays externally serialized, exactly as for ftts_synthesize. */
 #define FTTS_SYNTH_CANCELLED 6
 typedef int32_t (*FttsPacketFn)(void *ctx, const float *samples, size_t len,

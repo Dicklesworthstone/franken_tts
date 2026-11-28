@@ -517,7 +517,7 @@ pub fn run_talk(
                 if pcm_tx_synth.send(PcmJob::Fence(fence_tx)).is_ok() {
                     let _ = fence_rx.recv();
                 }
-                let outcome = match result {
+                let outcome = match result.and_then(synth::SynthesizedAudio::into_complete) {
                     Ok(done) => UtteranceOutcome::Complete {
                         frames: done.frames,
                         ttfa_ms: done
