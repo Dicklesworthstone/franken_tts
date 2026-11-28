@@ -219,6 +219,13 @@ ftts enroll my_recording.m4a --mode quality --transcript-file passage.txt -o me.
 ftts say --voice me.ftvoice "Hello from the in-context cloning path" hello.m4a
 ```
 
+Enrollment defaults to a **private** voice pack: the speaker embedding and, for quality mode,
+the transcript and reference codec tokens, with no recording embedded. Choose `--voice-pack portable`
+to include the exact normalized reference as a lossless float WAV for future re-enrollment.
+Choose `--voice-pack minimal --mode quick` for just the embedding plus consent/provenance;
+minimal packs omit the transcript, codec tokens, recording, and signal diagnostics. QUALITY needs
+ICL features, so `--mode quality --voice-pack minimal` is rejected before encoding.
+
 A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). ICL voices are synthesized in-process rather than through the resident engine. A listening-based comparison of ICL against x-vector cloning is still open.
 
 ## Robot mode

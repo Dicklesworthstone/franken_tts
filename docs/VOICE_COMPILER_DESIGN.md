@@ -38,6 +38,20 @@ Decisions worth remembering:
 - **x-vector profiles get NO prefix-KV section** — the maximal target-independent prefix there is
   the 7–9-position header; the embedding is the reusable artifact (OQ-10 §5.1 verdict).
 
+### Enrollment privacy and reference preservation
+
+`ftts enroll --voice-pack private` is the default. Conditioning mode and privacy are independent:
+a private QUALITY pack keeps its transcript and codec tokens for ICL, but never embeds a recording.
+`--voice-pack portable` explicitly opts into storing the normalized, cleaned mono 24 kHz reference
+used by both enrollment encoders. The embedded recording is an IEEE-float WAV: every `f32` sample
+is preserved exactly, without the rounding and clipping of the 16-bit playback encoder.
+
+`--voice-pack minimal` retains the speaker embedding and mandatory consent/provenance. It omits
+the transcript, codec tokens, reference audio, speech regions, signal diagnostics, and preprocessing
+recipe. AUTO therefore selects QUICK before running a codec encoder. Explicit QUALITY plus minimal
+is an error: use private for ICL without embedded audio, or explicitly choose QUICK for minimal.
+All three profile outputs round-trip through the existing reader-side privacy checks.
+
 ## ICL synthesis primes the codec with the reference (codec spec §5.3)
 
 Upstream ICL decodes `reference ++ generated` codes as one sequence and cuts the reference's

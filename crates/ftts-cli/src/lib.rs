@@ -311,7 +311,8 @@ struct Cli {
     #[arg(long, global = true, value_enum)]
     math_mode: Option<MathMode>,
 
-    /// Voice-pack serialization profile used by enrollment.
+    /// Enrollment privacy: private (default, derived features), portable (includes the
+    /// normalized recording), or minimal (embedding only).
     #[arg(long, global = true, value_enum)]
     voice_pack: Option<VoicePackProfile>,
 
@@ -522,6 +523,27 @@ fn resolve_enroll_mode(requested: EnrollMode, transcript: Option<&str>) -> Resol
             reason: "--mode quick enrolls the x-vector only".to_owned(),
         },
     }
+}
+
+/// Privacy is a constraint on conditioning, not a label applied after expensive encoding.
+fn resolve_enroll_pack_mode(
+    requested: EnrollMode,
+    transcript: Option<&str>,
+    profile: VoicePackProfile,
+) -> Result<ResolvedEnrollMode, FttsError> {
+    if profile == VoicePackProfile::Minimal {
+        if requested == EnrollMode::Quality {
+            return Err(FttsError::Usage(
+                "--mode quality requires transcript and codec features; use --voice-pack private \
+                 or portable, or choose --mode quick for a minimal pack"
+                    .to_owned(),
+            ));
+        }
+        return Ok(ResolvedEnrollMode::Quick {
+            reason: "--voice-pack minimal retains only the embedding and provenance".to_owned(),
+        });
+    }
+    Ok(resolve_enroll_mode(requested, transcript))
 }
 
 #[derive(Debug, clap::Args)]
@@ -939,7 +961,7 @@ impl EffectiveSettings {
                 MathMode::value_variants(),
             )?)
             .unwrap_or(MathMode::Fast);
-        let voice_pack = cli.voice_pack.unwrap_or(VoicePackProfile::Portable);
+        let voice_pack = cli.voice_pack.unwrap_or(VoicePackProfile::Private);
         let normalize = cli.normalize.unwrap_or(NormalizeMode::Verbatim);
         Ok(Self {
             profile,
@@ -1004,7 +1026,14 @@ fn dispatch(
         Command::MakeVideo(args) => {
             run_make_video(&cli, args, environment, stdin, stdout, stderr, capabilities)
         }
-        Command::Enroll(args) => run_enroll(args, environment, stdin, stdout, capabilities),
+        Command::Enroll(args) => run_enroll(
+            args,
+            cli.voice_pack.unwrap_or(VoicePackProfile::Private),
+            environment,
+            stdin,
+            stdout,
+            capabilities,
+        ),
         Command::Voice(VoiceArgs {
             command: VoiceCommand::Inspect { path },
         }) => run_voice_inspect(path, stdout),
@@ -3037,6 +3066,7 @@ fn resolve_requested_voice(
 
 fn run_enroll(
     args: &EnrollArgs,
+    privacy: VoicePackProfile,
     environment: &Environment,
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
@@ -3069,7 +3099,7 @@ fn run_enroll(
         })?),
         (None, None) => None,
     };
-    let resolved = resolve_enroll_mode(args.mode, transcript.as_deref());
+    let resolved = resolve_enroll_pack_mode(args.mode, transcript.as_deref(), privacy)?;
 
     let mut denoise_report = None;
     let mut dereverb_report = None;
@@ -3178,7 +3208,7 @@ fn run_enroll(
 
     // QUALITY adds the ICL identity block: codec tokens cut from the SAME cleaned audio the
     // embedding came from, so one pack conditions one voice, not two.
-    let (profile, codec_codes, pack_transcript) = match resolved {
+    let (codec_codes, pack_transcript) = match resolved {
         ResolvedEnrollMode::Quality => {
             let encoder = ftts_model_qwen::speech_encoder::SpeechEncoder::load(
                 &bundle.root.join("speech_tokenizer/model.safetensors"),
@@ -3192,15 +3222,9 @@ fn run_enroll(
             let codes = encoder.encode_24khz_pcm(&cleaned_pcm).map_err(|error| {
                 FttsError::Input(format!("cannot encode reference to codec tokens: {error}"))
             })?;
-            (
-                ftts_artifacts::voice::VoiceProfile::Portable,
-                Some(codes),
-                transcript,
-            )
+            (Some(codes), transcript)
         }
-        ResolvedEnrollMode::Quick { .. } => {
-            (ftts_artifacts::voice::VoiceProfile::Private, None, None)
-        }
+        ResolvedEnrollMode::Quick { .. } => (None, None),
     };
 
     let speech_regions = crate::diagnostics::voice_activity_regions(&cleaned_pcm)
@@ -3208,7 +3232,11 @@ fn run_enroll(
         .map(|(start, end)| (start as u64, end as u64))
         .collect();
     let pack = assemble_enrollment_pack(AssemblePackInput {
-        profile,
+        profile: match privacy {
+            VoicePackProfile::Portable => ftts_artifacts::voice::VoiceProfile::Portable,
+            VoicePackProfile::Private => ftts_artifacts::voice::VoiceProfile::Private,
+            VoicePackProfile::Minimal => ftts_artifacts::voice::VoiceProfile::Minimal,
+        },
         consent: ftts_artifacts::voice::ConsentAttestation {
             attested: consent_attested,
             method: consent_method,
@@ -3245,6 +3273,15 @@ fn run_enroll(
         },
         embedding: speaker,
         codec_codes,
+        reference_audio: if privacy == VoicePackProfile::Portable {
+            Some(
+                ftts_core::audio::encode_reference_wav(&cleaned_pcm, 24_000).map_err(|error| {
+                    FttsError::Input(format!("cannot preserve normalized reference: {error}"))
+                })?,
+            )
+        } else {
+            None
+        },
     });
     let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack)
         .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
@@ -3391,21 +3428,31 @@ struct AssemblePackInput {
     provenance: ftts_artifacts::voice::Provenance,
     embedding: Vec<f32>,
     codec_codes: Option<Vec<u32>>,
+    reference_audio: Option<Vec<u8>>,
 }
 
 fn assemble_enrollment_pack(input: AssemblePackInput) -> ftts_artifacts::voice::VoicePack {
+    let minimal = input.profile == ftts_artifacts::voice::VoiceProfile::Minimal;
     ftts_artifacts::voice::VoicePack {
         profile: input.profile,
         consent: input.consent,
         language: None,
-        transcript: input.transcript,
-        speech_regions: input.speech_regions,
-        diagnostics: Some(input.diagnostics),
-        preprocessing: Some(input.preprocessing),
+        transcript: if minimal { None } else { input.transcript },
+        speech_regions: if minimal {
+            Vec::new()
+        } else {
+            input.speech_regions
+        },
+        diagnostics: (!minimal).then_some(input.diagnostics),
+        preprocessing: (!minimal).then_some(input.preprocessing),
         provenance: input.provenance,
         embedding: input.embedding,
-        codec_codes: input.codec_codes,
-        reference_audio: None,
+        codec_codes: if minimal { None } else { input.codec_codes },
+        reference_audio: if input.profile == ftts_artifacts::voice::VoiceProfile::Portable {
+            input.reference_audio
+        } else {
+            None
+        },
         section_digests: Default::default(),
     }
 }
@@ -6007,6 +6054,7 @@ mod tests {
             provenance: Default::default(),
             embedding: embedding.clone(),
             codec_codes: None,
+            reference_audio: None,
         });
         assert_eq!(quick.profile.as_str(), "private");
         let parsed = parse_pack_ok(&quick);
@@ -6026,12 +6074,124 @@ mod tests {
                 provenance: Default::default(),
                 embedding,
                 codec_codes: None,
+                reference_audio: None,
             }
         });
         let parsed_q = parse_pack_ok(&quality);
         assert_eq!(parsed_q.transcript.as_deref(), Some("Please call Stella."));
         assert_eq!(parsed_q.codec_codes.as_deref(), Some(&[3u32, 1, 4][..]));
         assert_eq!(parsed_q.profile.as_str(), "portable");
+    }
+
+    #[test]
+    fn enrollment_privacy_selects_conditioning_before_encoding() {
+        let cli = Cli::parse_from(["ftts", "enroll", "voice.wav", "-o", "voice.ftvoice"]);
+        assert_eq!(
+            EffectiveSettings::resolve(&cli, &Environment::default())
+                .unwrap()
+                .voice_pack,
+            VoicePackProfile::Private,
+            "a recording must only be embedded on explicit request"
+        );
+        for profile in [VoicePackProfile::Private, VoicePackProfile::Portable] {
+            assert_eq!(
+                resolve_enroll_pack_mode(EnrollMode::Quality, Some("Please call Stella."), profile)
+                    .unwrap(),
+                ResolvedEnrollMode::Quality,
+                "private packs must keep ICL features without keeping audio"
+            );
+        }
+        assert!(
+            resolve_enroll_pack_mode(
+                EnrollMode::Quality,
+                Some("Please call Stella."),
+                VoicePackProfile::Minimal
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            resolve_enroll_pack_mode(
+                EnrollMode::Auto,
+                Some("Please call Stella."),
+                VoicePackProfile::Minimal
+            )
+            .unwrap(),
+            ResolvedEnrollMode::Quick { .. }
+        ));
+    }
+
+    #[test]
+    fn enrollment_profiles_keep_exact_reference_or_remove_private_payloads() {
+        use ftts_artifacts::voice::VoiceProfile;
+        let pcm = [0.123_456_79, -0.765_432_1, 1.125, -1.125];
+        let wav = ftts_core::audio::encode_reference_wav(&pcm, 24_000).unwrap();
+        for profile in [
+            VoiceProfile::Portable,
+            VoiceProfile::Private,
+            VoiceProfile::Minimal,
+        ] {
+            let pack = assemble_enrollment_pack(AssemblePackInput {
+                profile,
+                consent: ftts_artifacts::voice::ConsentAttestation {
+                    attested: true,
+                    method: ftts_artifacts::voice::ConsentMethod::Flag,
+                },
+                transcript: Some("Please call Stella.".to_owned()),
+                speech_regions: vec![(0, pcm.len() as u64)],
+                diagnostics: Default::default(),
+                preprocessing: ftts_artifacts::voice::PreprocessingRecipe {
+                    target_sample_rate_hz: 24_000,
+                    resampler: "lanczos6".to_owned(),
+                    denoise: None,
+                    dereverb: None,
+                },
+                provenance: Default::default(),
+                embedding: vec![0.25; 1024],
+                codec_codes: Some(vec![7; 16]),
+                reference_audio: Some(wav.clone()),
+            });
+            let parsed = parse_pack_ok(&pack);
+            assert_eq!(parsed.profile, profile);
+            assert_eq!(parsed.embedding, vec![0.25; 1024]);
+            assert!(parsed.consent.attested);
+            assert_eq!(
+                parsed.transcript.is_some(),
+                profile != VoiceProfile::Minimal
+            );
+            assert_eq!(
+                parsed.codec_codes.is_some(),
+                profile != VoiceProfile::Minimal
+            );
+            assert_eq!(
+                parsed.diagnostics.is_some(),
+                profile != VoiceProfile::Minimal
+            );
+            assert_eq!(
+                parsed.preprocessing.is_some(),
+                profile != VoiceProfile::Minimal
+            );
+            assert_eq!(
+                parsed.speech_regions.is_empty(),
+                profile == VoiceProfile::Minimal
+            );
+            assert_eq!(
+                parsed.reference_audio.is_some(),
+                profile == VoiceProfile::Portable
+            );
+            if let Some(audio) = parsed.reference_audio {
+                assert_eq!(audio, wav, "pack must preserve the lossless reference WAV");
+                let dir =
+                    std::env::temp_dir().join(format!("ftts-reference-wav-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("reference.wav");
+                std::fs::write(&path, audio).unwrap();
+                let decoded = synth::decode_reference_audio_any(&path).unwrap();
+                assert_eq!(
+                    decoded, pcm,
+                    "native decoder must recover the exact enrollment samples"
+                );
+            }
+        }
     }
 
     fn parse_pack_ok(pack: &ftts_artifacts::voice::VoicePack) -> ftts_artifacts::voice::VoicePack {

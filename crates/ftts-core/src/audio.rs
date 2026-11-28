@@ -125,6 +125,56 @@ pub fn encode_wav(pcm: &[f32], sample_rate: u32) -> Vec<u8> {
     bytes
 }
 
+/// Encode a normalized reference recording without changing any sample bits.
+///
+/// Voice recipes must retain the exact samples used for enrollment. The playback encoder
+/// [`encode_wav`] quantizes to i16, so it cannot serve that purpose. This encoder writes mono
+/// IEEE-float WAV, including the non-PCM `fact` chunk, and never clamps or rounds samples.
+pub fn encode_reference_wav(pcm: &[f32], sample_rate: u32) -> io::Result<Vec<u8>> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if sample_rate == 0 || pcm.iter().any(|sample| !sample.is_finite()) {
+        return Err(invalid(
+            "reference WAV needs a nonzero sample rate and finite samples",
+        ));
+    }
+    let sample_count = u32::try_from(pcm.len())
+        .map_err(|_| invalid("reference WAV exceeds the RIFF sample limit"))?;
+    let data_bytes = sample_count
+        .checked_mul(4)
+        .ok_or_else(|| invalid("reference WAV exceeds the RIFF data limit"))?;
+    let riff_bytes = data_bytes
+        .checked_add(50)
+        .ok_or_else(|| invalid("reference WAV exceeds the RIFF size limit"))?;
+    let byte_rate = sample_rate
+        .checked_mul(4)
+        .ok_or_else(|| invalid("reference WAV byte rate overflows"))?;
+    let capacity = usize::try_from(riff_bytes)
+        .ok()
+        .and_then(|size| size.checked_add(8))
+        .ok_or_else(|| invalid("reference WAV exceeds addressable memory"))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&riff_bytes.to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&18u32.to_le_bytes());
+    bytes.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes()); // block alignment
+    bytes.extend_from_slice(&32u16.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes()); // no extended format fields
+    bytes.extend_from_slice(b"fact");
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&sample_count.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    for sample in pcm {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
 /// Samples of low-level, high-frequency junk at the very end of an utterance.
 ///
 /// # The artifact
@@ -523,6 +573,40 @@ impl<W: Write + Seek> Drop for WavWriter<W> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn reference_wav_preserves_sample_bits_and_has_valid_non_pcm_chunks() {
+        let pcm = [0.0, -0.0, f32::from_bits(1), 0.123_456_79, -1.2, 1.2];
+        let wav = encode_reference_wav(&pcm, 24_000).expect("finite reference");
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize,
+            wav.len() - 8
+        );
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 3);
+        assert_eq!(&wav[38..42], b"fact");
+        assert_eq!(
+            u32::from_le_bytes(wav[46..50].try_into().unwrap()) as usize,
+            pcm.len()
+        );
+        assert_eq!(&wav[50..54], b"data");
+        assert_eq!(
+            u32::from_le_bytes(wav[54..58].try_into().unwrap()) as usize,
+            pcm.len() * 4
+        );
+        for (encoded, original) in wav[58..].chunks_exact(4).zip(pcm) {
+            assert_eq!(
+                encoded,
+                original.to_le_bytes(),
+                "reference samples must not quantize"
+            );
+        }
+        assert!(encode_reference_wav(&[f32::NAN], 24_000).is_err());
+        assert!(encode_reference_wav(&[f32::INFINITY], 24_000).is_err());
+        assert!(encode_reference_wav(&[], 0).is_err());
+        assert!(encode_reference_wav(&[], u32::MAX).is_err());
+    }
 
     #[test]
     fn frame_count_maps_to_the_codec_sample_rate() {
