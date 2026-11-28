@@ -17,6 +17,11 @@ unicode-normalization = "0.1"
 [dev-dependencies]
 serde_json = "1.0"
 
+# Use the supported native runtime profile without unused service protocols or processes.
+# This profile enables native-runtime, which must not be selected for wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+asupersync = { workspace = true, features = ["slim-runtime-profile"] }
+
 # wasm32 builds must pick exactly one asupersync canonical profile; `wasm-browser-prod`
 # is the canonical browser profile (the minimal profile currently fails its own dead-code
 # lint under wasm). Resolver v3

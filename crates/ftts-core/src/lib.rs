@@ -144,6 +144,11 @@ pub const DEFAULT_TEXT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// waiting for text. 10 ms keeps cancel latency well inside one frame without busy-spin.
 const TEXT_STALL_POLL: Duration = Duration::from_millis(10);
 
+/// Bound text preparation at each frame boundary even when a producer continuously
+/// replenishes its queue. This is a scheduling quantum, not a queue-size or text limit:
+/// later controls remain queued for the next boundary (or the next text stall).
+const TEXT_CONTROLS_PER_FRAME: usize = 16;
+
 /// The multiplier applied to the synthesis budgets for the current build profile.
 ///
 /// `debug_assertions` is the available proxy for "unoptimized". It is not exact — a release build
@@ -699,6 +704,16 @@ pub trait FrameGenerator {
         mode: UtteranceStart,
     ) -> Result<(), GenerationError>;
 
+    /// Counts new target-text tokens before admitting a continuation append.
+    ///
+    /// A model whose prepared chunks contain prompt wrappers must exclude those
+    /// structural tokens. Zero means no new speech input: it neither calls
+    /// [`Self::append_text`] nor resumes a stalled utterance. This check must not
+    /// allocate model state or alter the current utterance.
+    fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
+        Ok(prepared.token_ids.len() as u64)
+    }
+
     /// Extends the open utterance's trailing text with an already-prepared chunk.
     ///
     /// Tokenization and normalization belong to the caller (chunk-boundary hygiene included):
@@ -1151,19 +1166,38 @@ impl TtsEngine {
         let mut text_done = false;
         let mut feed_closed = text_feed.is_none();
         let mut stop_reason = admission::StopReason::FrameCapReached;
-        while generated_frames < plan.predicted_max_frames {
+        let checkpoint = |generated_frames: u64, stalled_total: Duration| {
             cancellation.checkpoint().inspect_err(|_| {
                 observer.on_event(SynthesisEvent::Health {
                     event: HealthEvent::Cancelled,
                 });
             })?;
+            // Saturating, because a caller-supplied frame budget times a large frame count can
+            // overflow `Duration`; an unreachable deadline is the right answer there, not a panic.
+            let deadline = frame_budget
+                .checked_mul(u32::try_from(generated_frames).unwrap_or(u32::MAX))
+                .and_then(|earned| earned.checked_add(startup_budget))
+                .unwrap_or(Duration::MAX);
+            if started.elapsed().saturating_sub(stalled_total) > deadline {
+                observer.on_event(SynthesisEvent::Health {
+                    event: HealthEvent::BudgetExceeded,
+                });
+                return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
+            }
+            Ok(())
+        };
+        while generated_frames < plan.predicted_max_frames {
+            checkpoint(generated_frames, stalled_total)?;
             // Apply any text controls that arrived while frames were being generated, so
             // appends land at the earliest frame boundary rather than only during stalls.
+            // A bounded queue can still be refilled forever. Yield to speech after a finite
+            // quantum, and check cancellation/budget between potentially expensive appends.
             if let Some(feed) = text_feed
                 && !feed_closed
                 && !text_done
             {
-                loop {
+                for _ in 0..TEXT_CONTROLS_PER_FRAME {
+                    checkpoint(generated_frames, stalled_total)?;
                     match feed.try_next() {
                         Ok(Some(control)) => {
                             if self.apply_text_control(
@@ -1195,18 +1229,7 @@ impl TtsEngine {
                     }
                 }
             }
-            // Saturating, because a caller-supplied frame budget times a large frame count can
-            // overflow `Duration`; an unreachable deadline is the right answer there, not a panic.
-            let deadline = frame_budget
-                .checked_mul(u32::try_from(generated_frames).unwrap_or(u32::MAX))
-                .and_then(|earned| earned.checked_add(startup_budget))
-                .unwrap_or(Duration::MAX);
-            if started.elapsed().saturating_sub(stalled_total) > deadline {
-                observer.on_event(SynthesisEvent::Health {
-                    event: HealthEvent::BudgetExceeded,
-                });
-                return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
-            }
+            checkpoint(generated_frames, stalled_total)?;
             match frame_generator
                 .next_frame()
                 .map_err(EngineError::Generation)?
@@ -1224,6 +1247,7 @@ impl TtsEngine {
                 }
                 FrameStep::AwaitingText => {
                     let stall_started = Instant::now();
+                    let mut stall_waited = Duration::ZERO;
                     let resumed = 'stall: {
                         if feed_closed || text_done {
                             // Nothing can arrive (no feed, or it already ended) yet the
@@ -1242,8 +1266,19 @@ impl TtsEngine {
                             if stall_started.elapsed() >= self.config.text_stall_timeout {
                                 break 'stall false;
                             }
-                            match feed.recv_timeout(TEXT_STALL_POLL) {
+                            // Only waiting for the caller is excluded from the rolling
+                            // synthesis budget. Admission and text projection are CPU work,
+                            // even when the accepted chunk arrived during a stall.
+                            let wait_started = Instant::now();
+                            let received = feed.recv_timeout(TEXT_STALL_POLL);
+                            stall_waited = stall_waited.saturating_add(wait_started.elapsed());
+                            checkpoint(
+                                generated_frames,
+                                stalled_total.saturating_add(stall_waited),
+                            )?;
+                            match received {
                                 Ok(control) => {
+                                    let previous_tokens = utterance_admission.text_tokens;
                                     let finished = self.apply_text_control(
                                         control,
                                         frame_generator,
@@ -1252,9 +1287,21 @@ impl TtsEngine {
                                         &mut text_done,
                                         observer,
                                     )?;
+                                    checkpoint(
+                                        generated_frames,
+                                        stalled_total.saturating_add(stall_waited),
+                                    )?;
+                                    if !finished
+                                        && utterance_admission.text_tokens == previous_tokens
+                                    {
+                                        // Empty or rejected controls supply no speech. Keep the
+                                        // original stall deadline instead of allowing an invalid
+                                        // producer to keep the utterance alive indefinitely.
+                                        continue;
+                                    }
                                     if !finished {
                                         observer.on_event(SynthesisEvent::TextUnderrun {
-                                            waited: stall_started.elapsed(),
+                                            waited: stall_waited,
                                         });
                                     }
                                     break 'stall true;
@@ -1272,11 +1319,11 @@ impl TtsEngine {
                         self.finish_text_once(
                             frame_generator,
                             &mut text_done,
-                            stall_started.elapsed(),
+                            stall_waited,
                             observer,
                         )?;
                     }
-                    stalled_total += stall_started.elapsed();
+                    stalled_total = stalled_total.saturating_add(stall_waited);
                 }
             }
         }
@@ -1316,7 +1363,12 @@ impl TtsEngine {
     ) -> Result<bool, EngineError> {
         match control {
             TextControl::Append(prepared) => {
-                let added = prepared.token_ids.len() as u64;
+                let added = frame_generator
+                    .appended_text_tokens(&prepared)
+                    .map_err(EngineError::Generation)?;
+                if added == 0 {
+                    return Ok(false);
+                }
                 let Some(requested) = utterance_admission.text_tokens.checked_add(added) else {
                     observer.on_event(SynthesisEvent::TextAppendRejected {
                         requested_tokens: u64::MAX,
@@ -2763,6 +2815,306 @@ mod tests {
                 changes: Vec::new(),
             },
         )
+    }
+
+    /// Refill a one-slot queue synchronously as each append is consumed. This produces
+    /// the same always-ready input as a fast concurrent sender, without timing races.
+    struct ReplenishingGenerator {
+        sender: BoundedSender<TextControl>,
+        cancellation: CancellationToken,
+        appends: usize,
+        frames: usize,
+        cancel_after: Option<usize>,
+        append_delay: Duration,
+        stall_before_append: bool,
+    }
+
+    impl ReplenishingGenerator {
+        fn new(sender: BoundedSender<TextControl>, cancellation: CancellationToken) -> Self {
+            Self {
+                sender,
+                cancellation,
+                appends: 0,
+                frames: 0,
+                cancel_after: None,
+                append_delay: Duration::ZERO,
+                stall_before_append: false,
+            }
+        }
+    }
+
+    impl FrameGenerator for ReplenishingGenerator {
+        fn begin_utterance(
+            &mut self,
+            _prepared: &PreparedText,
+            _mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            Ok(())
+        }
+
+        fn append_text(&mut self, _prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.appends += 1;
+            if !self.append_delay.is_zero() {
+                thread::sleep(self.append_delay);
+            }
+            // A finite guard keeps a regressed implementation from hanging the test runner.
+            if self.appends < 4 * TEXT_CONTROLS_PER_FRAME {
+                self.sender
+                    .sender
+                    .try_send(TextControl::Append(appended_text(1)))
+                    .expect("consuming the control freed the only queue slot");
+            }
+            if self.cancel_after == Some(self.appends) {
+                self.cancellation.cancel();
+            }
+            Ok(())
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            Ok(())
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            if self.stall_before_append && self.appends == 0 {
+                self.sender
+                    .sender
+                    .try_send(TextControl::Append(appended_text(1)))
+                    .expect("the first append arrives as the generator stalls");
+                return Ok(FrameStep::AwaitingText);
+            }
+            self.frames += 1;
+            Ok(FrameStep::Frame(CodeFrame { codes: vec![0; 16] }))
+        }
+    }
+
+    #[test]
+    fn continuously_replenished_text_yields_to_audio_at_a_bounded_frame_boundary() {
+        let engine = stall_engine(Duration::from_secs(5));
+        let cancellation = CancellationToken::new();
+        let (sender, receiver) = text_control_queue(1).expect("queue");
+        sender
+            .send(TextControl::Append(appended_text(1)), &cancellation)
+            .expect("initial control");
+        let mut generator = ReplenishingGenerator::new(sender, cancellation.clone());
+        let stop_after_first_frame = GenerationError::new("first frame delivered");
+        let error = engine
+            .synthesize_to(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &cancellation,
+                &RecordingObserver::default(),
+                Some(&receiver),
+                |_| Err(stop_after_first_frame.clone()),
+            )
+            .expect_err("the test sink stops after observing actual frame delivery");
+
+        assert_eq!(error, EngineError::Generation(stop_after_first_frame));
+        assert_eq!(generator.frames, 1);
+        assert_eq!(generator.appends, TEXT_CONTROLS_PER_FRAME);
+        assert!(
+            receiver.try_next().expect("live producer").is_some(),
+            "speech must progress while more input is still queued"
+        );
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_continuously_replenished_text_queue_before_audio() {
+        let engine = stall_engine(Duration::from_secs(5));
+        let cancellation = CancellationToken::new();
+        let (sender, receiver) = text_control_queue(1).expect("queue");
+        sender
+            .send(TextControl::Append(appended_text(1)), &cancellation)
+            .expect("initial control");
+        let mut generator = ReplenishingGenerator::new(sender, cancellation.clone());
+        generator.cancel_after = Some(1);
+        let observer = RecordingObserver::default();
+        let error = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &cancellation,
+                &observer,
+                Some(&receiver),
+            )
+            .expect_err("cancellation during append must interrupt the drain");
+
+        assert_eq!(error, EngineError::Cancelled);
+        assert_eq!(generator.appends, 1);
+        assert_eq!(generator.frames, 0);
+        assert!(observer.events().iter().any(|event| matches!(
+            event,
+            SynthesisEvent::Health {
+                event: HealthEvent::Cancelled
+            }
+        )));
+    }
+
+    #[test]
+    fn rolling_deadline_interrupts_text_projection_before_the_next_control() {
+        let engine = TtsEngine::new(EngineConfig {
+            synthesis_stage_budget: Duration::from_millis(10),
+            ..EngineConfig::default()
+        })
+        .expect("engine");
+        let cancellation = CancellationToken::new();
+        let (sender, receiver) = text_control_queue(1).expect("queue");
+        sender
+            .send(TextControl::Append(appended_text(1)), &cancellation)
+            .expect("initial control");
+        let mut generator = ReplenishingGenerator::new(sender, cancellation.clone());
+        generator.append_delay = Duration::from_millis(20);
+        let error = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &cancellation,
+                &RecordingObserver::default(),
+                Some(&receiver),
+            )
+            .expect_err("expensive appends consume the same rolling synthesis budget");
+
+        assert_eq!(error, EngineError::BudgetExceeded(EngineStage::Synthesis));
+        assert!(generator.appends <= 1);
+        assert_eq!(generator.frames, 0);
+    }
+
+    #[test]
+    fn text_projection_after_a_stall_is_work_not_exempt_waiting_time() {
+        let engine = TtsEngine::new(EngineConfig {
+            synthesis_stage_budget: Duration::from_millis(10),
+            ..EngineConfig::default()
+        })
+        .expect("engine");
+        let cancellation = CancellationToken::new();
+        let (sender, receiver) = text_control_queue(1).expect("queue");
+        let mut generator = ReplenishingGenerator::new(sender, cancellation.clone());
+        generator.stall_before_append = true;
+        generator.append_delay = Duration::from_millis(20);
+        let error = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &cancellation,
+                &RecordingObserver::default(),
+                Some(&receiver),
+            )
+            .expect_err("append projection is charged even when it arrives during a stall");
+
+        assert_eq!(error, EngineError::BudgetExceeded(EngineStage::Synthesis));
+        assert!(generator.appends <= 1);
+        assert_eq!(generator.frames, 0);
+    }
+
+    /// Each false resume queues another unusable control. A correct implementation
+    /// stays in the first stall until its original timeout, then finishes the stream.
+    struct ReplenishingStallGenerator {
+        sender: BoundedSender<TextControl>,
+        cancellation: CancellationToken,
+        control: PreparedText,
+        effective_tokens: Option<u64>,
+        stalls: usize,
+        appends: usize,
+        text_done: bool,
+    }
+
+    impl FrameGenerator for ReplenishingStallGenerator {
+        fn begin_utterance(
+            &mut self,
+            _prepared: &PreparedText,
+            _mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            Ok(())
+        }
+
+        fn append_text(&mut self, _prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.appends += 1;
+            Ok(())
+        }
+
+        fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
+            Ok(self
+                .effective_tokens
+                .unwrap_or(prepared.token_ids.len() as u64))
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            assert!(!self.text_done, "finish applies exactly once");
+            self.text_done = true;
+            Ok(())
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            if self.text_done {
+                return Ok(FrameStep::Finished);
+            }
+            self.stalls += 1;
+            if self.stalls == 16 {
+                // Avoid an endless test if unusable input wrongly restarts the timer.
+                self.cancellation.cancel();
+            }
+            self.sender
+                .sender
+                .try_send(TextControl::Append(self.control.clone()))
+                .expect("a false resume drained the previous control");
+            Ok(FrameStep::AwaitingText)
+        }
+    }
+
+    #[test]
+    fn empty_and_rejected_appends_do_not_restart_the_text_stall_deadline() {
+        for (token_count, effective_tokens) in [
+            (0, None),
+            (admission::MAX_CONTEXT_TOKENS as usize, None),
+            // Model wrappers are structurally nonempty but can carry no target text.
+            (8, Some(0)),
+        ] {
+            let engine = stall_engine(Duration::from_millis(20));
+            let cancellation = CancellationToken::new();
+            let (sender, receiver) = text_control_queue(1).expect("queue");
+            let mut generator = ReplenishingStallGenerator {
+                sender,
+                cancellation: cancellation.clone(),
+                control: appended_text(token_count),
+                effective_tokens,
+                stalls: 0,
+                appends: 0,
+                text_done: false,
+            };
+            let observer = RecordingObserver::default();
+            let result = engine
+                .synthesize(
+                    SynthesisRequest::new(""),
+                    &TestTextPreparer,
+                    &mut generator,
+                    &cancellation,
+                    &observer,
+                    Some(&receiver),
+                )
+                .expect("unusable input cannot hold the stream open forever");
+
+            assert_eq!(result.stop_reason, admission::StopReason::EndOfSpeech);
+            assert_eq!(
+                generator.stalls, 1,
+                "invalid controls must not resume speech"
+            );
+            assert_eq!(generator.appends, 0);
+            assert!(
+                observer
+                    .events()
+                    .iter()
+                    .any(|event| matches!(event, SynthesisEvent::TextStallEnded { .. }))
+            );
+            assert!(
+                !observer
+                    .events()
+                    .iter()
+                    .any(|event| matches!(event, SynthesisEvent::TextUnderrun { .. }))
+            );
+        }
     }
 
     /// Controls queued before the loop starts are drained at frame boundaries: the run

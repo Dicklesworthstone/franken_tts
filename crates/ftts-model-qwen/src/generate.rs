@@ -1396,6 +1396,12 @@ impl FrameGenerator for QwenGenerator<'_> {
         Ok(())
     }
 
+    fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
+        prompt::prompt_text_lengths(&prepared.token_ids, None)
+            .map(|(target_tokens, _)| target_tokens as u64)
+            .map_err(generation_error)
+    }
+
     fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
         if self.utterance.is_none() {
             return Err(GenerationError::new(
@@ -3345,6 +3351,57 @@ mod tests {
             chunked.utterance.as_ref().expect("state").next_position,
             whole.utterance.as_ref().expect("state").next_position,
         );
+    }
+
+    #[test]
+    fn continuation_admission_counts_target_tokens_without_assistant_wrappers() {
+        let weights = TinyWeights::new(1.0);
+        let micro_layers = vec![weights.micro_layer(); 2];
+        let micro_residual: Vec<&[f32]> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let micro_heads: Vec<&[f32]> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let mut generator =
+            continuation_generator(&weights, &micro_layers, &micro_residual, &micro_heads);
+        let empty = prepared(&[]);
+        assert_eq!(empty.token_ids.len(), 8, "the wrapper is not spoken text");
+        assert_eq!(generator.appended_text_tokens(&empty).unwrap(), 0);
+        assert_eq!(
+            generator
+                .appended_text_tokens(&prepared(&[1, 2, 3]))
+                .unwrap(),
+            3
+        );
+        let mut malformed = empty.clone();
+        malformed.token_ids[0] = 0;
+        assert!(generator.appended_text_tokens(&malformed).is_err());
+        malformed.token_ids.clear();
+        assert!(generator.appended_text_tokens(&malformed).is_err());
+        assert_eq!(generator.cached_positions(), 0, "counting must not prefill");
+
+        generator
+            .begin_utterance(&prepared(&[1]), UtteranceStart::Continuation)
+            .expect("begin continuation");
+        let before = generator
+            .utterance
+            .as_ref()
+            .expect("state")
+            .trailing_text_hidden
+            .clone();
+        let positions = generator.cached_positions();
+        generator.append_text(&empty).expect("empty append");
+        assert_eq!(
+            generator
+                .utterance
+                .as_ref()
+                .expect("state")
+                .trailing_text_hidden,
+            before,
+            "a wrapper-only append supplies no rows and cannot resume speech"
+        );
+        assert_eq!(generator.cached_positions(), positions);
     }
 
     #[test]
