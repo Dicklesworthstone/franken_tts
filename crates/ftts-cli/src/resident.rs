@@ -69,8 +69,8 @@ fn spawn_wait() -> Duration {
         .map_or(DEFAULT_SPAWN_WAIT, Duration::from_secs)
 }
 
-// v3 carries ICL references. A v2 daemon would ignore them and speak with the wrong prompt.
-const PROTOCOL: u64 = 3;
+// v4 makes synthesis limits part of the request. Older daemons could ignore a caller's cap.
+const PROTOCOL: u64 = 4;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 fn termination_from_reply(reply: &Value) -> Option<(ftts_core::admission::StopReason, u64)> {
@@ -397,6 +397,18 @@ fn spawn_daemon(root: &Path) -> Option<()> {
     command.spawn().map(|_| ()).ok()
 }
 
+/// Compare effective settings after the engine has applied its defaults and parsed the
+/// environment. An explicit frame cap also switches off the text-derived EOS backstop.
+fn synthesis_limits(config: &ftts_core::EngineConfig) -> Value {
+    json!({
+        "memory_budget_bytes": config.admission.budget_bytes,
+        "max_frames": config.admission.max_new_tokens,
+        "heuristic_eos_backstop": config.admission.heuristic_eos_backstop,
+        "stage_budget_ms": config.synthesis_stage_budget.as_millis(),
+        "frame_budget_ms": config.synthesis_frame_budget.as_millis(),
+    })
+}
+
 fn request_line(
     bundle: &ModelBundle,
     request: &WireRequest<'_>,
@@ -417,6 +429,7 @@ fn request_line(
     let mut header = json!({
         "protocol": PROTOCOL,
         "op": "synthesize",
+        "synthesis_limits": synthesis_limits(&ftts_core::process_engine_config()),
         "token": token,
         "version": env!("CARGO_PKG_VERSION"),
         "bundle_root": bundle.root.to_string_lossy(),
@@ -802,6 +815,13 @@ fn handle_connection(
         std::process::exit(0);
     }
 
+    // A daemon inherits its limits when it starts. An inline fallback uses the caller's
+    // current policy, leaving the warm daemon available to clients whose policies match.
+    if request.get("synthesis_limits") != Some(&synthesis_limits(&ftts_core::process_engine_config())) {
+        refuse(&mut stream, "policy", "resident synthesis limits differ from the client's");
+        return;
+    }
+
     // The client says which bundle root it thinks it is talking to; a daemon keyed by a
     // colliding or stale state file must refuse rather than synthesize with the wrong
     // model. Compared canonically so a different spelling of the same directory passes.
@@ -1064,7 +1084,7 @@ mod tests {
         codes[16] = 317;
         let line = request_line(&bundle, &request, Some((transcript, &codes)), "token").unwrap();
         let wire: Value = serde_json::from_slice(&line).unwrap();
-        assert_eq!(wire["protocol"], 3);
+        assert_eq!(wire["protocol"], PROTOCOL);
         let VoiceConditioning::Icl { transcript: actual, codec_codes, embedding } =
             decode_voice(&wire, speaker.to_vec()).unwrap()
         else {
@@ -1097,6 +1117,55 @@ mod tests {
         assert!(decode_voice(&different_cache, speaker.to_vec()).is_err());
         let oversized = "\u{0001}".repeat(MAX_REQUEST_BYTES / 5);
         assert!(request_line(&bundle, &request, Some((&oversized, &codes)), "token").is_none());
+    }
+
+    #[test]
+    fn daemon_refuses_different_client_limits_before_model_load() {
+        let config = ftts_core::process_engine_config();
+        let limits = synthesis_limits(&config);
+        let mut memory = config.clone();
+        memory.admission.budget_bytes ^= 1;
+        let mut frames = config.clone();
+        frames.admission.max_new_tokens ^= 1;
+        let mut backstop = config.clone();
+        backstop.admission.heuristic_eos_backstop = !backstop.admission.heuristic_eos_backstop;
+        let mut startup = config.clone();
+        startup.synthesis_stage_budget = Duration::ZERO;
+        let mut frame_time = config;
+        frame_time.synthesis_frame_budget = Duration::ZERO;
+        for changed in [memory, frames, backstop, startup, frame_time] {
+            assert_ne!(synthesis_limits(&changed), limits);
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let root = PathBuf::from("nonexistent-limit-test");
+            let bundle = ModelBundle {
+                main: root.join("model.safetensors"),
+                codec: root.join("codec"),
+                root,
+                canonical_main: None,
+            };
+            let mut resident = None;
+            handle_connection(stream, &bundle, "token", 0, &mut resident);
+            assert!(resident.is_none());
+        });
+        let mut mismatched = limits;
+        mismatched["max_frames"] = json!(0);
+        let request = json!({
+            "protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION"), "op": "synthesize",
+            "token": "token", "text": "hello", "normalize": "verbatim",
+            "speaker": [0.5], "synthesis_limits": mismatched,
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        writeln!(client, "{request}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["kind"], "policy");
+        server.join().unwrap();
     }
 
     /// Malformed speaker vectors are refused, never silently repaired.
