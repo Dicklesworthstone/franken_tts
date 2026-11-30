@@ -309,18 +309,19 @@ test("engine enrollment errors leave no live capture and permit a fresh recordin
 // Execute the actual app control functions and event handler, with only DOM and
 // OPFS deletion doubled. No copied state-machine implementation lives in this test.
 const appSource = readFileSync(new URL("./app.js", import.meta.url), "utf8");
-const controlsSource = appSource.slice(
-  appSource.indexOf("// Keep readiness separate"),
-  appSource.indexOf("const worker = new Worker"),
-);
-const clearSource = appSource.slice(
-  appSource.indexOf('ui.clearCache.addEventListener("click"'),
-  appSource.indexOf("function pcmToWavBlob("),
-);
-const previewSource = appSource.slice(
-  appSource.indexOf("async function clonedPreviewUrl()"),
-  appSource.indexOf("/// The preview control beside"),
-);
+function appSection(startMarker, endMarker) {
+  const start = appSource.indexOf(startMarker);
+  assert.notEqual(start, -1, `Missing app fixture start: ${startMarker}`);
+  const end = appSource.indexOf(endMarker, start + startMarker.length);
+  assert.notEqual(end, -1, `Missing app fixture end: ${endMarker}`);
+  return appSource.slice(start, end);
+}
+
+const controlsSource = appSection("// Keep readiness separate", "let worker = null;");
+const workerState = appSection("let worker = null;", "// The last line of defense");
+const retireSource = appSection("function retireWorker(", "function initializeWorker(");
+const clearSource = appSection('ui.clearCache.addEventListener("click"', "function pcmToWavBlob(");
+const previewSource = appSection("async function clonedPreviewUrl(", "/// The preview control beside");
 
 function element() {
   const hidden = new Set(["hidden"]);
@@ -342,7 +343,7 @@ function appFixture(clearCache = async () => {}) {
   ].map((key) => [key, element()]));
   const errors = [];
   const api = new Function("ui", "clearCache", "clearError", "showError",
-    controlsSource + "\n" + clearSource + "\n" +
+    [controlsSource, workerState, retireSource, clearSource].join("\n") + "\n" +
     "return {" +
     "setReady(value) { engineReady = value; updateEngineControls(); }," +
     "setBusy(value) { engineBusy = value; updateEngineControls(); }," +
@@ -427,9 +428,10 @@ test("a preview reply cannot be cached under a replacement clone or revive readi
     "PREVIEW_SENTENCE", "DEFAULT_SYNTHESIS_LANGUAGE",
     controlsSource + "\n" +
     "let clonedVector = new Float32Array([1]), clonedPreview = null, clonedName = 'one';\n" +
-    previewSource + "\n" +
+    "const activePreview = { synthesizing: false };\n" + previewSource + "\n" +
     "return {" +
-    "preview: clonedPreviewUrl," +
+    "preview() { return clonedPreviewUrl(activePreview); }," +
+    "activePreview," +
     "setReady(value) { engineReady = value; updateEngineControls(); }," +
     "replace() { clonedVector = new Float32Array([2]); }," +
     "cached() { return clonedPreview; }" +
@@ -440,11 +442,13 @@ test("a preview reply cannot be cached under a replacement clone or revive readi
   api.setReady(true);
   const preview = api.preview();
   assert.equal(submitted.voiceVector[0], 1);
+  assert.equal(api.activePreview.synthesizing, true);
   api.replace();
   api.setReady(false);
   response.resolve({ pcm: new Float32Array([0.25]).buffer, sampleRate: 24000 });
   assert.equal(await preview, null);
   assert.equal(api.cached(), null);
+  assert.equal(api.activePreview.synthesizing, false);
   assert.equal(urlCalls, 0);
   assert.equal(f.ui.speak.disabled, true);
   assert.equal(f.ui.record.disabled, true);
@@ -454,46 +458,67 @@ test("a preview reply cannot be cached under a replacement clone or revive readi
 test("a worker watchdog invalidates readiness and late replies cannot revive recording", async () => {
   const f = appFixture();
   const timers = [];
-  const worker = { postMessage() {} };
-  const callSource = appSource.slice(
-    appSource.indexOf("function call("), appSource.indexOf("// ── crash breadcrumbs"),
-  );
-  const replySource = appSource.slice(
-    appSource.indexOf("worker.onmessage ="), appSource.indexOf("// A worker that dies"),
-  );
-  const api = new Function("ui", "worker", "setTimeout", "clearTimeout",
-    "recordStage", "clearStage", "console",
-    controlsSource + "\n" +
-    "const pending = new Map(); let requestCounter = 0;\n" +
-    "const CALL_CEILINGS_MS = { synthesize: 900000 };\n" +
-    callSource + "\n" + replySource + "\n" +
-    "return {" +
-    "call, pending," +
-    "setReady(value) { engineReady = value; updateEngineControls(); }," +
-    "setBusy(value) { engineBusy = value; updateEngineControls(); }" +
-    "};",
-  )(f.ui, worker, (fn) => { timers.push(fn); return timers.length; },
-    () => {}, () => {}, () => {}, { error() {} });
-  api.setReady(true);
+  const workers = [];
+  class TestWorker {
+    messages = [];
+    terminated = false;
+    constructor() { workers.push(this); }
+    postMessage(message) { this.messages.push(message); }
+    terminate() { this.terminated = true; }
+    reply(message) { this.onmessage({ data: { ...message, ok: true } }); }
+  }
+  const api = new Function("ui", "Worker", "setTimeout", "clearTimeout",
+    "recordStage", "clearStage", "updateLanguageChoices", "showError",
+    [
+      controlsSource,
+      appSection("let worker = null;", "// ── crash breadcrumbs"),
+      appSection("function handleWorkerMessage(", "// A worker that dies"),
+      appSection("function retireWorker(", "function stopSynthesis("),
+      "let engineRoute;",
+      `return {
+        call, pending, initializeWorker,
+        setReady(value) { engineReady = value; updateEngineControls(); },
+        setBusy(value) { engineBusy = value; updateEngineControls(); },
+      };`,
+    ].join("\n"),
+  )(f.ui, TestWorker, (fn) => { timers.push(fn); return timers.length; },
+    () => {}, () => {}, () => {}, () => {}, assert.fail);
+  async function loadWorker() {
+    const initialized = api.initializeWorker();
+    const worker = workers.at(-1);
+    assert.equal(worker.messages[0].type, "init");
+    worker.reply(worker.messages[0]);
+    await initialized;
+    api.setReady(true);
+    return worker;
+  }
+
+  const firstWorker = await loadWorker();
   api.setBusy(true);
-  const result = api.call("synthesize").then(() => null, (error) => error);
-  timers[0]();
-  assert.match((await result).message, /did not answer/);
+  const result = assert.rejects(api.call("synthesize"), /stopped responding/);
+  timers.at(-1)();
+  await result;
+  assert.equal(firstWorker.terminated, true);
   assert.equal(api.pending.size, 0);
   // This is the preview/synthesis finally path, which must not imply readiness.
   api.setBusy(false);
   assert.equal(f.ui.record.disabled, true);
   assert.equal(f.ui.speak.disabled, true);
-  worker.onmessage({ data: { type: "synthesize", requestId: 1, ok: true } });
+  firstWorker.reply(firstWorker.messages.at(-1));
   assert.equal(f.ui.record.disabled, true);
   assert.equal(f.ui.speak.disabled, true);
 
-  // A timer already cancelled by a successful reply cannot retire a healthy engine.
-  api.setReady(true);
+  const replacement = await loadWorker();
   const next = api.call("synthesize");
-  worker.onmessage({ data: { type: "synthesize", requestId: 2, ok: true } });
+  const retry = replacement.messages.at(-1);
+  // A late message from the retired worker cannot settle a replacement call.
+  firstWorker.reply(retry);
+  assert.equal(api.pending.size, 1);
+  replacement.reply(retry);
   await next;
-  timers[1]();
+  // A timer already cancelled by a successful reply cannot retire a healthy engine.
+  timers.at(-1)();
+  assert.equal(replacement.terminated, false);
   assert.equal(f.ui.record.disabled, false);
   assert.equal(f.ui.speak.disabled, false);
 });
