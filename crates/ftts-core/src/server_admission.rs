@@ -122,10 +122,13 @@ impl ServerCapacityModel {
     #[must_use]
     pub fn max_admissible_streams(&self, per_stream_budget_bytes: u64) -> usize {
         // 1. Memory bound: (N * per_stream_budget) + weights <= dram_budget
-        let available_dram = self
+        let Some(available_dram) = self
             .topology
             .dram_budget_bytes
-            .saturating_sub(self.resident_weights_bytes);
+            .checked_sub(self.resident_weights_bytes)
+        else {
+            return 0;
+        };
         let memory_stream_limit = available_dram
             .checked_div(per_stream_budget_bytes)
             .and_then(|limit| usize::try_from(limit).ok())
@@ -137,12 +140,11 @@ impl ServerCapacityModel {
         let bw_stream_limit = (available_bw / self.base_bandwidth_per_stream_gbps) as usize;
 
         // 3. Compute core bound: assume each physical core can sustain at least 0.5 - 1.0 streams
-        let core_stream_limit = self.topology.physical_cores * 2;
+        let core_stream_limit = self.topology.physical_cores.saturating_mul(2);
 
         memory_stream_limit
             .min(bw_stream_limit)
             .min(core_stream_limit)
-            .max(1)
     }
 
     /// Estimates total energy consumption (Joules per generated minute) using the OQ-17 model.
@@ -245,7 +247,7 @@ pub struct AdmissionTicket {
 
 /// State of an incoming request waiting in queue.
 struct QueuedRequest {
-    request: ServerAdmissionRequest,
+    plan: AdmissionPlan,
     enqueued_at: Instant,
 }
 
@@ -381,6 +383,9 @@ pub struct ServerAdmissionController {
     capacity_model: ServerCapacityModel,
     admitted: BTreeMap<StreamId, AdmissionTicket>,
     queue: VecDeque<QueuedRequest>,
+    /// Sum of admitted streams' modeled KV and ring payloads. The shared model is charged once.
+    active_stream_bytes: u64,
+    peak_active_streams: usize,
     next_stream_id: u64,
     queue_wait_latencies_ms: Vec<f64>,
     total_admissions: u64,
@@ -402,6 +407,8 @@ impl ServerAdmissionController {
             capacity_model,
             admitted: BTreeMap::new(),
             queue: VecDeque::new(),
+            active_stream_bytes: 0,
+            peak_active_streams: 0,
             next_stream_id: 1,
             queue_wait_latencies_ms: Vec::new(),
             total_admissions: 0,
@@ -444,7 +451,7 @@ impl ServerAdmissionController {
         // 1. Validate per-request resource limits first
         let adm_req = AdmissionRequest {
             prompt_tokens: request.prompt_tokens,
-            max_new_tokens: request.max_new_tokens,
+            max_new_tokens: request.max_new_tokens.min(self.policy.max_new_tokens),
             heuristic_eos_backstop: self.policy.heuristic_eos_backstop,
             kv_dtype: self.policy.kv_dtype,
             ring_buffer_bytes: self.policy.ring_buffer_bytes,
@@ -453,43 +460,81 @@ impl ServerAdmissionController {
                 .per_stream_budget_bytes
                 .min(self.policy.budget_bytes),
         };
-        let plan = admit(&adm_req).map_err(ServerAdmissionRejection::PerRequestResourceRejected)?;
+        let plan = admit(&adm_req).map_err(|err| {
+            self.total_rejections += 1;
+            ServerAdmissionRejection::PerRequestResourceRejected(err)
+        })?;
+        // The socket model and the per-request policy describe the same resident
+        // weights. Use the larger reservation once, even when a caller leaves the
+        // per-request weights term at its default zero.
+        let socket_stream_budget = self.socket_stream_budget();
+        if self.config.max_admitted_streams == 0 || Self::stream_bytes(&plan) > socket_stream_budget
+        {
+            return Err(self.overloaded("request cannot fit on an empty socket"));
+        }
 
         // 2. Check if immediate capacity exists
-        if self.admitted.len() < self.config.max_admitted_streams && self.queue.is_empty() {
-            let stream_id = StreamId(self.next_stream_id);
-            self.next_stream_id += 1;
-
-            let ticket = AdmissionTicket {
-                stream_id,
-                plan,
-                admitted_at: Instant::now(),
-            };
-            self.admitted.insert(stream_id, ticket);
-            self.total_admissions += 1;
-            self.queue_wait_latencies_ms.push(0.0);
-            return Ok(Some(ticket));
+        if self.admitted.len() < self.config.max_admitted_streams
+            && self.queue.is_empty()
+            && Self::stream_bytes(&plan) <= socket_stream_budget - self.active_stream_bytes
+        {
+            return Ok(Some(self.activate(plan, Instant::now(), 0.0)));
         }
 
         // 3. Check queue capacity
         if self.queue.len() >= self.config.max_queue_depth {
-            self.total_rejections += 1;
-            return Err(ServerAdmissionRejection::Overloaded {
-                current_admitted: self.admitted.len(),
-                current_queued: self.queue.len(),
-                capacity_limit: self.config.max_admitted_streams,
-                max_queue_depth: self.config.max_queue_depth,
-                retry_after: self.config.default_retry_after,
-                reason: "queue depth ceiling exceeded",
-            });
+            return Err(self.overloaded("queue depth ceiling exceeded"));
         }
 
         // 4. Enqueue request
         self.queue.push_back(QueuedRequest {
-            request,
+            plan,
             enqueued_at: Instant::now(),
         });
         Ok(None)
+    }
+
+    fn socket_stream_budget(&self) -> u64 {
+        let shared = self
+            .capacity_model
+            .resident_weights_bytes
+            .max(self.policy.weights_resident_bytes);
+        self.capacity_model
+            .topology
+            .dram_budget_bytes
+            .saturating_sub(shared)
+    }
+
+    fn stream_bytes(plan: &AdmissionPlan) -> u64 {
+        plan.predicted_peak_bytes - plan.weights_resident_bytes
+    }
+
+    fn overloaded(&mut self, reason: &'static str) -> ServerAdmissionRejection {
+        self.total_rejections += 1;
+        ServerAdmissionRejection::Overloaded {
+            current_admitted: self.admitted.len(),
+            current_queued: self.queue.len(),
+            capacity_limit: self.config.max_admitted_streams,
+            max_queue_depth: self.config.max_queue_depth,
+            retry_after: self.config.default_retry_after,
+            reason,
+        }
+    }
+
+    fn activate(&mut self, plan: AdmissionPlan, now: Instant, wait_ms: f64) -> AdmissionTicket {
+        let stream_id = StreamId(self.next_stream_id);
+        self.next_stream_id += 1;
+        let ticket = AdmissionTicket {
+            stream_id,
+            plan,
+            admitted_at: now,
+        };
+        self.active_stream_bytes += Self::stream_bytes(&plan);
+        self.admitted.insert(stream_id, ticket);
+        self.peak_active_streams = self.peak_active_streams.max(self.admitted.len());
+        self.total_admissions += 1;
+        self.queue_wait_latencies_ms.push(wait_ms);
+        ticket
     }
 
     /// Forms a batch cohort from available capacity and queued requests.
@@ -503,48 +548,28 @@ impl ServerAdmissionController {
 
         let now = Instant::now();
         while cohort.len() < available_slots {
-            let Some(queued) = self.queue.pop_front() else {
+            let Some(front) = self.queue.front() else {
                 break;
             };
-
-            let wait_ms = now.duration_since(queued.enqueued_at).as_secs_f64() * 1000.0;
-            self.queue_wait_latencies_ms.push(wait_ms);
-
-            let adm_req = AdmissionRequest {
-                prompt_tokens: queued.request.prompt_tokens,
-                max_new_tokens: queued.request.max_new_tokens,
-                heuristic_eos_backstop: self.policy.heuristic_eos_backstop,
-                kv_dtype: self.policy.kv_dtype,
-                ring_buffer_bytes: self.policy.ring_buffer_bytes,
-                weights_resident_bytes: self.policy.weights_resident_bytes,
-                budget_bytes: queued
-                    .request
-                    .per_stream_budget_bytes
-                    .min(self.policy.budget_bytes),
-            };
-
-            if let Ok(plan) = admit(&adm_req) {
-                let stream_id = StreamId(self.next_stream_id);
-                self.next_stream_id += 1;
-
-                let ticket = AdmissionTicket {
-                    stream_id,
-                    plan,
-                    admitted_at: now,
-                };
-                self.admitted.insert(stream_id, ticket);
-                self.total_admissions += 1;
-                cohort.push(ticket);
-            } else {
-                self.total_rejections += 1;
+            if Self::stream_bytes(&front.plan)
+                > self.socket_stream_budget() - self.active_stream_bytes
+            {
+                break;
             }
+            let queued = self.queue.pop_front().expect("inspected front");
+            let wait_ms = now.duration_since(queued.enqueued_at).as_secs_f64() * 1000.0;
+            cohort.push(self.activate(queued.plan, now, wait_ms));
         }
         cohort
     }
 
     /// Releases an admitted stream upon completion or cancellation.
     pub fn release(&mut self, stream_id: StreamId) -> bool {
-        self.admitted.remove(&stream_id).is_some()
+        let Some(ticket) = self.admitted.remove(&stream_id) else {
+            return false;
+        };
+        self.active_stream_bytes -= Self::stream_bytes(&ticket.plan);
+        true
     }
 
     /// Calculates queue latency summary (p50, p95, p99, max).
@@ -590,7 +615,7 @@ impl ServerAdmissionController {
             memory_bandwidth_gbps: self.capacity_model.topology.memory_bandwidth_gbps,
             dram_budget_bytes: self.capacity_model.topology.dram_budget_bytes,
             numa_nodes: self.capacity_model.topology.numa_nodes,
-            max_validated_streams: self.config.max_admitted_streams,
+            max_validated_streams: self.peak_active_streams,
             measured_aggregate_rtf,
             queueing_latency: latencies,
             estimated_joules_per_minute: joules,
@@ -625,6 +650,72 @@ mod tests {
         assert!(
             joules > 0.0 && joules < 1000.0,
             "realistic joules per minute"
+        );
+    }
+
+    #[test]
+    fn socket_budget_charges_shared_weights_once_and_releases_each_stream_once() {
+        let policy = AdmissionPolicy {
+            max_new_tokens: 2,
+            weights_resident_bytes: 1024,
+            ..AdmissionPolicy::default()
+        };
+        let plan = policy.admit(3).unwrap();
+        let bytes = plan.predicted_peak_bytes - plan.weights_resident_bytes;
+        let model = ServerCapacityModel {
+            topology: SocketTopology::new("fixture", 4, 100.0, 2048 + 2 * bytes, 1),
+            resident_weights_bytes: 2048,
+            base_bandwidth_per_stream_gbps: 1.0,
+        };
+        let mut controller =
+            ServerAdmissionController::new(ServerQueueingConfig::default(), policy, model);
+        let request = ServerAdmissionRequest {
+            prompt_tokens: 3,
+            max_new_tokens: 999,
+            per_stream_budget_bytes: u64::MAX,
+        };
+        let first = controller.submit(request.clone()).unwrap().unwrap();
+        let second = controller.submit(request.clone()).unwrap().unwrap();
+        assert_eq!(first.plan.predicted_max_frames, 2);
+        assert!(controller.submit(request).unwrap().is_none());
+        assert!(controller.drain_cohort(32).is_empty());
+        assert!(controller.release(second.stream_id));
+        assert!(!controller.release(second.stream_id));
+        let resumed = controller.drain_cohort(32);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(controller.active_stream_bytes, 2 * bytes);
+        assert!(controller.release(first.stream_id));
+        assert!(controller.release(resumed[0].stream_id));
+        assert_eq!(controller.active_stream_bytes, 0);
+        assert_eq!(
+            controller
+                .generate_capacity_certificate(1.0)
+                .max_validated_streams,
+            2
+        );
+    }
+
+    #[test]
+    fn request_too_large_for_empty_socket_never_enters_queue() {
+        let model = ServerCapacityModel::new(SocketTopology::new("tiny", 4, 100.0, 1024, 1));
+        assert_eq!(model.max_admissible_streams(1), 0);
+        let mut controller = ServerAdmissionController::new(
+            ServerQueueingConfig::default(),
+            AdmissionPolicy::default(),
+            model,
+        );
+        let request = ServerAdmissionRequest {
+            prompt_tokens: 1,
+            max_new_tokens: 1,
+            per_stream_budget_bytes: u64::MAX,
+        };
+        assert!(matches!(
+            controller.submit(request),
+            Err(ServerAdmissionRejection::Overloaded { .. })
+        ));
+        assert_eq!(
+            (controller.active_count(), controller.queued_count()),
+            (0, 0)
         );
     }
 
