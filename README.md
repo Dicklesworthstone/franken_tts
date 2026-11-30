@@ -278,7 +278,7 @@ expand numbers, currencies, mathematics, or arbitrary locale conventions.
 The CLI rejects duplicate surface keys, accepts at most 64 rules with 1,024 UTF-8 bytes
 per surface/replacement, and bounds both input and rewritten text to 1 MiB before
 synthesis. `--check` estimates admission using the same rewritten text.
-Both file output and `ftts say --stream raw` use the warm resident engine with the same pronunciation rules. Raw mode flushes each decoded packet to stdout during synthesis. If the connection breaks after audio has reached stdout, the command reports an error so the opening words are never replayed.
+Both file output and `ftts say --stream raw` use the warm resident engine with the same pronunciation rules. The CLI writes each decoded packet to the WAV writer or flushes it to stdout during synthesis. A connection failure after delivery returns an error and preserves the audio already written. Interrupted file renders keep a playable partial WAV. Compressed output is encoded only after clean completion.
 The rules apply to synthesized speech. `make-video --audio` uses existing audio.
 Events report counts and rule names without logging the replacement text.
 

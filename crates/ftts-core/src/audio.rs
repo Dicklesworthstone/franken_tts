@@ -502,6 +502,18 @@ impl<W: Write + Seek> WavWriter<W> {
         self.finish_reporting().map(|(sink, _)| sink)
     }
 
+    /// Finalize an interrupted recording without trimming speech at the cut point.
+    ///
+    /// # Errors
+    ///
+    /// Returns a write or seek error if the held samples or header cannot be committed.
+    pub fn finish_partial_reporting(mut self) -> io::Result<(W, usize)> {
+        if let Some(pending) = self.holdback.take() {
+            self.write_through(&pending)?;
+        }
+        self.finish_reporting()
+    }
+
     /// As [`WavWriter::finish`], also reporting how many samples the file actually contains.
     ///
     /// Callers that publish a sample count need this rather than their own tally: tail trimming
@@ -968,6 +980,22 @@ mod holdback_tests {
             payload / 2 < pcm.len(),
             "the artifact tail should have been removed"
         );
+    }
+
+    #[test]
+    fn explicitly_finalized_partial_wav_keeps_a_tail_that_clean_finish_would_trim() {
+        let mut pcm = tone(24_000, 0.5);
+        pcm.extend((0..2_400).map(|i| if i % 2 == 0 { 0.01 } else { -0.01 }));
+        let expected = write(&pcm, false, SAMPLES_PER_FRAME);
+        assert!(write(&pcm, true, SAMPLES_PER_FRAME).len() < expected.len());
+        let mut partial =
+            WavWriter::new_trimming_tail(Cursor::new(Vec::new()), SAMPLE_RATE_HZ).unwrap();
+        for packet in pcm.chunks(SAMPLES_PER_FRAME) {
+            partial.write_samples(packet).unwrap();
+        }
+        let (wav, samples) = partial.finish_partial_reporting().unwrap();
+        assert_eq!(samples, pcm.len());
+        assert_eq!(wav.into_inner(), expected);
     }
 
     /// A writer dropped without `finish` must still contain every sample it accepted.

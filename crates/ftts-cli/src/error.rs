@@ -65,6 +65,24 @@ pub enum FttsError {
 }
 
 impl FttsError {
+    /// Keep the original exit code and remediation when reporting a partial artifact.
+    pub(crate) fn with_detail(mut self, detail: &str) -> Self {
+        let message = match &mut self {
+            Self::Generic(message)
+            | Self::Usage(message)
+            | Self::ModelNotFound(message)
+            | Self::Input(message)
+            | Self::BudgetTimeout(message)
+            | Self::ArtifactFormat(message)
+            | Self::EnrollmentQualityRefusal(message)
+            | Self::Cancelled(message)
+            | Self::SessionTransport(message) => message,
+        };
+        message.push_str("; ");
+        message.push_str(detail);
+        self
+    }
+
     /// A stable, actionable next step for this failure class.
     ///
     /// Kept separate from the message so an agent can branch on remediation without parsing prose,

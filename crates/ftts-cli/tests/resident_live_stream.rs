@@ -38,9 +38,16 @@ fn write_line(stream: &mut TcpStream, value: Value) {
     writeln!(stream, "{value}").unwrap();
 }
 
-fn run_raw(truncate: bool) -> (Output, Vec<u8>, Vec<Value>) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ending {
+    Clean,
+    Truncated,
+    Capped,
+}
+
+fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>) {
     let root = std::env::temp_dir().join(format!(
-        "ftts-test-resident-raw-{truncate}-{}-{}",
+        "ftts-test-resident-output-{ending:?}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -80,12 +87,23 @@ fn run_raw(truncate: bool) -> (Output, Vec<u8>, Vec<Value>) {
     )
     .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+    let requested = file.map(|name| root.join(name));
+    let staged = file.map(|name| {
+        if name.ends_with(".wav") {
+            root.join(name)
+        } else {
+            root.join(format!("{name}.ftts-staging.wav"))
+        }
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ftts"));
+    if let Some(path) = &requested {
+        command.arg("say").arg("--output").arg(path);
+    } else {
+        command.args(["say", "--stream", "raw"]);
+    }
+    let mut child = command
         .args([
-            "say",
             "--robot",
-            "--stream",
-            "raw",
             "--packet-frames",
             "2",
             "--seed",
@@ -100,6 +118,7 @@ fn run_raw(truncate: bool) -> (Output, Vec<u8>, Vec<Value>) {
         .arg(TEXT)
         .env("FTTS_RESIDENT_DIR", state)
         .env("FTTS_NO_RESIDENT", "0")
+        .env("FTTS_TRIM_TAIL", "0")
         .env("FTTS_RESIDENT_SPAWN_WAIT_SECS", "1")
         .env("FTTS_RESIDENT_CLIENT_TIMEOUT_SECS", "10")
         .stdin(Stdio::null())
@@ -109,7 +128,31 @@ fn run_raw(truncate: bool) -> (Output, Vec<u8>, Vec<Value>) {
         .unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let (observed_tx, observed_rx) = mpsc::channel();
+    let watch = staged.clone();
     let consumer = thread::spawn(move || {
+        if let Some(wav) = watch {
+            let mut reader = BufReader::new(stdout);
+            let mut events = Vec::new();
+            let mut chunk = false;
+            let mut progress = false;
+            while !chunk || !progress {
+                let start = events.len();
+                assert!(reader.read_until(b'\n', &mut events).unwrap() != 0);
+                let record: Value = serde_json::from_slice(&events[start..]).unwrap();
+                chunk |= record["event"] == "audio_chunk";
+                progress |= record["event"] == "frame";
+            }
+            // With trimming disabled, the first packet must already be on disk.
+            assert_eq!(
+                fs::read(wav).unwrap()[44..],
+                i16::MAX
+                    .to_le_bytes()
+                    .repeat(FIRST_FRAMES * SAMPLES_PER_FRAME)
+            );
+            observed_tx.send(()).unwrap();
+            reader.read_to_end(&mut events).unwrap();
+            return events;
+        }
         let mut pcm = vec![0; FIRST_FRAMES * SAMPLES_PER_FRAME * 2];
         stdout
             .read_exact(&mut pcm)
@@ -140,7 +183,7 @@ fn run_raw(truncate: bool) -> (Output, Vec<u8>, Vec<Value>) {
             .recv_timeout(DEADLINE)
             .expect("CLI buffered the first packet waiting for more audio or the terminal header");
         write_line(&mut stream, json!({"packet_frames": 1}));
-        if truncate {
+        if ending == Ending::Truncated {
             stream.write_all(&(-1.0_f32).to_le_bytes()).unwrap();
             return;
         }
@@ -150,8 +193,8 @@ fn run_raw(truncate: bool) -> (Output, Vec<u8>, Vec<Value>) {
         write_line(
             &mut stream,
             json!({"ok": true, "language": "english", "frames": 3,
-            "samples": 3*SAMPLES_PER_FRAME, "stop_reason": "end_of_speech",
-            "frame_limit": 32, "prepared_token_count": 5}),
+            "samples": 3*SAMPLES_PER_FRAME, "stop_reason": (if ending == Ending::Capped {"frame_cap_reached"} else {"end_of_speech"}),
+            "frame_limit": (if ending == Ending::Capped {3} else {32}), "prepared_token_count": 5}),
         );
     });
     let output = child.wait_with_output().unwrap();
@@ -159,8 +202,34 @@ fn run_raw(truncate: bool) -> (Output, Vec<u8>, Vec<Value>) {
     server
         .join()
         .unwrap_or_else(|_| panic!("resident exchange failed; stderr: {stderr}"));
-    let pcm = consumer.join().unwrap();
-    let events = stderr
+    let stdout = consumer.join().unwrap();
+    let (pcm, diagnostics) = match staged {
+        None => (stdout, stderr),
+        Some(wav) => {
+            let bytes = fs::read(&wav).unwrap();
+            assert_eq!(&bytes[..4], b"RIFF");
+            assert_eq!(
+                u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
+                bytes.len() - 8
+            );
+            assert_eq!(
+                u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize,
+                bytes.len() - 44
+            );
+            if Some(&wav) != requested.as_ref() {
+                assert!(
+                    !requested.unwrap().exists(),
+                    "incomplete staged WAV must not be converted"
+                );
+                assert!(stderr.contains(&wav.display().to_string()), "{stderr}");
+            }
+            (
+                bytes[44..].to_vec(),
+                String::from_utf8(stdout).unwrap() + &stderr,
+            )
+        }
+    };
+    let events = diagnostics
         .lines()
         .map(|line| {
             serde_json::from_str(line)
@@ -172,7 +241,7 @@ fn run_raw(truncate: bool) -> (Output, Vec<u8>, Vec<Value>) {
 
 #[test]
 fn warm_stream_flushes_the_first_packet_before_accepting_more_audio() {
-    let (output, pcm, events) = run_raw(false);
+    let (output, pcm, events) = run_case(None, Ending::Clean);
     assert!(
         output.status.success(),
         "{}",
@@ -210,7 +279,7 @@ fn warm_stream_flushes_the_first_packet_before_accepting_more_audio() {
 
 #[test]
 fn truncated_warm_packet_preserves_only_the_committed_prefix_and_reports_failure() {
-    let (output, pcm, events) = run_raw(true);
+    let (output, pcm, events) = run_case(None, Ending::Truncated);
     assert!(!output.status.success());
     assert!(
         !events
@@ -241,4 +310,31 @@ fn truncated_warm_packet_preserves_only_the_committed_prefix_and_reports_failure
         last["message"].as_str().unwrap().contains("resident"),
         "{last}"
     );
+}
+
+#[test]
+fn warm_file_reports_audio_and_progress_before_the_resident_finishes() {
+    let (out, pcm, events) = run_case(Some("out.wav"), Ending::Clean);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(pcm.len(), 3 * SAMPLES_PER_FRAME * 2);
+    assert_eq!(events.last().unwrap()["audio_bytes"], pcm.len());
+}
+
+#[test]
+fn interrupted_file_requests_keep_a_valid_staged_wav_and_skip_the_encoder() {
+    for (ending, frames, exit_code) in [(Ending::Truncated, 2, 1), (Ending::Capped, 3, 5)] {
+        let (out, pcm, events) = run_case(Some("out.mp3"), ending);
+        assert_eq!(
+            out.status.code(),
+            Some(exit_code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(pcm.len(), frames * SAMPLES_PER_FRAME * 2);
+        assert_eq!(events.last().unwrap()["event"], "run_error");
+    }
 }

@@ -605,12 +605,12 @@ fn compressed_target_cancel_skips_the_encoder_and_keeps_the_staging_wav() {
 // ---------------------------------------------------------------- case 6
 
 /// Resident-enabled cancel: the client cancels while the DAEMON synthesizes; the
-/// client exits 6 with the documented discard wording, and the daemon survives to
+/// client exits 6 with a playable partial WAV, and the daemon survives to
 /// serve the next request warm.
 // SIGINT semantics are unix-only; the Windows cancel path is bead frankentts-37hv.
 #[cfg(unix)]
 #[test]
-fn resident_client_cancel_discards_and_the_daemon_survives() {
+fn resident_client_cancel_keeps_delivered_packets_and_the_daemon_survives() {
     if model_dir().is_none() {
         eprintln!(
             "receipt: {{\"test\":\"resident_cancel\",\"outcome\":\"skipped\",\"reason\":\"model directory unavailable\"}}"
@@ -648,9 +648,9 @@ fn resident_client_cancel_discards_and_the_daemon_survives() {
     };
     let pid_after_warm = daemon_pid("warmup");
 
-    // Buffered replies carry no progress events. Signal during the warm render;
-    // the client drops the connection and the daemon cancels its request token.
-    let long_out = dir.join("never.wav");
+    // Signal after the first live packet. The client closes its connection, and
+    // the daemon cancels the request while remaining available for the next one.
+    let long_out = dir.join("partial.wav");
     let stdout_path = dir.join("b-events.ndjson");
     let stderr_path = dir.join("b-noise.txt");
     let child = spawn_to_files(
@@ -659,25 +659,25 @@ fn resident_client_cancel_discards_and_the_daemon_survives() {
         &stdout_path,
         &stderr_path,
     );
-    std::thread::sleep(Duration::from_secs(25));
+    assert!(
+        wait_for_marker(
+            &stdout_path,
+            "\"event\":\"audio_chunk\"",
+            Duration::from_secs(300)
+        ),
+        "resident delivered no audio before cancellation"
+    );
     let (status, latency) = sigint_and_wait(child);
     assert_eq!(status.code().unwrap_or(-1), 6);
-    // The sink OPENS the output file before synthesis starts, so a discarded
-    // resident reply leaves a HEADER-ONLY WAV (zero samples) rather than no file —
-    // pin that exact, parseable shape.
-    assert_eq!(
-        validated_wav_data_size(&long_out, "discarded reply"),
-        0,
-        "a discarded resident reply must contain no audio samples"
-    );
-    // A v1-wire client sees NO audio events before the whole blob arrives; a
-    // discarded reply therefore delivered zero packets to stdout.
     let events = parse_and_validate(&stdout_path, "resident cancel events");
+    let delivered = chunk_bytes(&events);
     assert!(
-        !events
-            .iter()
-            .any(|event| event_name(event) == "audio_chunk"),
-        "a discarded resident run must not emit audio_chunk events"
+        delivered > 0,
+        "resident should have delivered at least one packet"
+    );
+    assert_eq!(
+        validated_wav_data_size(&long_out, "partial resident WAV"),
+        delivered
     );
     let terminal = terminal_event(
         &parse_and_validate(&stderr_path, "resident cancel stderr"),
@@ -686,8 +686,8 @@ fn resident_client_cancel_discards_and_the_daemon_survives() {
     assert_eq!(terminal["kind"], "cancelled");
     let message = terminal["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("resident") && message.contains("discarded"),
-        "terminal event must carry the discard disposition: {message}"
+        message.contains("partial WAV kept at") && message.contains(&*long_out.to_string_lossy()),
+        "terminal event must name the playable partial WAV: {message}"
     );
 
     // C: the daemon must have survived B and serve warm. Survival is a PID fact,

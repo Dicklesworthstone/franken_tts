@@ -959,11 +959,6 @@ impl PacketFrames {
         }
     }
 
-    /// Samples in one packet: frames times the codec's 1,920 samples per 80 ms frame.
-    const fn samples_per_packet(self) -> usize {
-        self.frames_per_packet() as usize * ftts_core::audio::SAMPLES_PER_FRAME
-    }
-
     const fn default_for(profile: ExecutionProfile) -> Self {
         match profile {
             ExecutionProfile::Interactive => Self::One,
@@ -1965,7 +1960,7 @@ fn trip_cancel_state(state: &CancelState) {
 /// accounting receipt.
 fn cancelled_run_disposition(audio: AudioOutput, plan: Option<&OutputPlan>) -> FttsError {
     let streamed_bytes = audio.byte_offset();
-    let samples = match audio.finish() {
+    let samples = match audio.finish_recording(false) {
         Ok(samples) => samples,
         Err(error) => {
             return FttsError::Cancelled(format!(
@@ -1975,17 +1970,34 @@ fn cancelled_run_disposition(audio: AudioOutput, plan: Option<&OutputPlan>) -> F
     };
     let message = match plan {
         None => format!("cancelled by signal after streaming {streamed_bytes} raw PCM bytes"),
-        Some(plan) if plan.format == OutputFormat::Wav => format!(
-            "cancelled after {samples} samples; partial WAV kept at {}",
-            plan.final_path.display()
-        ),
         Some(plan) => format!(
-            "cancelled after {samples} samples; encoding to {} skipped, partial WAV kept at {}",
-            plan.final_path.display(),
-            plan.wav_path.display()
+            "cancelled after {samples} samples; {}",
+            plan.partial_location()
         ),
     };
     FttsError::Cancelled(message)
+}
+
+/// A transport or synthesis failure after delivery must keep the complete packets already
+/// accepted by a file sink, under the original error's exit code.
+fn finalize_partial_on_failure(
+    audio: AudioOutput,
+    plan: Option<&OutputPlan>,
+    error: FttsError,
+) -> FttsError {
+    let Some(plan) = plan else { return error };
+    if audio.byte_offset() == 0 {
+        return error;
+    }
+    match audio.finish_recording(false) {
+        Ok(samples) => {
+            error.with_detail(&format!("{samples} samples; {}", plan.partial_location()))
+        }
+        Err(finalize_error) => error.with_detail(&format!(
+            "could not finalize partial WAV at {}: {finalize_error}",
+            plan.wav_path.display()
+        )),
+    }
 }
 
 fn run_say(
@@ -2591,7 +2603,7 @@ fn run_say_events(
                 } => Some((transcript.as_str(), codec_codes.as_slice())),
                 synth::VoiceConditioning::XVector(_) => None,
             },
-            raw_stream.then_some(resident::StreamOutput {
+            Some(resident::StreamOutput {
                 packet_frames: settings.packet_frames.frames_per_packet(),
                 deliver: &mut deliver,
             }),
@@ -2601,14 +2613,18 @@ fn run_say_events(
             &|| cancel.was_tripped(),
         );
         if cancel.was_tripped() {
-            if !raw_stream {
-                return Err(FttsError::Cancelled(
-                    "cancelled while the resident engine was serving the request; its buffered audio was discarded".to_owned(),
-                ));
-            }
             return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
         }
-        result?
+        match result {
+            Err(error) => {
+                return Err(finalize_partial_on_failure(
+                    audio,
+                    output_plan.as_ref(),
+                    error,
+                ));
+            }
+            Ok(result) => result,
+        }
     } else {
         None
     };
@@ -2629,7 +2645,7 @@ fn run_say_events(
         emit_stage(run, emit, &format!("resident-{state}"), "end", &mut seq)?;
     }
     let audio_result = match resident_audio {
-        Some(audio) => (audio, raw_stream),
+        Some(audio) => audio,
         None => {
             let loaded = match loaded {
                 Some(loaded) => loaded,
@@ -2755,7 +2771,7 @@ fn run_say_events(
                     None => produced,
                 }
             });
-            let produced = match produced {
+            match produced {
                 Ok(produced) => produced,
                 Err(error) => {
                     // A signal during synthesis outranks whatever refusal the abort
@@ -2764,36 +2780,24 @@ fn run_say_events(
                     if cancel.was_tripped() {
                         return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
                     }
-                    return Err(error);
+                    return Err(finalize_partial_on_failure(
+                        audio,
+                        output_plan.as_ref(),
+                        error,
+                    ));
                 }
-            };
-            (produced, true)
+            }
         }
     };
-    let (audio_result, live_streamed) = audio_result;
     emit_stage(run, emit, "synthesis", "end", &mut seq)?;
 
     // --- the output tail ---------------------------------------------------------------------
-    // The live path already wrote every packet and opened the `output` stage at the first
-    // one; only the buffered (resident) path packetizes here, post hoc.
-    if live_streamed {
-        if audio.byte_offset() == 0 {
-            // Zero-packet live runs are refused before this point today, but stage events
-            // come in pairs regardless of how the run evolves.
-            emit_stage(run, emit, "output", "begin", &mut seq)?;
-        }
-    } else {
-        let packet_samples = settings.packet_frames.samples_per_packet();
-        let packet_frame_count = settings.packet_frames.frames_per_packet();
+    if audio.byte_offset() == 0 {
         emit_stage(run, emit, "output", "begin", &mut seq)?;
-        for packet in audio_result.pcm.chunks(packet_samples) {
-            let event =
-                audio.write_packet(packet, output.raw_audio, run.run_id(), packet_frame_count)?;
-            emit(&event)?;
-        }
     }
     let streamed_bytes = audio.byte_offset();
-    let samples = audio.finish()?;
+    let clean_completion = audio_result.stop_reason.is_clean_completion();
+    let samples = audio.finish_recording(clean_completion)?;
     // `audio_bytes` must agree with `samples`, and `samples` now reports what the file really
     // holds after tail trimming. Deriving the byte count from it keeps `run_complete` internally
     // consistent instead of pairing a trimmed sample count with an untrimmed byte count. The raw
@@ -2803,7 +2807,7 @@ fn run_say_events(
     } else {
         samples * u64::from(ftts_core::audio::BITS_PER_SAMPLE / 8)
     };
-    if let Some(plan) = &output_plan {
+    if clean_completion && let Some(plan) = &output_plan {
         plan.finalize()?;
     }
     emit_stage(run, emit, "output", "end", &mut seq)?;
@@ -2811,10 +2815,10 @@ fn run_say_events(
     if let Some(trace) = generation_trace {
         trace.finish(&audio_result, samples)?;
     }
-    if !audio_result.stop_reason.is_clean_completion() {
+    if !clean_completion {
         // Partial output is finalized and preserved. Keep the closed robot v1 schema:
         // terminal run_error (exit 5), never a successful run_complete on a capped take.
-        return Err(FttsError::BudgetTimeout(format!(
+        let error = FttsError::BudgetTimeout(format!(
             "{} after {} frames (limit {}); partial audio preserved; {}",
             audio_result.stop_reason,
             audio_result.frames,
@@ -2823,7 +2827,11 @@ fn run_say_events(
                 .stop_reason
                 .remedy()
                 .unwrap_or("inspect the generation receipt"),
-        )));
+        ));
+        return Err(match &output_plan {
+            Some(plan) => error.with_detail(&plan.partial_location()),
+            None => error,
+        });
     }
 
     let mut complete = run.event(robot::EventType::RunComplete);
@@ -2938,6 +2946,18 @@ impl OutputPlan {
             wav_path,
             format,
         })
+    }
+
+    fn partial_location(&self) -> String {
+        if self.format == OutputFormat::Wav {
+            format!("partial WAV kept at {}", self.wav_path.display())
+        } else {
+            format!(
+                "encoding to {} skipped, partial WAV kept at {}",
+                self.final_path.display(),
+                self.wav_path.display()
+            )
+        }
     }
 
     /// Encodes the staged WAV into the requested container and removes the staging file.
@@ -3223,13 +3243,22 @@ impl AudioOutput {
     ///
     /// If the header cannot be rewritten.
     pub fn finish(self) -> Result<u64, FttsError> {
+        self.finish_recording(true)
+    }
+
+    fn finish_recording(self, clean_completion: bool) -> Result<u64, FttsError> {
         let mut samples = self.samples_written;
         if let AudioSink::Wav(writer) = self.sink {
             // Report what the FILE contains, not what was handed to the sink. Tail trimming makes
             // those differ, and `run_complete.samples` claiming audio the file does not hold is a
             // false number in a machine-readable stream: a consumer that trusts it computes the
             // wrong duration. `finish_reporting` exists precisely to close that gap.
-            let (_, written) = writer.finish_reporting().map_err(|error| {
+            let finished = if clean_completion {
+                writer.finish_reporting()
+            } else {
+                writer.finish_partial_reporting()
+            };
+            let (_, written) = finished.map_err(|error| {
                 FttsError::Generic(format!("cannot finalize the WAV header: {error}"))
             })?;
             samples = written as u64;
