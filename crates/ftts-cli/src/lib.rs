@@ -2559,9 +2559,8 @@ fn run_say_events(
     let seed = cli.seed.unwrap_or(0);
 
     // The signal bridge goes up before anything slow: a SIGINT during the resident
-    // round-trip must land somewhere even though the wire protocol cannot cancel
-    // the daemon. Inline synthesis shares this token, so one handler serves both
-    // paths (bead frankentts-astz).
+    // round-trip closes the connection so the daemon cancels its active render.
+    // Inline synthesis shares this token.
     let cancel = std::sync::Arc::new(CancelState::new());
     install_cancel_handler(cancel.clone());
 
@@ -2590,9 +2589,7 @@ fn run_say_events(
             // whenever the whole utterance happens to finish (g4zq).
             &|| cancel.was_tripped(),
         )?;
-        // The daemon finished anyway — the wire has no cancel op — but honoring the request
-        // means discarding the reply, not shipping audio the user asked us to stop
-        // making. Same terminal shape as an inline cancel: run_error, exit 6.
+        // A signal racing a completed reply still discards it, as on the inline path.
         if audio.is_some() && cancel.was_tripped() {
             return Err(FttsError::Cancelled(
                 "cancelled while the resident engine was serving the request; its \

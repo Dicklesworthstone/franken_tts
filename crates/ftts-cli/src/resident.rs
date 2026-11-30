@@ -20,6 +20,8 @@
 //! mismatch, malformed reply) falls back to the classic in-process load. Only a genuine
 //! synthesis error crosses the wire as an error, carrying its exit-code class.
 
+mod peer;
+
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -261,12 +263,8 @@ pub fn try_synthesize(
     try_synthesize_interruptible(bundle, request, &|| false)
 }
 
-/// [`try_synthesize`], but the reply wait honors `tripped`: the wire has no
-/// cancel op, so the daemon finishes and discards server-side by its own contract —
-/// the CLIENT must not sit deaf on a blocking read while a SIGINT has already been
-/// consumed (bead frankentts-say-sigint-latency-resident-g4zq). The reply-phase read
-/// therefore polls in short slices and returns `Cancelled` as soon as the predicate
-/// fires; connect/spawn phases stay best-effort exactly as before.
+/// Poll the reply for cancellation. Dropping the client connection releases
+/// the daemon's render at the engine's next cancellation checkpoint.
 pub fn try_synthesize_interruptible(
     bundle: &ModelBundle,
     request: &WireRequest<'_>,
@@ -437,6 +435,7 @@ fn request_line(
     let mut header = json!({
         "protocol": PROTOCOL,
         "op": "synthesize",
+        "cancel_on_disconnect": true,
         "synthesis_limits": synthesis_limits(&ftts_core::process_engine_config()),
         "token": token,
         "version": env!("CARGO_PKG_VERSION"),
@@ -508,7 +507,7 @@ fn roundtrip(
         if tripped() {
             return Err(FttsError::Cancelled(
                 "cancelled while the resident engine was serving the request; its \
-                 completed audio was discarded"
+                 pending audio was discarded"
                     .to_owned(),
             ));
         }
@@ -988,21 +987,34 @@ fn handle_connection(
         .with_normalization_trace(trace);
     let cancellation = ftts_core::CancellationToken::new();
     let observer = |_event: ftts_core::SynthesisEvent| {};
-    match crate::synth::synthesize(
-        loaded,
-        engine,
-        &synthesis_request,
-        &voice,
-        seed,
-        &cancellation,
-        &observer,
-        // The wire protocol has no per-request profile and replies with one whole
-        // buffer, so packet size is invisible to clients; 4 preserves the daemon's
-        // historical decode cadence.
-        4,
-        None,
-        None,
-    ) {
+    let render = || {
+        crate::synth::synthesize(
+            loaded,
+            engine,
+            &synthesis_request,
+            &voice,
+            seed,
+            &cancellation,
+            &observer,
+            // The wire protocol has no per-request profile and replies with one whole
+            // buffer, so packet size is invisible to clients; 4 preserves the daemon's
+            // historical decode cadence.
+            4,
+            None,
+            None,
+        )
+    };
+    // Older clients may half-close the request and still expect the full reply.
+    // Watch only callers which explicitly keep the write half alive.
+    let result = if request.get("cancel_on_disconnect").and_then(Value::as_bool) == Some(true) {
+        match peer::while_connected(&stream, || cancellation.cancel(), render) {
+            Ok(result) => result,
+            Err(_) => return, // transport failure: the client can retry inline
+        }
+    } else {
+        render()
+    };
+    match result {
         Ok(audio) => {
             let header = json!({
                 "ok": true,

@@ -606,8 +606,7 @@ fn compressed_target_cancel_skips_the_encoder_and_keeps_the_staging_wav() {
 
 /// Resident-enabled cancel: the client cancels while the DAEMON synthesizes; the
 /// client exits 6 with the documented discard wording, and the daemon survives to
-/// serve the next request warm (its serial loop finishing the orphaned request is
-/// the pinned v1 behavior — the wire has no cancel op).
+/// serve the next request warm.
 // SIGINT semantics are unix-only; the Windows cancel path is bead frankentts-37hv.
 #[cfg(unix)]
 #[test]
@@ -649,14 +648,8 @@ fn resident_client_cancel_discards_and_the_daemon_survives() {
     };
     let pid_after_warm = daemon_pid("warmup");
 
-    // B: long run, cancelled WHILE THE DAEMON SYNTHESIZES. On the v1 wire the client
-    // sees no events until the whole blob arrives (the post-synthesis packetizer
-    // emits them), so an event marker here would fire only after completion — the
-    // trigger must be wall-clock (the battery spec allows exactly this for
-    // real-signal cases). The daemon is warm from A, so by 25 s in, generation is
-    // well underway. SIGINT sets the client's flag; the client stays blocked on the
-    // wire until the daemon finishes, then discards and exits 6 — the documented v1
-    // boundary this case pins.
+    // Buffered replies carry no progress events. Signal during the warm render;
+    // the client drops the connection and the daemon cancels its request token.
     let long_out = dir.join("never.wav");
     let stdout_path = dir.join("b-events.ndjson");
     let stderr_path = dir.join("b-noise.txt");
