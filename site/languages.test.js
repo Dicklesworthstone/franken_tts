@@ -83,7 +83,7 @@ async function exerciseLanguageContract(api, workerSource, coreSource) {
             async getFileHandle() {
               return {
                 async createSyncAccessHandle() {
-                  return { read: (view) => view.length, close() {} };
+                  return { getSize: () => 32, read: (view) => view.length, close() {} };
                 },
               };
             },
@@ -105,7 +105,7 @@ async function exerciseLanguageContract(api, workerSource, coreSource) {
 return {
   setEngine(value) {
     engine = value;
-    coldLayout = { asset: "test.fttsq", rowBase: 0, rowBytes: 4 };
+    coldLayout = { asset: "test.fttsq", rowBase: 0, rowBytes: 4, rowCount: 8 };
   },
   request(data) { self.onmessage({ data }); return queue; }
 };`,

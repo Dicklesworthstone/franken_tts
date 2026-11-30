@@ -1,0 +1,343 @@
+// The actual worker parsers and staging path with sparse OPFS test doubles.
+// Run: node site/model-layout.test.js
+// No model payloads, browser, or Wasm computation are needed for these boundaries.
+import { readFileSync } from "node:fs";
+
+async function exerciseModelLayoutContract(workerSource) {
+  let checks = 0;
+  const check = (condition, message) => {
+    checks++;
+    if (!condition) throw new Error(message);
+  };
+  const refuses = async (operation, message) => {
+    let error;
+    try { await operation(); } catch (caught) { error = caught; }
+    check(Boolean(error), message);
+    return error;
+  };
+  const copy = (value) => JSON.parse(JSON.stringify(value));
+  const encoder = new TextEncoder();
+  const embeddingBytes = 151936 * 2048 * 2;
+  const baseDirectory = () => ({
+    sections: [
+      { name: "hot", access_class: "HOT_RECURRENT_TALKER", offset: 4096, length: 16 },
+      { name: "cold", access_class: "COLD_TEXT_EMBEDDING", offset: 8192, length: embeddingBytes },
+    ],
+    tensors: [{
+      name: "talker.model.text_embedding.weight",
+      section: "cold", dtype: "bf16", shape: [151936, 2048],
+      offset: 0, length: embeddingBytes,
+    }],
+  });
+  const artifact = (directory = baseDirectory(), size = 8192 + embeddingBytes) => {
+    const json = encoder.encode(JSON.stringify(directory));
+    const bytes = new Uint8Array(20 + json.length);
+    bytes.set([70, 84, 84, 83, 81, 0, 0, 0]);
+    new DataView(bytes.buffer).setUint32(8, 1, true);
+    new DataView(bytes.buffer).setBigUint64(12, BigInt(json.length), true);
+    bytes.set(json, 20);
+    return { bytes, size };
+  };
+  const baseCodec = () => ({
+    "__metadata__": { source: "decoder prefix of full checkpoint" },
+    "decoder.a": { dtype: "F32", shape: [1], data_offsets: [0, 4] },
+    "decoder.b": { dtype: "F32", shape: [2], data_offsets: [4, 12] },
+    // This absent suffix is deliberate in the real browser cache.
+    "encoder.a": { dtype: "F32", shape: [100], data_offsets: [12, 412] },
+  });
+  const codec = (header = baseCodec(), payloadBytes = 12) => {
+    const json = encoder.encode(JSON.stringify(header));
+    const bytes = new Uint8Array(8 + json.length);
+    new DataView(bytes.buffer).setBigUint64(0, BigInt(json.length), true);
+    bytes.set(json, 8);
+    return { bytes, size: bytes.length + payloadBytes };
+  };
+
+  // Files are sparse: the hundreds of MB of cold weights are represented by
+  // size alone. Only requested rows are generated, so allocation checks cannot
+  // accidentally allocate the malformed sizes they are meant to reject.
+  function makeRoot(files, syncMode, short = () => false) {
+    const stats = { opens: 0, closes: 0, files: 0, reads: [] };
+    function fill(name, offset, requested, destination) {
+      const source = files[name];
+      let length = Math.max(0, Math.min(requested, source.size - offset));
+      if (short(name, offset, requested)) length = Math.max(0, length - 1);
+      stats.reads.push({ name, offset, requested, length });
+      for (let i = 0; i < length; i++) {
+        destination[i] = source.bytes[offset + i] ?? ((offset + i) % 251);
+      }
+      return length;
+    }
+    const root = {
+      async getFileHandle(name) {
+        if (!files[name]) throw new Error("missing file " + name);
+        const fileHandle = {
+          async getFile() {
+            stats.files++;
+            return {
+              size: files[name].size,
+              slice(start, end) {
+                return {
+                  async arrayBuffer() {
+                    const out = new Uint8Array(Math.max(0, Math.min(end, files[name].size) - start));
+                    const length = fill(name, start, out.length, out);
+                    return out.buffer.slice(0, length);
+                  },
+                };
+              },
+            };
+          },
+        };
+        if (syncMode) fileHandle.createSyncAccessHandle = async () => {
+          stats.opens++;
+          let closed = false;
+          return {
+            getSize: () => files[name].size,
+            read(view, { at }) { return fill(name, at, view.byteLength, view); },
+            close() {
+              check(!closed, "a sync handle is closed exactly once");
+              closed = true;
+              stats.closes++;
+            },
+          };
+        };
+        return fileHandle;
+      },
+    };
+    return { root, stats };
+  }
+
+  const importLine = 'import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";';
+  check(workerSource.split(importLine).length === 2, "one language import boundary");
+  check(workerSource.split("} = await import(PKG);").length === 2, "one Wasm import boundary");
+  const executable = workerSource
+    .replace(importLine, "")
+    .replace("} = await import(PKG);", "} = dependencies;")
+    .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const evaluate = new AsyncFunction("dependencies", "self", "navigator", "console", "TextDecoder",
+    executable + "\nreturn { planCodecDecoderOnly, readColdLayout, readColdRows, handleMessage };");
+  function makeWorker(root) {
+    const replies = [];
+    const staging = { created: 0, freed: 0, pushed: [] };
+    class ModelStaging {
+      constructor() { staging.created++; }
+      reserve_fttsq_hot_prefix() {}
+      push_fttsq() {}
+      finish_artifact() {}
+      push_codec_tensor(name, bytes) { staging.pushed.push({ name, bytes: [...bytes] }); }
+      finish_codec() {}
+      filled() { return 0; }
+      free() { staging.freed++; }
+    }
+    const dependencies = { ModelStaging, WasmEngine: { from_staging: () => ({}) } };
+    return evaluate(
+      dependencies, { crossOriginIsolated: false, postMessage: (data) => replies.push(data) },
+      { userAgent: "model-layout-test", storage: { getDirectory: async () => root } },
+      { error() {} }, TextDecoder,
+    ).then((api) => ({ api, replies, staging }));
+  }
+  const { api } = await makeWorker({});
+  async function closedAfter(rootState, operation) {
+    const result = await operation();
+    check(rootState.stats.opens === rootState.stats.closes, "model read releases every sync handle");
+    return result;
+  }
+
+  for (const syncMode of [true, false]) {
+    const fttsq = artifact();
+    const st = makeRoot({ model: fttsq }, syncMode);
+    const layout = await closedAfter(st, () => api.readColdLayout(st.root, "model"));
+    check(layout.hotBytes === 8192 && layout.rowBase === 8192, "hot prefix and cold row base");
+    check(layout.rowCount === 151936 && layout.rowBytes === 4096, "fixed Wasm BF16 geometry");
+    const readsBefore = st.stats.reads.length;
+    const ids = [0, 7, 151935];
+    const rows = await closedAfter(st, () => api.readColdRows(st.root, layout, ids));
+    check(rows.length === 3 * 4096, "only selected rows are materialized");
+    for (let i = 0; i < ids.length; i++) {
+      const base = 8192 + ids[i] * 4096;
+      check(rows[i * 4096] === base % 251 && rows[(i + 1) * 4096 - 1] === (base + 4095) % 251,
+        "row bytes are exact and ordered");
+    }
+    check(st.stats.reads.length === readsBefore + 3, "one exact read per requested row");
+    check((await api.readColdRows(st.root, layout, [])).length === 0, "empty selection needs no allocation");
+    if (!syncMode) check(st.stats.files === 2, "one File snapshot per parser/row operation");
+
+    for (const ids of [[-1], [151936], [1.5], [1, 1], [2, 1], [NaN]]) {
+      const before = st.stats.reads.length;
+      await refuses(() => api.readColdRows(st.root, layout, ids), "invalid row ids refused");
+      check(st.stats.reads.length === before, "invalid ids rejected before disk access");
+    }
+    await refuses(() => api.readColdRows(st.root, layout, { length: 40000 }),
+      "oversized row buffer refused before allocation or iteration");
+    await refuses(() => api.readColdRows(st.root, { ...layout, rowBase: Number.MAX_SAFE_INTEGER }, [1]),
+      "overflowing row address refused");
+    check(st.stats.opens === st.stats.closes, "failed row range closes its handle");
+
+    const d = baseDirectory();
+    d.sections.push({ name: "cold-two", access_class: "COLD_TEXT_EMBEDDING",
+      offset: 16384, length: embeddingBytes });
+    d.sections[1].length = 16;
+    d.tensors[0].section = "cold-two";
+    const multiple = makeRoot({ model: artifact(d, 16384 + embeddingBytes) }, syncMode);
+    const later = await api.readColdLayout(multiple.root, "model");
+    check(later.hotBytes === 8192 && later.rowBase === 16384,
+      "minimum cold prefix and actual tensor owner remain distinct");
+    check((await api.readColdRows(multiple.root, later, [0]))[0] === 16384 % 251,
+      "later cold section supplies its own embedding bytes");
+
+    const codecState = makeRoot({ codec: codec() }, syncMode);
+    const plan = await closedAfter(codecState, () => api.planCodecDecoderOnly(codecState.root, "codec"));
+    check(plan.tensors.length === 2 && plan.totalBytes === 12, "decoder-only prefix keeps all decoder tensors");
+    check(plan.tensors[0].name === "decoder.a" && plan.tensors[1].at === plan.tensors[0].at + 4,
+      "decoder plan uses payload-relative offsets in source order");
+
+    // Exact-read checks include synchronous reads that zero-fill the unread tail,
+    // not only truncated Blob slices, and always release the exclusive file lock.
+    for (const [name, file, operation, fault] of [
+      ["model", artifact(), (root) => api.readColdLayout(root, "model"), (at) => at === 0],
+      ["model", artifact(), (root) => api.readColdLayout(root, "model"), (at) => at === 20],
+      ["model", artifact(), (root) => api.readColdRows(root, layout, [0]), (at) => at === 8192],
+      ["codec", codec(), (root) => api.planCodecDecoderOnly(root, "codec"), (at) => at === 8],
+    ]) {
+      const state = makeRoot({ [name]: file }, syncMode, (_, at) => fault(at));
+      await refuses(() => operation(state.root), "short metadata/row read must fail");
+      check(state.stats.opens === state.stats.closes, "short read releases its sync handle");
+    }
+
+    // Exercise the real nested pushCodecTensors and error cleanup in handleMessage.
+    const model = artifact();
+    const audio = codec();
+    const files = { model, codec: audio };
+    for (const fault of [null, "codec", "model"]) {
+      const state = makeRoot(files, syncMode, (name, at, wanted) =>
+        fault === "codec" ? name === "codec" && at >= audio.bytes.length
+          : fault === "model" && name === "model" && at === 0 && wanted === 8192);
+      const worker = await makeWorker(state.root);
+      await worker.api.handleMessage({ data: { type: "load", requestId: 1,
+        fttsq: { asset: "model", bytes: model.size }, codec: { asset: "codec", bytes: audio.size },
+        vocab: "{}", merges: "", tokenizerConfig: "{}" } });
+      const reply = worker.replies.find((entry) => entry.type === "load");
+      check(reply.ok === (fault === null), "load must refuse short staging reads in either OPFS mode");
+      check(worker.staging.pushed.length === (fault === null ? 2 : 0),
+        "short payloads never reach Wasm staging");
+      check(worker.staging.freed === (fault === null ? 0 : 1), "failed load frees its staging state");
+      check(state.stats.opens === state.stats.closes, "load releases every OPFS handle");
+    }
+  }
+
+  // The browser's row-buffer guard must preserve the full Wasm context budget.
+  // Stop at file lookup so this acceptance check allocates no 128 MiB payload.
+  const contextRows = Array.from({ length: 32768 + 3 }, (_, index) => index);
+  const contextError = await refuses(() => api.readColdRows({
+    async getFileHandle() { throw new Error("reached row lookup"); },
+  }, { asset: "model", rowBase: 8192, rowBytes: 4096, rowCount: 151936 }, contextRows),
+  "context-sized row discovery reaches file lookup");
+  check(contextError.message === "reached row lookup", "cold-row cap preserves accepted Wasm contexts");
+
+  for (const [mutate, label] of [
+    [(f) => { f.bytes[7] = 1; }, "all eight magic bytes"],
+    [(f) => { new DataView(f.bytes.buffer).setUint32(8, 0, true); }, "version zero"],
+    [(f) => { new DataView(f.bytes.buffer).setUint32(8, 2, true); }, "future version"],
+    [(f) => { f.size = 19; }, "truncated fixed prefix"],
+    [(f) => { new DataView(f.bytes.buffer).setBigUint64(12, 2n ** 64n - 1n, true); }, "u64 overflow"],
+    [(f) => { new DataView(f.bytes.buffer).setBigUint64(12, 64n * 1024n * 1024n + 1n, true); }, "header cap"],
+    [(f) => { f.size = f.bytes.length - 1; }, "directory past EOF"],
+    [(f) => { f.bytes[20] = 255; }, "invalid UTF-8"],
+  ]) {
+    const file = artifact();
+    mutate(file);
+    const st = makeRoot({ model: file }, true);
+    await refuses(() => api.readColdLayout(st.root, "model"), "refuse " + label);
+    check(st.stats.reads.every((read) => read.requested <= 4096), "no huge read for " + label);
+    check(st.stats.opens === st.stats.closes, "handle closed for " + label);
+  }
+
+  const badDirectories = [
+    (d) => { d.sections = null; },
+    (d) => { d.sections = Array.from({ length: 65 }, () => d.sections[0]); },
+    (d) => { d.sections[1].name = "hot"; },
+    (d) => { d.sections[1].offset = -1; },
+    (d) => { d.sections[1].offset = 8192.5; },
+    (d) => { d.sections[1].offset = Number.MAX_SAFE_INTEGER + 1; },
+    (d) => { d.sections[1].offset = Number.MAX_SAFE_INTEGER; },
+    (d) => { d.sections[0].offset = 1; },
+    (d) => { d.sections[0].length = 8192; },
+    (d) => { d.sections[1].access_class = "METADATA"; },
+    (d) => { d.sections.push({ name: "late", access_class: "METADATA", offset: 8192 + embeddingBytes, length: 0 }); },
+    (d) => { d.tensors[0].section = "hot"; },
+    (d) => { d.tensors[0].section = "absent"; },
+    (d) => { d.tensors[0].dtype = "f32"; },
+    (d) => { d.tensors[0].shape = [151936]; },
+    (d) => { d.tensors[0].shape = [151935, 2048]; },
+    (d) => { d.tensors[0].shape = [151936, 2047]; },
+    (d) => { d.tensors[0].length--; },
+    (d) => { d.tensors[0].offset = 2; },
+    (d) => { d.tensors.push(copy(d.tensors[0])); },
+  ];
+  for (const mutate of badDirectories) {
+    const d = baseDirectory();
+    mutate(d);
+    const st = makeRoot({ model: artifact(d) }, true);
+    await refuses(() => api.readColdLayout(st.root, "model"), "malformed cold geometry refused");
+    check(st.stats.opens === st.stats.closes, "invalid directory releases its handle");
+  }
+
+  for (const mutate of [
+    (h) => { h["decoder.a"] = null; },
+    (h) => { delete h["decoder.a"].data_offsets; },
+    (h) => { h["decoder.a"].data_offsets = [0, 1, 4]; },
+    (h) => { h["decoder.a"].data_offsets = [4, 0]; },
+    (h) => { h["decoder.a"].data_offsets = [-4, 0]; },
+    (h) => { h["decoder.a"].data_offsets = [0.5, 4.5]; },
+    (h) => { h["decoder.a"].data_offsets = [12, 16]; },
+    (h) => { h["decoder.a"].dtype = "BF16"; },
+    (h) => { h["decoder.a"].shape = [2]; },
+    (h) => { h["decoder.a"].shape = [-1]; },
+    (h) => { h["decoder.a"].shape = [1.5]; },
+    (h) => { h["decoder.a"].shape = [2 ** 32 + 1]; },
+    (h) => { h["decoder.a"].shape = [2 ** 32, 2 ** 32]; },
+    (h) => { h["decoder.b"].data_offsets = [0, 8]; },
+    (h) => { delete h["decoder.a"]; delete h["decoder.b"]; },
+  ]) {
+    const h = baseCodec();
+    mutate(h);
+    const st = makeRoot({ codec: codec(h) }, true);
+    await refuses(() => api.planCodecDecoderOnly(st.root, "codec"), "malformed codec geometry refused");
+    check(st.stats.opens === st.stats.closes, "invalid codec releases its handle");
+  }
+  for (const declared of [2n ** 64n - 1n, 64n * 1024n * 1024n + 1n, 1000n]) {
+    const f = codec();
+    new DataView(f.bytes.buffer).setBigUint64(0, declared, true);
+    const st = makeRoot({ codec: f }, true);
+    await refuses(() => api.planCodecDecoderOnly(st.root, "codec"), "oversized codec header refused");
+    check(st.stats.reads.length === 1, "bad length rejected before header allocation");
+    check(st.stats.opens === st.stats.closes, "header refusal closes its handle");
+  }
+  for (const [shape, bytes, accepted] of [
+    [[1536, 768, 16], 75497472, true], // real largest pinned decoder tensor
+    [[128 * 1024 * 1024 / 4], 128 * 1024 * 1024, true],
+    [[128 * 1024 * 1024 / 4 + 1], 128 * 1024 * 1024 + 4, false],
+  ]) {
+    const f = codec({ "decoder.large": { dtype: "F32", shape, data_offsets: [0, bytes] } }, bytes);
+    const st = makeRoot({ codec: f }, true);
+    if (accepted) {
+      const plan = await api.planCodecDecoderOnly(st.root, "codec");
+      check(plan.totalBytes === bytes, "valid large tensor metadata passes without loading its payload");
+    } else {
+      const worker = await makeWorker(st.root);
+      await worker.api.handleMessage({ data: { type: "load", requestId: 3,
+        codec: { asset: "codec", bytes: f.size } } });
+      check(worker.replies.find((reply) => reply.type === "load").ok === false, "oversized tensor rejected");
+      check(worker.staging.created === 0, "tensor cap enforced before Wasm staging allocation");
+    }
+    check(st.stats.reads.length === 2, "metadata validation never reads a tensor payload");
+    check(st.stats.opens === st.stats.closes, "large-tensor plan closes its handle");
+  }
+  return checks;
+}
+
+const checked = await exerciseModelLayoutContract(
+  readFileSync(new URL("./engine-worker.js", import.meta.url), "utf8"),
+);
+console.log("ok: " + checked + " model layout and staging assertions (no model/audio certification)");

@@ -258,150 +258,266 @@ function reply(type, payload, transfer = []) {
 /// So the header is rewritten here to describe the decoder alone, and only those payload bytes are
 /// streamed. Nothing is dropped that synthesis reads, nothing is reordered within a tensor, and
 /// the engine parses an ordinary safetensors file that happens to be smaller.
-async function planCodecDecoderOnly(root, asset) {
-  const handle = await root.getFileHandle(asset);
-  const sync = handle.createSyncAccessHandle ? await handle.createSyncAccessHandle() : null;
-  const at = async (offset, length) => {
-    const buffer = new Uint8Array(length);
-    if (sync) {
-      sync.read(buffer, { at: offset });
-      return buffer;
-    }
-    const file = await handle.getFile();
-    return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
-  };
-  try {
-    const lengthBytes = await at(0, 8);
-    const headerLength = Number(
-      new DataView(lengthBytes.buffer, lengthBytes.byteOffset, 8).getBigUint64(0, true),
-    );
-    const header = JSON.parse(new TextDecoder().decode(await at(8, headerLength)));
-    const payloadBase = 8 + headerLength;
+// These reads precede Rust's artifact parser. The cache's verified marker avoids
+// rehashing unchanged-length files, so even metadata must be treated as untrusted.
+const MODEL_HEADER_LIMIT = 64 * 1024 * 1024; // same cap as both native readers
+const MODEL_TENSOR_LIMIT = 16_384;
+// checked_target_ids admits fewer than 32768 wrapped tokens; row discovery
+// also includes the three fixed TTS IDs. Preserve that full Wasm input budget.
+const COLD_ROW_BUFFER_LIMIT = (32_768 + 3) * 4096;
+const CODEC_TENSOR_LIMIT = 128 * 1024 * 1024; // pinned decoder's largest tensor is 72 MiB
+const TEXT_EMBEDDING_ROWS = 151_936;
+const TEXT_EMBEDDING_WIDTH = 2_048;
 
-    // Sorted by source offset so the reads stay sequential across a 0.68 GB file.
-    const kept = Object.entries(header)
-      .filter(([name, entry]) => name.startsWith("decoder.") && entry?.data_offsets)
-      .sort((a, b) => a[1].data_offsets[0] - b[1].data_offsets[0]);
-    if (kept.length === 0) throw new Error("codec file declares no decoder tensors");
+function modelInteger(value, name) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error("invalid nonnegative integer for " + name);
+  }
+  return value;
+}
 
-    // Reassign offsets contiguously in the order the bytes will be pushed, so the rewritten
-    // header describes exactly the stream the engine is about to receive.
-    // Just where each tensor lives. Nothing is rewritten into a new container: the engine takes
-    // tensors by name now, so the header this used to synthesize was a step that existed only to
-    // be parsed straight back apart.
-    const tensors = [];
-    let cursor = 0;
-    for (const [name, entry] of kept) {
-      const [start, end] = entry.data_offsets;
-      const length = end - start;
-      if (entry.dtype !== "F32") {
-        throw new Error(`codec tensor ${name} is ${entry.dtype}; the engine widens f32 only`);
-      }
-      tensors.push({ name, at: payloadBase + start, length });
-      cursor += length;
-    }
-
-    return { tensors, totalBytes: cursor, asset };
-  } finally {
-    sync?.close();
+function modelRange(offset, length, limit, name) {
+  modelInteger(offset, name + " offset");
+  modelInteger(length, name + " length");
+  if (offset > limit || length > limit - offset) {
+    throw new Error(name + " lies outside its model file or section");
   }
 }
 
-/// Where the cold text embedding lives inside the artifact, read from the artifact itself.
-///
-/// The `.fttsq` header is `magic(8) | version(4) | directoryLength(8) | directoryJSON`, all at the
-/// head of the file, so this costs one small read regardless of how large the artifact is.
-///
-/// Nothing here is hardcoded on purpose. The byte offset where staging stops and the offset each
-/// embedding row is read from both come from the directory the artifact declares about itself, so
-/// a re-exported model with a different layout cannot silently desynchronize the two sides — and
-/// the engine independently re-derives the same prefix length at hydration and refuses a mismatch.
+async function openModelFile(root, asset) {
+  const handle = await root.getFileHandle(asset);
+  const sync = handle.createSyncAccessHandle ? await handle.createSyncAccessHandle() : null;
+  try {
+    // Keep one File snapshot in the fallback path; do not recreate a multi-GB
+    // snapshot per row. Sync handles retain their exclusive lock until close().
+    const file = sync ? null : await handle.getFile();
+    const size = modelInteger(sync ? sync.getSize() : file.size, "model file size");
+    const readInto = async (offset, view) => {
+      modelRange(offset, view.byteLength, size, "model read");
+      let read;
+      if (sync) {
+        read = sync.read(view, { at: offset });
+      } else {
+        const bytes = new Uint8Array(await file.slice(offset, offset + view.byteLength).arrayBuffer());
+        read = bytes.byteLength;
+        if (read === view.byteLength) view.set(bytes);
+      }
+      if (read !== view.byteLength) {
+        throw new Error("short model read at " + offset + ": " + read + "/" + view.byteLength);
+      }
+    };
+    return {
+      size,
+      readInto,
+      async read(offset, length) {
+        // Validate before allocating, not only when the destination is filled.
+        modelRange(offset, length, size, "model read");
+        const bytes = new Uint8Array(length);
+        await readInto(offset, bytes);
+        return bytes;
+      },
+      close() { sync?.close(); },
+    };
+  } catch (error) {
+    sync?.close();
+    throw error;
+  }
+}
+
+function modelHeaderLength(prefix, offset, available) {
+  const value = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength).getBigUint64(offset, true);
+  // Compare as u64 first: Number() would round values above 2^53.
+  if (value > BigInt(MODEL_HEADER_LIMIT) || value > BigInt(available)) {
+    throw new Error("model header length exceeds its file or the 64 MiB limit");
+  }
+  return Number(value);
+}
+
+function modelObject(value, name) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(name + " must be an object");
+  }
+  return value;
+}
+
+async function planCodecDecoderOnly(root, asset) {
+  const file = await openModelFile(root, asset);
+  try {
+    const prefix = await file.read(0, 8);
+    const headerLength = modelHeaderLength(prefix, 0, file.size - 8);
+    const header = modelObject(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await file.read(8, headerLength))),
+      "codec header",
+    );
+    const payloadBase = 8 + headerLength;
+    const entries = Object.entries(header).filter(([name]) => name !== "__metadata__");
+    if (entries.length > MODEL_TENSOR_LIMIT) throw new Error("too many codec tensors");
+
+    // The cached file intentionally retains the original header but only the
+    // decoder payload. Encoder ranges beyond EOF are valid for this prefix.
+    const tensors = [];
+    for (const [name, value] of entries) {
+      if (!name.startsWith("decoder.")) continue;
+      const entry = modelObject(value, "codec tensor " + name);
+      if (entry.dtype !== "F32") {
+        throw new Error("codec tensor " + name + " must use F32");
+      }
+      if (!Array.isArray(entry.shape) || entry.shape.length > 8) {
+        throw new Error("invalid shape for codec tensor " + name);
+      }
+      let elements = 1;
+      for (const dimension of entry.shape) {
+        modelInteger(dimension, name + " dimension");
+        if (dimension > 2 ** 32 || !Number.isSafeInteger(elements * dimension)) {
+          throw new Error("codec tensor " + name + " shape is too large");
+        }
+        elements *= dimension;
+      }
+      if (!Array.isArray(entry.data_offsets) || entry.data_offsets.length !== 2) {
+        throw new Error("invalid offsets for codec tensor " + name);
+      }
+      const [start, end] = entry.data_offsets;
+      modelInteger(start, name + " start");
+      modelInteger(end, name + " end");
+      const length = end - start;
+      if (length < 0 || length !== elements * 4 || length > CODEC_TENSOR_LIMIT) {
+        throw new Error("invalid byte length for codec tensor " + name);
+      }
+      modelRange(start, length, file.size - payloadBase, "codec tensor " + name);
+      tensors.push({ name, at: payloadBase + start, length });
+    }
+    if (tensors.length === 0) throw new Error("codec file declares no decoder tensors");
+    tensors.sort((a, b) => a.at - b.at);
+    let previousEnd = payloadBase;
+    let totalBytes = 0;
+    for (const tensor of tensors) {
+      if (tensor.length > 0 && tensor.at < previousEnd) {
+        throw new Error("overlapping codec tensor " + tensor.name);
+      }
+      previousEnd = Math.max(previousEnd, tensor.at + tensor.length);
+      totalBytes += tensor.length;
+    }
+    return { tensors, totalBytes, asset };
+  } finally {
+    file.close();
+  }
+}
+
+/// The cold embedding remains in OPFS; only the hot prefix enters Wasm.
 let coldLayout = null;
 
 async function readColdLayout(root, asset) {
-  const handle = await root.getFileHandle(asset);
-  const sync = handle.createSyncAccessHandle ? await handle.createSyncAccessHandle() : null;
-  const at = async (offset, length) => {
-    const buffer = new Uint8Array(length);
-    if (sync) {
-      sync.read(buffer, { at: offset });
-      return buffer;
-    }
-    const file = await handle.getFile();
-    return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
-  };
-  let head;
-  let directory;
+  const file = await openModelFile(root, asset);
   try {
-    head = await at(0, 20);
-    if (new TextDecoder().decode(head.subarray(0, 5)) !== "FTTSQ") {
+    const head = await file.read(0, 20);
+    const magic = [70, 84, 84, 83, 81, 0, 0, 0];
+    if (!magic.every((byte, index) => head[index] === byte)) {
       throw new Error("not a .fttsq artifact");
     }
-    // getBigUint64 because the directory length is a u64; Number() is safe afterwards because a
-    // directory that exceeded 2^53 bytes would not fit in the file it describes.
-    const directoryLength = Number(
-      new DataView(head.buffer, head.byteOffset, head.byteLength).getBigUint64(12, true),
+    if (new DataView(head.buffer, head.byteOffset, head.byteLength).getUint32(8, true) !== 1) {
+      throw new Error("unsupported .fttsq version; this engine requires version 1");
+    }
+    const directoryLength = modelHeaderLength(head, 12, file.size - 20);
+    const directory = modelObject(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await file.read(20, directoryLength))),
+      ".fttsq directory",
     );
-    directory = JSON.parse(new TextDecoder().decode(await at(20, directoryLength)));
+    if (!Array.isArray(directory.sections) || directory.sections.length > 64 ||
+        !Array.isArray(directory.tensors) || directory.tensors.length > MODEL_TENSOR_LIMIT) {
+      throw new Error("invalid .fttsq section or tensor count");
+    }
+    const sections = new Map();
+    for (const value of directory.sections) {
+      const section = modelObject(value, ".fttsq section");
+      if (typeof section.name !== "string" || !section.name || sections.has(section.name)) {
+        throw new Error("invalid or duplicate .fttsq section name");
+      }
+      modelRange(section.offset, section.length, file.size, "section " + section.name);
+      if (section.offset < 20 + directoryLength) {
+        throw new Error("section " + section.name + " overlaps the directory");
+      }
+      sections.set(section.name, section);
+    }
+    const sorted = [...sections.values()].sort((a, b) => a.offset - b.offset);
+    let previousEnd = 20 + directoryLength;
+    for (const section of sorted) {
+      if (section.length > 0 && section.offset < previousEnd) {
+        throw new Error("overlapping .fttsq section " + section.name);
+      }
+      previousEnd = Math.max(previousEnd, section.offset + section.length);
+    }
+    const cold = sorted.filter((section) => section.access_class === "COLD_TEXT_EMBEDDING");
+    if (cold.length === 0) throw new Error("artifact declares no COLD_TEXT_EMBEDDING section");
+    const hotBytes = cold[0].offset;
+    if (sorted.some((section) => section.access_class !== "COLD_TEXT_EMBEDDING" &&
+        (section.offset >= hotBytes || section.offset + section.length > hotBytes))) {
+      throw new Error("a retained section sits after the cold prefix boundary; cannot elide");
+    }
+    const matches = directory.tensors.filter(
+      (tensor) => tensor?.name === "talker.model.text_embedding.weight",
+    );
+    if (matches.length !== 1) throw new Error("artifact must declare exactly one cold text embedding");
+    const tensor = matches[0];
+    const owner = sections.get(tensor.section);
+    if (!owner || owner.access_class !== "COLD_TEXT_EMBEDDING") {
+      throw new Error("text embedding must belong to a cold section");
+    }
+    if (tensor.dtype !== "bf16" || !Array.isArray(tensor.shape) || tensor.shape.length !== 2 ||
+        tensor.shape[0] !== TEXT_EMBEDDING_ROWS || tensor.shape[1] !== TEXT_EMBEDDING_WIDTH) {
+      throw new Error("cold text embedding must be bf16 [151936, 2048]");
+    }
+    const rowBytes = TEXT_EMBEDDING_WIDTH * 2;
+    if (tensor.length !== TEXT_EMBEDDING_ROWS * rowBytes || tensor.offset % 2 !== 0) {
+      throw new Error("invalid cold text embedding byte length or alignment");
+    }
+    modelRange(tensor.offset, tensor.length, owner.length, "cold text embedding");
+    return {
+      hotBytes,
+      rowBase: owner.offset + tensor.offset,
+      rowBytes,
+      rowCount: TEXT_EMBEDDING_ROWS,
+      asset,
+    };
   } finally {
-    sync?.close();
+    file.close();
   }
-
-  const cold = directory.sections.find((s) => s.access_class === "COLD_TEXT_EMBEDDING");
-  if (!cold) throw new Error("artifact declares no COLD_TEXT_EMBEDDING section");
-  // The saving depends on the cold section being last: everything before it keeps its true file
-  // offset, so truncating needs no remapping at all. Refuse rather than assume.
-  const later = directory.sections.find(
-    (s) => s.access_class !== "COLD_TEXT_EMBEDDING" && s.offset >= cold.offset,
-  );
-  if (later) throw new Error(`section ${later.name} sits after the cold section; cannot elide`);
-
-  const tensor = directory.tensors.find((t) => t.name === "talker.model.text_embedding.weight");
-  if (!tensor || tensor.dtype !== "bf16") {
-    throw new Error(`cold text embedding must be bf16, found ${tensor?.dtype}`);
-  }
-  const width = tensor.shape[1];
-  return {
-    hotBytes: cold.offset,
-    // Rows are read straight out of the file, so the offset is the section's plus the tensor's
-    // offset within it plus the row stride.
-    rowBase: cold.offset + tensor.offset,
-    rowBytes: width * 2,
-    asset,
-  };
 }
 
-/// Read one bf16 embedding row per id, concatenated in the order given.
-///
-/// `ids` arrives from `engine.text_row_ids`, which returns them ascending and distinct — the exact
-/// order the Rust side reconstructs independently when it rebuilds the table.
+/// Read the tokenizer's ascending, distinct BF16 rows directly into one bounded buffer.
 async function readColdRows(root, layout, ids) {
-  const handle = await root.getFileHandle(layout.asset);
-  const out = new Uint8Array(ids.length * layout.rowBytes);
-  // Sync access handle for the same reason as staging: this runs once per utterance and would
-  // otherwise re-materialize a File over a 1.3 GB entry every time somebody presses speak.
-  const sync = handle.createSyncAccessHandle ? await handle.createSyncAccessHandle() : null;
-  try {
-    for (let i = 0; i < ids.length; i += 1) {
-      const at = layout.rowBase + ids[i] * layout.rowBytes;
-      // Read straight into the destination slice; no intermediate buffer, no copy.
-      const view = out.subarray(i * layout.rowBytes, (i + 1) * layout.rowBytes);
-      const read = sync
-        ? sync.read(view, { at })
-        : await (async () => {
-            const file = await handle.getFile();
-            const bytes = new Uint8Array(await file.slice(at, at + layout.rowBytes).arrayBuffer());
-            view.set(bytes);
-            return bytes.length;
-          })();
-      if (read !== layout.rowBytes) {
-        throw new Error(`short cold row for id ${ids[i]}: ${read}/${layout.rowBytes}`);
-      }
-    }
-  } finally {
-    sync?.close();
+  modelInteger(layout.rowBase, "cold row base");
+  modelInteger(layout.rowBytes, "cold row stride");
+  modelInteger(layout.rowCount, "cold row count");
+  if (layout.rowBytes === 0 || layout.rowCount === 0 ||
+      !Number.isSafeInteger(layout.rowCount * layout.rowBytes)) {
+    throw new Error("invalid cold row geometry");
   }
-  return out;
+  modelInteger(ids.length, "requested cold row count");
+  const byteLength = ids.length * layout.rowBytes;
+  if (!Number.isSafeInteger(byteLength) || byteLength > COLD_ROW_BUFFER_LIMIT) {
+    throw new Error("requested cold rows exceed the Wasm context buffer limit");
+  }
+  let previousId = -1;
+  for (const id of ids) {
+    modelInteger(id, "cold row id");
+    if (id >= layout.rowCount || id <= previousId) {
+      throw new Error("cold row ids must be in range, ascending and distinct");
+    }
+    previousId = id;
+  }
+  if (ids.length === 0) return new Uint8Array();
+  const file = await openModelFile(root, layout.asset);
+  try {
+    modelRange(layout.rowBase, layout.rowCount * layout.rowBytes, file.size, "cold embedding");
+    const out = new Uint8Array(byteLength);
+    for (let index = 0; index < ids.length; index += 1) {
+      const at = layout.rowBase + ids[index] * layout.rowBytes;
+      await file.readInto(at, out.subarray(index * layout.rowBytes, (index + 1) * layout.rowBytes));
+    }
+    return out;
+  } finally {
+    file.close();
+  }
 }
 
 /// forever inside `new ModelStaging(...)` with `wasmMemory` still null (reported as `mem 0.00 GB`,
@@ -556,7 +672,8 @@ async function handleMessage({ data }) {
             : null;
           try {
             const size = sync ? sync.getSize() : (await handle.getFile()).size;
-            const stop = Math.min(limit ?? size, size);
+            const stop = limit ?? size;
+            modelRange(0, stop, size, "artifact prefix");
             for (let offset = 0; offset < stop; offset += INGEST_SLICE) {
               const want = Math.min(INGEST_SLICE, stop - offset);
               if (sync) {
@@ -568,7 +685,11 @@ async function handleMessage({ data }) {
               } else {
                 // Fallback for engines without sync access handles. Same bytes, more garbage.
                 const file = await handle.getFile();
-                push(new Uint8Array(await file.slice(offset, offset + want).arrayBuffer()));
+                const bytes = new Uint8Array(await file.slice(offset, offset + want).arrayBuffer());
+                if (bytes.length !== want) {
+                  throw new Error(`short read at ${offset}: ${bytes.length}/${want}`);
+                }
+                push(bytes);
               }
               // The total is reported alongside, because staging no longer ingests the whole
               // artifact: the elided cold section would otherwise leave the bar stalled at ~85%
@@ -606,8 +727,8 @@ async function handleMessage({ data }) {
           // side copies out of this synchronously, so one buffer is safe to reuse.
           const widest = tensors.reduce((most, t) => Math.max(most, t.length), 0);
           let pushedSinceReport = 0;
-          const scratchTensor = sync ? new Uint8Array(widest) : null;
           try {
+            const scratchTensor = sync ? new Uint8Array(widest) : null;
             for (const tensor of tensors) {
               let bytes;
               if (sync) {
@@ -622,6 +743,9 @@ async function handleMessage({ data }) {
                 bytes = new Uint8Array(
                   await file.slice(tensor.at, tensor.at + tensor.length).arrayBuffer(),
                 );
+                if (bytes.length !== tensor.length) {
+                  throw new Error(`short codec tensor ${tensor.name}: ${bytes.length}/${tensor.length}`);
+                }
               }
               staging.push_codec_tensor(tensor.name, bytes);
               // Report on a byte cadence rather than per tensor: 271 postMessages, each
