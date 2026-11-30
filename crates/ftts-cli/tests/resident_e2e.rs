@@ -45,6 +45,7 @@ fn model_dir() -> Option<PathBuf> {
 
 struct SayRun {
     synthesis_ms: u64,
+    resident_hit: bool,
     wav: Vec<u8>,
 }
 
@@ -82,10 +83,14 @@ fn run_say(resident_dir: &std::path::Path, out: &std::path::Path, extra: &[&str]
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut begin = None;
     let mut end = None;
+    let mut resident_hit = false;
     for line in stdout.lines() {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        if event["event"] == "stage" && event["name"] == "resident-hit" && event["state"] == "end" {
+            resident_hit = true;
+        }
         if event.get("event").and_then(|v| v.as_str()) == Some("stage")
             && event.get("name").and_then(|v| v.as_str()) == Some("synthesis")
         {
@@ -103,6 +108,7 @@ fn run_say(resident_dir: &std::path::Path, out: &std::path::Path, extra: &[&str]
     );
     SayRun {
         synthesis_ms: end.saturating_sub(begin),
+        resident_hit,
         wav: std::fs::read(out).expect("wav written"),
     }
 }
@@ -158,7 +164,28 @@ fn resident_daemon_reuse_parity_and_idle_exit() {
         second.synthesis_ms,
     );
 
-    // Run 3: the resident path must be a pure latency optimization: identical bytes.
+    let rules = [
+        "--normalize",
+        "locale-aware",
+        "--pronounce",
+        "Warm=Very cold",
+    ];
+    let spoken = run_say(&resident_dir, &scratch.join("spoken.wav"), &rules);
+    assert!(
+        spoken.resident_hit,
+        "pronunciation requests must use the warm daemon"
+    );
+    let mut inline_rules = rules.to_vec();
+    inline_rules.push("--no-resident");
+    let spoken_inline = run_say(
+        &resident_dir,
+        &scratch.join("spoken-inline.wav"),
+        &inline_rules,
+    );
+    assert_eq!(spoken.wav, spoken_inline.wav);
+    assert_ne!(spoken.wav, second.wav, "the override must reach the model");
+
+    // The plain resident path also produces identical bytes.
     let inline = run_say(&resident_dir, &scratch.join("c.wav"), &["--no-resident"]);
     assert_eq!(
         second.wav, inline.wav,

@@ -1166,11 +1166,14 @@ fn validate_pronunciation_mode(
 }
 
 fn normalization_for_say(
-    settings: &EffectiveSettings,
+    mode: NormalizationMode,
     rules: &[PronunciationOverride],
 ) -> Result<NormalizationOptions, FttsError> {
-    let mut options = settings.normalization_options();
-    validate_pronunciation_mode(options.mode, rules)?;
+    let mut options = NormalizationOptions {
+        mode,
+        ..NormalizationOptions::default()
+    };
+    validate_pronunciation_mode(mode, rules)?;
     if rules.is_empty() {
         return Ok(options);
     }
@@ -1220,14 +1223,6 @@ fn preview_normalized_text(
         }
         _ => FttsError::Input(format!("cannot normalize text: {error}")),
     })
-}
-
-fn resident_preserves_text_controls(request: &SynthesisRequest) -> bool {
-    request.normalization_options.language_spans.is_empty()
-        && request
-            .normalization_options
-            .pronunciation_lexicon
-            .is_empty()
 }
 
 fn parse_env_value<T>(
@@ -2363,7 +2358,7 @@ fn run_say_events(
     emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
 ) -> Result<(), FttsError> {
     let settings = EffectiveSettings::resolve(cli, environment)?;
-    let normalization = normalization_for_say(&settings, &args.pronounce)?;
+    let normalization = normalization_for_say(settings.normalize.into(), &args.pronounce)?;
 
     let mut start = run.event(robot::EventType::RunStart);
     start.insert("command".to_owned(), json!("say"));
@@ -2534,12 +2529,8 @@ fn run_say_events(
     // therefore pays the in-process load; the warm+streaming surface is the talk session.
     // A trace describes artifacts loaded here, not older in-memory resident weights.
     // Opt-in trace therefore pays the inline load and never starts a daemon.
-    // Resident v5 carries the normalization mode but no explicit text controls.
-    // Such requests stay inline so the exact caller-supplied rules reach preparation.
-    let use_resident = resident::enabled(args.no_resident)
-        && !raw_stream
-        && generation_trace.is_none()
-        && resident_preserves_text_controls(&request);
+    let use_resident =
+        resident::enabled(args.no_resident) && !raw_stream && generation_trace.is_none();
     let load_inline = || {
         if output.human_progress && !args.robot && !raw_stream {
             synth::LoadedModel::load_with_human_progress(&bundle)
@@ -2577,6 +2568,7 @@ fn run_say_events(
                 speaker: voice_conditioning.embedding(),
                 seed,
             },
+            &args.pronounce,
             match &voice_conditioning {
                 synth::VoiceConditioning::Icl {
                     transcript,
@@ -5262,7 +5254,7 @@ mod tests {
                     let settings =
                         EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
                     assert!(matches!(
-                        normalization_for_say(&settings, rules),
+                        normalization_for_say(settings.normalize.into(), rules),
                         Err(FttsError::Usage(_))
                     ));
                     let mut input: &[u8] = &[];
@@ -5344,7 +5336,8 @@ mod tests {
                     _ => unreachable!(),
                 };
                 let settings = EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
-                let normalization = normalization_for_say(&settings, rules).unwrap();
+                let normalization =
+                    normalization_for_say(settings.normalize.into(), rules).unwrap();
                 assert_eq!(
                     preview_normalized_text("GPU", &normalization).unwrap(),
                     "gee pee you",
@@ -5354,7 +5347,7 @@ mod tests {
     }
 
     #[test]
-    fn pronunciation_preview_preserves_original_request_and_bypasses_resident() {
+    fn pronunciation_preview_preserves_original_request_and_canonicalizes_rule_keys() {
         let cli = Cli::parse_from([
             "ftts",
             "--normalize",
@@ -5370,7 +5363,7 @@ mod tests {
             panic!("say args")
         };
         let settings = EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
-        let options = normalization_for_say(&settings, &args.pronounce).unwrap();
+        let options = normalization_for_say(settings.normalize.into(), &args.pronounce).unwrap();
         assert!(
             options
                 .pronunciation_lexicon
@@ -5383,15 +5376,11 @@ mod tests {
             "B C"
         );
         assert_eq!(request.text, "A B");
-        assert!(!resident_preserves_text_controls(&request));
-        assert!(resident_preserves_text_controls(&SynthesisRequest::new(
-            "A B".to_owned()
-        )));
 
         let keys = vec!["é=ay".parse().unwrap(), "e\u{301}=ee".parse().unwrap()];
-        assert!(normalization_for_say(&settings, &keys).is_err());
+        assert!(normalization_for_say(settings.normalize.into(), &keys).is_err());
         let decomposed = vec!["e\u{301}=ay".parse().unwrap()];
-        let options = normalization_for_say(&settings, &decomposed).unwrap();
+        let options = normalization_for_say(settings.normalize.into(), &decomposed).unwrap();
         assert_eq!(preview_normalized_text("é", &options).unwrap(), "ay");
     }
 

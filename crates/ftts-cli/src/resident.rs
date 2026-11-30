@@ -34,6 +34,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use crate::error::{FttsError, FttsExitCode};
+use crate::pronunciation::{MAX_RULES, PronunciationOverride};
 use crate::synth::{LoadedModel, ModelBundle, SynthesizedAudio, VoiceConditioning};
 use ftts_core::{NormalizationMode, NormalizationOptions, SynthesisLanguage, SynthesisRequest};
 
@@ -72,9 +73,8 @@ fn spawn_wait() -> Duration {
         .map_or(DEFAULT_SPAWN_WAIT, Duration::from_secs)
 }
 
-// v5 carries explicit target language in requests and successful replies. A v4 daemon
-// would silently synthesize every language request with its English header.
-const PROTOCOL: u64 = 5;
+// A v5 daemon would silently ignore pronunciation overrides and render different text.
+const PROTOCOL: u64 = 6;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 fn termination_from_reply(reply: &Value) -> Option<(ftts_core::admission::StopReason, u64)> {
@@ -271,13 +271,14 @@ pub fn try_synthesize_interruptible(
     request: &WireRequest<'_>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
-    try_synthesize_with_reference(bundle, request, None, tripped)
+    try_synthesize_with_reference(bundle, request, &[], None, tripped)
 }
 
 /// Sends the optional transcript and reference frames alongside their enrolled embedding.
 pub(crate) fn try_synthesize_with_reference(
     bundle: &ModelBundle,
     request: &WireRequest<'_>,
+    rules: &[PronunciationOverride],
     reference: Option<(&str, &[u16])>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
@@ -297,7 +298,7 @@ pub(crate) fn try_synthesize_with_reference(
     if stream.set_read_timeout(Some(REPLY_POLL)).is_err() {
         return Ok(None);
     }
-    roundtrip(stream, bundle, request, reference, tripped)
+    roundtrip(stream, bundle, request, rules, reference, tripped)
 }
 
 /// Why one connect attempt did not produce a stream — the removal decision needs the kind.
@@ -419,6 +420,7 @@ fn synthesis_limits(config: &ftts_core::EngineConfig) -> Value {
 fn request_line(
     bundle: &ModelBundle,
     request: &WireRequest<'_>,
+    rules: &[PronunciationOverride],
     reference: Option<(&str, &[u16])>,
     token: &str,
 ) -> Option<Vec<u8>> {
@@ -450,6 +452,14 @@ fn request_line(
         "speaker": request.speaker,
         "seed": request.seed,
     });
+    if !rules.is_empty() {
+        header["pronounce"] = Value::Array(
+            rules
+                .iter()
+                .map(|rule| Value::String(format!("{}={}", rule.surface, rule.spoken)))
+                .collect(),
+        );
+    }
     if reference.is_some() {
         let cache_dir = crate::synth::icl_voice_cache_dir();
         let cache_dir = match cache_dir.as_deref() {
@@ -474,6 +484,7 @@ fn roundtrip(
     mut stream: TcpStream,
     bundle: &ModelBundle,
     request: &WireRequest<'_>,
+    rules: &[PronunciationOverride],
     reference: Option<(&str, &[u16])>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
@@ -481,7 +492,7 @@ fn roundtrip(
         Some(state) => state,
         None => return Ok(None),
     };
-    let Some(line) = request_line(bundle, request, reference, &state.token) else {
+    let Some(line) = request_line(bundle, request, rules, reference, &state.token) else {
         return Ok(None);
     };
     if stream
@@ -716,6 +727,39 @@ fn decode_voice(request: &Value, embedding: Vec<f32>) -> Result<VoiceConditionin
     })
 }
 
+fn normalization_from_wire(
+    request: &Value,
+    text: &str,
+) -> Result<NormalizationOptions, &'static str> {
+    let mode = request
+        .get("normalize")
+        .and_then(Value::as_str)
+        .and_then(parse_normalize)
+        .ok_or("unknown normalize mode")?;
+    let mut rules = Vec::new();
+    if let Some(field) = request.get("pronounce") {
+        let items = field
+            .as_array()
+            .filter(|v| v.len() <= MAX_RULES)
+            .ok_or("invalid pronunciation rule list")?;
+        for item in items {
+            rules.push(
+                item.as_str()
+                    .and_then(|s| s.parse::<PronunciationOverride>().ok())
+                    .ok_or("invalid pronunciation rule")?,
+            );
+        }
+    }
+    let options =
+        crate::normalization_for_say(mode, &rules).map_err(|_| "invalid pronunciation options")?;
+    if !rules.is_empty() {
+        // Check expansion before model hydration, just as the CLI does before connecting.
+        crate::preview_normalized_text(text, &options)
+            .map_err(|_| "normalized text exceeds request limits")?;
+    }
+    Ok(options)
+}
+
 #[allow(clippy::type_complexity)]
 fn handle_connection(
     stream: TcpStream,
@@ -868,10 +912,6 @@ fn handle_connection(
         return;
     };
     let text = request.get("text").and_then(Value::as_str).unwrap_or("");
-    let normalize = request
-        .get("normalize")
-        .and_then(Value::as_str)
-        .and_then(parse_normalize);
     let trace = request
         .get("trace")
         .and_then(Value::as_bool)
@@ -915,9 +955,12 @@ fn handle_connection(
         }
         None => Vec::new(),
     };
-    let Some(mode) = normalize else {
-        refuse(&mut stream, "request", "unknown normalize mode");
-        return;
+    let normalization = match normalization_from_wire(&request, text) {
+        Ok(options) => options,
+        Err(message) => {
+            refuse(&mut stream, "request", message);
+            return;
+        }
     };
     if text.is_empty() || speaker.is_empty() {
         refuse(&mut stream, "request", "empty text or speaker");
@@ -964,10 +1007,7 @@ fn handle_connection(
 
     let synthesis_request = SynthesisRequest::new(text.to_owned())
         .with_language(language)
-        .with_normalization_options(NormalizationOptions {
-            mode,
-            ..NormalizationOptions::default()
-        })
+        .with_normalization_options(normalization)
         .with_normalization_trace(trace);
     let cancellation = ftts_core::CancellationToken::new();
     let observer = |_event: ftts_core::SynthesisEvent| {};
@@ -1031,6 +1071,69 @@ fn handle_connection(
 mod tests {
     use super::*;
     use std::io::BufRead;
+
+    #[test]
+    fn resident_pronunciations_round_trip_without_changing_the_icl_transcript() {
+        let root = PathBuf::from("model");
+        let bundle = ModelBundle {
+            main: root.join("main"),
+            codec: root.join("codec"),
+            canonical_main: None,
+            root,
+        };
+        let request = WireRequest {
+            language: SynthesisLanguage::French,
+            text: "AB A é",
+            normalize: "locale-aware",
+            trace: false,
+            speaker: &[0.5],
+            seed: 8,
+        };
+        let rules: Vec<PronunciationOverride> = ["A=AB", "AB=long=match", "e\u{301}=ay"]
+            .iter()
+            .map(|rule| rule.parse().unwrap())
+            .collect();
+        let line =
+            request_line(&bundle, &request, &rules, Some(("A é", &[0; 16])), "token").unwrap();
+        let wire: Value = serde_json::from_slice(&line).unwrap();
+        let options = normalization_from_wire(&wire, request.text).unwrap();
+        assert_eq!(
+            options,
+            crate::normalization_for_say(NormalizationMode::LocaleAware, &rules).unwrap()
+        );
+        assert_eq!(
+            crate::preview_normalized_text(request.text, &options).unwrap(),
+            "long=match AB ay"
+        );
+        assert_eq!(wire["text"], request.text);
+        assert_eq!(wire["icl"]["transcript"], "A é");
+    }
+
+    #[test]
+    fn resident_refuses_invalid_or_over_budget_pronunciations_before_loading() {
+        for field in [
+            Value::Null,
+            json!([null]),
+            json!(["a="]),
+            json!(["é=1", "e\u{301}=2"]),
+            json!(vec!["a=b"; MAX_RULES + 1]),
+        ] {
+            assert!(
+                normalization_from_wire(
+                    &json!({"normalize": "locale-aware", "pronounce": field}),
+                    "a"
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            normalization_from_wire(&json!({"normalize": "verbatim", "pronounce": ["a=b"]}), "a")
+                .is_err()
+        );
+        let large =
+            json!({"normalize":"locale-aware","pronounce":[format!("a={}", "b".repeat(1024))]});
+        assert!(normalization_from_wire(&large, &"a".repeat(1025)).is_err());
+    }
 
     #[test]
     fn language_is_required_on_the_resident_wire() {
@@ -1137,7 +1240,8 @@ mod tests {
         let mut codes = [0_u16; 32];
         codes[15] = 2047;
         codes[16] = 317;
-        let line = request_line(&bundle, &request, Some((transcript, &codes)), "token").unwrap();
+        let line =
+            request_line(&bundle, &request, &[], Some((transcript, &codes)), "token").unwrap();
         let wire: Value = serde_json::from_slice(&line).unwrap();
         assert_eq!(wire["protocol"], PROTOCOL);
         assert_eq!(language_from_wire(&wire), Some(SynthesisLanguage::French));
@@ -1152,7 +1256,7 @@ mod tests {
         assert_eq!(actual, transcript);
         assert_eq!(codec_codes, codes);
         assert_eq!(embedding, speaker);
-        let plain = request_line(&bundle, &request, None, "token").unwrap();
+        let plain = request_line(&bundle, &request, &[], None, "token").unwrap();
         let plain: Value = serde_json::from_slice(&plain).unwrap();
         assert!(decode_voice(&plain, speaker.to_vec()).unwrap().is_xvector());
 
@@ -1178,7 +1282,9 @@ mod tests {
         };
         assert!(decode_voice(&different_cache, speaker.to_vec()).is_err());
         let oversized = "\u{0001}".repeat(MAX_REQUEST_BYTES / 5);
-        assert!(request_line(&bundle, &request, Some((&oversized, &codes)), "token").is_none());
+        assert!(
+            request_line(&bundle, &request, &[], Some((&oversized, &codes)), "token").is_none()
+        );
     }
 
     #[test]

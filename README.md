@@ -278,9 +278,9 @@ expand numbers, currencies, mathematics, or arbitrary locale conventions.
 The CLI rejects duplicate surface keys, accepts at most 64 rules with 1,024 UTF-8 bytes
 per surface/replacement, and bounds both input and rewritten text to 1 MiB before
 synthesis. `--check` estimates admission using the same rewritten text.
-Pronunciation requests run inline because the resident protocol does not yet carry
-explicit rules. They are unavailable with `make-video --audio`, which renders existing
-audio. Events report counts and rule names without logging the replacement text.
+Buffered requests can use the warm resident engine with the same pronunciation rules.
+The rules apply to synthesized speech. `make-video --audio` uses existing audio.
+Events report counts and rule names without logging the replacement text.
 
 ### The enrollment passage
 
