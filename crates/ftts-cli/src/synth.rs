@@ -202,6 +202,7 @@ pub struct LoadedModel {
     /// hydration. A monotonic token remains stable if `LoadedModel` itself moves, unlike its
     /// address, and prevents a public prepared plan from being mixed with another model load.
     identity: u64,
+    bundle: ModelBundle,
     talker: TalkerCheckpoint,
     codec: CodecCheckpoint,
     tokenizer: QwenTokenizer,
@@ -336,6 +337,7 @@ impl LoadedModel {
         let artifact = talker.artifact().cloned();
         Ok(Self {
             identity: NEXT_LOADED_MODEL_ID.fetch_add(1, Ordering::Relaxed),
+            bundle: bundle.clone(),
             talker,
             codec: codec.map_err(checkpoint_error)?,
             tokenizer,
@@ -344,6 +346,29 @@ impl LoadedModel {
             // rather than LazyLock per the project's lazy-cell rule.
             int8_route: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The bundle from which this model was hydrated.
+    #[must_use]
+    pub fn bundle(&self) -> &ModelBundle {
+        &self.bundle
+    }
+
+    /// Enroll a mono 24 kHz reference against this engine's weights. Canonical
+    /// bundles reuse the verified talker mapping, including if its pathname has
+    /// since been replaced. Speaker weights and features live only for this call.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the same cleanup, feature and encoder errors as standalone enrollment.
+    pub fn speaker_from_reference_pcm(
+        &self,
+        pcm: Vec<f32>,
+        cleanup: ReferenceCleanup<'_>,
+    ) -> Result<Vec<f32>, FttsError> {
+        let mut enrollment = ReferenceEnrollment::new(&self.bundle);
+        enrollment.artifact = self.artifact.as_deref();
+        enrollment.encode(pcm, cleanup).map(|(vector, _)| vector)
     }
 
     /// Whether the fused int8 route has been built for this loaded model.
@@ -619,6 +644,7 @@ pub fn enroll_outputs_from_reference_pcm(
 /// state remain per reference.
 pub(crate) struct ReferenceEnrollment<'a> {
     bundle: &'a ModelBundle,
+    artifact: Option<&'a ftts_artifacts::fttsq::MappedFttsq>,
     speaker: Option<SpeakerEncoder>,
 }
 
@@ -626,6 +652,7 @@ impl<'a> ReferenceEnrollment<'a> {
     pub(crate) fn new(bundle: &'a ModelBundle) -> Self {
         Self {
             bundle,
+            artifact: None,
             speaker: None,
         }
     }
@@ -673,9 +700,10 @@ impl<'a> ReferenceEnrollment<'a> {
         let encoder = match &mut self.speaker {
             Some(loaded) => loaded,
             slot @ None => {
-                let loaded = match self.bundle.canonical_main.as_deref() {
-                    Some(artifact) => SpeakerEncoder::load_fttsq(artifact),
-                    None => SpeakerEncoder::load(&self.bundle.main),
+                let loaded = match (self.bundle.canonical_main.as_deref(), self.artifact) {
+                    (Some(path), Some(mapped)) => SpeakerEncoder::load_fttsq_mapped(mapped, path),
+                    (Some(path), None) => SpeakerEncoder::load_fttsq(path),
+                    (None, _) => SpeakerEncoder::load(&self.bundle.main),
                 }
                 .map_err(checkpoint_error)?;
                 slot.insert(loaded)

@@ -35,7 +35,7 @@ use std::sync::{Arc, OnceLock};
 use ftts_cli::synth::{
     DENOISE_ARTIFACT_RELPATH, LoadedModel, ModelBundle, ReferenceCleanup, SynthesizedAudio,
     VoiceConditioning, denoise_pcm_24k, last_synthesis_profile, prepare_xvector_synthesis_with_policy,
-    speaker_from_reference_pcm, synthesize, synthesize_prepared_xvector,
+    synthesize, synthesize_prepared_xvector,
 };
 use ftts_core::{CancellationToken, SynthesisLanguage, SynthesisRequest, TtsEngine};
 
@@ -382,7 +382,6 @@ fn set_error(message: impl Into<String>) {
 pub struct FttsEngine {
     loaded: LoadedModel,
     engine: TtsEngine,
-    bundle: ModelBundle,
     language: SynthesisLanguage,
     last_profile_json: CString,
 }
@@ -602,7 +601,6 @@ pub unsafe extern "C" fn ftts_engine_open_with_progress(
         Box::into_raw(Box::new(FttsEngine {
             loaded,
             engine,
-            bundle,
             language: SynthesisLanguage::default(),
             last_profile_json: CString::new("{}").expect("static JSON"),
         }))
@@ -1296,7 +1294,7 @@ pub unsafe extern "C" fn ftts_denoise_available(engine: *const FttsEngine) -> i3
         // SAFETY: engine from ftts_engine_open with serialized access; shared read only.
         #[allow(unsafe_code)]
         let engine = unsafe { &*engine };
-        i32::from(engine.bundle.root.join(DENOISE_ARTIFACT_RELPATH).is_file())
+        i32::from(engine.loaded.bundle().root.join(DENOISE_ARTIFACT_RELPATH).is_file())
     })
 }
 
@@ -1331,7 +1329,7 @@ pub unsafe extern "C" fn ftts_denoise(
         // SAFETY: per the contract above; the engine is only read.
         #[allow(unsafe_code)]
         let (engine, pcm) = unsafe { (&*engine, std::slice::from_raw_parts(pcm, len)) };
-        match denoise_pcm_24k(&engine.bundle, pcm) {
+        match denoise_pcm_24k(engine.loaded.bundle(), pcm) {
             Ok(Some(cleaned)) => {
                 let mut cleaned = cleaned.into_boxed_slice();
                 let pointer = cleaned.as_mut_ptr();
@@ -1426,12 +1424,12 @@ pub unsafe extern "C" fn ftts_enroll(
         // same default `ftts enroll` applies - and inside the pipeline the neural route
         // is preferred with spectral subtraction as its fallback.
         let mut denoise_report = None;
-        let denoise_available = engine.bundle.root.join(DENOISE_ARTIFACT_RELPATH).is_file();
+        let denoise_available = engine.loaded.bundle().root.join(DENOISE_ARTIFACT_RELPATH).is_file();
         let cleanup = ReferenceCleanup {
             denoise: denoise_available.then_some(&mut denoise_report),
             dereverb: None,
         };
-        let vector = match speaker_from_reference_pcm(&engine.bundle, pcm.to_vec(), cleanup) {
+        let vector = match engine.loaded.speaker_from_reference_pcm(pcm.to_vec(), cleanup) {
             Ok(vector) => vector,
             Err(error) => {
                 set_error(error.to_string());

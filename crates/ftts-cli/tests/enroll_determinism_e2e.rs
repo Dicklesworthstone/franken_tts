@@ -190,3 +190,25 @@ fn identical_reference_enrolls_byte_identical_voice_bytes() {
         first_bytes.len()
     );
 }
+
+#[test]
+fn warm_enrollment_matches_standalone_encoder() {
+    use ftts_cli::synth::{LoadedModel, ModelBundle, ReferenceCleanup, speaker_from_reference_pcm};
+
+    const TEST: &str = "warm_enrollment_matches_standalone_encoder";
+    let Some(path) = model_path() else {
+        emit_skip(TEST, "model not present");
+        return;
+    };
+    let bundle = ModelBundle::resolve(&path).expect("model bundle");
+    let pcm: Vec<_> = (0..24_000)
+        .map(|index| 0.4 * (index as f32 * 0.052).sin())
+        .collect();
+    let expected = speaker_from_reference_pcm(&bundle, pcm.clone(), ReferenceCleanup::default())
+        .expect("standalone enrollment");
+    let model = LoadedModel::load(&bundle).expect("load synthesis model");
+    let actual = model
+        .speaker_from_reference_pcm(pcm, ReferenceCleanup::default())
+        .expect("enroll on the loaded model");
+    assert_eq!(actual, expected);
+}
