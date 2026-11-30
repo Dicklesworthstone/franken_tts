@@ -143,13 +143,20 @@ export class ModelStaging {
      * Throws once the codec is hydrated, or when the byte count is not a whole number of f32 —
      * a truncated push, which must not be rounded down into a silently short tensor.
      * @param {string} name
-     * @param {Uint8Array} bytes
+     * @param {Uint8Array | number[]} bytes
      */
     push_codec_tensor(name, bytes) {
-        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
         const ret = wasm.modelstaging_push_codec_tensor(this.__wbg_ptr, ptr0, len0, ptr1, len1);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
@@ -161,7 +168,7 @@ export class ModelStaging {
      * # Errors
      *
      * Throws if the slice would exceed the reserved capacity, or if no reservation was made.
-     * @param {Uint8Array} chunk
+     * @param {Uint8Array | number[]} chunk
      */
     push_fttsq(chunk) {
         const ptr0 = passArray8ToWasm0(chunk, wasm.__wbindgen_malloc);
@@ -269,7 +276,7 @@ export class WasmEngine {
      * # Errors
      *
      * Throws when the PCM is too short for the mel front end or hydration fails.
-     * @param {Float32Array} pcm
+     * @param {Float32Array | number[]} pcm
      * @returns {Float32Array}
      */
     enroll(pcm) {
@@ -289,7 +296,7 @@ export class WasmEngine {
      * # Errors
      *
      * Throws when the PCM is too short for the mel front end or hydration fails.
-     * @param {Float32Array} pcm
+     * @param {Float32Array | number[]} pcm
      * @returns {Float32Array}
      */
     enroll_raw(pcm) {
@@ -319,14 +326,23 @@ export class WasmEngine {
      * @returns {WasmEngine}
      */
     static from_staging(staging, vocab_json, merges_txt, tokenizer_config_json) {
-        _assertClass(staging, ModelStaging);
-        var ptr0 = staging.__destroy_into_raw();
-        const ptr1 = passStringToWasm0(vocab_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(merges_txt, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ptr3 = passStringToWasm0(tokenizer_config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len3 = WASM_VECTOR_LEN;
+        let ptr0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            _assertClass(staging, ModelStaging);
+            ptr0 = staging.__destroy_into_raw();
+            ptr1 = passStringToWasm0(vocab_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(merges_txt, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(tokenizer_config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) wasm.__wbg_modelstaging_free(ptr0, 1);
+            throw e;
+        }
         const ret = wasm.wasmengine_from_staging(ptr0, ptr1, len1, ptr2, len2, ptr3, len3);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
@@ -344,23 +360,33 @@ export class WasmEngine {
      *
      * Throws with the failing stage named: artifact verification, codec parse, hydration, or
      * tokenizer construction.
-     * @param {Uint8Array} fttsq
-     * @param {Uint8Array} codec
+     * @param {Uint8Array | number[]} fttsq
+     * @param {Uint8Array | number[]} codec
      * @param {string} vocab_json
      * @param {string} merges_txt
      * @param {string} tokenizer_config_json
      */
     constructor(fttsq, codec, vocab_json, merges_txt, tokenizer_config_json) {
-        const ptr0 = passArray8ToWasm0(fttsq, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArray8ToWasm0(codec, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(vocab_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ptr3 = passStringToWasm0(merges_txt, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len3 = WASM_VECTOR_LEN;
-        const ptr4 = passStringToWasm0(tokenizer_config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len4 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+        try {
+            ptr0 = passArray8ToWasm0(fttsq, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(codec, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(vocab_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(merges_txt, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+            ptr4 = passStringToWasm0(tokenizer_config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len4 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
         const ret = wasm.wasmengine_new(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
@@ -393,29 +419,49 @@ export class WasmEngine {
      *
      * The production sampling stack (seeded, deterministic per build+seed) drives both the
      * talker and the subtalker, exactly as the CLI's `say`. `max_frames` bounds runaway
-     * generation; 0 selects the CLI's text-proportional backstop.
+     * generation; 0 selects the CLI's text-proportional backstop and default frame cap.
+     * The native context ceiling and modeled allocation budget apply to every request.
+     * `language` accepts a canonical name or two-letter ISO alias. Omission preserves
+     * English; `auto` selects the model's automatic-language prompt. It conditions the
+     * target text independently of the speaker vector's reference language.
      *
      * # Errors
      *
-     * Throws on an ill-shaped speaker vector, text preparation failure, or a decode error.
+     * Throws on an unsupported language, ill-shaped speaker vector, text preparation
+     * failure, an admission rejection, a decode error, or a frame limit reached before
+     * end-of-speech.
+     * Partial audio is never returned as success. Language validation precedes model work.
      * @param {string} text
-     * @param {Float32Array} speaker
+     * @param {Float32Array | number[]} speaker
      * @param {bigint} seed
      * @param {number} max_frames
+     * @param {string | null} [language]
      * @returns {Float32Array}
      */
-    synthesize(text, speaker, seed, max_frames) {
-        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArrayF32ToWasm0(speaker, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmengine_synthesize(this.__wbg_ptr, ptr0, len0, ptr1, len1, seed, max_frames);
+    synthesize(text, speaker, seed, max_frames, language) {
+        const val4 = BigInt.asIntN(64, seed);
+        const val5 = +max_frames;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArrayF32ToWasm0(speaker, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_synthesize(this.__wbg_ptr, ptr0, len0, ptr1, len1, val4, val5, ptr2, len2);
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }
-        var v3 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        var v6 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-        return v3;
+        return v6;
     }
     /**
      * [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
@@ -426,29 +472,45 @@ export class WasmEngine {
      *
      * # Errors
      *
-     * As [`WasmEngine::synthesize`], plus a refusal when the rows do not match the ids.
+     * As [`WasmEngine::synthesize`], plus a refusal when the rows do not match the ids or
+     * `packet_frames` exceeds the shared native/browser codec packet ceiling.
      * @param {string} text
-     * @param {Float32Array} speaker
+     * @param {Float32Array | number[]} speaker
      * @param {bigint} seed
      * @param {number} max_frames
-     * @param {Uint8Array} rows_bf16
+     * @param {Uint8Array | number[]} rows_bf16
      * @param {number} packet_frames
+     * @param {string | null} [language]
      * @returns {Float32Array}
      */
-    synthesize_with_text_rows(text, speaker, seed, max_frames, rows_bf16, packet_frames) {
-        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArrayF32ToWasm0(speaker, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passArray8ToWasm0(rows_bf16, wasm.__wbindgen_malloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmengine_synthesize_with_text_rows(this.__wbg_ptr, ptr0, len0, ptr1, len1, seed, max_frames, ptr2, len2, packet_frames);
+    synthesize_with_text_rows(text, speaker, seed, max_frames, rows_bf16, packet_frames, language) {
+        const val5 = BigInt.asIntN(64, seed);
+        const val6 = +max_frames;
+        const val7 = +packet_frames;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArrayF32ToWasm0(speaker, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passArray8ToWasm0(rows_bf16, wasm.__wbindgen_malloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_synthesize_with_text_rows(this.__wbg_ptr, ptr0, len0, ptr1, len1, val5, val6, ptr2, len2, val7, ptr3, len3);
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }
-        var v4 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        var v8 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-        return v4;
+        return v8;
     }
     /**
      * The cold-text-embedding ids this exact text will need, in the order the rows must arrive.
@@ -460,7 +522,7 @@ export class WasmEngine {
      *
      * # Errors
      *
-     * Throws when text preparation fails.
+     * Throws when text preparation fails or the prepared text exceeds the utterance limit.
      * @param {string} text
      * @returns {Uint32Array}
      */
@@ -514,6 +576,25 @@ export function bench_frame_kernels(rounds) {
 }
 
 /**
+ * Times one int4 GEMV at a real model reduction length.
+ *
+ * Implements the Gate (a) measurement hook for Wasm, allowing direct A/B benchmarking
+ * against [`bench_int8_gemv`]. Per Doctrine #2, int4 microdecoder routing is prohibited
+ * unless Gate (a) shows an end-to-end speedup over Q8.
+ * @param {number} k
+ * @param {number} n
+ * @param {number} rounds
+ * @returns {number}
+ */
+export function bench_int4_gemv(k, n, rounds) {
+    const ret = wasm.bench_int4_gemv(k, n, rounds);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
+}
+
+/**
  * Times one int8 GEMV at a real model reduction length and returns nanoseconds per dot.
  *
  * A kernel benchmark rather than an end-to-end one on purpose: it isolates the thing the SIMD
@@ -535,9 +616,12 @@ export function bench_frame_kernels(rounds) {
  * @returns {number}
  */
 export function bench_int8_gemv(tier, k, n, rounds) {
+    const val2 = +k;
+    const val3 = +n;
+    const val4 = +rounds;
     const ptr0 = passStringToWasm0(tier, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.bench_int8_gemv(ptr0, len0, k, n, rounds);
+    const ret = wasm.bench_int8_gemv(ptr0, len0, val2, val3, val4);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -550,6 +634,23 @@ export function bench_int8_gemv(tier, k, n, rounds) {
  */
 export function install_panic_hook() {
     wasm.install_panic_hook();
+}
+
+/**
+ * Which int4 route this build dispatches in the browser.
+ * @returns {string}
+ */
+export function int4_route() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.int4_route();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
 }
 
 /**
@@ -624,6 +725,44 @@ export function publish_team_block() {
 }
 
 /**
+ * Canonical target-language choices, including `auto`, as a JSON array.
+ * @returns {string}
+ */
+export function synthesis_languages() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.synthesis_languages();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * Status of the Doctrine #2 double-gate for Wasm int4 microdecoder routing.
+ *
+ * Returns a JSON string detailing the Gate (a) speed gate status and Gate (b) listening status.
+ * Per Doctrine #2 and NE-005, routing remains OFF because in-register unpack overhead
+ * renders Q4 slower than native Q8 on Wasm SIMD128.
+ * @returns {string}
+ */
+export function wasm_int4_gate_status() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.wasm_int4_gate_status();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
  * The body a spawned Worker runs; never returns.
  *
  * # Errors
@@ -650,31 +789,30 @@ export function worker_team_width() {
 function __wbg_get_imports(memory) {
     const import0 = {
         __proto__: null,
-        __wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
+        __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_error_17b80bf9273fd43b: function(arg0, arg1) {
+        __wbg_error_a231b77e725ef48d: function(arg0, arg1) {
             console.error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_now_86c0d4ba3fa605b8: function() {
+        __wbg_now_463ac581d2fc7ea3: function() {
             const ret = Date.now();
             return ret;
         },
-        __wbindgen_cast_0000000000000001: function(arg0, arg1) {
+        __wbindgen_generic_0000000000000001: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
             const ret = getStringFromWasm0(arg0, arg1);
             return ret;
         },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
-            const offset = table.grow(4);
             table.set(0, undefined);
-            table.set(offset + 0, undefined);
-            table.set(offset + 1, null);
-            table.set(offset + 2, true);
-            table.set(offset + 3, false);
+            table.set(1024, undefined);
+            table.set(1025, null);
+            table.set(1026, true);
+            table.set(1027, false);
         },
-        memory: memory || new WebAssembly.Memory({initial:39,maximum:65536,shared:true}),
+        memory: memory || new WebAssembly.Memory({initial:40,maximum:65536,shared:true}),
     };
     return {
         __proto__: null,
@@ -714,7 +852,8 @@ function getFloat32ArrayMemory0() {
 }
 
 function getStringFromWasm0(ptr, len) {
-    return decodeText(ptr >>> 0, len);
+    ptr = ptr >>> 0;
+    return decodeText(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
 
 let cachedUint32ArrayMemory0 = null;
@@ -731,6 +870,10 @@ function getUint8ArrayMemory0() {
         cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
+}
+
+function isLikeNone(x) {
+    return x === undefined || x === null;
 }
 
 function passArray8ToWasm0(arg, malloc) {
@@ -790,19 +933,19 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 
-let cachedTextDecoder = (typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { ignoreBOM: true, fatal: true }) : undefined);
+let cachedTextDecoder = (typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { ignoreBOM: true }) : undefined);
 if (cachedTextDecoder) cachedTextDecoder.decode();
 
 const MAX_SAFARI_DECODE_BYTES = 2146435072;
 let numBytesDecoded = 0;
-function decodeText(ptr, len) {
-    numBytesDecoded += len;
+function decodeText(bytes) {
+    numBytesDecoded += bytes.length;
     if (numBytesDecoded >= MAX_SAFARI_DECODE_BYTES) {
-        cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
+        cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
         cachedTextDecoder.decode();
-        numBytesDecoded = len;
+        numBytesDecoded = bytes.length;
     }
-    return cachedTextDecoder.decode(getUint8ArrayMemory0().slice(ptr, ptr + len));
+    return cachedTextDecoder.decode(bytes.slice());
 }
 
 const cachedTextEncoder = (typeof TextEncoder !== 'undefined' ? new TextEncoder() : undefined);
@@ -838,11 +981,15 @@ function __wbg_finalize_init(instance, module, thread_stack_size) {
 
 async function __wbg_load(module, imports) {
     if (typeof Response === 'function' && module instanceof Response) {
+        if (!module.ok) {
+            throw new Error(`failed to fetch Wasm: ${module.status} ${module.statusText} fetching '${module.url}'`);
+        }
+
         if (typeof WebAssembly.instantiateStreaming === 'function') {
             try {
                 return await WebAssembly.instantiateStreaming(module, imports);
             } catch (e) {
-                const validResponse = module.ok && expectedResponseType(module.type);
+                const validResponse = expectedResponseType(module.type);
 
                 if (validResponse && module.headers.get('Content-Type') !== 'application/wasm') {
                     console.warn("`WebAssembly.instantiateStreaming` failed because your server does not serve Wasm with `application/wasm` MIME type. Falling back to `WebAssembly.instantiate` which is slower. Original error:\n", e);
@@ -891,9 +1038,17 @@ function initSync(module, memory) {
     return __wbg_finalize_init(instance, module, thread_stack_size);
 }
 
+let __wbg_init_promise;
 async function __wbg_init(module_or_path, memory) {
     if (wasm !== undefined) return wasm;
+    if (__wbg_init_promise === undefined) {
+        __wbg_init_promise = __wbg_init_once(module_or_path, memory);
+        __wbg_init_promise.catch(() => { __wbg_init_promise = undefined; });
+    }
+    return __wbg_init_promise;
+}
 
+async function __wbg_init_once(module_or_path, memory) {
     let thread_stack_size
     if (module_or_path !== undefined) {
         if (Object.getPrototypeOf(module_or_path) === Object.prototype) {

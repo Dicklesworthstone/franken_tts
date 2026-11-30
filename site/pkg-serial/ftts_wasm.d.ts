@@ -117,7 +117,7 @@ export class ModelStaging {
      * Throws once the codec is hydrated, or when the byte count is not a whole number of f32 —
      * a truncated push, which must not be rounded down into a silently short tensor.
      */
-    push_codec_tensor(name: string, bytes: Uint8Array): void;
+    push_codec_tensor(name: string, bytes: Uint8Array | number[]): void;
     /**
      * Append one slice of the artifact, in order.
      *
@@ -125,7 +125,7 @@ export class ModelStaging {
      *
      * Throws if the slice would exceed the reserved capacity, or if no reservation was made.
      */
-    push_fttsq(chunk: Uint8Array): void;
+    push_fttsq(chunk: Uint8Array | number[]): void;
     /**
      * Reserve exact room for the artifact.
      *
@@ -197,7 +197,7 @@ export class WasmEngine {
      *
      * Throws when the PCM is too short for the mel front end or hydration fails.
      */
-    enroll(pcm: Float32Array): Float32Array;
+    enroll(pcm: Float32Array | number[]): Float32Array;
     /**
      * Enroll exactly the PCM given, with no noise cleanup.
      *
@@ -205,7 +205,7 @@ export class WasmEngine {
      *
      * Throws when the PCM is too short for the mel front end or hydration fails.
      */
-    enroll_raw(pcm: Float32Array): Float32Array;
+    enroll_raw(pcm: Float32Array | number[]): Float32Array;
     /**
      * Hydrate from bytes already resident in wasm memory, consuming the staging buffer.
      *
@@ -229,7 +229,7 @@ export class WasmEngine {
      * Throws with the failing stage named: artifact verification, codec parse, hydration, or
      * tokenizer construction.
      */
-    constructor(fttsq: Uint8Array, codec: Uint8Array, vocab_json: string, merges_txt: string, tokenizer_config_json: string);
+    constructor(fttsq: Uint8Array | number[], codec: Uint8Array | number[], vocab_json: string, merges_txt: string, tokenizer_config_json: string);
     /**
      * Enables canonical cross-target RMSNorm arithmetic (frankentts-p16p / DISC-006): the
      * norm scale computes through f64 so arm64 FMA contraction cannot shift bits relative
@@ -248,13 +248,20 @@ export class WasmEngine {
      *
      * The production sampling stack (seeded, deterministic per build+seed) drives both the
      * talker and the subtalker, exactly as the CLI's `say`. `max_frames` bounds runaway
-     * generation; 0 selects the CLI's text-proportional backstop.
+     * generation; 0 selects the CLI's text-proportional backstop and default frame cap.
+     * The native context ceiling and modeled allocation budget apply to every request.
+     * `language` accepts a canonical name or two-letter ISO alias. Omission preserves
+     * English; `auto` selects the model's automatic-language prompt. It conditions the
+     * target text independently of the speaker vector's reference language.
      *
      * # Errors
      *
-     * Throws on an ill-shaped speaker vector, text preparation failure, or a decode error.
+     * Throws on an unsupported language, ill-shaped speaker vector, text preparation
+     * failure, an admission rejection, a decode error, or a frame limit reached before
+     * end-of-speech.
+     * Partial audio is never returned as success. Language validation precedes model work.
      */
-    synthesize(text: string, speaker: Float32Array, seed: bigint, max_frames: number): Float32Array;
+    synthesize(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, language?: string | null): Float32Array;
     /**
      * [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
      *
@@ -264,9 +271,10 @@ export class WasmEngine {
      *
      * # Errors
      *
-     * As [`WasmEngine::synthesize`], plus a refusal when the rows do not match the ids.
+     * As [`WasmEngine::synthesize`], plus a refusal when the rows do not match the ids or
+     * `packet_frames` exceeds the shared native/browser codec packet ceiling.
      */
-    synthesize_with_text_rows(text: string, speaker: Float32Array, seed: bigint, max_frames: number, rows_bf16: Uint8Array, packet_frames: number): Float32Array;
+    synthesize_with_text_rows(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language?: string | null): Float32Array;
     /**
      * The cold-text-embedding ids this exact text will need, in the order the rows must arrive.
      *
@@ -277,7 +285,7 @@ export class WasmEngine {
      *
      * # Errors
      *
-     * Throws when text preparation fails.
+     * Throws when text preparation fails or the prepared text exceeds the utterance limit.
      */
     text_row_ids(text: string): Uint32Array;
 }
@@ -302,6 +310,15 @@ export function arm_worker_team(partitions: number): void;
 export function bench_frame_kernels(rounds: number): string;
 
 /**
+ * Times one int4 GEMV at a real model reduction length.
+ *
+ * Implements the Gate (a) measurement hook for Wasm, allowing direct A/B benchmarking
+ * against [`bench_int8_gemv`]. Per Doctrine #2, int4 microdecoder routing is prohibited
+ * unless Gate (a) shows an end-to-end speedup over Q8.
+ */
+export function bench_int4_gemv(k: number, n: number, rounds: number): number;
+
+/**
  * Times one int8 GEMV at a real model reduction length and returns nanoseconds per dot.
  *
  * A kernel benchmark rather than an end-to-end one on purpose: it isolates the thing the SIMD
@@ -324,6 +341,11 @@ export function bench_int8_gemv(tier: string, k: number, n: number, rounds: numb
  * release-wasm panic surfaces as an opaque `RuntimeError: unreachable`.
  */
 export function install_panic_hook(): void;
+
+/**
+ * Which int4 route this build dispatches in the browser.
+ */
+export function int4_route(): string;
 
 /**
  * Which int8 route this build actually dispatches in the browser.
@@ -359,6 +381,20 @@ export function presets(): string;
 export function publish_team_block(): void;
 
 /**
+ * Canonical target-language choices, including `auto`, as a JSON array.
+ */
+export function synthesis_languages(): string;
+
+/**
+ * Status of the Doctrine #2 double-gate for Wasm int4 microdecoder routing.
+ *
+ * Returns a JSON string detailing the Gate (a) speed gate status and Gate (b) listening status.
+ * Per Doctrine #2 and NE-005, routing remains OFF because in-register unpack overhead
+ * renders Q4 slower than native Q8 on Wasm SIMD128.
+ */
+export function wasm_int4_gate_status(): string;
+
+/**
  * The body a spawned Worker runs; never returns.
  *
  * # Errors
@@ -379,8 +415,12 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_modelstaging_free: (a: number, b: number) => void;
     readonly __wbg_wasmengine_free: (a: number, b: number) => void;
+    readonly arm_worker_team: (a: number) => void;
     readonly bench_frame_kernels: (a: number) => [number, number];
+    readonly bench_int4_gemv: (a: number, b: number, c: number) => [number, number, number];
     readonly bench_int8_gemv: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly install_panic_hook: () => void;
+    readonly int4_route: () => [number, number];
     readonly int8_route: () => [number, number];
     readonly modelstaging_filled: (a: number) => number;
     readonly modelstaging_finish_artifact: (a: number) => [number, number];
@@ -392,25 +432,25 @@ export interface InitOutput {
     readonly modelstaging_reserve_fttsq_hot_prefix: (a: number, b: number, c: bigint) => [number, number];
     readonly preset_vector: (a: number, b: number) => [number, number, number, number];
     readonly presets: () => [number, number];
+    readonly publish_team_block: () => void;
+    readonly synthesis_languages: () => [number, number];
+    readonly wasm_int4_gate_status: () => [number, number];
     readonly wasmengine_enroll: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_enroll_raw: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_from_staging: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmengine_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly wasmengine_set_canonical_norm: (a: number, b: number) => void;
     readonly wasmengine_set_debug_taps: (a: number, b: number) => void;
-    readonly wasmengine_synthesize: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number) => [number, number, number, number];
-    readonly wasmengine_synthesize_with_text_rows: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly wasmengine_synthesize: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number) => [number, number, number, number];
+    readonly wasmengine_synthesize_with_text_rows: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly wasmengine_text_row_ids: (a: number, b: number, c: number) => [number, number, number, number];
     readonly worker_loop_entry: (a: number) => [number, number];
     readonly worker_team_width: () => number;
-    readonly install_panic_hook: () => void;
-    readonly arm_worker_team: (a: number) => void;
-    readonly publish_team_block: () => void;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-    readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }
 
