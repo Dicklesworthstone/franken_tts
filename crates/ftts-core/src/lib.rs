@@ -122,8 +122,8 @@ pub struct EngineConfig {
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        // The synthesis budgets are scaled by build profile; enrollment is not, because it does no
-        // per-frame model work and its 30 s is not close to binding.
+        // Synthesis has a measured build-profile allowance. Enrollment keeps an explicit
+        // fixed per-reference budget; embedders can raise it for larger or slower encoders.
         let slowdown = build_profile_slowdown();
         Self {
             stream_queue_capacity: DEFAULT_QUEUE_CAPACITY,
@@ -796,11 +796,173 @@ impl SynthesisRequest {
     }
 }
 
-/// A synchronous enrollment request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A reference prepared for the model-specific enrollment encoder.
+///
+/// Callers own container decoding, downmixing, resampling, cleanup and provenance.
+/// The same normalized mono PCM must feed the speaker and optional codec encoders.
+#[derive(Clone, Debug, PartialEq)]
 pub struct EnrollmentRequest {
-    /// Caller-provided reference bytes. Decoding is connected in the model stage.
-    pub reference_audio: Vec<u8>,
+    /// Normalized, finite mono samples. The engine does not silently resample them.
+    pub pcm: Vec<f32>,
+    /// Sample rate of `pcm`, which must match the encoder's declared rate.
+    pub sample_rate: u32,
+    /// Request reference codec tokens as well as an embedding, for transcript-backed ICL.
+    /// Unsupported requests fail before encoding instead of becoming embedding-only clones.
+    pub include_codec_codes: bool,
+}
+
+/// Fixed dimensions of an enrollment encoder's reference-code output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnrollmentCodecLimits {
+    /// Number of code groups in each frame, in frame-major order.
+    pub code_groups: usize,
+    /// Exclusive upper bound for every emitted code id.
+    pub vocabulary_size: u32,
+    /// Input samples represented by one frame. The last partial frame rounds up.
+    pub samples_per_frame: usize,
+}
+
+/// The bounded input and output contract supplied by an enrollment encoder.
+///
+/// `max_samples / sample_rate` bounds reference duration before feature extraction.
+/// The engine also checks the known PCM/result payload against its memory budget;
+/// encoder weights and temporary activations are not a process-RSS guarantee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnrollmentLimits {
+    /// The one input rate accepted by this encoder.
+    pub sample_rate: u32,
+    /// Minimum samples needed for the encoder's input padding and feature windows.
+    pub min_samples: usize,
+    /// Maximum accepted reference samples, including quiet regions.
+    pub max_samples: usize,
+    /// Exact number of values in the speaker embedding.
+    pub embedding_dim: usize,
+    /// Codec support and output geometry; `None` means embedding-only enrollment.
+    pub codec: Option<EnrollmentCodecLimits>,
+}
+
+impl EnrollmentLimits {
+    fn validate(&self) -> Result<(), EngineError> {
+        if self.sample_rate == 0
+            || self.min_samples == 0
+            || self.max_samples < self.min_samples
+            || self.embedding_dim == 0
+        {
+            return Err(EngineError::Enrollment(
+                "encoder declared invalid sample-rate, duration or embedding limits".to_owned(),
+            ));
+        }
+        if self.codec.is_some_and(|codec| {
+            codec.code_groups == 0
+                || codec.vocabulary_size == 0
+                || codec.samples_per_frame == 0
+                || codec.samples_per_frame > self.max_samples
+        }) {
+            return Err(EngineError::Enrollment(
+                "encoder declared invalid reference-code geometry".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl EnrollmentRequest {
+    /// Checks the declared rate, bounded duration, finite PCM and requested capability.
+    /// Direct encoder users share these checks with the [`TtsEngine`] enrollment facade.
+    pub fn validate(&self, limits: &EnrollmentLimits) -> Result<(), EngineError> {
+        limits.validate()?;
+        if self.sample_rate != limits.sample_rate {
+            return Err(EngineError::Enrollment(format!(
+                "reference sample rate is {} Hz; encoder requires {} Hz mono PCM",
+                self.sample_rate, limits.sample_rate
+            )));
+        }
+        let minimum = if self.include_codec_codes {
+            let codec = limits.codec.ok_or_else(|| {
+                EngineError::Enrollment(
+                    "reference codec codes were requested but this encoder supports embeddings only"
+                        .to_owned(),
+                )
+            })?;
+            limits.min_samples.max(codec.samples_per_frame)
+        } else {
+            limits.min_samples
+        };
+        if !(minimum..=limits.max_samples).contains(&self.pcm.len()) {
+            return Err(EngineError::Enrollment(format!(
+                "reference has {} samples; encoder accepts {minimum}..={} samples at {} Hz",
+                self.pcm.len(),
+                limits.max_samples,
+                limits.sample_rate
+            )));
+        }
+        if let Some(index) = self.pcm.iter().position(|sample| !sample.is_finite()) {
+            return Err(EngineError::Enrollment(format!(
+                "reference PCM contains a non-finite sample at index {index}"
+            )));
+        }
+        self.expected_codec_count(limits)?;
+        Ok(())
+    }
+
+    /// Known retained input and required output bytes, checked before model allocation.
+    ///
+    /// Includes the PCM vector's capacity, the embedding and requested reference codes.
+    /// This is a lower bound: encoder weights and transient activations are excluded.
+    pub fn known_payload_bytes(&self, limits: &EnrollmentLimits) -> Result<u64, EngineError> {
+        self.validate(limits)?;
+        let codec_count = self.expected_codec_count(limits)?;
+        let values = self
+            .pcm
+            .capacity()
+            .checked_add(limits.embedding_dim)
+            .and_then(|values| values.checked_add(codec_count))
+            .ok_or_else(|| {
+                EngineError::Enrollment("enrollment payload size overflow".to_owned())
+            })?;
+        values
+            .checked_mul(size_of::<f32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(|| EngineError::Enrollment("enrollment payload size overflow".to_owned()))
+    }
+
+    fn expected_codec_count(&self, limits: &EnrollmentLimits) -> Result<usize, EngineError> {
+        if !self.include_codec_codes {
+            return Ok(0);
+        }
+        let codec = limits.codec.ok_or_else(|| {
+            EngineError::Enrollment("encoder does not support reference codec codes".to_owned())
+        })?;
+        if codec.samples_per_frame == 0 {
+            return Err(EngineError::Enrollment(
+                "encoder declared a zero reference-code frame size".to_owned(),
+            ));
+        }
+        self.pcm
+            .len()
+            .div_ceil(codec.samples_per_frame)
+            .checked_mul(codec.code_groups)
+            .ok_or_else(|| EngineError::Enrollment("reference-code count overflow".to_owned()))
+    }
+}
+
+/// Model-specific enrollment behind the engine's blocking facade.
+///
+/// The engine owns an `Arc` for the entire worker lifetime, including after a timeout.
+/// Encoders must call `checkpoint` between bounded CPU stages and propagate its error.
+/// An individual kernel is not forcibly interrupted; the engine retains its inference
+/// lease until the worker really stops. Implementations must not publish files or other
+/// external effects: callers package a successfully returned result themselves.
+pub trait EnrollmentEncoder: Send + Sync + 'static {
+    /// Describes the encoder's actual input and output geometry without loading weights.
+    fn limits(&self) -> EnrollmentLimits;
+
+    /// Extracts speaker and, when requested, codec features from the same reference.
+    fn encode(
+        &self,
+        request: &EnrollmentRequest,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<EnrollmentResult, EngineError>;
 }
 
 /// A completed synthesis result.
@@ -822,11 +984,69 @@ pub struct SynthesisResult {
     pub prepared_token_count: usize,
 }
 
-/// A completed empty-pipeline enrollment result.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Successfully extracted voice features, ready for caller-owned voice packaging.
+#[derive(Clone, Debug, PartialEq)]
 pub struct EnrollmentResult {
-    /// The engine shell has not yet created a voice pack.
-    pub accepted_reference_bytes: usize,
+    /// Finite speaker embedding with the encoder's declared dimension.
+    pub embedding: Vec<f32>,
+    /// Complete frame-major reference codes, present exactly when requested.
+    pub codec_codes: Option<Vec<u32>>,
+}
+
+impl EnrollmentResult {
+    /// Validates exact output geometry and finite values against the accepted reference.
+    /// Missing requested codec features are errors, never a silent QUICK-mode fallback.
+    pub fn validate(
+        &self,
+        limits: &EnrollmentLimits,
+        request: &EnrollmentRequest,
+    ) -> Result<(), EngineError> {
+        request.validate(limits)?;
+        if self.embedding.len() != limits.embedding_dim {
+            return Err(EngineError::Enrollment(format!(
+                "encoder returned {} embedding values; expected {}",
+                self.embedding.len(),
+                limits.embedding_dim
+            )));
+        }
+        if let Some(index) = self.embedding.iter().position(|value| !value.is_finite()) {
+            return Err(EngineError::Enrollment(format!(
+                "encoder returned a non-finite embedding value at index {index}"
+            )));
+        }
+        match (request.include_codec_codes, self.codec_codes.as_deref()) {
+            (false, None) => Ok(()),
+            (false, Some(_)) => Err(EngineError::Enrollment(
+                "encoder returned reference codec codes that were not requested".to_owned(),
+            )),
+            (true, None) => Err(EngineError::Enrollment(
+                "encoder omitted the requested reference codec codes".to_owned(),
+            )),
+            (true, Some(codes)) => {
+                let expected = request.expected_codec_count(limits)?;
+                if codes.len() != expected {
+                    return Err(EngineError::Enrollment(format!(
+                        "encoder returned {} reference codes; expected {expected} complete frame-major codes",
+                        codes.len()
+                    )));
+                }
+                let codec = limits.codec.ok_or_else(|| {
+                    EngineError::Enrollment("encoder has no reference-code geometry".to_owned())
+                })?;
+                if let Some((index, code)) = codes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, code)| **code >= codec.vocabulary_size)
+                {
+                    return Err(EngineError::Enrollment(format!(
+                        "reference code {code} at index {index} exceeds vocabulary 0..{}",
+                        codec.vocabulary_size
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// A stage named in observer events and budget errors.
@@ -959,7 +1179,7 @@ where
 /// Errors produced by the synchronous engine facade.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineError {
-    /// The one-live-synthesis admission limit rejected a concurrent request.
+    /// The one-live-inference admission limit rejected synthesis or enrollment.
     Busy,
     /// The caller or an expired stage budget requested cancellation.
     Cancelled,
@@ -973,6 +1193,8 @@ pub enum EngineError {
     TextPreparation(TextPreparationError),
     /// The model-specific frame generator failed mid-utterance.
     Generation(GenerationError),
+    /// Enrollment input, encoder execution, or returned feature validation failed.
+    Enrollment(String),
     /// Predicted peak memory for this utterance exceeded the budget.
     ///
     /// Raised **before** any KV or codec state is allocated, so a rejected request has committed
@@ -987,13 +1209,14 @@ pub enum EngineError {
 impl fmt::Display for EngineError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Busy => formatter.write_str("another synthesis is already active"),
-            Self::Cancelled => formatter.write_str("synthesis cancelled"),
+            Self::Busy => formatter.write_str("another synthesis or enrollment is already active"),
+            Self::Cancelled => formatter.write_str("operation cancelled"),
             Self::BudgetExceeded(stage) => write!(formatter, "{stage:?} stage budget exceeded"),
             Self::StreamDisconnected(kind) => write!(formatter, "{kind:?} stream disconnected"),
             Self::QueueTimeout => formatter.write_str("bounded queue receive timed out"),
             Self::TextPreparation(error) => write!(formatter, "text preparation failed: {error}"),
             Self::Generation(error) => write!(formatter, "frame generation failed: {error}"),
+            Self::Enrollment(message) => write!(formatter, "enrollment failed: {message}"),
             Self::ResourceAdmission(rejection) => {
                 write!(
                     formatter,
@@ -1014,12 +1237,12 @@ impl std::error::Error for EngineError {}
 /// and is never exposed to callers. Synchronous synthesis is available independently
 /// of that feature; its frame loop always runs on the calling thread.
 /// Admission uses an atomic lease, so no mutex is held across CPU work and one
-/// engine never runs more than one synthesis fanout at a time.
+/// engine never runs more than one synthesis or enrollment fanout at a time.
 pub struct TtsEngine {
     #[cfg(feature = "engine-runtime")]
     runtime: Runtime,
     config: EngineConfig,
-    synthesis_active: AtomicBool,
+    synthesis_active: Arc<AtomicBool>,
 }
 
 impl TtsEngine {
@@ -1035,7 +1258,7 @@ impl TtsEngine {
             #[cfg(feature = "engine-runtime")]
             runtime,
             config,
-            synthesis_active: AtomicBool::new(false),
+            synthesis_active: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1472,33 +1695,74 @@ impl TtsEngine {
         Ok(())
     }
 
-    /// Runs the Phase 0 enrollment shell through the owned runtime.
+    /// Extracts validated voice features on this engine's owned blocking worker.
     ///
     /// Available with the default `engine-runtime` feature.
+    /// Input limits and the known input/result memory payload are checked before
+    /// encoding. The budget includes worker queueing and all encoder stages, while
+    /// cancellation is cooperative inside each stage. On timeout or cancellation
+    /// this call returns without accepting late results, but the inference lease
+    /// remains held until the worker actually exits. A timeout also cancels the
+    /// caller's request token, consistently with other runtime-backed stages.
     #[cfg(feature = "engine-runtime")]
     pub fn enroll(
         &self,
         request: EnrollmentRequest,
+        encoder: Arc<dyn EnrollmentEncoder>,
         cancellation: &CancellationToken,
         observer: &dyn SynthesisObserver,
     ) -> Result<EnrollmentResult, EngineError> {
-        observer.on_event(SynthesisEvent::Admission { accepted: true });
+        cancellation.checkpoint().inspect_err(|_| {
+            observer.on_event(SynthesisEvent::Health {
+                event: HealthEvent::Cancelled,
+            });
+        })?;
+        let limits = encoder.limits();
+        let known_payload = request.known_payload_bytes(&limits).inspect_err(|_| {
+            observer.on_event(SynthesisEvent::Admission { accepted: false });
+        })?;
+        if known_payload > self.config.admission.budget_bytes {
+            observer.on_event(SynthesisEvent::Admission { accepted: false });
+            return Err(EngineError::Enrollment(format!(
+                "known reference/result payload {known_payload} bytes exceeds the {} byte budget; \
+                 encoder weights and transient activations are additional costs",
+                self.config.admission.budget_bytes
+            )));
+        }
+        let admission = self.acquire_synthesis_admission(observer)?;
+        let budget = self.config.enroll_stage_budget;
+        let started = Instant::now();
         self.run_stage(
             EngineStage::Enrollment,
-            self.config.enroll_stage_budget,
+            budget,
             cancellation,
             observer,
-            |_| Ok(()),
-        )?;
-        Ok(EnrollmentResult {
-            accepted_reference_bytes: request.reference_audio.len(),
-        })
+            move |token| {
+                // The worker, not the timed-out caller, owns this permit. An encoder
+                // that is inside an indivisible kernel must finish before reuse.
+                let _admission = admission;
+                let checkpoint = || {
+                    token.checkpoint()?;
+                    if started.elapsed() >= budget {
+                        return Err(EngineError::BudgetExceeded(EngineStage::Enrollment));
+                    }
+                    Ok(())
+                };
+                checkpoint()?;
+                let result = encoder.encode(&request, &checkpoint);
+                checkpoint()?;
+                let result = result?;
+                result.validate(&limits, &request)?;
+                checkpoint()?;
+                Ok(result)
+            },
+        )
     }
 
     fn acquire_synthesis_admission(
         &self,
         observer: &dyn SynthesisObserver,
-    ) -> Result<SynthesisAdmission<'_>, EngineError> {
+    ) -> Result<SynthesisAdmission, EngineError> {
         match self.synthesis_active.compare_exchange(
             false,
             true,
@@ -1506,8 +1770,11 @@ impl TtsEngine {
             Ordering::Acquire,
         ) {
             Ok(_) => {
+                let admission = SynthesisAdmission {
+                    active: Arc::clone(&self.synthesis_active),
+                };
                 observer.on_event(SynthesisEvent::Admission { accepted: true });
-                Ok(SynthesisAdmission { engine: self })
+                Ok(admission)
             }
             Err(_) => {
                 observer.on_event(SynthesisEvent::Admission { accepted: false });
@@ -1549,37 +1816,78 @@ impl TtsEngine {
             })
             .ok_or_else(|| EngineError::Runtime("blocking pool was not configured".to_owned()))?;
 
-        match receiver.recv_timeout(budget) {
-            Ok(result) => {
-                let result = result?;
-                observer.on_event(SynthesisEvent::StageFinished {
-                    stage,
-                    elapsed: started.elapsed(),
-                });
-                Ok(result)
-            }
-            Err(RecvTimeoutError::Timeout) => {
+        loop {
+            // Give an expired stage budget a stable classification even when
+            // the request token has also been cancelled.
+            let elapsed = started.elapsed();
+            if elapsed >= budget {
                 stage_cancellation.cancel();
                 task.cancel();
                 observer.on_event(SynthesisEvent::Health {
                     event: HealthEvent::BudgetExceeded,
                 });
-                Err(EngineError::BudgetExceeded(stage))
+                return Err(EngineError::BudgetExceeded(stage));
             }
-            Err(RecvTimeoutError::Disconnected) => Err(EngineError::Runtime(
-                "blocking stage disconnected before producing a result".to_owned(),
-            )),
+            if cancellation.is_cancelled() {
+                task.cancel();
+                observer.on_event(SynthesisEvent::Health {
+                    event: HealthEvent::Cancelled,
+                });
+                return Err(EngineError::Cancelled);
+            }
+            match receiver.recv_timeout((budget - elapsed).min(TEXT_STALL_POLL)) {
+                Ok(result) => {
+                    // Deadline and caller cancellation take precedence over ANY
+                    // result, including a backend error racing the boundary.
+                    if started.elapsed() >= budget {
+                        stage_cancellation.cancel();
+                        observer.on_event(SynthesisEvent::Health {
+                            event: HealthEvent::BudgetExceeded,
+                        });
+                        return Err(EngineError::BudgetExceeded(stage));
+                    }
+                    cancellation.checkpoint().inspect_err(|_| {
+                        observer.on_event(SynthesisEvent::Health {
+                            event: HealthEvent::Cancelled,
+                        });
+                    })?;
+                    let result = result.inspect_err(|error| {
+                        let event = match error {
+                            EngineError::Cancelled => Some(HealthEvent::Cancelled),
+                            EngineError::BudgetExceeded(_) => {
+                                stage_cancellation.cancel();
+                                Some(HealthEvent::BudgetExceeded)
+                            }
+                            _ => None,
+                        };
+                        if let Some(event) = event {
+                            observer.on_event(SynthesisEvent::Health { event });
+                        }
+                    })?;
+                    observer.on_event(SynthesisEvent::StageFinished {
+                        stage,
+                        elapsed: started.elapsed(),
+                    });
+                    return Ok(result);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(EngineError::Runtime(
+                        "blocking stage disconnected before producing a result".to_owned(),
+                    ));
+                }
+            }
         }
     }
 }
 
-struct SynthesisAdmission<'a> {
-    engine: &'a TtsEngine,
+struct SynthesisAdmission {
+    active: Arc<AtomicBool>,
 }
 
-impl Drop for SynthesisAdmission<'_> {
+impl Drop for SynthesisAdmission {
     fn drop(&mut self) {
-        self.engine.synthesis_active.store(false, Ordering::Release);
+        self.active.store(false, Ordering::Release);
     }
 }
 
@@ -1798,7 +2106,7 @@ mod tests {
             config.synthesis_stage_budget,
             DEFAULT_SYNTHESIS_BUDGET * expected
         );
-        // Enrollment does no per-frame model work, so it is deliberately not scaled.
+        // Enrollment uses its separately configurable fixed per-reference budget.
         assert_eq!(config.enroll_stage_budget, DEFAULT_ENROLL_BUDGET);
     }
 
@@ -2490,6 +2798,462 @@ mod tests {
         assert!(observer.events().contains(&SynthesisEvent::Health {
             event: HealthEvent::BudgetExceeded,
         }));
+    }
+
+    mod enrollment {
+        use super::*;
+
+        fn limits() -> EnrollmentLimits {
+            EnrollmentLimits {
+                sample_rate: 24_000,
+                min_samples: 3,
+                max_samples: 16,
+                embedding_dim: 3,
+                codec: Some(EnrollmentCodecLimits {
+                    code_groups: 2,
+                    vocabulary_size: 8,
+                    samples_per_frame: 4,
+                }),
+            }
+        }
+
+        fn request(include_codec_codes: bool) -> EnrollmentRequest {
+            EnrollmentRequest {
+                pcm: vec![0.25; 9],
+                sample_rate: 24_000,
+                include_codec_codes,
+            }
+        }
+
+        fn features(include_codec_codes: bool) -> EnrollmentResult {
+            EnrollmentResult {
+                embedding: vec![0.5, -0.25, 0.125],
+                codec_codes: include_codec_codes.then(|| vec![0, 1, 2, 3, 4, 5]),
+            }
+        }
+
+        #[test]
+        fn inputs_require_supported_rate_bounded_duration_and_finite_pcm() {
+            let valid = request(false);
+            valid.validate(&limits()).unwrap();
+            for bad in [
+                EnrollmentRequest {
+                    sample_rate: 48_000,
+                    ..valid.clone()
+                },
+                EnrollmentRequest {
+                    pcm: Vec::new(),
+                    ..valid.clone()
+                },
+                EnrollmentRequest {
+                    pcm: vec![0.0; 2],
+                    ..valid.clone()
+                },
+                EnrollmentRequest {
+                    pcm: vec![0.0; 17],
+                    ..valid.clone()
+                },
+                EnrollmentRequest {
+                    pcm: vec![0.0, f32::NAN, 0.0],
+                    ..valid.clone()
+                },
+                EnrollmentRequest {
+                    pcm: vec![0.0, f32::INFINITY, 0.0],
+                    ..valid.clone()
+                },
+            ] {
+                assert!(matches!(
+                    bad.validate(&limits()),
+                    Err(EngineError::Enrollment(_))
+                ));
+            }
+            let mut invalid_limits = limits();
+            invalid_limits.max_samples = 2;
+            assert!(valid.validate(&invalid_limits).is_err());
+        }
+
+        #[test]
+        fn requested_codec_requires_support_and_a_complete_input_hop() {
+            let mut embedding_only = limits();
+            embedding_only.codec = None;
+            request(false).validate(&embedding_only).unwrap();
+            assert!(request(true).validate(&embedding_only).is_err());
+            let mut short = request(false);
+            short.pcm.truncate(3);
+            short.validate(&limits()).unwrap();
+            short.include_codec_codes = true;
+            assert!(short.validate(&limits()).is_err());
+            let mut invalid_geometry = limits();
+            invalid_geometry.codec.as_mut().unwrap().code_groups = usize::MAX;
+            assert!(request(true).validate(&invalid_geometry).is_err());
+        }
+
+        #[test]
+        fn memory_preflight_counts_retained_pcm_capacity_and_partial_codec_frame() {
+            let mut prepared = request(true);
+            prepared.pcm = Vec::with_capacity(32);
+            prepared.pcm.extend_from_slice(&[0.25; 9]);
+            // Nine samples need three frames, with two codes per frame.
+            assert_eq!(
+                prepared.known_payload_bytes(&limits()).unwrap(),
+                (32 + 3 + 6) * 4
+            );
+            let mut huge = limits();
+            huge.embedding_dim = usize::MAX;
+            assert!(prepared.known_payload_bytes(&huge).is_err());
+        }
+
+        #[test]
+        fn output_contract_refuses_downgrade_wrong_geometry_and_nonfinite_values() {
+            features(false)
+                .validate(&limits(), &request(false))
+                .unwrap();
+            features(true).validate(&limits(), &request(true)).unwrap();
+            assert!(features(false).validate(&limits(), &request(true)).is_err());
+            assert!(features(true).validate(&limits(), &request(false)).is_err());
+            for result in [
+                EnrollmentResult {
+                    embedding: vec![0.0; 2],
+                    ..features(true)
+                },
+                EnrollmentResult {
+                    embedding: vec![0.0, f32::NAN, 0.0],
+                    ..features(true)
+                },
+                EnrollmentResult {
+                    codec_codes: Some(vec![0; 5]),
+                    ..features(true)
+                },
+                EnrollmentResult {
+                    codec_codes: Some(vec![8; 6]),
+                    ..features(true)
+                },
+            ] {
+                assert!(result.validate(&limits(), &request(true)).is_err());
+            }
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        struct FixedEncoder {
+            result: Result<EnrollmentResult, EngineError>,
+            entered: Mutex<Option<thread::ThreadId>>,
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        impl FixedEncoder {
+            fn new(result: Result<EnrollmentResult, EngineError>) -> Self {
+                Self {
+                    result,
+                    entered: Mutex::new(None),
+                }
+            }
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        impl EnrollmentEncoder for FixedEncoder {
+            fn limits(&self) -> EnrollmentLimits {
+                limits()
+            }
+
+            fn encode(
+                &self,
+                _: &EnrollmentRequest,
+                checkpoint: &dyn Fn() -> Result<(), EngineError>,
+            ) -> Result<EnrollmentResult, EngineError> {
+                checkpoint()?;
+                *self.entered.lock().unwrap() = Some(thread::current().id());
+                self.result.clone()
+            }
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        #[test]
+        fn engine_returns_actual_features_from_its_worker() {
+            let engine = engine_with_budget(Duration::from_secs(5));
+            for include_codec in [false, true] {
+                let encoder = Arc::new(FixedEncoder::new(Ok(features(include_codec))));
+                let observer = RecordingObserver::default();
+                let actual = engine
+                    .enroll(
+                        request(include_codec),
+                        encoder.clone(),
+                        &CancellationToken::new(),
+                        &observer,
+                    )
+                    .unwrap();
+                assert_eq!(actual, features(include_codec));
+                assert_ne!(
+                    encoder.entered.lock().unwrap().unwrap(),
+                    thread::current().id()
+                );
+                assert!(matches!(
+                    observer.events().last(),
+                    Some(SynthesisEvent::StageFinished {
+                        stage: EngineStage::Enrollment,
+                        ..
+                    })
+                ));
+            }
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        #[test]
+        fn refusals_and_precancellation_do_not_enter_the_encoder() {
+            let mut config = EngineConfig::default();
+            config.admission.budget_bytes =
+                request(true).known_payload_bytes(&limits()).unwrap() - 1;
+            let engine = TtsEngine::new(config).unwrap();
+            let encoder = Arc::new(FixedEncoder::new(Ok(features(true))));
+            let observer = RecordingObserver::default();
+            assert!(matches!(
+                engine.enroll(
+                    request(true),
+                    encoder.clone(),
+                    &CancellationToken::new(),
+                    &observer,
+                ),
+                Err(EngineError::Enrollment(_))
+            ));
+            assert_eq!(
+                observer.events(),
+                vec![SynthesisEvent::Admission { accepted: false }]
+            );
+            let mut invalid = request(false);
+            invalid.pcm[0] = f32::NAN;
+            assert!(
+                engine
+                    .enroll(
+                        invalid,
+                        encoder.clone(),
+                        &CancellationToken::new(),
+                        &RecordingObserver::default(),
+                    )
+                    .is_err()
+            );
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            assert_eq!(
+                engine.enroll(
+                    request(false),
+                    encoder.clone(),
+                    &cancelled,
+                    &RecordingObserver::default(),
+                ),
+                Err(EngineError::Cancelled)
+            );
+            assert!(encoder.entered.lock().unwrap().is_none());
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        #[test]
+        fn backend_failure_and_bad_output_release_lease_without_success() {
+            let engine = engine_with_budget(Duration::from_secs(5));
+            for result in [
+                Err(EngineError::Enrollment("encoder refused".to_owned())),
+                Ok(features(false)), // A requested ICL output may not downgrade.
+                Ok(EnrollmentResult {
+                    embedding: vec![f32::INFINITY; 3],
+                    ..features(true)
+                }),
+            ] {
+                let observer = RecordingObserver::default();
+                assert!(
+                    engine
+                        .enroll(
+                            request(true),
+                            Arc::new(FixedEncoder::new(result)),
+                            &CancellationToken::new(),
+                            &observer,
+                        )
+                        .is_err()
+                );
+                assert!(!engine.synthesis_active.load(Ordering::Acquire));
+                assert!(
+                    !observer
+                        .events()
+                        .iter()
+                        .any(|event| matches!(event, SynthesisEvent::StageFinished { .. }))
+                );
+            }
+            engine
+                .enroll(
+                    request(true),
+                    Arc::new(FixedEncoder::new(Ok(features(true)))),
+                    &CancellationToken::new(),
+                    &RecordingObserver::default(),
+                )
+                .unwrap();
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        #[test]
+        fn synthesis_lease_also_refuses_enrollment() {
+            let engine = engine_with_budget(Duration::from_secs(5));
+            let encoder = Arc::new(FixedEncoder::new(Ok(features(false))));
+            let lease = engine
+                .acquire_synthesis_admission(&RecordingObserver::default())
+                .unwrap();
+            assert_eq!(
+                engine.enroll(
+                    request(false),
+                    encoder.clone(),
+                    &CancellationToken::new(),
+                    &RecordingObserver::default(),
+                ),
+                Err(EngineError::Busy)
+            );
+            assert!(encoder.entered.lock().unwrap().is_none());
+            drop(lease);
+            engine
+                .enroll(
+                    request(false),
+                    encoder,
+                    &CancellationToken::new(),
+                    &RecordingObserver::default(),
+                )
+                .unwrap();
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        struct HeldEncoder {
+            entered: SyncSender<()>,
+            release: Mutex<Receiver<()>>,
+            returned: AtomicBool,
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        impl EnrollmentEncoder for HeldEncoder {
+            fn limits(&self) -> EnrollmentLimits {
+                limits()
+            }
+
+            fn encode(
+                &self,
+                _: &EnrollmentRequest,
+                _: &dyn Fn() -> Result<(), EngineError>,
+            ) -> Result<EnrollmentResult, EngineError> {
+                self.entered.send(()).unwrap();
+                // Simulate an indivisible model kernel, but bound the test even on failure.
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                self.returned.store(true, Ordering::Release);
+                Ok(features(false))
+            }
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        fn abandoned_worker_retains_lease(cancel: bool) {
+            let engine = Arc::new(
+                TtsEngine::new(EngineConfig {
+                    enroll_stage_budget: if cancel {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(200)
+                    },
+                    ..EngineConfig::default()
+                })
+                .unwrap(),
+            );
+            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let encoder = Arc::new(HeldEncoder {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+                returned: AtomicBool::new(false),
+            });
+            let observer = Arc::new(RecordingObserver::default());
+            let cancellation = CancellationToken::new();
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            let caller = {
+                let engine = Arc::clone(&engine);
+                let encoder = Arc::clone(&encoder);
+                let observer = Arc::clone(&observer);
+                let cancellation = cancellation.clone();
+                thread::spawn(move || {
+                    let result = engine.enroll(request(false), encoder, &cancellation, &*observer);
+                    done_tx.send(result).unwrap();
+                })
+            };
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if cancel {
+                cancellation.cancel();
+            }
+            let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+            let still_running = !encoder.returned.load(Ordering::Acquire);
+            let second = engine.enroll(
+                request(false),
+                Arc::new(FixedEncoder::new(Ok(features(false)))),
+                &CancellationToken::new(),
+                &RecordingObserver::default(),
+            );
+            let mut generator = ScriptedFrameGenerator::emitting(1);
+            let synthesis = engine.synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &CancellationToken::new(),
+                &RecordingObserver::default(),
+                None,
+            );
+            // Release before assertions so a test failure cannot strand the runtime worker.
+            release_tx.send(()).unwrap();
+            caller.join().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while engine.synthesis_active.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                outcome.unwrap(),
+                Err(if cancel {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::BudgetExceeded(EngineStage::Enrollment)
+                })
+            );
+            assert!(
+                still_running,
+                "caller must return before an indivisible worker ends"
+            );
+            assert_eq!(second, Err(EngineError::Busy));
+            assert!(matches!(synthesis, Err(EngineError::Busy)));
+            assert!(
+                !generator.began,
+                "an outstanding enrollment prevents synthesis prefill"
+            );
+            assert!(
+                !observer
+                    .events()
+                    .iter()
+                    .any(|event| matches!(event, SynthesisEvent::StageFinished { .. }))
+            );
+            assert!(
+                !engine.synthesis_active.load(Ordering::Acquire),
+                "worker must eventually release admission"
+            );
+            engine
+                .enroll(
+                    request(false),
+                    Arc::new(FixedEncoder::new(Ok(features(false)))),
+                    &CancellationToken::new(),
+                    &RecordingObserver::default(),
+                )
+                .unwrap();
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        #[test]
+        fn timed_out_worker_blocks_all_inference_until_it_really_stops() {
+            abandoned_worker_retains_lease(false);
+        }
+
+        #[cfg(feature = "engine-runtime")]
+        #[test]
+        fn cancelled_worker_blocks_all_inference_until_it_really_stops() {
+            abandoned_worker_retains_lease(true);
+        }
     }
 
     #[test]
