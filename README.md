@@ -284,7 +284,7 @@ this output deadline. Event sequence numbers follow their order on stdout.
 ### Give an explicit pronunciation
 
 Use repeatable `--pronounce SURFACE=SPOKEN` rules with `--normalize locale-aware`
-on `say` or `make-video`:
+on `say`, `make-video`, or `talk`:
 
 ```bash
 ftts --normalize locale-aware say "Our GPU supports CUDA." \
@@ -297,9 +297,24 @@ never matched again. The rules apply only to the requested speech, including whe
 an ICL voice, and leave the reference transcript untouched. They do not automatically
 expand numbers, currencies, mathematics, or arbitrary locale conventions.
 
-The CLI rejects duplicate surface keys, accepts at most 64 rules with 1,024 UTF-8 bytes
-per surface/replacement, and bounds both input and rewritten text to 1 MiB before
-synthesis. `--check` estimates admission using the same rewritten text.
+The CLI rejects duplicate surface keys and accepts at most 64 rules with 1,024 UTF-8 bytes
+per surface/replacement. `say` and `make-video` bound both input and rewritten text to
+1 MiB before synthesis; `--check` estimates admission using the same rewritten text.
+
+For a conversation, configure the rules once when starting the session:
+
+```bash
+ftts --normalize locale-aware talk --pronounce "New York=new york" \
+  --pronounce "GPU=gee pee you" --pcm-out conversation.pcm
+```
+
+Every utterance uses those rules. A phrase split across `continue:true` chunks is kept
+until its pronunciation is unambiguous; `flush` or `continue:false` releases the remaining
+text. With rules enabled, the session streams only at preserved ASCII-space boundaries.
+Tabs, newlines, and text without such a boundary remain buffered until a safe space or
+flush. The saved source text plus the new operation, and each rewritten chunk, are
+bounded to 64 KiB. Refused text leaves the prior suffix intact for retry or cancellation.
+
 Both file output and `ftts say --stream raw` use the warm resident engine with the same pronunciation rules. The CLI writes each decoded packet to the WAV writer or flushes it to stdout during synthesis. A connection failure after delivery returns an error and preserves the audio already written. Interrupted file renders keep a playable partial WAV. Compressed output is encoded only after clean completion.
 The rules apply to synthesized speech. `make-video --audio` uses existing audio.
 Events report counts and rule names without logging the replacement text.

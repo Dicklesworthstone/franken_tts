@@ -575,6 +575,110 @@ fn split_tail(text: &str) -> (&str, &str) {
     }
 }
 
+/// Keep literal pronunciation matches intact across incremental input. The final
+/// word is still provisional (including NFC composition with a later combining
+/// mark), so scan only through its preceding whitespace. A possible longer rule
+/// holds its entire prefix; a selected rule is consumed atomically and its spoken
+/// replacement is never scanned again.
+///
+/// A safe cut is an unchanged ASCII space after non-whitespace *spoken* text.
+/// This keeps the complete separator with the next word, including when a rule
+/// consumes spaces or inserts trailing spaces. Other whitespace stays buffered
+/// until such a boundary or an explicit flush. The original bytes are retained
+/// for the tokenizer's normalization trace and for retryable input refusals.
+fn split_pronunciation_tail<'a>(
+    text: &'a str,
+    normalization: &ftts_core::NormalizationOptions,
+) -> Result<(&'a str, &'a str), FttsError> {
+    if normalization.mode != ftts_core::NormalizationMode::LocaleAware
+        || normalization.pronunciation_lexicon.is_empty()
+    {
+        return Ok(split_tail(text));
+    }
+    let baseline = ftts_core::NormalizationOptions::default();
+    let nfc = ftts_model_qwen::tokenizer::normalize_text_bounded(
+        text,
+        &baseline,
+        crate::session_protocol::MAX_SESSION_TEXT_BYTES,
+    )
+    .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?
+    .text;
+    let stable_end = nfc
+        .char_indices()
+        .rev()
+        .find(|(_, character)| character.is_whitespace())
+        .map_or(0, |(at, character)| at + character.len_utf8());
+    let stable = &nfc[..stable_end];
+    let mut cursor = 0;
+    let mut cut = 0;
+    let mut spoken_ends_in_word = false;
+    while cursor < stable.len() {
+        let remainder = &stable[cursor..];
+        let mut selected: Option<&ftts_core::PronunciationEntry> = None;
+        for entry in &normalization.pronunciation_lexicon {
+            if entry.language != "und" {
+                continue;
+            }
+            if entry.surface.is_empty() {
+                return Err(FttsError::Input(
+                    "pronunciation entry surface is empty".to_owned(),
+                ));
+            }
+            if entry.surface.len() > remainder.len() && entry.surface.starts_with(remainder) {
+                // Nothing at or after this cursor is irrevocably pronounced yet.
+                return original_pronunciation_split(text, &nfc, cut, &baseline);
+            }
+            if remainder.starts_with(&entry.surface)
+                && selected.is_none_or(|previous| entry.surface.len() > previous.surface.len())
+            {
+                selected = Some(entry);
+            }
+        }
+        if let Some(entry) = selected {
+            if let Some(last) = entry.spoken.chars().last() {
+                spoken_ends_in_word = !last.is_whitespace();
+            }
+            cursor += entry.surface.len();
+        } else {
+            let character = remainder.chars().next().expect("nonempty remainder");
+            if character == ' ' && spoken_ends_in_word {
+                cut = cursor;
+            }
+            spoken_ends_in_word = !character.is_whitespace();
+            cursor += character.len_utf8();
+        }
+    }
+    original_pronunciation_split(text, &nfc, cut, &baseline)
+}
+
+/// NFC can change byte offsets before a separator. Map the unchanged space by
+/// ordinal and verify the exact prefix instead of applying a normalized offset
+/// to the original UTF-8 text. A nonmatching map conservatively withholds it all.
+fn original_pronunciation_split<'a>(
+    text: &'a str,
+    nfc: &str,
+    cut: usize,
+    baseline: &ftts_core::NormalizationOptions,
+) -> Result<(&'a str, &'a str), FttsError> {
+    if cut == 0 {
+        return Ok(("", text));
+    }
+    let spaces_before_cut = nfc[..cut].bytes().filter(|byte| *byte == b' ').count();
+    let Some((original_cut, _)) = text.match_indices(' ').nth(spaces_before_cut) else {
+        return Ok(("", text));
+    };
+    let prefix = ftts_model_qwen::tokenizer::normalize_text_bounded(
+        &text[..original_cut],
+        baseline,
+        crate::session_protocol::MAX_SESSION_TEXT_BYTES,
+    )
+    .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
+    if prefix.text != nfc[..cut] {
+        return Ok(("", text));
+    }
+    Ok(text.split_at(original_cut))
+}
+
 /// The production PCM owner is independent of model inference so fence ordering,
 /// failure accounting, and cancellation under pressure can be tested without weights.
 fn pcm_writer_loop(
@@ -1184,7 +1288,9 @@ fn route(
                         }
                         if let Some(state) = active.take() {
                             state.cancellation.cancel();
-                            settle_utterance(sid, tokenizer, &state, inbox, events, ledger, next_seq)?;
+                            settle_utterance(
+                                sid, tokenizer, &state, inbox, events, ledger, next_seq,
+                            )?;
                         }
                         break;
                     }
@@ -1302,7 +1408,10 @@ fn route(
                                 }
                                 // The receipt follows via Done{Cancelled}.
                             }
-                            _ if contexts.get(&context_name).is_some_and(|state| !state.tail.is_empty()) => {
+                            _ if contexts
+                                .get(&context_name)
+                                .is_some_and(|state| !state.tail.is_empty()) =>
+                            {
                                 // A wholly withheld first chunk is accepted session text
                                 // even though no synthesis job exists yet.
                                 if let Some(state) = contexts.get_mut(&context_name) {
@@ -1324,45 +1433,55 @@ fn route(
                             )?,
                         }
                     }
-                    "flush" => match (&mut active, contexts.get_mut(&context_name)) {
-                        (Some(utterance), Some(state)) if utterance.context == context_name => {
-                            if utterance.cancellation.is_cancelled() {
-                                emit(events, error_event(
+                    "flush" => {
+                        match (&mut active, contexts.get_mut(&context_name)) {
+                            (Some(utterance), Some(state)) if utterance.context == context_name => {
+                                if utterance.cancellation.is_cancelled() {
+                                    emit(events, error_event(
                                     "ending", "the utterance is ending; this operation was not accepted".to_owned(),
                                     "start the next say after the receipt", next_seq(),
                                 ), false)?;
-                                continue;
+                                    continue;
+                                }
+                                let append = if state.tail.is_empty() {
+                                    Ok(true)
+                                } else {
+                                    send_append(
+                                        tokenizer,
+                                        engine,
+                                        normalization,
+                                        utterance,
+                                        &state.tail,
+                                    )
+                                };
+                                if let Some((kind, message, remediation)) = append_refusal(append) {
+                                    emit(
+                                        events,
+                                        error_event(kind, message, remediation, next_seq()),
+                                        false,
+                                    )?;
+                                    continue;
+                                }
+                                state.tail.clear();
+                                utterance.request_finish();
+                                if let Some(ack) = maybe_ack(&next_seq) {
+                                    emit(events, ack, false)?;
+                                }
                             }
-                            let append = if state.tail.is_empty() {
-                                Ok(true)
-                            } else {
-                                send_append(tokenizer, engine, normalization, utterance, &state.tail)
-                            };
-                            if let Some((kind, message, remediation)) = append_refusal(append) {
-                                emit(
-                                    events,
-                                    error_event(kind, message, remediation, next_seq()),
-                                    false,
-                                )?;
-                                continue;
-                            }
-                            state.tail.clear();
-                            utterance.request_finish();
-                            if let Some(ack) = maybe_ack(&next_seq) {
-                                emit(events, ack, false)?;
-                            }
+                            _ => emit(
+                                events,
+                                error_event(
+                                    "idle",
+                                    format!(
+                                        "context {context_name} has no open utterance to flush"
+                                    ),
+                                    "flush ends the text stream of the active utterance",
+                                    next_seq(),
+                                ),
+                                false,
+                            )?,
                         }
-                        _ => emit(
-                            events,
-                            error_event(
-                                "idle",
-                                format!("context {context_name} has no open utterance to flush"),
-                                "flush ends the text stream of the active utterance",
-                                next_seq(),
-                            ),
-                            false,
-                        )?,
-                    },
+                    }
                     "say" => {
                         let text = value
                             .get("text")
@@ -1428,7 +1547,22 @@ fn route(
                                     }
                                 };
                                 let (head, tail) = if keep_open {
-                                    split_tail(&combined)
+                                    match split_pronunciation_tail(&combined, normalization) {
+                                        Ok(parts) => parts,
+                                        Err(error) => {
+                                            emit(
+                                                events,
+                                                error_event(
+                                                    "input",
+                                                    error.to_string(),
+                                                    "fix the text; the saved tail is unchanged",
+                                                    next_seq(),
+                                                ),
+                                                false,
+                                            )?;
+                                            continue;
+                                        }
+                                    }
                                 } else {
                                     (combined.as_str(), "")
                                 };
@@ -1487,7 +1621,23 @@ fn route(
                                     }
                                 };
                                 let (head_owned, tail) = if keep_open {
-                                    let (head, tail) = split_tail(&combined);
+                                    let (head, tail) =
+                                        match split_pronunciation_tail(&combined, normalization) {
+                                            Ok(parts) => parts,
+                                            Err(error) => {
+                                                emit(
+                                                    events,
+                                                    error_event(
+                                                        "input",
+                                                        error.to_string(),
+                                                        "fix the text; the saved tail is unchanged",
+                                                        next_seq(),
+                                                    ),
+                                                    false,
+                                                )?;
+                                                continue;
+                                            }
+                                        };
                                     (head.to_owned(), tail.to_owned())
                                 } else {
                                     (combined.clone(), String::new())
@@ -1509,12 +1659,16 @@ fn route(
                                 )
                                 .and_then(|(raw, wrapped)| {
                                     let geometry = talk_prompt_geometry(language, !raw.is_empty());
-                                    engine.admit_prompt(
-                                        geometry,
-                                        u64::try_from(wrapped.len()).unwrap_or(u64::MAX),
-                                    ).map_err(|error| FttsError::Input(format!(
-                                        "text was not accepted: {error}"
-                                    )))?;
+                                    engine
+                                        .admit_prompt(
+                                            geometry,
+                                            u64::try_from(wrapped.len()).unwrap_or(u64::MAX),
+                                        )
+                                        .map_err(|error| {
+                                            FttsError::Input(format!(
+                                                "text was not accepted: {error}"
+                                            ))
+                                        })?;
                                     SessionTextLedger::new(raw, wrapped.len())
                                         .map(|receipt| (Arc::new(Mutex::new(receipt)), geometry))
                                         .map_err(|message| FttsError::Input(message.to_owned()))
@@ -1622,6 +1776,14 @@ fn chunk_target_ids(
     text: &str,
     normalization: &ftts_core::NormalizationOptions,
 ) -> Result<(Vec<u32>, Vec<u32>), FttsError> {
+    // Rule expansion must be refused before unbounded tokenizer preparation can
+    // allocate its result. This same source/options pair is used by synthesis.
+    ftts_model_qwen::tokenizer::normalize_text_bounded(
+        text,
+        normalization,
+        crate::session_protocol::MAX_SESSION_TEXT_BYTES,
+    )
+    .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
     let prepared = tokenizer
         .prepare(text, normalization)
         .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
@@ -1867,6 +2029,181 @@ mod tests {
             .to_vec()
     }
 
+    fn pronunciation_options(rules: &[(&str, &str)]) -> ftts_core::NormalizationOptions {
+        ftts_core::NormalizationOptions {
+            mode: ftts_core::NormalizationMode::LocaleAware,
+            pronunciation_lexicon: rules
+                .iter()
+                .map(|(surface, spoken)| ftts_core::PronunciationEntry {
+                    language: "und".to_owned(),
+                    surface: (*surface).to_owned(),
+                    spoken: (*spoken).to_owned(),
+                })
+                .collect(),
+            ..ftts_core::NormalizationOptions::default()
+        }
+    }
+
+    /// Exercise the actual regex/BPE tokenizer with every byte symbol and several
+    /// cross-character merges. In particular, splitting `tony` or a space from its
+    /// following word must change these IDs and fail the equality gate below.
+    fn pronunciation_tokenizer() -> QwenTokenizer {
+        let mut vocab: serde_json::Map<String, Value> = (0..512)
+            .filter_map(|value| char::from_u32(value).map(|character| (character, value)))
+            .map(|(character, value)| (character.to_string(), json!(value)))
+            .collect();
+        let pairs = [
+            ("Ġ", "N"),
+            ("ĠN", "Y"),
+            ("t", "o"),
+            ("to", "n"),
+            ("ton", "y"),
+            ("Ġ", "Ġ"),
+            ("a", "b"),
+            ("ab", "c"),
+            ("g", "o"),
+        ];
+        let mut merges = String::from("#version: 0.2\n");
+        for (index, (left, right)) in pairs.iter().enumerate() {
+            vocab.insert(format!("{left}{right}"), json!(512 + index));
+            merges.push_str(&format!("{left} {right}\n"));
+        }
+        QwenTokenizer::from_files(
+            ftts_model_qwen::tokenizer::TokenizerFiles {
+                vocab_json: &Value::Object(vocab).to_string(),
+                merges_txt: &merges,
+                tokenizer_config_json: r#"{"added_tokens_decoder":{}}"#,
+            },
+            ftts_model_qwen::tokenizer::TokenizerRegex::Official,
+        )
+        .expect("real tokenizer with merge-sensitive byte fixtures")
+    }
+
+    fn chunked_pronunciation(
+        tokenizer: &QwenTokenizer,
+        options: &ftts_core::NormalizationOptions,
+        chunks: &[&str],
+    ) -> (String, Vec<u32>) {
+        let mut tail = String::new();
+        let mut spoken = String::new();
+        let mut ids = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let combined = combine_session_text(&tail, chunk).unwrap();
+            let (head, next_tail) = if index + 1 == chunks.len() {
+                (combined.as_str(), "")
+            } else {
+                split_pronunciation_tail(&combined, options).unwrap()
+            };
+            if !head.is_empty() {
+                spoken.push_str(
+                    &ftts_model_qwen::tokenizer::normalize_text(head, options)
+                        .unwrap()
+                        .text,
+                );
+                ids.extend(chunk_target_ids(tokenizer, head, options).unwrap().0);
+            }
+            tail = next_tail.to_owned();
+        }
+        assert!(
+            tail.is_empty(),
+            "the final operation flushes all retained text"
+        );
+        (spoken, ids)
+    }
+
+    #[test]
+    fn pronunciation_continuations_match_whole_text_at_every_unicode_split() {
+        let tokenizer = pronunciation_tokenizer();
+        let fixtures: &[(&str, &[(&str, &str)])] = &[
+            ("go New York now", &[("New", "old"), ("New York", "NY")]),
+            ("to New York now", &[(" New York", "ny")]),
+            ("GPU and you now", &[("GPU", "gee pee you"), ("you", "U")]),
+            ("go Cafe\u{301} au lait now", &[("Café au lait", "coffee")]),
+            ("abcXnow  a b end", &[("X", "trail "), ("a b", "abc")]),
+            ("go Z later", &[("Z", "e\u{301}")]),
+            ("你好 世界 today", &[("你好 世界", "Hello")]),
+            ("go GPU\tlater\nnext  word", &[("GPU", "gee pee you")]),
+        ];
+        for &(text, rules) in fixtures {
+            let options = pronunciation_options(rules);
+            let expected_text = ftts_model_qwen::tokenizer::normalize_text(text, &options)
+                .unwrap()
+                .text;
+            let expected_ids = chunk_target_ids(&tokenizer, text, &options).unwrap().0;
+            for split in text
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain([text.len()])
+            {
+                let (spoken, ids) =
+                    chunked_pronunciation(&tokenizer, &options, &[&text[..split], &text[split..]]);
+                assert_eq!(spoken, expected_text, "text={text:?}, split={split}");
+                assert_eq!(ids, expected_ids, "text={text:?}, split={split}");
+            }
+            let chunks: Vec<_> = text
+                .char_indices()
+                .map(|(index, character)| &text[index..index + character.len_utf8()])
+                .collect();
+            let (spoken, ids) = chunked_pronunciation(&tokenizer, &options, &chunks);
+            assert_eq!(spoken, expected_text, "one-scalar chunks: {text:?}");
+            assert_eq!(ids, expected_ids, "one-scalar chunks: {text:?}");
+        }
+    }
+
+    #[test]
+    fn pronunciation_holds_ambiguous_phrases_but_releases_a_stable_prefix() {
+        let options = pronunciation_options(&[("New", "old"), ("New York", "NY")]);
+        assert_eq!(
+            split_pronunciation_tail("go New ", &options).unwrap(),
+            ("go", " New ")
+        );
+        assert_eq!(
+            split_pronunciation_tail(" New York now ", &options).unwrap(),
+            (" New York now", " ")
+        );
+        let options = pronunciation_options(&[(" New York", "NY")]);
+        assert_eq!(
+            split_pronunciation_tail("to New ", &options).unwrap(),
+            ("", "to New "),
+            "a source space consumed by a pronunciation cannot be a BPE seam"
+        );
+    }
+
+    #[test]
+    fn pronunciation_split_preserves_raw_unicode_and_noncascading_trace() {
+        let options = pronunciation_options(&[("Café au lait", "GPU"), ("GPU", "gee")]);
+        let raw = "Cafe\u{301} au lait now ";
+        let (head, tail) = split_pronunciation_tail(raw, &options).unwrap();
+        assert_eq!(head, "Cafe\u{301} au lait now");
+        assert_eq!(tail, " ");
+        let normalized = ftts_model_qwen::tokenizer::normalize_text(head, &options).unwrap();
+        assert_eq!(normalized.text, "GPU now");
+        assert!(
+            normalized
+                .trace
+                .changes
+                .iter()
+                .any(|change| { change.rule == "unicode_nfc" && change.before == head })
+        );
+    }
+
+    #[test]
+    fn pronunciation_expansion_is_bounded_before_token_allocation() {
+        let tokenizer = pronunciation_tokenizer();
+        let spoken = "b".repeat(1024);
+        let options = pronunciation_options(&[("a", &spoken)]);
+        let input = "a".repeat(crate::session_protocol::MAX_SESSION_TEXT_BYTES / spoken.len() + 1);
+        assert!(matches!(
+            chunk_target_ids(&tokenizer, &input, &options),
+            Err(FttsError::Input(message)) if message.contains("65536-byte limit")
+        ));
+        assert_eq!(
+            split_pronunciation_tail("a b", &ftts_core::NormalizationOptions::default()).unwrap(),
+            split_tail("a b"),
+            "sessions without rules retain their existing chunk schedule"
+        );
+    }
+
     #[test]
     fn flush_releases_an_idle_partial_word_and_preserves_the_client_operation() {
         // A boundary-free first chunk has not started inference yet.
@@ -1914,7 +2251,11 @@ mod tests {
         let transport = Transport::new(Duration::from_secs(1));
         let (events, event_rx) = test_events(&transport, 2);
         let (mut active, receiver) = active_with_feed();
-        assert!(active.try_append(&engine, vec![12, 13], vec![312, 313]).unwrap());
+        assert!(
+            active
+                .try_append(&engine, vec![12, 13], vec![312, 313])
+                .unwrap()
+        );
         let complete = UtteranceOutcome::Complete {
             frames: 1,
             ttfa_ms: None,
@@ -1973,7 +2314,11 @@ mod tests {
         let engine = test_engine();
         let (mut active, receiver) = active_with_feed();
         assert!(active.try_append(&engine, vec![12], vec![312]).unwrap());
-        assert!(!active.try_append(&engine, vec![13, 14], vec![313, 314]).unwrap());
+        assert!(
+            !active
+                .try_append(&engine, vec![13, 14], vec![313, 314])
+                .unwrap()
+        );
         assert_eq!(receipt_ids(&active), [10]);
         let Some(TextControl::Append(first)) = receiver.try_next().unwrap() else {
             panic!("first queued append");
@@ -1987,7 +2332,11 @@ mod tests {
         .unwrap();
         assert_eq!(receipt_ids(&active), [10, 12]);
 
-        assert!(active.try_append(&engine, vec![13, 14], vec![313, 314]).unwrap());
+        assert!(
+            active
+                .try_append(&engine, vec![13, 14], vec![313, 314])
+                .unwrap()
+        );
         assert_eq!(receipt_ids(&active), [10, 12]);
         let Some(TextControl::Append(second)) = receiver.try_next().unwrap() else {
             panic!("retried append");
@@ -2139,7 +2488,12 @@ mod tests {
             Err(FttsError::Input(_))
         ));
         assert_eq!(
-            active.text_ledger.lock().unwrap().requested_tokens(0).unwrap(),
+            active
+                .text_ledger
+                .lock()
+                .unwrap()
+                .requested_tokens(0)
+                .unwrap(),
             10
         );
         assert_eq!(receipt_ids(&active), [10]);
@@ -2174,6 +2528,20 @@ mod tests {
         operations: Vec<Value>,
         config: ftts_core::EngineConfig,
         failure_followup: Option<Vec<Value>>,
+    ) -> RouterScriptResult {
+        run_router_script_with_normalization(
+            operations,
+            config,
+            failure_followup,
+            ftts_core::NormalizationOptions::default(),
+        )
+    }
+
+    fn run_router_script_with_normalization(
+        operations: Vec<Value>,
+        config: ftts_core::EngineConfig,
+        failure_followup: Option<Vec<Value>>,
+        normalization: ftts_core::NormalizationOptions,
     ) -> RouterScriptResult {
         let (done_tx, done_rx) = sync_channel(1);
         let worker = std::thread::spawn(move || {
@@ -2241,7 +2609,7 @@ mod tests {
                 "no-model",
                 &engine,
                 &tokenizer,
-                &ftts_core::NormalizationOptions::default(),
+                &normalization,
                 ftts_core::SynthesisLanguage::English,
                 &voices,
                 0,
@@ -2264,6 +2632,88 @@ mod tests {
             .expect("rejected input must leave cancel and shutdown responsive");
         worker.join().unwrap();
         result
+    }
+
+    #[test]
+    fn router_flush_pronounces_a_multiword_surface_across_say_operations() {
+        let (events, jobs, _) = run_router_script_with_normalization(
+            vec![
+                json!({"op":"open", "context":"c"}),
+                json!({"op":"say", "context":"c", "text":"a ", "continue":true}),
+                json!({"op":"say", "context":"c", "text":"b", "continue":true}),
+                json!({"op":"flush", "context":"c", "id":"flush"}),
+                json!({"op":"cancel", "context":"c"}),
+                json!({"op":"shutdown"}),
+            ],
+            test_config(),
+            None,
+            pronunciation_options(&[("a b", "a")]),
+        );
+        assert_eq!(jobs, [("a b".to_owned(), 0, 9)]);
+        assert!(!events.iter().any(|event| event["event"] == "session_error"));
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "flush")
+        );
+    }
+
+    #[test]
+    fn router_pronunciation_refusal_preserves_the_tail_and_utterance_index() {
+        let spoken = "b".repeat(1024);
+        let (events, jobs, _) = run_router_script_with_normalization(
+            vec![
+                json!({"op":"open", "context":"c"}),
+                json!({"op":"say", "context":"c", "text":"a", "continue":true}),
+                json!({"op":"say", "context":"c", "text":" a".repeat(65), "id":"bad"}),
+                json!({"op":"flush", "context":"c", "id":"flush"}),
+                json!({"op":"cancel", "context":"c"}),
+                json!({"op":"shutdown"}),
+            ],
+            test_config(),
+            None,
+            pronunciation_options(&[("a", &spoken)]),
+        );
+        assert_eq!(jobs, [("a".to_owned(), 0, 1032)]);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "session_error" && event["kind"] == "input")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "bad")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "flush")
+        );
+    }
+
+    #[test]
+    fn router_cancel_discards_a_withheld_pronunciation_prefix() {
+        let (events, jobs, _) = run_router_script_with_normalization(
+            vec![
+                json!({"op":"open", "context":"c"}),
+                json!({"op":"say", "context":"c", "text":"a ", "continue":true}),
+                json!({"op":"cancel", "context":"c", "id":"clear"}),
+                json!({"op":"say", "context":"c", "text":"b"}),
+                json!({"op":"cancel", "context":"c"}),
+                json!({"op":"shutdown"}),
+            ],
+            test_config(),
+            None,
+            pronunciation_options(&[("a b", "a")]),
+        );
+        assert_eq!(jobs, [("b".to_owned(), 0, 9)]);
+        assert!(!events.iter().any(|event| event["event"] == "session_error"));
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "clear")
+        );
     }
 
     #[test]
@@ -2353,10 +2803,8 @@ mod tests {
             json!({"op":"shutdown"}),
         ]);
         assert_eq!(jobs, [("a".to_owned(), 0, 9)]);
-        assert!(
-            !events.iter().any(|event| event["event"] == "ack"
-                && (event["id"] == "late" || event["id"] == "late-flush"))
-        );
+        assert!(!events.iter().any(|event| event["event"] == "ack"
+            && (event["id"] == "late" || event["id"] == "late-flush")));
         assert_eq!(
             events
                 .iter()

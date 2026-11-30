@@ -1182,12 +1182,6 @@ impl EffectiveSettings {
         })
     }
 
-    fn normalization_options(&self) -> NormalizationOptions {
-        NormalizationOptions {
-            mode: self.normalize.into(),
-            ..NormalizationOptions::default()
-        }
-    }
 }
 
 /// Validate after clap has propagated global options to the parsed command. A
@@ -1309,6 +1303,7 @@ fn dispatch(
     let pronunciation_rules = match &cli.command {
         Command::Say(args) => Some(args.pronounce.as_slice()),
         Command::MakeVideo(args) => Some(args.pronounce.as_slice()),
+        Command::Talk(args) => Some(args.pronounce.as_slice()),
         _ => None,
     };
     if let Some(rules) = pronunciation_rules {
@@ -1387,6 +1382,8 @@ fn run_talk_command(
     args: &TalkArgs,
     environment: &Environment,
 ) -> Result<(), FttsError> {
+    let settings = EffectiveSettings::resolve(cli, environment)?;
+    let normalization = normalization_for_say(settings.normalize.into(), &args.pronounce)?;
     install_talk_signal_handler();
     let model = resolve_model(args.model.as_deref(), environment)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
@@ -1404,12 +1401,11 @@ fn run_talk_command(
             },
         )
     };
-    let settings = EffectiveSettings::resolve(cli, environment)?;
     talk::run_talk(
         &bundle,
         args.pcm_out.as_ref(),
         &voices,
-        settings.normalization_options(),
+        normalization,
         cli.seed.unwrap_or(0),
         args.language,
     )
@@ -1420,6 +1416,11 @@ struct TalkArgs {
     /// Target speech language for this session, as a supported name, ISO code, or auto.
     #[arg(long, value_name = "LANGUAGE", default_value = "english")]
     language: SynthesisLanguage,
+
+    /// Literal pronunciation override for every utterance in this session (repeatable).
+    /// Requires --normalize locale-aware. Incomplete phrases wait for more text or flush.
+    #[arg(long, value_name = "SURFACE=SPOKEN")]
+    pronounce: Vec<PronunciationOverride>,
 
     /// Model directory (defaults to the standard cache location).
     #[arg(long, value_name = "DIR")]
@@ -5311,6 +5312,78 @@ mod tests {
     }
 
     #[test]
+    fn talk_pronunciation_accepts_global_mode_in_either_position() {
+        for arguments in [
+            vec![
+                "ftts",
+                "--normalize",
+                "locale-aware",
+                "talk",
+                "--pronounce",
+                "New York=new york",
+            ],
+            vec![
+                "ftts",
+                "talk",
+                "--pronounce",
+                "New York=new york",
+                "--normalize",
+                "locale-aware",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(arguments).expect("talk pronunciation grammar");
+            let Command::Talk(args) = &cli.command else {
+                panic!("talk args")
+            };
+            let settings = EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
+            let normalization =
+                normalization_for_say(settings.normalize.into(), &args.pronounce).unwrap();
+            let text = ftts_model_qwen::tokenizer::normalize_text("New York", &normalization)
+                .expect("shared pronunciation preparation");
+            assert_eq!(text.text, "new york");
+        }
+    }
+
+    #[test]
+    fn talk_rejects_invalid_pronunciations_before_signals_model_or_output() {
+        for options in [
+            vec!["--pronounce", "GPU=gee pee you"],
+            vec!["--normalize", "verbatim", "--pronounce", "GPU=gee pee you"],
+            vec![
+                "--normalize",
+                "conservative",
+                "--pronounce",
+                "GPU=gee pee you",
+            ],
+            vec![
+                "--normalize",
+                "locale-aware",
+                "--pronounce",
+                "GPU=gee pee you",
+                "--pronounce",
+                "GPU=gpu",
+            ],
+        ] {
+            let mut arguments = vec![
+                "ftts",
+                "talk",
+                "--model",
+                "must-not-read",
+                "--pcm-out",
+                "must-not-create",
+            ];
+            arguments.extend(options);
+            let cli = Cli::try_parse_from(arguments).expect("semantic pronunciation validation");
+            let Command::Talk(args) = &cli.command else {
+                panic!("talk args")
+            };
+            let error = run_talk_command(&cli, args, &Environment::default())
+                .expect_err("invalid rules must fail before model lookup or output creation");
+            assert_eq!(error.exit_code(), FttsExitCode::Usage, "{error}");
+        }
+    }
+
+    #[test]
     fn pronunciation_rules_require_explicit_mode_and_conflict_with_existing_video_audio() {
         for command in ["say", "make-video"] {
             for mode in [None, Some("verbatim"), Some("conservative")] {
@@ -5890,9 +5963,14 @@ mod tests {
             NormalizeMode::Verbatim
         );
         assert_eq!(
-            EffectiveSettings::resolve(&cli, &Environment::default())
-                .expect("default settings")
-                .normalization_options(),
+            normalization_for_say(
+                EffectiveSettings::resolve(&cli, &Environment::default())
+                    .expect("default settings")
+                    .normalize
+                    .into(),
+                &[],
+            )
+            .expect("default normalization"),
             NormalizationOptions::default(),
             "CLI defaults must use the same verbatim options as the library"
         );
@@ -5972,7 +6050,12 @@ mod tests {
                 voice_pack: VoicePackProfile::Portable,
                 normalize: cli_mode,
             };
-            assert_eq!(settings.normalization_options().mode, engine_mode);
+            assert_eq!(
+                normalization_for_say(settings.normalize.into(), &[])
+                    .expect("normalization options")
+                    .mode,
+                engine_mode,
+            );
         }
     }
 
