@@ -181,6 +181,12 @@ impl SessionTextLedger {
         Ok(())
     }
 
+    /// Reserved raw target ids which have not received an engine outcome.
+    pub(crate) fn pending_tokens(&self) -> Result<usize, &'static str> {
+        self.check_state()?;
+        Ok(self.pending.iter().map(|pending| pending.ids.len()).sum())
+    }
+
     /// Pending and refused chunks never appear here. Invariant failures invalidate receipts.
     pub(crate) fn admitted_ids(&self) -> Result<&[u32], &'static str> {
         self.check_state()?;
