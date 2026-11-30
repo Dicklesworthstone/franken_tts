@@ -28,6 +28,7 @@ use crate::talker::{
     TalkerLayerQuant, TalkerWeights,
 };
 use ftts_artifacts::fttsq::{MappedFttsq, StoredDtype};
+use ftts_kernels::f32ref::AttentionMask;
 use ftts_kernels::int8::{QuantLinearMode, QuantizedMatrix};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -1096,7 +1097,8 @@ impl<'a> QwenGenerator<'a> {
         let past = self.kv.len();
         let positions: Vec<i64> = (past as i64..(past + seq) as i64).collect();
         let (cos, sin) = talker::mrope_rows(&positions, self.talker_config.head_dim, MROPE_THETA);
-        let mask = causal_mask_with_prefix(past, seq);
+        let storage = AttentionMask::causal_storage(past, seq);
+        let mask = AttentionMask::Causal(&storage);
         // A [3072] buffer selects the last-row-only head: prefill consumes only the newest
         // position's logits, and the projected row is byte-identical to the full-head form.
         let mut logits = vec![0.0_f32; PRIMARY_CODE_VOCAB_SIZE];
@@ -1105,23 +1107,23 @@ impl<'a> QwenGenerator<'a> {
             sin: &sin,
         };
         match self.int8.as_ref().filter(|route| !route.talker.is_empty()) {
-            Some(route) => talker::forward_talker_q8(
+            Some(route) => talker::forward_talker_q8_masked(
                 &self.talker_config,
                 &self.talker_weights,
                 &route.talker,
                 rotary,
-                &mask,
+                mask,
                 &mut hidden,
                 seq,
                 &mut self.kv,
                 &mut logits,
                 route.mode,
             ),
-            None => talker::forward_talker(
+            None => talker::forward_talker_masked(
                 &self.talker_config,
                 &self.talker_weights,
                 rotary,
-                &mask,
+                mask,
                 &mut hidden,
                 seq,
                 &mut self.kv,
@@ -1279,18 +1281,6 @@ impl<'a> QwenGenerator<'a> {
 
 fn generation_error(error: impl std::fmt::Display) -> GenerationError {
     GenerationError::new(error.to_string())
-}
-
-/// Additive causal mask for `seq` new positions following an already cached prefix.
-fn causal_mask_with_prefix(past: usize, seq: usize) -> Vec<f32> {
-    let total = past + seq;
-    let mut mask = vec![0.0_f32; seq * total];
-    for query in 0..seq {
-        for key in past + query + 1..total {
-            mask[query * total + key] = f32::NEG_INFINITY;
-        }
-    }
-    mask
 }
 
 impl FrameGenerator for QwenGenerator<'_> {

@@ -48,6 +48,7 @@
 //! show up on a profile — ~430 dispatches per frame at a measured 26–62 µs park/wake round trip
 //! on a 4-vCPU Linux host — which is what promoted the atomic fast path.
 
+use crate::f32ref::AttentionMask;
 use crate::int8::{Int8Tier, QuantizedMatrix, dot_w8a16};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -155,6 +156,9 @@ struct AttentionJob {
     keys: *const f32,
     values: *const f32,
     mask: *const f32,
+    // Physical backing length: compact windows overlap, even across worker partitions.
+    mask_len: usize,
+    causal_mask: bool,
     query_positions: usize,
     key_positions: usize,
     q_heads: usize,
@@ -687,8 +691,13 @@ fn run_attention_partition(job: &AttentionJob, worker: usize) {
             ),
             std::slice::from_raw_parts(job.keys, job.key_positions * job.kv_heads * job.head_dim),
             std::slice::from_raw_parts(job.values, job.key_positions * job.kv_heads * job.head_dim),
-            std::slice::from_raw_parts(job.mask, job.query_positions * job.key_positions),
+            std::slice::from_raw_parts(job.mask, job.mask_len),
         )
+    };
+    let mask = if job.causal_mask {
+        AttentionMask::Causal(mask)
+    } else {
+        AttentionMask::Dense(mask)
     };
     // SAFETY: `out` is valid for the full [query_positions, q_heads, head_dim] span for this
     // dispatch, and this worker's `start..end` head range is disjoint from every other
@@ -955,6 +964,34 @@ impl Team {
         head_dim: usize,
         out: &mut [f32],
     ) {
+        self.gqa_attention_masked(
+            queries,
+            keys,
+            values,
+            AttentionMask::Dense(mask),
+            query_positions,
+            key_positions,
+            q_heads,
+            kv_heads,
+            head_dim,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gqa_attention_masked(
+        &self,
+        queries: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        mask: AttentionMask<'_>,
+        query_positions: usize,
+        key_positions: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) {
         assert!(
             kv_heads > 0 && q_heads.is_multiple_of(kv_heads),
             "GQA head geometry"
@@ -974,13 +1011,15 @@ impl Team {
             key_positions * kv_heads * head_dim,
             "values shape"
         );
-        assert_eq!(mask.len(), query_positions * key_positions, "mask shape");
+        mask.validate(query_positions, key_positions);
         assert_eq!(out.len(), query_positions * q_heads * head_dim, "out shape");
         let job = Job::Attention(AttentionJob {
             queries: queries.as_ptr(),
             keys: keys.as_ptr(),
             values: values.as_ptr(),
-            mask: mask.as_ptr(),
+            mask: mask.data().as_ptr(),
+            mask_len: mask.data().len(),
+            causal_mask: matches!(mask, AttentionMask::Causal(_)),
             query_positions,
             key_positions,
             q_heads,
@@ -1386,6 +1425,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn causal_mask_windows_match_dense_in_partitioned_attention() {
+        let team = test_team(3);
+        for (past, seq) in [(0, 1), (0, 7), (11, 4), (37, 1)] {
+            let keys = past + seq;
+            let (q_heads, kv_heads, dim) = (4, 2, 16);
+            let q = values_of(seq * q_heads * dim, 21);
+            let k = values_of(keys * kv_heads * dim, 22);
+            let v = values_of(keys * kv_heads * dim, 23);
+            let dense: Vec<_> = (0..seq)
+                .flat_map(|row| {
+                    (0..keys).map(move |key| {
+                        if key <= past + row {
+                            0.0
+                        } else {
+                            f32::NEG_INFINITY
+                        }
+                    })
+                })
+                .collect();
+            let compact = AttentionMask::causal_storage(past, seq);
+            assert_eq!(compact.len(), keys + seq - 1);
+            let mut expected = vec![0.0; q.len()];
+            let mut actual = vec![0.0; q.len()];
+            crate::f32ref::gqa_attention(
+                &q,
+                &k,
+                &v,
+                &dense,
+                seq,
+                keys,
+                q_heads,
+                kv_heads,
+                dim,
+                &mut expected,
+            );
+            team.gqa_attention_masked(
+                &q,
+                &k,
+                &v,
+                AttentionMask::Causal(&compact),
+                seq,
+                keys,
+                q_heads,
+                kv_heads,
+                dim,
+                &mut actual,
+            );
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        assert_eq!(AttentionMask::causal_storage(0, 32_768).len(), 65_535);
     }
 
     fn values_of(len: usize, seed: u64) -> Vec<f32> {

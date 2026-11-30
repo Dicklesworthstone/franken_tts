@@ -1406,6 +1406,63 @@ pub fn softmax_rows_with_arithmetic(
     }
 }
 
+/// Additive attention rows. A causal row is an overlapping window over shared zeros
+/// and negative infinities; dense masks retain arbitrary per-query biases and padding.
+#[derive(Clone, Copy)]
+pub enum AttentionMask<'a> {
+    /// A row-major matrix of additive biases.
+    Dense(&'a [f32]),
+    /// The backing returned by [`AttentionMask::causal_storage`] for this shape.
+    Causal(&'a [f32]),
+}
+
+impl<'a> AttentionMask<'a> {
+    /// Backing for `seq` unpadded causal queries after `past` cached keys.
+    /// Every row spans all keys. Moving its start left by one reveals one more zero
+    /// and hides one more negative infinity as the next query becomes visible.
+    #[must_use]
+    pub fn causal_storage(past: usize, seq: usize) -> Vec<f32> {
+        assert!(seq > 0, "causal prefill must contain queries");
+        let keys = past.checked_add(seq).expect("causal key count overflow");
+        let len = keys
+            .checked_add(seq - 1)
+            .expect("causal mask size overflow");
+        let mut data = Vec::with_capacity(len);
+        data.resize(keys, 0.0);
+        data.resize(len, f32::NEG_INFINITY);
+        data
+    }
+
+    /// Validate the physical slice before dispatching attention.
+    pub fn validate(self, queries: usize, keys: usize) {
+        let expected = match self {
+            Self::Dense(_) => queries.checked_mul(keys),
+            Self::Causal(_) => {
+                assert!(
+                    queries > 0 && queries <= keys,
+                    "invalid causal mask geometry"
+                );
+                keys.checked_add(queries - 1)
+            }
+        };
+        assert_eq!(Some(self.data().len()), expected, "attention mask shape");
+    }
+
+    pub(crate) fn data(self) -> &'a [f32] {
+        match self {
+            Self::Dense(data) | Self::Causal(data) => data,
+        }
+    }
+
+    fn row(self, query: usize, queries: usize, keys: usize) -> &'a [f32] {
+        let start = match self {
+            Self::Dense(_) => query * keys,
+            Self::Causal(_) => queries - 1 - query,
+        };
+        &self.data()[start..start + keys]
+    }
+}
+
 /// Grouped-query attention for row-major f32 tensors.
 ///
 /// `queries` and `out` are `[query_positions, q_heads, head_dim]`; `keys` and `values` are
@@ -1430,7 +1487,35 @@ pub fn gqa_attention(
     head_dim: usize,
     out: &mut [f32],
 ) {
-    gqa_attention_with_softmax(
+    gqa_attention_masked(
+        queries,
+        keys,
+        values,
+        AttentionMask::Dense(additive_mask),
+        query_positions,
+        key_positions,
+        q_heads,
+        kv_heads,
+        head_dim,
+        out,
+    );
+}
+
+/// Runs [`gqa_attention`] with dense or compact causal rows using the same arithmetic.
+#[allow(clippy::too_many_arguments)]
+pub fn gqa_attention_masked(
+    queries: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    additive_mask: AttentionMask<'_>,
+    query_positions: usize,
+    key_positions: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    gqa_attention_masked_with_arithmetic(
         queries,
         keys,
         values,
@@ -1445,6 +1530,7 @@ pub fn gqa_attention(
         } else {
             F32SoftmaxArithmetic::ReciprocalMultiply
         },
+        F32LinearAccumulation::Scalar,
         out,
     );
 }
@@ -1496,6 +1582,38 @@ pub fn gqa_attention_with_arithmetic(
     accumulation: F32LinearAccumulation,
     out: &mut [f32],
 ) {
+    gqa_attention_masked_with_arithmetic(
+        queries,
+        keys,
+        values,
+        AttentionMask::Dense(additive_mask),
+        query_positions,
+        key_positions,
+        q_heads,
+        kv_heads,
+        head_dim,
+        softmax_arithmetic,
+        accumulation,
+        out,
+    );
+}
+
+/// Runs [`gqa_attention_with_arithmetic`] with the specified additive mask layout.
+#[allow(clippy::too_many_arguments)]
+pub fn gqa_attention_masked_with_arithmetic(
+    queries: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    additive_mask: AttentionMask<'_>,
+    query_positions: usize,
+    key_positions: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    softmax_arithmetic: F32SoftmaxArithmetic,
+    accumulation: F32LinearAccumulation,
+    out: &mut [f32],
+) {
     assert!(kv_heads > 0, "at least one KV head is required");
     assert_eq!(
         q_heads % kv_heads,
@@ -1517,11 +1635,7 @@ pub fn gqa_attention_with_arithmetic(
         key_positions * kv_heads * head_dim,
         "values must be [key_positions, kv_heads, head_dim]"
     );
-    assert_eq!(
-        additive_mask.len(),
-        query_positions * key_positions,
-        "mask must be [query_positions, key_positions]"
-    );
+    additive_mask.validate(query_positions, key_positions);
     assert_eq!(
         out.len(),
         query_positions * q_heads * head_dim,
@@ -1565,7 +1679,7 @@ pub fn gqa_attention_with_arithmetic(
         && !crate::team::thread_bypassed()
         && let Some(team) = crate::team::armed()
     {
-        team.gqa_attention(
+        team.gqa_attention_masked(
             queries,
             keys,
             values,
@@ -1580,7 +1694,7 @@ pub fn gqa_attention_with_arithmetic(
         return;
     }
 
-    gqa_attention_head_range_with_arithmetic(
+    gqa_attention_masked_head_range(
         queries,
         keys,
         values,
@@ -1614,6 +1728,39 @@ pub fn gqa_attention_head_range_with_arithmetic(
     keys: &[f32],
     values: &[f32],
     additive_mask: &[f32],
+    query_positions: usize,
+    key_positions: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    softmax_arithmetic: F32SoftmaxArithmetic,
+    accumulation: F32LinearAccumulation,
+    q_head_range: std::ops::Range<usize>,
+    out: &mut [f32],
+) {
+    gqa_attention_masked_head_range(
+        queries,
+        keys,
+        values,
+        AttentionMask::Dense(additive_mask),
+        query_positions,
+        key_positions,
+        q_heads,
+        kv_heads,
+        head_dim,
+        softmax_arithmetic,
+        accumulation,
+        q_head_range,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gqa_attention_masked_head_range(
+    queries: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    additive_mask: AttentionMask<'_>,
     query_positions: usize,
     key_positions: usize,
     q_heads: usize,
@@ -1671,7 +1818,7 @@ pub(crate) unsafe fn gqa_attention_head_range_into(
     queries: &[f32],
     keys: &[f32],
     values: &[f32],
-    additive_mask: &[f32],
+    additive_mask: AttentionMask<'_>,
     query_positions: usize,
     key_positions: usize,
     q_heads: usize,
@@ -1700,8 +1847,7 @@ pub(crate) unsafe fn gqa_attention_head_range_into(
         let scores = &mut scores_guard[..key_positions];
 
         for query_position in 0..query_positions {
-            let mask = &additive_mask
-                [query_position * key_positions..(query_position + 1) * key_positions];
+            let mask = additive_mask.row(query_position, query_positions, key_positions);
             for q_head in q_head_range.clone() {
                 let kv_head = q_head / kv_group;
                 let query_base = (query_position * q_heads + q_head) * head_dim;
@@ -1753,7 +1899,7 @@ fn accelerate_gqa_attention(
     queries: &[f32],
     keys: &[f32],
     values: &[f32],
-    additive_mask: &[f32],
+    additive_mask: AttentionMask<'_>,
     query_positions: usize,
     key_positions: usize,
     q_heads: usize,
@@ -1801,8 +1947,7 @@ fn accelerate_gqa_attention(
         for query_position in 0..query_positions {
             let score_row =
                 &mut scores[query_position * key_positions..(query_position + 1) * key_positions];
-            let mask = &additive_mask
-                [query_position * key_positions..(query_position + 1) * key_positions];
+            let mask = additive_mask.row(query_position, query_positions, key_positions);
             for (score, mask_value) in score_row.iter_mut().zip(mask) {
                 *score = *score * scale + mask_value;
             }
@@ -1839,7 +1984,7 @@ fn accelerate_gqa_attention(
     _queries: &[f32],
     _keys: &[f32],
     _values: &[f32],
-    _additive_mask: &[f32],
+    _additive_mask: AttentionMask<'_>,
     _query_positions: usize,
     _key_positions: usize,
     _q_heads: usize,

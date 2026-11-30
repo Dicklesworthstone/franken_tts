@@ -16,7 +16,8 @@
 //!   so there are no QKV or O biases to load, and a port that allocates them will not notice.
 
 use ftts_kernels::f32ref::{
-    self, F32LinearAccumulation, F32RmsNormArithmetic, F32SiluArithmetic, F32SoftmaxArithmetic,
+    self, AttentionMask, F32LinearAccumulation, F32RmsNormArithmetic, F32SiluArithmetic,
+    F32SoftmaxArithmetic,
 };
 use ftts_kernels::int8::{QuantLinearMode, QuantizedMatrix, quant_linear};
 
@@ -272,6 +273,37 @@ pub fn forward_layer_with_arithmetic(
     softmax_arithmetic: F32SoftmaxArithmetic,
     attention_accumulation: F32LinearAccumulation,
 ) {
+    forward_layer_masked_with_arithmetic(
+        config,
+        weights,
+        rotary,
+        AttentionMask::Dense(mask),
+        hidden,
+        seq,
+        cache,
+        accumulation,
+        rms_arithmetic,
+        silu_arithmetic,
+        softmax_arithmetic,
+        attention_accumulation,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layer_masked_with_arithmetic(
+    config: &TalkerConfig,
+    weights: &TalkerLayerWeights<'_>,
+    rotary: RotaryRows<'_>,
+    mask: AttentionMask<'_>,
+    hidden: &mut [f32],
+    seq: usize,
+    cache: &mut KvCache,
+    accumulation: F32LinearAccumulation,
+    rms_arithmetic: F32RmsNormArithmetic,
+    silu_arithmetic: F32SiluArithmetic,
+    softmax_arithmetic: F32SoftmaxArithmetic,
+    attention_accumulation: F32LinearAccumulation,
+) {
     let hidden_size = config.hidden_size;
     let head_dim = config.head_dim;
     let query_width = config.query_width();
@@ -294,7 +326,7 @@ pub fn forward_layer_with_arithmetic(
 
     let past = cache.len();
     let total = past + seq;
-    assert_eq!(mask.len(), seq * total, "mask must be [seq, past + seq]");
+    mask.validate(seq, total);
 
     // ── Attention block ────────────────────────────────────────────────────────────────────────
     let mut normed = vec![0.0f32; seq * hidden_size];
@@ -387,7 +419,7 @@ pub fn forward_layer_with_arithmetic(
     }
 
     let mut context = vec![0.0f32; seq * query_width];
-    f32ref::gqa_attention_with_arithmetic(
+    f32ref::gqa_attention_masked_with_arithmetic(
         &queries,
         &cache.keys,
         &cache.values,
@@ -627,6 +659,29 @@ pub fn forward_talker(
     cache: &mut TalkerKvCache,
     logits: &mut [f32],
 ) {
+    forward_talker_masked(
+        config,
+        weights,
+        rotary,
+        AttentionMask::Dense(mask),
+        hidden,
+        seq,
+        cache,
+        logits,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_talker_masked(
+    config: &TalkerConfig,
+    weights: &TalkerWeights<'_>,
+    rotary: RotaryRows<'_>,
+    mask: AttentionMask<'_>,
+    hidden: &mut [f32],
+    seq: usize,
+    cache: &mut TalkerKvCache,
+    logits: &mut [f32],
+) {
     assert_eq!(
         weights.layers.len(),
         TALKER_LAYER_COUNT,
@@ -654,7 +709,20 @@ pub fn forward_talker(
     );
 
     for (layer, layer_cache) in weights.layers.iter().zip(&mut cache.layers) {
-        forward_layer(config, layer, rotary, mask, hidden, seq, layer_cache);
+        forward_layer_masked_with_arithmetic(
+            config,
+            layer,
+            rotary,
+            mask,
+            hidden,
+            seq,
+            layer_cache,
+            F32LinearAccumulation::Scalar,
+            F32RmsNormArithmetic::ScalarReciprocalSqrt,
+            F32SiluArithmetic::Divide,
+            F32SoftmaxArithmetic::ReciprocalMultiply,
+            F32LinearAccumulation::Scalar,
+        );
     }
 
     talker_norm_and_head(config, weights, hidden, seq, logits);
@@ -723,6 +791,33 @@ pub fn forward_layer_q8(
     cache: &mut KvCache,
     mode: QuantLinearMode,
 ) {
+    forward_layer_q8_masked(
+        layer,
+        config,
+        weights,
+        quant,
+        rotary,
+        AttentionMask::Dense(mask),
+        hidden,
+        seq,
+        cache,
+        mode,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layer_q8_masked(
+    layer: usize,
+    config: &TalkerConfig,
+    weights: &TalkerLayerWeights<'_>,
+    quant: &TalkerLayerQuant,
+    rotary: RotaryRows<'_>,
+    mask: AttentionMask<'_>,
+    hidden: &mut [f32],
+    seq: usize,
+    cache: &mut KvCache,
+    mode: QuantLinearMode,
+) {
     // DISC-006 stage taps (frankentts-p16p): one FNV hash per operator boundary, emitted once
     // at layer end so a native/wasm diff names the first divergent (layer, stage) pair
     // directly. Captures are pure math and only run when taps are enabled.
@@ -749,7 +844,7 @@ pub fn forward_layer_q8(
     );
     let past = cache.len();
     let total = past + seq;
-    assert_eq!(mask.len(), seq * total, "mask must be [seq, past + seq]");
+    mask.validate(seq, total);
 
     // ── Attention block ─────────────────────────────────────────────────────────────────────
     let mut normed = vec![0.0f32; seq * hidden_size];
@@ -831,7 +926,7 @@ pub fn forward_layer_q8(
     }
 
     let mut context = vec![0.0f32; seq * query_width];
-    f32ref::gqa_attention(
+    f32ref::gqa_attention_masked(
         &queries,
         &cache.keys,
         &cache.values,
@@ -935,6 +1030,33 @@ pub fn forward_talker_q8(
     logits: &mut [f32],
     mode: QuantLinearMode,
 ) {
+    forward_talker_q8_masked(
+        config,
+        weights,
+        quant,
+        rotary,
+        AttentionMask::Dense(mask),
+        hidden,
+        seq,
+        cache,
+        logits,
+        mode,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_talker_q8_masked(
+    config: &TalkerConfig,
+    weights: &TalkerWeights<'_>,
+    quant: &[TalkerLayerQuant],
+    rotary: RotaryRows<'_>,
+    mask: AttentionMask<'_>,
+    hidden: &mut [f32],
+    seq: usize,
+    cache: &mut TalkerKvCache,
+    logits: &mut [f32],
+    mode: QuantLinearMode,
+) {
     assert_eq!(
         weights.layers.len(),
         TALKER_LAYER_COUNT,
@@ -972,7 +1094,7 @@ pub fn forward_talker_q8(
         .zip(&mut cache.layers)
         .enumerate()
     {
-        forward_layer_q8(
+        forward_layer_q8_masked(
             index,
             config,
             layer,
@@ -1467,6 +1589,99 @@ mod tests {
 
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn compact_prefill_preserves_hidden_logits_and_every_cached_layer() {
+        use ftts_kernels::int8::{Int8Tier, KernelPlanV0};
+        let config = TalkerConfig {
+            hidden_size: 8,
+            intermediate_size: 12,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 4,
+            ..TalkerConfig::default()
+        };
+        let probe = QuantProbe::new(&config);
+        let layer = probe.borrow();
+        let head = probe_values(PRIMARY_CODE_VOCAB_SIZE * config.hidden_size, 82);
+        let quant = vec![TalkerLayerQuant::quantize(&config, &layer); TALKER_LAYER_COUNT];
+        let weights = TalkerWeights {
+            layers: vec![layer; TALKER_LAYER_COUNT],
+            final_norm: &probe.norm,
+            codec_head: &head,
+        };
+        let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for route in [
+            None,
+            Some(QuantLinearMode::W8A16),
+            Some(QuantLinearMode::W8A8(KernelPlanV0::pinned(
+                Int8Tier::Scalar,
+            ))),
+        ] {
+            let mut dense_cache = TalkerKvCache::new();
+            let mut compact_cache = TalkerKvCache::new();
+            // Fresh prefill, suffix over already populated caches, then one decode row.
+            for seq in [3, 5, 1] {
+                let past = dense_cache.len();
+                let positions: Vec<_> = (past..past + seq).map(|n| n as i64).collect();
+                let (cos, sin) = mrope_rows(&positions, config.head_dim, 1e6);
+                let rotary = RotaryRows {
+                    cos: &cos,
+                    sin: &sin,
+                };
+                let dense: Vec<_> = (0..seq)
+                    .flat_map(|q| {
+                        (0..past + seq).map(move |k| {
+                            if k <= past + q {
+                                0.0
+                            } else {
+                                f32::NEG_INFINITY
+                            }
+                        })
+                    })
+                    .collect();
+                let compact = AttentionMask::causal_storage(past, seq);
+                let run = |mask, cache: &mut TalkerKvCache| {
+                    let mut hidden = probe_values(seq * config.hidden_size, past as u32 + 31);
+                    let mut logits = vec![0.0; PRIMARY_CODE_VOCAB_SIZE];
+                    match route {
+                        None => forward_talker_masked(
+                            &config,
+                            &weights,
+                            rotary,
+                            mask,
+                            &mut hidden,
+                            seq,
+                            cache,
+                            &mut logits,
+                        ),
+                        Some(mode) => forward_talker_q8_masked(
+                            &config,
+                            &weights,
+                            &quant,
+                            rotary,
+                            mask,
+                            &mut hidden,
+                            seq,
+                            cache,
+                            &mut logits,
+                            mode,
+                        ),
+                    }
+                    (bits(&hidden), bits(&logits))
+                };
+                assert_eq!(
+                    run(AttentionMask::Dense(&dense), &mut dense_cache),
+                    run(AttentionMask::Causal(&compact), &mut compact_cache)
+                );
+                assert_eq!(dense_cache.len(), compact_cache.len());
+                for (dense, compact) in dense_cache.layers.iter().zip(&compact_cache.layers) {
+                    assert_eq!(bits(&dense.keys), bits(&compact.keys));
+                    assert_eq!(bits(&dense.values), bits(&compact.values));
+                }
+            }
+        }
     }
 
     #[test]
