@@ -76,6 +76,26 @@ final class SynthesisHistoryTests: XCTestCase {
         XCTAssertTrue(retainedURLs.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
+    func testHistoryRetainsAnIndependentCopyOfTheFinishedPlaybackFile() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("playback.wav")
+        let history = root.appendingPathComponent("history", isDirectory: true)
+        let expected = wavData(sample: 0.25, count: 257)
+        try expected.write(to: source)
+        let store = SynthesisHistoryStore(directory: history)
+        let entry = try store.record(wavFile: source, voiceLabel: "Matt", durationSeconds: 1)
+        try FileManager.default.removeItem(at: source)
+        let restored = SynthesisHistoryStore(directory: history)
+        XCTAssertEqual(restored.entries, [entry])
+        XCTAssertEqual(entry.byteCount, expected.count)
+        XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(restored.fileURL(for: entry))), expected)
+
+        try Data(repeating: 0, count: 44).write(to: source)
+        XCTAssertThrowsError(try restored.record(wavFile: source, voiceLabel: "Matt", durationSeconds: 1))
+        XCTAssertEqual(restored.entries, [entry])
+    }
+
     func testMalformedManifestIsIgnoredWithoutDeletingUnclaimedAudio() throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -499,6 +499,7 @@ final class LabModel {
     private var importGeneration = 0
     private var importTask: Task<Void, Never>?
     private var cancellationRequested = false
+    private var playbackPreparation: Task<Void, Error>?
     private var completedSynthesisFrames: UInt64 = 0
     private var engineWarmTask: Task<Void, Error>?
     private var backgroundEvictionTask: Task<Void, Never>?
@@ -745,7 +746,7 @@ final class LabModel {
                     frames: completedSynthesisFrames
                 )
                 estimatedRemainingSeconds = nil
-                try startPlayback(of: pcm, voiceLabel: voiceLabel)
+                try await startPlayback(of: pcm, voiceLabel: voiceLabel)
                 lastProfile = completedProfile
                 lastRealTimeFactor = factor
                 UserDefaults.standard.set(factor, forKey: "measuredRealTimeFactor")
@@ -1022,6 +1023,7 @@ final class LabModel {
         guard isSynthesizing else { return }
         cancellationRequested = true
         forge.phase = .cancelling
+        playbackPreparation?.cancel()
         engineWarmTask?.cancel()
         engine.cancelCurrentWork()
     }
@@ -1057,18 +1059,29 @@ final class LabModel {
         }
     }
 
-    private func startPlayback(of pcm: [Float], voiceLabel: String) throws {
-        let wav = WavWriter.data(from: pcm)
+    private func startPlayback(of pcm: [Float], voiceLabel: String) async throws {
         // Unique per synthesis: an in-flight video export reads the previous WAV for its
         // audio track, and overwriting it mid-read would mux corrupt audio.
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(
                 "franken_tts-\(ProcessInfo.processInfo.globallyUniqueString).wav")
+        // This can be minutes of samples. Keep quantization and file I/O off the
+        // main actor so Stop and the rest of the interface remain responsive.
+        let preparation = Task.detached(priority: .userInitiated) {
+            try WavWriter.write(pcm, to: url)
+        }
+        playbackPreparation = preparation
+        defer { playbackPreparation = nil }
+        do {
+            try await preparation.value
+        } catch is CancellationError {
+            throw EngineError.cancelled
+        }
         var committed = false
         defer {
             if !committed { try? FileManager.default.removeItem(at: url) }
         }
-        try wav.write(to: url)
+        guard !cancellationRequested else { throw EngineError.cancelled }
         try AVAudioSession.sharedInstance().setCategory(.playback)
         let preparedPlayer = try AVAudioPlayer(contentsOf: url)
 
@@ -1095,7 +1108,7 @@ final class LabModel {
         // completed, playable synthesis into a failed run. Its manifest contains no
         // utterance text, seed, or speaker vector.
         _ = try? history.record(
-            wavData: wav,
+            wavFile: url,
             voiceLabel: voiceLabel,
             durationSeconds: Double(pcm.count) / Double(WavWriter.sampleRate)
         )

@@ -35,6 +35,39 @@ final class SpeechMasteringTests: XCTestCase {
         XCTAssertEqual(Array(wav.suffix(8)), Array(repeating: UInt8(0), count: 8))
     }
 
+    func testPlaybackFileMatchesPCM16AcrossBlockBoundaries() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let pattern: [Float] = [-2, -1, -0.5, 0, 0.5, 1, 2, .nan, .infinity, -.infinity]
+        let samples = (0..<65_539).map { pattern[$0 % pattern.count] }
+        try WavWriter.write(samples, to: url)
+        let wav = try Data(contentsOf: url)
+        XCTAssertEqual(wav.count, 44 + 2 * samples.count)
+        XCTAssertEqual(wav, WavWriter.data(from: samples))
+        XCTAssertEqual(Array(wav[44..<64]), [
+            1, 128, 1, 128, 0, 192, 0, 0, 0, 64,
+            255, 127, 255, 127, 0, 0, 0, 0, 0, 0,
+        ])
+        XCTAssertThrowsError(try WavWriter.write([0], to: url))
+        XCTAssertEqual(try Data(contentsOf: url), wav)
+    }
+
+    func testCancelledPreparationDoesNotCreateAPlaybackFile() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try WavWriter.write([0], to: url)
+        }
+        do {
+            try await task.value
+            XCTFail("Expected a cancelled playback preparation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
     private func fixture(amplitude: Float) -> [Float] {
         let sampleRate = 24_000
         let activeCount = sampleRate

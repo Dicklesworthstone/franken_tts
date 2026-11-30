@@ -756,14 +756,15 @@ actor Engine {
 /// Mono 16-bit 24 kHz RIFF/WAV, the CLI's own output layout, for sharing.
 enum WavWriter {
     static let sampleRate = 24_000
+    private static let blockSamples = 32_768
 
-    static func data(from samples: [Float]) -> Data {
-        var data = Data(capacity: 44 + samples.count * 2)
+    private static func header(sampleCount: Int) -> Data {
+        var data = Data(capacity: 44)
         func chunk(_ tag: String) { data.append(contentsOf: Array(tag.utf8)) }
         func u32(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
         func u16(_ value: UInt16) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
         chunk("RIFF")
-        u32(UInt32(36 + samples.count * 2))
+        u32(UInt32(36 + sampleCount * 2))
         chunk("WAVE")
         chunk("fmt ")
         u32(16)
@@ -774,17 +775,52 @@ enum WavWriter {
         u16(2) // block align
         u16(16) // bits
         chunk("data")
-        u32(UInt32(samples.count * 2))
+        u32(UInt32(sampleCount * 2))
+        return data
+    }
+
+    private static func pcm16(_ sample: Float) -> Int16 {
+        // A non-finite value would otherwise become a full-scale click.
+        let finite = sample.isFinite ? sample : 0
+        return Int16((max(-1, min(1, finite)) * 32767).rounded()).littleEndian
+    }
+
+    static func data(from samples: [Float]) -> Data {
+        var data = header(sampleCount: samples.count)
+        data.reserveCapacity(44 + samples.count * 2)
         for sample in samples {
-            // Swift's min/max map NaN to the other operand, which would turn a
-            // damaged non-finite sample into a full-scale click. Silence invalid
-            // values at this final serialization boundary; infinities are invalid
-            // audio too, not legitimate peaks to clamp.
-            let finiteSample = sample.isFinite ? sample : 0
-            let clamped = max(-1.0, min(1.0, finiteSample))
-            u16(UInt16(bitPattern: Int16((clamped * 32767.0).rounded())))
+            withUnsafeBytes(of: pcm16(sample)) { data.append(contentsOf: $0) }
         }
         return data
+    }
+
+    /// The app already retains the mastered float samples for the waveform and video.
+    /// Encode the playback file in blocks so a long result needs only bounded scratch.
+    static func write(_ samples: [Float], to url: URL) throws {
+        guard samples.count <= (Int(UInt32.max) - 36) / 2 else {
+            throw EngineError.native("Audio exceeds the WAV format's size limit.")
+        }
+        try Task.checkCancellation()
+        try header(sampleCount: samples.count).write(to: url, options: .withoutOverwriting)
+        var completed = false
+        defer {
+            if !completed { try? FileManager.default.removeItem(at: url) }
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        do {
+            try handle.seekToEnd()
+            for start in stride(from: 0, to: samples.count, by: blockSamples) {
+                try Task.checkCancellation()
+                let end = min(start + blockSamples, samples.count)
+                let block = samples[start..<end].map(pcm16)
+                try block.withUnsafeBytes { try handle.write(contentsOf: Data($0)) }
+            }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        completed = true
     }
 }
 

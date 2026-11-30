@@ -106,9 +106,44 @@ final class SynthesisHistoryStore {
         durationSeconds: Double,
         createdAt: Date = .now
     ) throws -> SynthesisHistoryEntry {
+        guard Self.isRIFFWave(wavData) else { throw SynthesisHistoryError.invalidResult }
+        return try record(
+            byteCount: wavData.count, voiceLabel: voiceLabel,
+            durationSeconds: durationSeconds, createdAt: createdAt
+        ) { try wavData.write(to: $0, options: .atomic) }
+    }
+
+    /// Retain an independent copy of the completed playback file. The caller can
+    /// discard the temporary WAV after sharing without invalidating local history.
+    @discardableResult
+    func record(
+        wavFile: URL,
+        voiceLabel: String,
+        durationSeconds: Double,
+        createdAt: Date = .now
+    ) throws -> SynthesisHistoryEntry {
+        let values = try wavFile.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let size = values.fileSize,
+              size >= 44, size <= Self.maximumStoredBytes else {
+            throw SynthesisHistoryError.invalidResult
+        }
+        let handle = try FileHandle(forReadingFrom: wavFile)
+        defer { try? handle.close() }
+        guard let header = try handle.read(upToCount: 44), Self.isRIFFWave(header) else {
+            throw SynthesisHistoryError.invalidResult
+        }
+        return try record(
+            byteCount: size, voiceLabel: voiceLabel,
+            durationSeconds: durationSeconds, createdAt: createdAt
+        ) { try fileManager.copyItem(at: wavFile, to: $0) }
+    }
+
+    private func record(
+        byteCount: Int, voiceLabel: String, durationSeconds: Double,
+        createdAt: Date, writeAudio: (URL) throws -> Void
+    ) throws -> SynthesisHistoryEntry {
         guard let stableCreatedAt = SynthesisHistoryEntry.normalized(createdAt),
-              Self.isRIFFWave(wavData),
-              wavData.count <= Self.maximumStoredBytes,
+              byteCount <= Self.maximumStoredBytes,
               durationSeconds.isFinite,
               durationSeconds > 0 else {
             throw SynthesisHistoryError.invalidResult
@@ -116,7 +151,14 @@ final class SynthesisHistoryStore {
         let id = UUID()
         let fileName = "\(id.uuidString.lowercased()).wav"
         let url = directory.appendingPathComponent(fileName, isDirectory: false)
-        try wavData.write(to: url, options: .atomic)
+        do {
+            try writeAudio(url)
+        } catch {
+            // A failed file copy may leave a partial destination. No manifest
+            // references this newly allocated name yet.
+            try? fileManager.removeItem(at: url)
+            throw error
+        }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         var mutableURL = url
@@ -130,7 +172,7 @@ final class SynthesisHistoryStore {
             createdAt: stableCreatedAt,
             voiceLabel: boundedVoice.isEmpty ? "Voice" : boundedVoice,
             durationSeconds: durationSeconds,
-            byteCount: wavData.count,
+            byteCount: byteCount,
             fileName: fileName
         )
         let previousEntries = entries
