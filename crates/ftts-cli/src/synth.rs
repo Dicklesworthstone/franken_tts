@@ -101,27 +101,32 @@ pub struct ModelBundle {
 
 impl ModelBundle {
     /// Resolve a bundle from `--model`, which may name the directory, a `.fttsq`, or
-    /// `model.safetensors`.
+    /// a raw safetensors checkpoint. An explicit file is always the file loaded;
+    /// only directory requests choose the preferred canonical/default filename.
     ///
     /// # Errors
     ///
     /// [`FttsError::ModelNotFound`] naming the exact missing file, so a partial download is
     /// diagnosable without guessing which of the four is absent.
     pub fn resolve(model: &Path) -> Result<Self, FttsError> {
-        let root = if model.is_dir() {
+        let is_directory = model.is_dir();
+        if !is_directory && !model.is_file() {
+            return Err(FttsError::ModelNotFound(format!(
+                "requested model {} does not exist or is not a regular file or directory; \
+                 pass an existing model directory, .fttsq artifact, or safetensors checkpoint",
+                model.display()
+            )));
+        }
+        let root = if is_directory {
             model.to_path_buf()
         } else {
             model
                 .parent()
-                .ok_or_else(|| {
-                    FttsError::ModelNotFound(format!(
-                        "model path {} has no parent directory",
-                        model.display()
-                    ))
-                })?
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
                 .to_path_buf()
         };
-        let canonical_main = if model.is_dir() {
+        let canonical_main = if is_directory {
             let canonical = root.join(CANONICAL_MODEL_BASENAME);
             if canonical.is_file() {
                 Some(canonical)
@@ -133,7 +138,11 @@ impl ModelBundle {
         } else {
             None
         };
-        let main = root.join("model.safetensors");
+        let main = if !is_directory && canonical_main.is_none() {
+            model.to_path_buf()
+        } else {
+            root.join("model.safetensors")
+        };
         let codec = root.join("speech_tokenizer/model.safetensors");
         let (main_label, main_path) = match canonical_main.as_ref() {
             Some(path) => ("canonical talker artifact", path),
@@ -162,6 +171,28 @@ impl ModelBundle {
             canonical_main,
             codec,
         })
+    }
+
+    /// The resident protocol selects only a directory, so it cannot represent an
+    /// alternative checkpoint in that directory. Such requests must run inline.
+    pub(crate) fn uses_directory_default(&self) -> bool {
+        let Ok(default) = Self::resolve(&self.root) else {
+            return false;
+        };
+        // The path also selects the parser. A symlink to the same bytes with a
+        // different extension must not switch between safetensors and .fttsq.
+        if self.canonical_main.is_some() != default.canonical_main.is_some() {
+            return false;
+        }
+        let selected = self.canonical_main.as_deref().unwrap_or(&self.main);
+        let default_selected = default.canonical_main.as_deref().unwrap_or(&default.main);
+        match (
+            fs::canonicalize(selected),
+            fs::canonicalize(default_selected),
+        ) {
+            (Ok(selected), Ok(default_selected)) => selected == default_selected,
+            _ => false,
+        }
     }
 }
 
@@ -2117,7 +2148,11 @@ pub fn prepare_xvector_synthesis(
     model: &LoadedModel,
     request: &SynthesisRequest,
 ) -> Result<PreparedXVectorSynthesis, FttsError> {
-    prepare_xvector_synthesis_with_policy(model, request, ftts_core::process_engine_config().admission)
+    prepare_xvector_synthesis_with_policy(
+        model,
+        request,
+        ftts_core::process_engine_config().admission,
+    )
 }
 
 /// Prepares shared text and prefix state under the same resource policy as the consuming engine.
@@ -3134,8 +3169,10 @@ mod tests {
         reference.extend([151_645, 198]);
         assert!(check(&reference).is_ok());
         reference.insert(3, 9707);
-        assert!(matches!(check(&reference), Err(FttsError::BudgetTimeout(message))
-            if message.contains("ICL transcript")));
+        assert!(
+            matches!(check(&reference), Err(FttsError::BudgetTimeout(message))
+            if message.contains("ICL transcript"))
+        );
         reference.pop();
         assert!(matches!(check(&reference), Err(FttsError::Input(message))
             if message.contains("reference") && message.contains("wrapper")));
@@ -3647,6 +3684,130 @@ mod tests {
         assert!(error.to_string().contains("model.safetensors"), "{error}");
     }
 
+    fn model_bundle_fixture(label: &str, main_files: &[&str]) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ftts-bundle-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("speech_tokenizer")).expect("bundle sidecar directory");
+        for name in [
+            "speech_tokenizer/model.safetensors",
+            "vocab.json",
+            "merges.txt",
+            "tokenizer_config.json",
+        ]
+        .into_iter()
+        .chain(main_files.iter().copied())
+        {
+            // Resolution checks filenames only; parsing these empty placeholders would fail.
+            fs::write(dir.join(name), []).expect("bundle fixture file");
+        }
+        dir
+    }
+
+    #[test]
+    fn an_explicit_checkpoint_keeps_its_filename_without_a_default_checkpoint() {
+        let dir = model_bundle_fixture("custom-only", &["custom.safetensors"]);
+        let requested = dir.join("custom.safetensors");
+        let bundle = ModelBundle::resolve(&requested).expect("named raw checkpoint resolves");
+        assert_eq!(bundle.main, requested);
+        assert_eq!(bundle.root, dir);
+        assert!(bundle.canonical_main.is_none());
+        assert!(!dir.join("model.safetensors").exists());
+        assert!(!bundle.uses_directory_default());
+    }
+
+    #[test]
+    fn an_explicit_checkpoint_is_never_replaced_by_its_siblings() {
+        let dir = model_bundle_fixture(
+            "explicit-selection",
+            &[
+                "model.safetensors",
+                "custom.safetensors",
+                CANONICAL_MODEL_BASENAME,
+                "custom.fttsq",
+            ],
+        );
+        for filename in ["model.safetensors", "custom.safetensors"] {
+            let requested = dir.join(filename);
+            let bundle = ModelBundle::resolve(&requested).expect("explicit raw checkpoint");
+            assert_eq!(bundle.main, requested);
+            assert!(bundle.canonical_main.is_none());
+            assert!(
+                !bundle.uses_directory_default(),
+                "the directory daemon would load the canonical sibling, not this raw checkpoint"
+            );
+        }
+        let requested = dir.join("custom.fttsq");
+        let explicit = ModelBundle::resolve(&requested).expect("explicit canonical artifact");
+        assert_eq!(explicit.canonical_main.as_ref(), Some(&requested));
+        assert!(!explicit.uses_directory_default());
+        let directory = ModelBundle::resolve(&dir).expect("directory chooses preferred artifact");
+        assert_eq!(
+            directory.canonical_main,
+            Some(dir.join(CANONICAL_MODEL_BASENAME))
+        );
+        assert!(directory.uses_directory_default());
+    }
+
+    #[test]
+    fn the_default_raw_checkpoint_can_use_its_directory_resident() {
+        let dir = model_bundle_fixture("default-raw", &["model.safetensors"]);
+        for requested in [&dir, &dir.join("model.safetensors")] {
+            let bundle = ModelBundle::resolve(requested).expect("default raw checkpoint");
+            assert!(bundle.canonical_main.is_none());
+            assert!(bundle.uses_directory_default());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_file_with_a_different_model_format_cannot_reuse_the_resident() {
+        for (label, default_name, alias_name) in [
+            (
+                "canonical-link",
+                CANONICAL_MODEL_BASENAME,
+                "custom.safetensors",
+            ),
+            ("raw-link", "model.safetensors", "custom.fttsq"),
+        ] {
+            let dir = model_bundle_fixture(label, &[default_name]);
+            let alias = dir.join(alias_name);
+            std::os::unix::fs::symlink(default_name, &alias).expect("model alias");
+            let bundle = ModelBundle::resolve(&alias).expect("explicit model alias");
+            assert_eq!(
+                fs::canonicalize(&alias).expect("alias target"),
+                fs::canonicalize(dir.join(default_name)).expect("default target")
+            );
+            assert!(
+                !bundle.uses_directory_default(),
+                "matching bytes cannot authorize a different model-format loader"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_explicit_checkpoint_cannot_resolve_to_a_complete_sibling_bundle() {
+        let dir = model_bundle_fixture(
+            "missing-explicit",
+            &["model.safetensors", CANONICAL_MODEL_BASENAME],
+        );
+        for filename in ["missing.safetensors", "missing.fttsq"] {
+            let requested = dir.join(filename);
+            let error = ModelBundle::resolve(&requested)
+                .expect_err("the requested file must exist even when a sibling model is present");
+            assert!(matches!(error, FttsError::ModelNotFound(_)));
+            assert!(
+                error.to_string().contains(&requested.display().to_string()),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn a_complete_bundle_prefers_its_canonical_artifact_for_synthesis() {
         let nonce = std::time::SystemTime::now()
@@ -3678,6 +3839,7 @@ mod tests {
             !bundle.main.exists(),
             "canonical synthesis must not require the raw main checkpoint"
         );
+        assert!(bundle.uses_directory_default());
 
         let explicit = ModelBundle::resolve(&expected_artifact)
             .expect("an explicit canonical artifact resolves against its sidecars");
@@ -3685,5 +3847,6 @@ mod tests {
             explicit.canonical_main.as_deref(),
             Some(expected_artifact.as_path())
         );
+        assert!(explicit.uses_directory_default());
     }
 }

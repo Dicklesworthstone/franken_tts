@@ -2549,7 +2549,9 @@ fn run_say_events(
         .transpose()?;
     // Trace files describe locally loaded weights. Ordinary requests can reuse the
     // resident model, including raw streams that deliver each codec packet immediately.
-    let use_resident = resident::enabled(args.no_resident) && generation_trace.is_none();
+    let use_resident = resident::enabled(args.no_resident)
+        && generation_trace.is_none()
+        && bundle.uses_directory_default();
     let load_inline = || {
         if output.human_progress && !args.robot && !raw_stream {
             synth::LoadedModel::load_with_human_progress(&bundle)
@@ -3336,19 +3338,19 @@ fn resolve_model_from(
             .map(|path| path.display().to_string());
     }
 
-    if let Some(path) = searched.iter().find(|path| path.is_file()) {
-        return Ok(path.display().to_string());
-    }
-    // A directory named by FTTS_MODEL_DIR may itself BE the model: a pinned checkpoint snapshot
-    // (`model.safetensors` + configs) or a directory holding the canonical artifact. `--model DIR`
-    // already accepts that shape; the search path accepting it too is what lets a bare
-    // `ftts say "text" out.wav` work after one exported variable.
-    if let Some(directory) = searched
-        .iter()
-        .filter_map(|path| path.parent())
-        .find(|directory| directory.join("model.safetensors").is_file())
-    {
-        return Ok(directory.display().to_string());
+    // Search locations in order, considering both supported layouts at EACH location.
+    // Scanning every canonical artifact first would silently replace an explicit raw
+    // FTTS_MODEL_DIR bundle with a lower-priority cached artifact. Within one directory,
+    // preserve canonical-first selection, just as ModelBundle::resolve does.
+    for path in searched {
+        if path.is_file() {
+            return Ok(path.display().to_string());
+        }
+        if let Some(directory) = path.parent()
+            && directory.join("model.safetensors").is_file()
+        {
+            return Ok(directory.display().to_string());
+        }
     }
 
     // The `ftts pull` destination is a *bundle* directory (checkpoints + tokenizer files), not a
@@ -6543,6 +6545,78 @@ mod tests {
         assert!(error.to_string().contains("ftts pull"), "{error}");
         assert!(error.to_string().contains("2.0 GB"), "{error}");
         assert!(error.to_string().contains("FTTS_MODEL_DIR"), "{error}");
+    }
+
+    #[test]
+    fn model_resolution_respects_location_order_across_checkpoint_formats() {
+        let root = std::env::temp_dir().join(format!(
+            "ftts-resolve-formats-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let preferred = root.join("preferred-raw");
+        let cached = root.join("cached-canonical");
+        fs::create_dir_all(&preferred).expect("preferred model directory");
+        fs::create_dir_all(&cached).expect("cached model directory");
+        fs::write(preferred.join("model.safetensors"), []).expect("raw checkpoint");
+        let preferred_artifact = preferred.join(MODEL_BASENAME);
+        let cached_artifact = cached.join(MODEL_BASENAME);
+        fs::write(&cached_artifact, []).expect("cached artifact");
+
+        assert_eq!(
+            resolve_model_from(
+                None,
+                &[preferred_artifact.clone(), cached_artifact.clone()],
+                None,
+            )
+            .expect("first directory's raw checkpoint wins"),
+            preferred.display().to_string(),
+            "a lower-priority canonical cache must not replace the configured raw bundle"
+        );
+        assert_eq!(
+            resolve_model_from(
+                None,
+                &[cached_artifact.clone(), preferred_artifact.clone()],
+                None,
+            )
+            .expect("reversed location order"),
+            cached_artifact.display().to_string()
+        );
+
+        fs::write(&preferred_artifact, []).expect("canonical artifact at first location");
+        assert_eq!(
+            resolve_model_from(None, &[preferred_artifact.clone(), cached_artifact], None,)
+                .expect("canonical format still wins within a location"),
+            preferred_artifact.display().to_string()
+        );
+    }
+
+    #[test]
+    fn model_resolution_never_falls_back_from_a_missing_explicit_checkpoint() {
+        let root = std::env::temp_dir().join(format!(
+            "ftts-resolve-explicit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("model directory");
+        let cached = root.join(MODEL_BASENAME);
+        fs::write(&cached, []).expect("available fallback artifact");
+        for name in ["missing.safetensors", "missing.fttsq"] {
+            let requested = root.join(name);
+            let error = resolve_model_from(Some(&requested), std::slice::from_ref(&cached), None)
+                .expect_err("an explicit request may not silently use another model");
+            assert_eq!(error.exit_code(), FttsExitCode::ModelNotFound);
+            assert!(
+                error.to_string().contains(&requested.display().to_string()),
+                "{error}"
+            );
+        }
     }
 
     #[test]

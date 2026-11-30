@@ -285,6 +285,11 @@ pub(crate) fn try_synthesize_with_reference(
     output: Option<StreamOutput<'_>>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
+    // The directory-keyed daemon cannot identify an alternative file in the same
+    // bundle. Never let the warm path replace an explicitly selected checkpoint.
+    if !bundle.uses_directory_default() {
+        return Ok(None);
+    }
     // JSON cannot carry NaN or infinity (serde_json writes null), so a speaker vector
     // containing one would silently shrink in transit. The inline path passes such a
     // vector through verbatim; parity therefore requires skipping the wire entirely.
