@@ -344,6 +344,18 @@ new directory when retrying. Cleanup flags match enrollment: automatic neural de
 when available, `--no-denoise` to disable it, `--denoise` for an explicit fallback, and
 opt-in `--dereverb`.
 
+To compare separate takes from the same speaker, pass two or three recordings in input order.
+
+```bash
+ftts voice audition studio.wav office.flac --output-dir takes --consent-attest
+```
+
+This selects one excerpt per take using the same signal scoring and whole-recording fallback.
+Listen to `takes/candidate-1.audition.wav` for the studio take and
+`takes/candidate-2.audition.wav` for the office take. Each has its own usable voice pack.
+The multi-recording report links each candidate's interval to a numbered source with its
+original file hash and decoded sample count. The consent attestation applies to every input.
+
 ## Robot mode
 
 `ftts say --trace DIR` writes a separate `ftts.generation` schema-v1 receipt named
