@@ -47,14 +47,16 @@ impl BytePairEncoder {
         let bytes = byte_encoder.map(|c| intern(&c.to_string()));
         let mut merges = HashMap::new();
         for (rank, line) in rules.lines().filter(|line| !line.is_empty()).enumerate() {
-            // Only the file header is metadata. "#" is an ordinary byte symbol.
-            if rank == 0 && line.starts_with("#version: ") {
+            // Preserve hash-prefixed metadata and comments that cannot be a
+            // pair. A valid pair such as "# #" is a real byte-level merge.
+            let pair = line.split_once(' ').filter(|(_, right)| !right.is_empty());
+            if line.starts_with('#')
+                && (line.starts_with("#version: ")
+                    || pair.is_none_or(|(_, right)| right.contains(' ')))
+            {
                 continue;
             }
-            let (left, right) = line
-                .split_once(' ')
-                .filter(|(_, right)| !right.is_empty())
-                .ok_or_else(|| line.to_owned())?;
+            let (left, right) = pair.ok_or_else(|| line.to_owned())?;
             let pair = (intern(left), intern(right));
             let result = intern(&format!("{left}{right}"));
             merges.insert(pair, Merge { rank, result });
@@ -114,7 +116,10 @@ impl BytePairEncoder {
         let enqueue = |pieces: &[Piece], left: usize, candidates: &mut BinaryHeap<_>| {
             if left != END && pieces[left].next != END {
                 let right = pieces[left].next;
-                if let Some(rule) = self.merges.get(&(pieces[left].symbol, pieces[right].symbol)) {
+                if let Some(rule) = self
+                    .merges
+                    .get(&(pieces[left].symbol, pieces[right].symbol))
+                {
                     candidates.push(Reverse((rule.rank, left)));
                 }
             }
@@ -129,7 +134,10 @@ impl BytePairEncoder {
             }
             // Each rank identifies one rule. Rechecking the live pair discards
             // queued candidates invalidated by a merge at either endpoint.
-            let Some(rule) = self.merges.get(&(pieces[left].symbol, pieces[right].symbol)) else {
+            let Some(rule) = self
+                .merges
+                .get(&(pieces[left].symbol, pieces[right].symbol))
+            else {
                 continue;
             };
             if rule.rank != rank {
@@ -221,12 +229,18 @@ mod tests {
 
     #[test]
     fn hash_prefixes_multibyte_input_and_missing_intermediate_vocab_are_supported() {
-        let vocab = [("####".to_owned(), 1), ("Ã©".to_owned(), 2)].into();
-        let encoder =
-            BytePairEncoder::new(&vocab, "#version: 0.2\n# #\n## ##\nÃ ©", byte_encoder()).unwrap();
+        let vocab = [
+            ("####".to_owned(), 1),
+            ("Ã©".to_owned(), 2),
+            ("#ab".to_owned(), 3),
+        ]
+        .into();
+        let rules =
+            "#comment\n#version: 0.2\n# explanatory comment here\n# #\n## ##\nÃ ©\n# a\n#a b";
+        let encoder = BytePairEncoder::new(&vocab, rules, byte_encoder()).unwrap();
         let mut ids = Vec::new();
-        encoder.encode("####é", &mut ids).unwrap();
-        assert_eq!(ids, [1, 2]);
+        encoder.encode("####é#ab", &mut ids).unwrap();
+        assert_eq!(ids, [1, 2, 3]);
         assert_eq!(encoder.encode("##", &mut ids), Err("##".to_owned()));
     }
 

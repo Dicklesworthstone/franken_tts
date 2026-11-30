@@ -140,7 +140,10 @@ impl fmt::Display for TokenizerError {
             Self::InvalidMerge(line) => write!(formatter, "invalid BPE merge line: {line:?}"),
             Self::InvalidAddedTokenId(id) => write!(formatter, "invalid added-token id: {id:?}"),
             Self::MissingAddedTokenContent(id) => {
-                write!(formatter, "added token {id:?} has no nonempty string content")
+                write!(
+                    formatter,
+                    "added token {id:?} has no nonempty string content"
+                )
             }
             Self::MissingVocabPiece(piece) => {
                 write!(formatter, "vocabulary lacks BPE piece {piece:?}")
