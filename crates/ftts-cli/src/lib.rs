@@ -3881,9 +3881,61 @@ fn write_voice_pack_new(path: &Path, bytes: &[u8]) -> Result<(), FttsError> {
     })
 }
 
+/// One cooperating enrollment owns replacement of this path until its backup and
+/// publication finish. An existing lease is never removed by a contender, including
+/// after a crashed owner: stale leases require explicit inspection and removal.
+struct VoiceOverwriteLease {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl Drop for VoiceOverwriteLease {
+    fn drop(&mut self) {
+        // Close first so cleanup works on platforms that cannot unlink an open file.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_voice_overwrite_lease(path: &Path) -> Result<VoiceOverwriteLease, FttsError> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".overwrite.lock");
+    let lease_path = PathBuf::from(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lease_path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            FttsError::Input(format!(
+                "an overwrite lease already exists at {}; wait for the active enrollment to \
+                 finish and retry. If its process stopped, confirm no enrollment owns the \
+                 lease before removing it; the existing voice and backups are unchanged",
+                lease_path.display()
+            ))
+        } else {
+            FttsError::Input(format!(
+                "cannot acquire overwrite lease {}: {error}; the existing voice and backups \
+                 are unchanged",
+                lease_path.display()
+            ))
+        }
+    })?;
+    Ok(VoiceOverwriteLease {
+        path: lease_path,
+        file: Some(file),
+    })
+}
+
 /// Replace an explicitly approved voice, retaining earlier backups. The first backup is
 /// <path>.bak; subsequent replacements use .bak.1, .bak.2, and so on without clobbering them.
 fn replace_voice_pack(path: &Path, bytes: &[u8]) -> Result<PathBuf, FttsError> {
+    // Serialize source-open through rename: otherwise concurrent overwriters can
+    // both back up the old inode and lose the first successfully published identity.
+    let _overwrite_lease = acquire_voice_overwrite_lease(path)?;
     let staged = stage_voice_pack(path, bytes)?;
     let mut source = std::fs::File::open(path).map_err(|error| {
         FttsError::Input(format!(
@@ -7338,6 +7390,108 @@ mod tests {
             0,
             "voice payloads must not become group/world readable through staging"
         );
+    }
+
+    #[test]
+    fn overwrite_lease_refuses_contention_and_recovers_after_owner_release() {
+        let dir = voice_writer_test_dir("overwrite-lease");
+        let path = dir.join("voice.ftvoice");
+        write_voice_pack_new(&path, b"original").unwrap();
+        let lease = acquire_voice_overwrite_lease(&path).unwrap();
+        let lease_path = lease.path.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&lease_path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        let error = replace_voice_pack(&path, b"contender").unwrap_err();
+        assert!(error.to_string().contains("overwrite lease"), "{error}");
+        assert!(
+            lease_path.exists(),
+            "a contender must not release the owner"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        drop(lease);
+        assert!(!lease_path.exists());
+        let backup = replace_voice_pack(&path, b"replacement").unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"original");
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert!(!lease_path.exists());
+
+        // A pre-existing lease may be another process's, or evidence of a crash.
+        // Refusal must preserve it verbatim instead of trying to reclaim it.
+        std::fs::write(&lease_path, b"foreign owner").unwrap();
+        assert!(replace_voice_pack(&path, b"refused").is_err());
+        assert_eq!(std::fs::read(&lease_path).unwrap(), b"foreign owner");
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn failed_overwrite_releases_only_its_owned_lease_and_staging() {
+        let dir = voice_writer_test_dir("overwrite-failure");
+        let path = dir.join("missing.ftvoice");
+        assert!(replace_voice_pack(&path, b"replacement").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        write_voice_pack_new(&path, b"created later").unwrap();
+        let backup = replace_voice_pack(&path, b"recovered").unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"created later");
+        assert_eq!(std::fs::read(&path).unwrap(), b"recovered");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn concurrent_overwriters_retain_every_successfully_published_identity() {
+        let dir = voice_writer_test_dir("overwrite-history");
+        let path = dir.join("voice.ftvoice");
+        // A larger displaced pack exposes the source-open/backup/rename overlap
+        // that formerly let every writer save the same old inode and lose winners.
+        write_voice_pack_new(&path, &vec![b'O'; 8 * 1024 * 1024]).unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        let outcomes = std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for marker in [b'A', b'B', b'C', b'D'] {
+                let barrier = &barrier;
+                let path = &path;
+                tasks.push(scope.spawn(move || {
+                    barrier.wait();
+                    (marker, replace_voice_pack(path, &[marker]))
+                }));
+            }
+            tasks
+                .into_iter()
+                .map(|task| task.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut retained = vec![std::fs::read(&path).unwrap()[0]];
+        let mut successes = 0;
+        for (_, result) in &outcomes {
+            match result {
+                Ok(backup) => {
+                    successes += 1;
+                    retained.push(std::fs::read(backup).unwrap()[0]);
+                }
+                Err(error) => {
+                    assert!(error.to_string().contains("overwrite lease"), "{error}");
+                }
+            }
+        }
+        assert!(successes > 0);
+        for (marker, result) in &outcomes {
+            if result.is_ok() {
+                assert!(
+                    retained.contains(marker),
+                    "successful identity {} disappeared from current voice and backups",
+                    char::from(*marker),
+                );
+            }
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), successes + 1);
     }
 
     #[test]
