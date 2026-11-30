@@ -5,7 +5,7 @@
 //! route therefore has to prove its i32 accumulator against `255 * 127 * K` at this checkpoint's
 //! real reduction lengths, not a bound borrowed from another model.
 //!
-//! Two proof families run at every census binding K:
+//! Overflow proofs run at every census binding K:
 //!
 //! - **U8S8 envelope** (`255 * 127 * K`): the contract ceiling for a future unsigned-activation
 //!   route (x86 VNNI's +128 fold), executed on the checked scalar path. It strictly dominates the
@@ -13,6 +13,7 @@
 //! - **S8S8 kernel** (`±127 * 127 * K`): executed through the *real* [`crate::int8::dot_i32`]
 //!   kernel on every tier this build can dispatch ([`crate::int8::Int8Tier::available`]), each
 //!   result compared against the independent i64 oracle and the scalar route's i32.
+//! - **S8S8 batch tile**: each register-blocked tile executes saturated operands of both signs.
 //!
 //! A native tier must appear here, through its real kernel function, before it may be selected.
 //! The rows mirror the binding component maxima in `docs/truth-pack/EXECUTION_CENSUS.json`, plus
@@ -86,6 +87,8 @@ pub enum DotContract {
     U8S8Envelope,
     /// `±127 * 127 * K` executed through the real [`crate::int8::dot_i32`] kernel.
     S8S8Kernel,
+    /// The register-blocked batch kernel with all-extreme inputs at the same K.
+    S8S8BatchTile,
 }
 
 impl DotContract {
@@ -95,6 +98,7 @@ impl DotContract {
         match self {
             Self::U8S8Envelope => "u8s8-envelope",
             Self::S8S8Kernel => "s8s8-kernel",
+            Self::S8S8BatchTile => "s8s8-batch-tile",
         }
     }
 }
@@ -294,6 +298,30 @@ fn run_selftest_inner(fault_row: Option<&str>) -> SelftestReport {
                 reference_i64: s8_reference_i64,
                 passed,
             });
+            if let Some(rows) = crate::int8::batch_tile_rows(tier) {
+                // Alternating signs by row and column exercise both extremes in every register.
+                let activations: Vec<_> = (0..rows)
+                    .flat_map(|r| if r % 2 == 0 { &positive } else { &negative })
+                    .copied()
+                    .collect();
+                let weights = [&positive[..], &negative, &positive, &negative].concat();
+                let sums = crate::int8::weight_sums4(&weights, k);
+                let tile = crate::int8::dot_tile_i32(&activations, &weights, sums, tier);
+                let passed = tile[..rows].iter().enumerate().all(|(r, outputs)| {
+                    outputs.iter().enumerate().all(|(c, &acc)| {
+                        let sign = if (r + c) % 2 == 0 { 1 } else { -1 };
+                        i64::from(acc) == sign * s8_reference_i64
+                    })
+                });
+                checks.push(SelftestCheck {
+                    row,
+                    tier: KernelTier::from_int8(tier),
+                    contract: DotContract::S8S8BatchTile,
+                    accumulator_i32: Some(tile[0][0]),
+                    reference_i64: s8_reference_i64,
+                    passed,
+                });
+            }
         }
     }
     SelftestReport { dispatched, checks }
@@ -344,6 +372,19 @@ mod tests {
             .filter(|check| check.contract == DotContract::S8S8Kernel)
             .collect();
         assert_eq!(s8s8.len(), OVERFLOW_PROOF_ROWS.len() * tiers.len());
+        for &tier in &tiers {
+            if crate::int8::batch_tile_rows(tier).is_some() {
+                let count = report
+                    .checks
+                    .iter()
+                    .filter(|check| {
+                        check.tier == KernelTier::from_int8(tier)
+                            && check.contract == DotContract::S8S8BatchTile
+                    })
+                    .count();
+                assert_eq!(count, OVERFLOW_PROOF_ROWS.len(), "{}", tier.as_str());
+            }
+        }
         for check in &s8s8 {
             assert_eq!(
                 check.accumulator_i32.map(i64::from),

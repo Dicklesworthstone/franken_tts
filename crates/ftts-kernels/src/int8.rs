@@ -20,6 +20,10 @@
 //! the scalar shape beat a hand SDOT micro-tile at m=1. Both routes therefore ship; dispatch
 //! preference is decided by measurement (`FTTS_INT8_TIER` forces a route for A/B), never by
 //! assumption.
+//!
+//! `FTTS_AVX_VNNI_PREFILL=1` enables the experimental two-row tile when the batch plan
+//! selects 256-bit AVX-VNNI for a prompt with at least 32 activation rows. For a same-tier
+//! comparison, pin `FTTS_INT8_TIER=x86-avx-vnni` and toggle the prefill switch between runs.
 
 use std::sync::LazyLock;
 
@@ -31,6 +35,9 @@ pub const Q8_MAX_ABS: i8 = 127;
 /// Every talker/microdecoder projection (2-12 MB) and the codec's ConvNeXt projections clear
 /// this; genuinely small ops don't repay the dispatch handshake.
 const TEAM_WORK_THRESHOLD_BYTES: usize = 512 * 1024;
+
+static AVX_VNNI_PREFILL: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("FTTS_AVX_VNNI_PREFILL").as_deref() == Ok("1"));
 
 /// Quantizes one row (weight output channel or activation row) with the canonical symmetric
 /// Q8 recipe.
@@ -729,7 +736,7 @@ fn dot4_i32(x: &[i8], weights: &[i8], tier: Int8Tier) -> [i32; 4] {
 
 /// Rows per register-blocked batch tile for `tier`, or `None` where the four-column GEMV kernel
 /// runs per row instead.
-fn batch_tile_rows(tier: Int8Tier) -> Option<usize> {
+pub(crate) fn batch_tile_rows(tier: Int8Tier) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", feature = "x86-int8"))]
     {
         x86_int8::batch_tile_rows(tier)
@@ -742,7 +749,7 @@ fn batch_tile_rows(tier: Int8Tier) -> Option<usize> {
 }
 
 /// Exact `Σ w` of each of four consecutive `k`-byte weight rows (the U8S8 fold's correction).
-fn weight_sums4(weights: &[i8], k: usize) -> [i32; 4] {
+pub(crate) fn weight_sums4(weights: &[i8], k: usize) -> [i32; 4] {
     std::array::from_fn(|lane| {
         weights[lane * k..(lane + 1) * k]
             .iter()
@@ -754,7 +761,12 @@ fn weight_sums4(weights: &[i8], k: usize) -> [i32; 4] {
 /// Exact i32 dots of `rows` activation rows (`x_rows`, `rows * k` bytes) against four weight rows,
 /// for a tier with [`batch_tile_rows`]; entries past `rows` are zero. `sums` must be
 /// [`weight_sums4`] of `weights`.
-fn dot_tile_i32(x_rows: &[i8], weights: &[i8], sums: [i32; 4], tier: Int8Tier) -> [[i32; 4]; 4] {
+pub(crate) fn dot_tile_i32(
+    x_rows: &[i8],
+    weights: &[i8],
+    sums: [i32; 4],
+    tier: Int8Tier,
+) -> [[i32; 4]; 4] {
     #[cfg(all(target_arch = "x86_64", feature = "x86-int8"))]
     {
         x86_int8::dot_tile_i32(x_rows, weights, sums, tier)
@@ -803,7 +815,11 @@ pub(crate) unsafe fn linear_q8_columns(
     };
     let mut col = columns.start;
     if tier.has_blocked_kernel() {
-        let tile_rows = batch_tile_rows(tier).filter(|&rows| m >= rows);
+        // Computing the four weight sums costs more than it saves on short 256-bit batches.
+        let tile_rows = match tier {
+            Int8Tier::X86AvxVnni if m < 32 || !*AVX_VNNI_PREFILL => None,
+            _ => batch_tile_rows(tier).filter(|&rows| m >= rows),
+        };
         while col + 4 <= columns.end {
             let block = &w_data[col * k..(col + 4) * k];
             let mut row = 0;
@@ -1293,11 +1309,10 @@ mod x86_int8 {
         }
     }
 
-    /// Rows per batch tile: four on AVX-512 VNNI (16 zmm accumulators). AVX-VNNI and AVX2 keep
-    /// the four-column kernel per row: a 256-bit tile was not executed on any host available when
-    /// this landed, and an unexercised kernel does not ship.
+    /// Rows per four-column batch tile, sized for the register file of each ISA.
     pub fn batch_tile_rows(tier: Int8Tier) -> Option<usize> {
         match tier {
+            Int8Tier::X86AvxVnni => Some(2),
             Int8Tier::X86Avx512Vnni => Some(4),
             _ => None,
         }
@@ -1323,9 +1338,13 @@ mod x86_int8 {
         let k = weights.len() / 4;
         assert_eq!(x_rows.len(), rows * k, "activation tile shape");
         assert_executable(tier);
-        // SAFETY: the only tier with a batch tile is AVX-512 VNNI, whose features were confirmed
-        // just above; shapes asserted above.
-        unsafe { tile4x4_avx512_vnni(x_rows, weights, k, sums) }
+        match tier {
+            // SAFETY: AVX2 + AVX-VNNI confirmed above; shapes checked for this two-row tile.
+            Int8Tier::X86AvxVnni => unsafe { tile2x4_avx_vnni(x_rows, weights, k, sums) },
+            // SAFETY: AVX-512F/BW/VNNI confirmed above; shapes checked for the four-row tile.
+            Int8Tier::X86Avx512Vnni => unsafe { tile4x4_avx512_vnni(x_rows, weights, k, sums) },
+            _ => unreachable!("tier checked by batch_tile_rows"),
+        }
     }
 
     /// Horizontal i32 sum of eight lanes (wrapping, hence exact modulo 2³²).
@@ -1508,6 +1527,56 @@ mod x86_int8 {
             *value = hsum_256(folded[lane])
                 .wrapping_sub(hsum_256(sums[lane]).wrapping_mul(128))
                 .wrapping_add(scalar_tail(x, row, index));
+        }
+        out
+    }
+
+    /// Two activation rows share each weight load. Accumulate the scalar suffix in the same
+    /// biased domain as the vector prefix so the full-row weight correction applies once.
+    ///
+    /// # Safety
+    ///
+    /// Requires AVX2 + AVX-VNNI, two activation rows and four weight rows of length `k`.
+    // SAFETY: the feature and slice lengths are checked at the dot_tile_i32 boundary.
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn tile2x4_avx_vnni(
+        x_rows: &[i8],
+        weights: &[i8],
+        k: usize,
+        sums: [i32; 4],
+    ) -> [[i32; 4]; 4] {
+        let flip = _mm256_set1_epi8(i8::MIN);
+        let mut acc = [[_mm256_setzero_si256(); 4]; 2];
+        let vector_end = k - k % 32;
+        for index in (0..vector_end).step_by(32) {
+            let x: [__m256i; 2] = std::array::from_fn(|row| {
+                // SAFETY: index + 32 <= k, and each activation row has k bytes.
+                let value =
+                    unsafe { _mm256_loadu_si256(x_rows.as_ptr().add(row * k + index).cast()) };
+                _mm256_xor_si256(value, flip)
+            });
+            let [first, second] = &mut acc;
+            for (col, (a, b)) in first.iter_mut().zip(second).enumerate() {
+                // SAFETY: col < 4 and index + 32 <= k inside this weight row.
+                let w = unsafe { _mm256_loadu_si256(weights.as_ptr().add(col * k + index).cast()) };
+                *a = _mm256_dpbusd_avx_epi32(*a, x[0], w);
+                *b = _mm256_dpbusd_avx_epi32(*b, x[1], w);
+            }
+        }
+        let mut out = [[0_i32; 4]; 4];
+        for row in 0..2 {
+            let x_tail = &x_rows[row * k + vector_end..(row + 1) * k];
+            for col in 0..4 {
+                let w_tail = &weights[col * k + vector_end..(col + 1) * k];
+                let tail: i32 = x_tail
+                    .iter()
+                    .zip(w_tail)
+                    .map(|(&x, &w)| (i32::from(x) + 128) * i32::from(w))
+                    .sum();
+                out[row][col] = hsum_256(acc[row][col])
+                    .wrapping_add(tail)
+                    .wrapping_sub(sums[col].wrapping_mul(128));
+            }
         }
         out
     }
@@ -1941,6 +2010,42 @@ mod tests {
     }
 
     #[test]
+    fn vnni_tiles_match_i64_for_every_tail_with_full_range_signed_bytes() {
+        if x86_avx_vnni_available() {
+            assert_eq!(batch_tile_rows(Int8Tier::X86AvxVnni), Some(2));
+        }
+        for tier in Int8Tier::available() {
+            let Some(rows) = batch_tile_rows(tier) else {
+                continue;
+            };
+            for k in 0..128 {
+                let make_bytes = |n: usize, salt: usize| -> Vec<i8> {
+                    (0..n)
+                        .map(|i| match (i + salt) % 5 {
+                            0 | 1 => i8::MIN,
+                            2 => i8::MAX,
+                            _ => i.wrapping_mul(59).wrapping_add(salt) as i8,
+                        })
+                        .collect()
+                };
+                let x = make_bytes(rows * k, 7);
+                let w = make_bytes(4 * k, 17);
+                let tile = dot_tile_i32(&x, &w, weight_sums4(&w, k), tier);
+                for (r, dots) in tile.iter().take(rows).enumerate() {
+                    for (c, &dot) in dots.iter().enumerate() {
+                        let expected: i64 = x[r * k..(r + 1) * k]
+                            .iter()
+                            .zip(&w[c * k..(c + 1) * k])
+                            .map(|(&a, &b)| i64::from(a) * i64::from(b))
+                            .sum();
+                        assert_eq!(i64::from(dot), expected, "{tier:?} k={k} r={r} c={c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn blocked_tiers_equal_the_scalar_linear_at_ragged_shapes() {
         // Four-column blocking leaves column remainders (n % 4) and, at odd k, intra-row tails
         // for every vector width; serial and team paths share this loop nest.
@@ -1952,6 +2057,8 @@ mod tests {
             (1, 1, 63),
             // Batch tiles with row remainders (m % 4, m % 2) and k tails past the last vector.
             (7, 8, 200),
+            (33, 7, 31),
+            (34, 5, 33),
             (9, 12, 77),
             (290, 8, 1024),
         ] {

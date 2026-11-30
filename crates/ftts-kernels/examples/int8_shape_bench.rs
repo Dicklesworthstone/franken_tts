@@ -11,6 +11,8 @@
 //!
 //! ```sh
 //! cargo run --release --locked -p ftts-kernels --example int8_shape_bench
+//! # A longer prompt: repeat with FTTS_AVX_VNNI_PREFILL=0 to compare the 256-bit tier.
+//! FTTS_AVX_VNNI_PREFILL=1 cargo run --release --locked -p ftts-kernels --example int8_shape_bench -- 64
 //! ```
 
 use ftts_kernels::f32ref;
@@ -68,13 +70,24 @@ fn main() {
         "interleaved rounds={ROUNDS} (+{WARMUP_ROUNDS} warmup); per-sample = mean over calls in one round; cv% over rounds"
     );
 
-    for &m in &[1_usize, 16] {
+    let mut rows: Vec<usize> = std::env::args()
+        .skip(1)
+        .map(|arg| {
+            arg.parse::<std::num::NonZeroUsize>()
+                .expect("expected a positive activation row count")
+                .get()
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.extend([1, 16]);
+    }
+    for m in rows {
         println!(
             "\n== m = {m} {} ==",
-            if m == 1 {
-                "(decode GEMV)"
-            } else {
-                "(seq-16 verify GEMM)"
+            match m {
+                1 => "(decode GEMV)",
+                16 => "(seq-16 verify GEMM)",
+                _ => "(prefill GEMM)",
             }
         );
         for &(label, n, k) in SHAPES {
