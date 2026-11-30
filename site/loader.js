@@ -78,10 +78,59 @@ async function opfsRoot() {
 // contiguous buffer: hashing a 1.3 GB asset that way allocates 1.3 GB in the JS heap and is what
 // killed the tab on iOS before the download could finish. Peak memory here is one slice.
 
+// A retry re-fetches one complete range before the caller writes, counts or hashes it.
+const RANGE_RETRY_DELAYS_MS = [250, 1000];
+const MAX_RETRY_AFTER_MS = 30_000;
+const TRANSIENT_HTTP = new Set([408, 429, 500, 502, 503, 504]);
+
+class RetryableRangeError extends Error {
+  constructor(message, retryAfterMs = 0, cause) {
+    super(message, { cause });
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function retryAfterMs(header) {
+  if (!header) return 0;
+  if (/^\d+$/.test(header)) return Number(header) * 1000;
+  const date = Date.parse(header);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
+
+function rangeTransportError(file, start, end, error) {
+  if (error?.name === "AbortError") return error;
+  return new RetryableRangeError(
+    `range fetch for ${file.asset} bytes ${start}-${end}: ${error?.message ?? error}`, 0, error,
+  );
+}
+
 async function fetchRange(file, start, end) {
-  const response = await fetch(`model/${file.asset}`, {
-    headers: { Range: `bytes=${start}-${end}` },
-  });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await readRange(file, start, end);
+    } catch (error) {
+      if (!(error instanceof RetryableRangeError) || attempt >= RANGE_RETRY_DELAYS_MS.length ||
+          error.retryAfterMs > MAX_RETRY_AFTER_MS) throw error;
+      const delay = Math.max(RANGE_RETRY_DELAYS_MS[attempt], error.retryAfterMs);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+async function readRange(file, start, end) {
+  let response;
+  try {
+    response = await fetch(`model/${file.asset}`, { headers: { Range: `bytes=${start}-${end}` } });
+  } catch (error) {
+    throw rangeTransportError(file, start, end, error);
+  }
+  if (TRANSIENT_HTTP.has(response.status)) {
+    await response.body?.cancel();
+    throw new RetryableRangeError(
+      `range fetch for ${file.asset} bytes ${start}-${end}: HTTP ${response.status}`,
+      retryAfterMs(response.headers.get("Retry-After")),
+    );
+  }
   const length = end - start + 1;
   const rangeHeader = response.headers.get("Content-Range");
   const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(rangeHeader ?? "");
@@ -108,7 +157,13 @@ async function fetchRange(file, start, end) {
   let filled = 0;
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      let piece;
+      try {
+        piece = await reader.read();
+      } catch (error) {
+        throw rangeTransportError(file, start, end, error);
+      }
+      const { value, done } = piece;
       if (done) break;
       if (value.byteLength > length - filled) {
         await reader.cancel();
@@ -121,7 +176,7 @@ async function fetchRange(file, start, end) {
     reader.releaseLock();
   }
   if (filled !== length) {
-    throw new Error(`range fetch for ${file.asset}: expected ${length} bytes, received ${filled}`);
+    throw new RetryableRangeError(`range fetch for ${file.asset}: expected ${length} bytes, received ${filled}`);
   }
   return bytes;
 }

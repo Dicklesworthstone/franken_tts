@@ -81,6 +81,7 @@ function makeBlob(bytes) {
 function makeStore({ syncWrites = false } = {}) {
   const files = new Map(); // name -> Uint8Array
   const removed = [];
+  const modelWrites = [];
   const root = {
     async getFileHandle(name, options = {}) {
       if (!files.has(name)) {
@@ -92,6 +93,7 @@ function makeStore({ syncWrites = false } = {}) {
           let contents = files.get(name).slice();
           return {
             write(bytes, { at }) {
+              modelWrites.push(at);
               const next = new Uint8Array(Math.max(contents.length, at + bytes.length));
               next.set(contents);
               next.set(bytes, at);
@@ -115,6 +117,7 @@ function makeStore({ syncWrites = false } = {}) {
                 return;
               }
               const { position, data } = payload;
+              modelWrites.push(position);
               const incoming = new Uint8Array(
                 data instanceof ArrayBuffer ? new Uint8Array(data) : data,
               );
@@ -138,7 +141,7 @@ function makeStore({ syncWrites = false } = {}) {
       removed.push(name);
     },
   };
-  return { root, files, removed };
+  return { root, files, removed, modelWrites };
 }
 
 // ---------------------------------------------------------------------- fetch mock
@@ -233,25 +236,27 @@ const quiet = () => {};
 
 // A mirror error cannot append a wrong or incomplete range, exhaust the heap,
 // or leave the caller repeatedly requesting an empty range.
-for (const [offset, status, contentRange, size, expected] of [
+for (const [offset, status, contentRange, size, expected, expectedAttempts = 1] of [
+  [0, 404, null, 0, /HTTP 404/],
   [0, 200, null, 1000, /expected bytes 0-63/],
   [300, 200, null, 1000, /expected bytes 300-363/],
   [300, 206, "bytes 0-63/1000", 64, /expected bytes 300-363/],
-  [300, 206, "bytes 300-363/1000", 0, /expected 64 bytes, received 0/],
-  [300, 206, "bytes 300-363/1000", 11, /expected 64 bytes, received 11/],
+  [300, 206, "bytes 300-363/1000", 0, /expected 64 bytes, received 0/, 3],
+  [300, 206, "bytes 300-363/1000", 11, /expected 64 bytes, received 11/, 3],
   [300, 206, "bytes 300-363/1000", 65, /response exceeds 64 bytes/],
 ]) {
   store = makeStore();
   store.files.set("test.bin", CONTENT.slice(0, offset));
   let calls = 0;
   globalThis.fetch = async () => {
-    assert.equal(++calls, 1);
+    calls++;
     return new Response(new Uint8Array(size), {
       status,
       headers: contentRange ? { "Content-Range": contentRange } : {},
     });
   };
   await assert.rejects(() => ensureModel(quiet), expected);
+  assert.equal(calls, expectedAttempts);
   assert.deepEqual(store.files.get("test.bin"), CONTENT.slice(0, offset));
   const ranges = [];
   installFetch(CONTENT, ranges);
@@ -297,14 +302,18 @@ console.log("PASS  E: rejected range responses preserve a resumable prefix");
   store = makeStore({ syncWrites: true });
   installFetch(CONTENT, []);
   const rangedFetch = globalThis.fetch;
+  let attempts = 0;
   globalThis.fetch = async (url, options) => {
     if (options.headers.Range === "bytes=64-127") {
+      attempts++;
       assert.deepEqual(store.files.get("test.bin"), CONTENT.slice(0, 64));
       throw new Error("network interrupted");
     }
     return rangedFetch(url, options);
   };
   await assert.rejects(() => ensureModel(quiet), /network interrupted/);
+  assert.equal(attempts, 3, "H: transient failures exhaust a finite retry budget");
+  assert.deepEqual(store.modelWrites, [0]);
   const ranges = [];
   installFetch(CONTENT, ranges);
   await ensureModel(quiet);
@@ -312,3 +321,60 @@ console.log("PASS  E: rejected range responses preserve a resumable prefix");
   assert.deepEqual(store.files.get("test.bin"), CONTENT);
   console.log("PASS  H: worker flushes each range before requesting the next");
 }
+
+// A short-lived upstream outage followed by an interrupted response body must retry
+// the same range. Even bytes yielded by that body must never hit either OPFS path.
+for (const syncWrites of [false, true]) {
+  store = makeStore({ syncWrites });
+  const committedRanges = [];
+  installFetch(CONTENT, committedRanges);
+  const rangedFetch = globalThis.fetch;
+  let attempts = 0;
+  globalThis.fetch = async (url, options) => {
+    if (options.headers.Range === "bytes=64-127") {
+      attempts++;
+      if (attempts === 1) return new Response(null, { status: 503 });
+      if (attempts === 2) {
+        let delivered = false;
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (delivered) controller.error(new TypeError("connection reset"));
+            else {
+              controller.enqueue(new Uint8Array(11).fill(0xff));
+              delivered = true;
+            }
+          },
+        }), { status: 206, headers: { "Content-Range": "bytes 64-127/1000" } });
+      }
+    }
+    return rangedFetch(url, options);
+  };
+  const progress = [];
+  await ensureModel((event) => {
+    if (event.phase === "downloading") progress.push(event.bytesDone);
+  });
+  const expectedOffsets = committedRanges.map(([start]) => start);
+  assert.equal(attempts, 3);
+  assert.deepEqual(expectedOffsets, Array.from({ length: 16 }, (_, i) => i * 64));
+  assert.deepEqual(store.modelWrites, expectedOffsets);
+  assert.deepEqual(progress, expectedOffsets);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+}
+console.log("PASS  I: transient HTTP and body failures retry one range with exact write and progress accounting");
+
+// Keep long server cooldowns and deliberate aborts under caller control.
+for (const [failure, expected] of [
+  [() => new Response(null, { status: 429, headers: { "Retry-After": "3600" } }), /HTTP 429/],
+  [() => { throw new DOMException("cancelled by caller", "AbortError"); }, /cancelled by caller/],
+]) {
+  store = makeStore();
+  let attempts = 0;
+  globalThis.fetch = async () => {
+    attempts++;
+    return failure();
+  };
+  await assert.rejects(() => ensureModel(quiet), expected);
+  assert.equal(attempts, 1);
+  assert.deepEqual(store.modelWrites, []);
+}
+console.log("PASS  J: abort and excessive Retry-After return control with the prefix intact");
