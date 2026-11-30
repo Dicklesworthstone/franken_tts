@@ -1044,6 +1044,12 @@ impl TtsEngine {
         Self::new(process_engine_config())
     }
 
+    /// Returns the resource policy for callers preparing inputs before synthesis.
+    #[must_use]
+    pub fn admission_policy(&self) -> admission::AdmissionPolicy {
+        self.config.admission
+    }
+
     /// Checks a known prompt shape without starting synthesis or acquiring its concurrency lease.
     /// Callers can use this before materializing large reference embeddings or codec state.
     pub fn admit_prompt(

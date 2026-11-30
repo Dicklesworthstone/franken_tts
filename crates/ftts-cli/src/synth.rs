@@ -32,14 +32,14 @@ use ftts_core::{
 };
 use ftts_model_qwen::checkpoint::{
     CheckpointError, CodecCheckpoint, TALKER_HIDDEN, TalkerCheckpoint, TextEmbeddingTable,
-    XVectorPromptTemplate,
+    XVectorPromptTemplate, clone_header_positions,
 };
 use ftts_model_qwen::generate::{
     Int8Route, QwenGenerator, QwenGeneratorConfig, ReferencePrompt, TalkerPromptPrefix,
     prepare_int8_route,
 };
 use ftts_model_qwen::microdecoder::MicrodecoderConfig;
-use ftts_model_qwen::prompt::{CloneMode, HiddenState, PromptHeader, PromptMode};
+use ftts_model_qwen::prompt::{CloneMode, HiddenState, PromptMode};
 use ftts_model_qwen::sampler::SamplingMode;
 use ftts_model_qwen::speaker::{
     Encoder as SpeakerEncoder, SPEAKER_SAMPLE_RATE_HZ, log_mel_from_24khz_pcm,
@@ -2117,11 +2117,25 @@ pub fn prepare_xvector_synthesis(
     model: &LoadedModel,
     request: &SynthesisRequest,
 ) -> Result<PreparedXVectorSynthesis, FttsError> {
+    prepare_xvector_synthesis_with_policy(model, request, ftts_core::process_engine_config().admission)
+}
+
+/// Prepares shared text and prefix state under the same resource policy as the consuming engine.
+///
+/// # Errors
+///
+/// Rejects a prompt that exceeds its token or KV budget before gathering or projecting weights.
+pub fn prepare_xvector_synthesis_with_policy(
+    model: &LoadedModel,
+    request: &SynthesisRequest,
+    policy: ftts_core::admission::AdmissionPolicy,
+) -> Result<PreparedXVectorSynthesis, FttsError> {
     let prepared_raw = model
         .tokenizer
         .prepare(&request.text, &request.normalization_options)
         .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
     let wrapped = TalkerCheckpoint::wrap_target_ids(&prepared_raw.token_ids);
+    admit_synthesis_prompt(policy, &wrapped, request.language, None, false, &|_| {})?;
     let ids = TalkerCheckpoint::utterance_text_ids(&wrapped);
     let table = model
         .talker
@@ -2207,36 +2221,37 @@ fn ensure_prepared_model_identity(
 /// Rejects the full prompt footprint before materializing ICL frame embeddings or starting codec
 /// work. The engine repeats the same check at its generator boundary for non-CLI callers.
 fn admit_synthesis_prompt(
-    engine: &TtsEngine,
-    prepared: &PreparedText,
-    header: &PromptHeader,
-    mode: PromptMode,
+    mut policy: ftts_core::admission::AdmissionPolicy,
+    wrapped_target: &[u32],
+    language: ftts_core::SynthesisLanguage,
     reference: Option<(&[u32], usize)>,
     continuation: bool,
     observer: &dyn SynthesisObserver,
 ) -> Result<(), FttsError> {
-    let (target_tokens, reference_tokens) = ftts_model_qwen::prompt::prompt_text_lengths(
-        &prepared.token_ids,
-        reference.map(|(ids, _)| ids),
-    )
-    .map_err(|error| FttsError::Input(error.to_string()))?;
-    let positions = ftts_model_qwen::prompt::prefill_positions(
+    let (target_tokens, reference_tokens) =
+        ftts_model_qwen::prompt::prompt_text_lengths(wrapped_target, reference.map(|(ids, _)| ids))
+            .map_err(|error| FttsError::Input(error.to_string()))?;
+    let mode = PromptMode {
+        clone_mode: if reference.is_some() {
+            CloneMode::Icl
+        } else {
+            CloneMode::XVector
+        },
+        non_streaming_mode: false,
+    };
+    let positions = ftts_model_qwen::prompt::prefill_positions_for_header(
         mode,
-        header,
+        clone_header_positions(language),
         target_tokens,
         reference_tokens,
         reference.map(|(_, frames)| frames),
         continuation,
     )
     .map_err(|error| FttsError::Input(error.to_string()))?;
-    let result = engine.admit_prompt(
-        PromptGeometry {
-            prefill_positions: positions as u64,
-            kv_dtype: Some(ftts_core::admission::KvDtype::F32),
-            continuation_prefills_text: false,
-        },
-        prepared.token_ids.len() as u64,
-    );
+    policy.kv_dtype = ftts_core::admission::KvDtype::F32;
+    let result = policy
+        .admit_with_text_tokens(positions as u64, wrapped_target.len() as u64)
+        .map_err(EngineError::ResourceAdmission);
     if let Err(EngineError::ResourceAdmission(
         ftts_core::admission::AdmissionRejection::BudgetExceeded { plan },
     )) = &result
@@ -2278,51 +2293,71 @@ fn synthesize_inner(
     let packet_code_capacity = codec_packet_code_capacity(packet_frames)?;
     // 1–2. Text and its sparse cold rows. A batch-owned x-vector plan lends both;
     // ordinary and ICL calls construct the same values locally.
-    let owned_table: TextEmbeddingTable;
-    let prepared: PreparedText;
-    let table = if let Some(plan) = prepared_xvector {
+    let prepared = if let Some(plan) = prepared_xvector {
         if !matches!(voice, VoiceConditioning::XVector(_)) {
             return Err(FttsError::Usage(
                 "a prepared x-vector text plan cannot be used with ICL conditioning".to_owned(),
             ));
         }
-        prepared = plan.prepared.clone();
-        &plan.table
+        plan.prepared.clone()
     } else {
-        let prepared_raw = model
+        let raw = model
             .tokenizer
             .prepare(&request.text, &request.normalization_options)
             .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
-        let wrapped = TalkerCheckpoint::wrap_target_ids(&prepared_raw.token_ids);
-        let reference_inner_ids: Vec<u32> = match voice {
-            VoiceConditioning::Icl {
-                transcript,
-                codec_codes: _,
-                embedding: _,
-            } => {
-                // The same wrap the prompt build will apply; slicing mirrors
-                // `extract_prompt_text_ids`'s `ref_ids[:, 3:-2]` contract.
-                let wrapped_reference =
-                    ftts_model_qwen::prompt::wrap_reference_transcript(transcript);
-                let wrapped_ids = model
-                    .tokenizer
-                    .encode(&wrapped_reference)
-                    .map_err(|error| {
-                        FttsError::Input(format!(
-                            "cannot tokenize pack transcript for ICL conditioning: {error}"
-                        ))
-                    })?;
-                wrapped_ids[3..wrapped_ids.len().saturating_sub(2)].to_vec()
-            }
-            VoiceConditioning::XVector(_) => Vec::new(),
-        };
-        let ids =
-            TalkerCheckpoint::utterance_text_ids_with_reference(&wrapped, &reference_inner_ids);
+        PreparedText::new(
+            TalkerCheckpoint::wrap_target_ids(&raw.token_ids),
+            raw.normalization_trace,
+        )
+    };
+    let wrapped_reference = match voice {
+        VoiceConditioning::Icl {
+            transcript,
+            codec_codes,
+            ..
+        } => {
+            let text = ftts_model_qwen::prompt::wrap_reference_transcript(transcript);
+            let ids = model.tokenizer.encode(&text).map_err(|error| {
+                FttsError::Input(format!(
+                    "cannot tokenize pack transcript for ICL conditioning: {error}"
+                ))
+            })?;
+            Some((
+                ids,
+                codec_codes.len() / ftts_model_qwen::codec::CODEC_GROUPS,
+            ))
+        }
+        VoiceConditioning::XVector(_) => None,
+    };
+    admit_synthesis_prompt(
+        engine.admission_policy(),
+        &prepared.token_ids,
+        request.language,
+        wrapped_reference
+            .as_ref()
+            .map(|(ids, frames)| (ids.as_slice(), *frames)),
+        text_feed.is_some(),
+        observer,
+    )?;
+
+    let owned_table;
+    let table = if let Some(plan) = prepared_xvector {
+        &plan.table
+    } else {
+        let reference_inner = wrapped_reference
+            .as_ref()
+            .map(|(ids, _)| ftts_model_qwen::prompt::reference_text_ids(ids))
+            .transpose()
+            .map_err(|error| FttsError::Input(error.to_string()))?
+            .unwrap_or_default();
+        let ids = TalkerCheckpoint::utterance_text_ids_with_reference(
+            &prepared.token_ids,
+            reference_inner,
+        );
         owned_table = model
             .talker
             .gather_text_rows(&ids)
             .map_err(checkpoint_error)?;
-        prepared = PreparedText::new(wrapped, prepared_raw.normalization_trace);
         &owned_table
     };
 
@@ -2343,18 +2378,6 @@ fn synthesize_inner(
                     .xvector_header(table, speaker, request.language)
                     .map_err(checkpoint_error)?,
             };
-            admit_synthesis_prompt(
-                engine,
-                &prepared,
-                &header,
-                PromptMode {
-                    clone_mode: CloneMode::XVector,
-                    non_streaming_mode: false,
-                },
-                None,
-                text_feed.is_some(),
-                observer,
-            )?;
             (
                 header,
                 PromptMode {
@@ -2369,39 +2392,11 @@ fn synthesize_inner(
             embedding,
             ..
         } => {
-            let wrapped_ids = {
-                // The FULL wrapped encoding: ReferencePrompt carries it whole and the
-                // prompt assembly slices [3..-2] itself (one contract, one slice).
-                let wrapped_reference =
-                    ftts_model_qwen::prompt::wrap_reference_transcript(&match voice {
-                        VoiceConditioning::Icl { transcript, .. } => transcript.clone(),
-                        _ => unreachable!("matched Icl arm"),
-                    });
-                model
-                    .tokenizer
-                    .encode(&wrapped_reference)
-                    .map_err(|error| {
-                        FttsError::Input(format!(
-                            "cannot tokenize pack transcript for ICL conditioning: {error}"
-                        ))
-                    })?
-            };
+            let (wrapped_ids, _) = wrapped_reference.expect("encoded ICL transcript");
             let header = model
                 .talker
                 .icl_header(table, embedding, request.language)
                 .map_err(checkpoint_error)?;
-            admit_synthesis_prompt(
-                engine,
-                &prepared,
-                &header,
-                PromptMode::STREAMING_ICL,
-                Some((
-                    &wrapped_ids,
-                    codec_codes.len() / ftts_model_qwen::codec::CODEC_GROUPS,
-                )),
-                text_feed.is_some(),
-                observer,
-            )?;
             let codec = model
                 .talker
                 .icl_reference_codec_frames(codec_codes)
@@ -3076,21 +3071,11 @@ mod tests {
                 changes: Vec::new(),
             },
         );
-        let header = PromptHeader {
-            role: vec![vec![0.0]; 3],
-            codec_prefill: vec![vec![0.0]; 7],
-            tts_bos: vec![0.0],
-            tts_pad: vec![0.0],
-        };
         let observer = Observer::default();
         admit_synthesis_prompt(
-            &engine,
-            &prepared,
-            &header,
-            PromptMode {
-                clone_mode: CloneMode::XVector,
-                non_streaming_mode: false,
-            },
+            engine.admission_policy(),
+            &prepared.token_ids,
+            ftts_core::SynthesisLanguage::English,
             None,
             false,
             &observer,
@@ -3098,10 +3083,9 @@ mod tests {
         .expect("short target alone fits");
         let reference_ids = [151_644, 77_091, 198, 9707, 151_645, 198];
         let error = admit_synthesis_prompt(
-            &engine,
-            &prepared,
-            &header,
-            PromptMode::STREAMING_ICL,
+            engine.admission_policy(),
+            &prepared.token_ids,
+            ftts_core::SynthesisLanguage::English,
             Some((&reference_ids, 1_000)),
             false,
             &observer,

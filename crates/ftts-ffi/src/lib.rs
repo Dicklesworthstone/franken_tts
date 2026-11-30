@@ -34,7 +34,7 @@ use std::sync::{Arc, OnceLock};
 
 use ftts_cli::synth::{
     DENOISE_ARTIFACT_RELPATH, LoadedModel, ModelBundle, ReferenceCleanup, SynthesizedAudio,
-    VoiceConditioning, denoise_pcm_24k, last_synthesis_profile, prepare_xvector_synthesis,
+    VoiceConditioning, denoise_pcm_24k, last_synthesis_profile, prepare_xvector_synthesis_with_policy,
     speaker_from_reference_pcm, synthesize, synthesize_prepared_xvector,
 };
 use ftts_core::{CancellationToken, SynthesisLanguage, SynthesisRequest, TtsEngine};
@@ -898,7 +898,11 @@ pub unsafe extern "C" fn ftts_synthesize_many_with_progress(
         }
 
         let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
-        let plan = match prepare_xvector_synthesis(&engine.loaded, &request) {
+        let plan = match prepare_xvector_synthesis_with_policy(
+            &engine.loaded,
+            &request,
+            engine.engine.admission_policy(),
+        ) {
             Ok(plan) => plan,
             Err(error) => {
                 set_error(error.to_string());

@@ -238,7 +238,8 @@ pub(crate) fn run(
     let engine = TtsEngine::from_process_environment()
         .map_err(|error| FttsError::Generic(format!("cannot start audition engine: {error}")))?;
     let request = probe_request();
-    let plan = synth::prepare_xvector_synthesis(&loaded, &request)?;
+    let plan =
+        synth::prepare_xvector_synthesis_with_policy(&loaded, &request, engine.admission_policy())?;
     let observer = |_: ftts_core::SynthesisEvent| {};
     let mut entries = Vec::with_capacity(prepared.len());
     for candidate in prepared {

@@ -77,7 +77,7 @@ pub fn extract_prompt_text_ids(
         target: extract_wrapped(target_wrapped, &TARGET_SUFFIX_IDS, "target")?.to_vec(),
         reference: reference_wrapped
             .map(|ids| {
-                extract_wrapped(ids, &REFERENCE_SUFFIX_IDS, "reference").map(<[u32]>::to_vec)
+                reference_text_ids(ids).map(<[u32]>::to_vec)
             })
             .transpose()?,
     })
@@ -91,7 +91,7 @@ pub fn prompt_text_lengths(
     Ok((
         extract_wrapped(target_wrapped, &TARGET_SUFFIX_IDS, "target")?.len(),
         reference_wrapped
-            .map(|ids| extract_wrapped(ids, &REFERENCE_SUFFIX_IDS, "reference").map(<[u32]>::len))
+            .map(|ids| reference_text_ids(ids).map(<[u32]>::len))
             .transpose()?,
     ))
 }
@@ -151,6 +151,10 @@ pub enum PromptError {
     UnsupportedContinuation,
     /// The prompt geometry cannot be represented without wrapping its position count.
     PositionOverflow,
+    /// The ICL transcript, target and terminal text row cannot fit in the model context.
+    IclTextExceedsContext {
+        positions: usize,
+    },
     WidthMismatch {
         expected: usize,
         actual: usize,
@@ -174,6 +178,11 @@ impl fmt::Display for PromptError {
                 "continuations require streaming x-vector prompt assembly"
             ),
             Self::PositionOverflow => formatter.write_str("prompt position count overflowed"),
+            Self::IclTextExceedsContext { positions } => write!(
+                formatter,
+                "ICL transcript and target text need {positions} positions including header and EOS; the model context is {}",
+                ftts_core::admission::MAX_CONTEXT_TOKENS
+            ),
             Self::WidthMismatch { expected, actual } => write!(
                 formatter,
                 "hidden-state width {actual} differs from {expected}"
@@ -196,9 +205,6 @@ pub fn prefill_positions(
     reference_codec_frames: Option<usize>,
     hold_tts_eos: bool,
 ) -> Result<usize, PromptError> {
-    if hold_tts_eos && (mode.clone_mode == CloneMode::Icl || !mode.streaming()) {
-        return Err(PromptError::UnsupportedContinuation);
-    }
     if header.role.len() != ROLE_PREFIX_IDS.len() || header.codec_prefill.len() < 2 {
         return Err(PromptError::InvalidHeader);
     }
@@ -207,6 +213,28 @@ pub fn prefill_positions(
         .len()
         .checked_add(header.codec_prefill.len() - 1)
         .ok_or(PromptError::PositionOverflow)?;
+    prefill_positions_for_header(
+        mode,
+        header_positions,
+        target_text_tokens,
+        reference_text_tokens,
+        reference_codec_frames,
+        hold_tts_eos,
+    )
+}
+
+/// Counts positions from the common header length before gathering any checkpoint rows.
+pub fn prefill_positions_for_header(
+    mode: PromptMode,
+    header_positions: usize,
+    target_text_tokens: usize,
+    reference_text_tokens: Option<usize>,
+    reference_codec_frames: Option<usize>,
+    hold_tts_eos: bool,
+) -> Result<usize, PromptError> {
+    if hold_tts_eos && (mode.clone_mode == CloneMode::Icl || !mode.streaming()) {
+        return Err(PromptError::UnsupportedContinuation);
+    }
     let terms = match (mode.clone_mode, mode.non_streaming_mode) {
         (CloneMode::XVector, false) => [
             header_positions,
@@ -230,6 +258,18 @@ pub fn prefill_positions(
                     2,
                 ]
             } else {
+                // These rows are projected even when a short reference-code prefix puts
+                // most of them in trailing text rather than the initial KV cache.
+                let text_positions = header_positions
+                    .checked_add(reference_text_tokens)
+                    .and_then(|sum| sum.checked_add(target_text_tokens))
+                    .and_then(|sum| sum.checked_add(1)) // terminal text EOS
+                    .ok_or(PromptError::PositionOverflow)?;
+                if text_positions as u64 > ftts_core::admission::MAX_CONTEXT_TOKENS {
+                    return Err(PromptError::IclTextExceedsContext {
+                        positions: text_positions,
+                    });
+                }
                 [header_positions, reference_codec_frames, 1, 0, 0]
             }
         }
@@ -450,6 +490,11 @@ fn validate_input(input: &PromptAssemblyInput) -> Result<(), PromptError> {
     Ok(())
 }
 
+/// The transcript ids that must be gathered from the cold text table for an ICL prompt.
+pub fn reference_text_ids(wrapped: &[u32]) -> Result<&[u32], PromptError> {
+    extract_wrapped(wrapped, &REFERENCE_SUFFIX_IDS, "reference")
+}
+
 fn extract_wrapped<'a>(
     ids: &'a [u32],
     suffix: &[u32],
@@ -567,6 +612,29 @@ mod tests {
             assert_eq!(output.trailing_text_hidden.len(), trailing_len, "{mode:?}");
             assert_eq!(output.target_independent_prefix_len, prefix_len, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn streaming_icl_bounds_the_text_stream_even_with_one_codec_frame() {
+        let limit = ftts_core::admission::MAX_CONTEXT_TOKENS as usize;
+        let count = |reference, target| {
+            prefill_positions_for_header(
+                PromptMode::STREAMING_ICL,
+                9,
+                target,
+                Some(reference),
+                Some(1),
+                false,
+            )
+        };
+        assert_eq!(count(limit - 11, 1), Ok(11));
+        assert_eq!(
+            count(limit - 10, 1),
+            Err(PromptError::IclTextExceedsContext {
+                positions: limit + 1,
+            })
+        );
+        assert_eq!(count(usize::MAX, 1), Err(PromptError::PositionOverflow));
     }
 
     #[test]

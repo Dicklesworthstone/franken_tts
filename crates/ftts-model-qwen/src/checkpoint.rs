@@ -129,6 +129,30 @@ pub const fn codec_language_id(language: SynthesisLanguage) -> Option<usize> {
     }
 }
 
+/// Number of common prefill positions before either clone mode adds text or reference codes.
+/// The header contains the role prefix, think-block tags, speaker, and codec pad. The
+/// assembler holds codec BOS back for the next position.
+#[must_use]
+pub fn clone_header_positions(language: SynthesisLanguage) -> usize {
+    ROLE_PREFIX_IDS.len() + codec_think_tags(language).count() + 2
+}
+
+fn codec_think_tags(language: SynthesisLanguage) -> impl Iterator<Item = usize> {
+    let language_id = codec_language_id(language);
+    [
+        Some(if language_id.is_some() {
+            CODEC_THINK_ID
+        } else {
+            CODEC_NOTHINK_ID
+        }),
+        Some(CODEC_THINK_BOS_ID),
+        language_id,
+        Some(CODEC_THINK_EOS_ID),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// The exact assistant wrapper the reference puts around target text.
 ///
 /// [`crate::prompt::extract_prompt_text_ids`] slices `input_id[:, 3:-5]` back off, so these two
@@ -1943,19 +1967,9 @@ impl TalkerCheckpoint {
         table: &TextEmbeddingTable,
         language: SynthesisLanguage,
     ) -> XVectorPromptTemplate {
-        let mut codec_prefill = match codec_language_id(language) {
-            Some(language_id) => vec![
-                self.codec_row(CODEC_THINK_ID),
-                self.codec_row(CODEC_THINK_BOS_ID),
-                self.codec_row(language_id),
-                self.codec_row(CODEC_THINK_EOS_ID),
-            ],
-            None => vec![
-                self.codec_row(CODEC_NOTHINK_ID),
-                self.codec_row(CODEC_THINK_BOS_ID),
-                self.codec_row(CODEC_THINK_EOS_ID),
-            ],
-        };
+        let mut codec_prefill: Vec<_> = codec_think_tags(language)
+            .map(|id| self.codec_row(id))
+            .collect();
         let speaker_codec_index = codec_prefill.len();
         codec_prefill.extend([
             vec![0.0; TALKER_HIDDEN],
@@ -3263,6 +3277,11 @@ mod tests {
             let header = template.with_speaker(&speaker).expect("valid speaker");
             assert_eq!(header.codec_prefill, expected_codec, "{language}");
             assert_eq!(header.codec_prefill[speaker_index], speaker);
+            assert_eq!(
+                clone_header_positions(language),
+                header.role.len() + header.codec_prefill.len() - 1,
+                "{language}"
+            );
             assert!(template.with_speaker(&speaker[..512]).is_err());
 
             // Changing voices replaces exactly the dynamic speaker slot. In Auto this is

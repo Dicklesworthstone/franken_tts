@@ -1651,8 +1651,7 @@ fn talk_prompt_geometry(
     has_target: bool,
 ) -> ftts_core::PromptGeometry {
     ftts_core::PromptGeometry {
-        prefill_positions: 8
-            + u64::from(language != ftts_core::SynthesisLanguage::Auto)
+        prefill_positions: ftts_model_qwen::checkpoint::clone_header_positions(language) as u64
             + u64::from(has_target),
         kv_dtype: Some(ftts_core::admission::KvDtype::F32),
         continuation_prefills_text: false,
