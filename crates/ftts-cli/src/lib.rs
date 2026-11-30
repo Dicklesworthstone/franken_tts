@@ -398,7 +398,7 @@ struct SayArgs {
     /// Speak this literal surface as the supplied text; repeat for more rules.
     /// Requires --normalize locale-aware. Matches are case-sensitive after NFC;
     /// longest matches win and replacements never rewrite each other. Runs inline.
-    #[arg(long, value_name = "SURFACE=SPOKEN", requires = "normalize")]
+    #[arg(long, value_name = "SURFACE=SPOKEN")]
     pronounce: Vec<PronunciationOverride>,
 
     /// Text to synthesize. Use `-` to read UTF-8 text from stdin.
@@ -466,12 +466,7 @@ struct MakeVideoArgs {
 
     /// Literal pronunciation override for synthesized speech; repeat for more rules.
     /// Requires --normalize locale-aware and cannot be used with existing --audio.
-    #[arg(
-        long,
-        value_name = "SURFACE=SPOKEN",
-        requires = "normalize",
-        conflicts_with = "audio"
-    )]
+    #[arg(long, value_name = "SURFACE=SPOKEN", conflicts_with = "audio")]
     pronounce: Vec<PronunciationOverride>,
 
     /// Text to synthesize. Use `-` to read UTF-8 text from stdin.
@@ -1154,18 +1149,29 @@ impl EffectiveSettings {
     }
 }
 
+/// Validate after clap has propagated global options to the parsed command. A
+/// child argument's requirement cannot reliably see a global option supplied
+/// before its subcommand, although that spelling is otherwise valid.
+fn validate_pronunciation_mode(
+    mode: NormalizationMode,
+    rules: &[PronunciationOverride],
+) -> Result<(), FttsError> {
+    if !rules.is_empty() && mode != NormalizationMode::LocaleAware {
+        return Err(FttsError::Usage(
+            "--pronounce requires --normalize locale-aware".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn normalization_for_say(
     settings: &EffectiveSettings,
     rules: &[PronunciationOverride],
 ) -> Result<NormalizationOptions, FttsError> {
     let mut options = settings.normalization_options();
+    validate_pronunciation_mode(options.mode, rules)?;
     if rules.is_empty() {
         return Ok(options);
-    }
-    if options.mode != NormalizationMode::LocaleAware {
-        return Err(FttsError::Usage(
-            "--pronounce requires --normalize locale-aware".to_owned(),
-        ));
     }
     pronunciation::validate_rules(rules).map_err(|error| FttsError::Usage(error.to_string()))?;
     let mut normalized = rules.to_vec();
@@ -1264,6 +1270,19 @@ fn dispatch(
     stderr: &mut dyn Write,
     capabilities: IoCapabilities,
 ) -> Result<(), FttsError> {
+    let pronunciation_rules = match &cli.command {
+        Command::Say(args) => Some(args.pronounce.as_slice()),
+        Command::MakeVideo(args) => Some(args.pronounce.as_slice()),
+        _ => None,
+    };
+    if let Some(rules) = pronunciation_rules {
+        // Missing or incompatible normalization is still a usage error, before
+        // reading text, resolving a video label/model, or opening output artifacts.
+        validate_pronunciation_mode(
+            cli.normalize.unwrap_or(NormalizeMode::Verbatim).into(),
+            rules,
+        )?;
+    }
     match &cli.command {
         Command::Say(args) => run_say(&cli, args, environment, stdin, stdout, stderr, capabilities),
         Command::MakeVideo(args) => {
@@ -5221,25 +5240,55 @@ mod tests {
 
     #[test]
     fn pronunciation_rules_require_explicit_mode_and_conflict_with_existing_video_audio() {
-        assert!(Cli::try_parse_from(["ftts", "say", "GPU", "--pronounce", "GPU=gee"]).is_err());
-        for mode in ["verbatim", "conservative"] {
-            let cli = Cli::parse_from([
-                "ftts",
-                "--normalize",
-                mode,
-                "say",
-                "GPU",
-                "--pronounce",
-                "GPU=gee",
-            ]);
-            let Command::Say(args) = &cli.command else {
-                panic!("say args")
-            };
-            let settings = EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
-            assert!(matches!(
-                normalization_for_say(&settings, &args.pronounce),
-                Err(FttsError::Usage(_))
-            ));
+        for command in ["say", "make-video"] {
+            for mode in [None, Some("verbatim"), Some("conservative")] {
+                for before_subcommand in [true, false] {
+                    let mut arguments = vec!["ftts"];
+                    if let (true, Some(mode)) = (before_subcommand, mode) {
+                        arguments.extend(["--normalize", mode]);
+                    }
+                    arguments.extend([command, "GPU"]);
+                    if command == "make-video" {
+                        arguments.push("must-not-create.y4m");
+                    }
+                    arguments.extend(["--pronounce", "GPU=gee", "--model", "must-not-read.fttsq"]);
+                    if let (false, Some(mode)) = (before_subcommand, mode) {
+                        arguments.extend(["--normalize", mode]);
+                    }
+                    let cli = Cli::try_parse_from(arguments).expect("valid argument syntax");
+                    let rules = match &cli.command {
+                        Command::Say(args) => &args.pronounce,
+                        Command::MakeVideo(args) => &args.pronounce,
+                        _ => unreachable!(),
+                    };
+                    let settings =
+                        EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
+                    assert!(matches!(
+                        normalization_for_say(&settings, rules),
+                        Err(FttsError::Usage(_))
+                    ));
+                    let mut input: &[u8] = &[];
+                    let mut output = Vec::new();
+                    let mut errors = Vec::new();
+                    let error = dispatch(
+                        cli,
+                        &Environment::default(),
+                        &mut input,
+                        &mut output,
+                        &mut errors,
+                        IoCapabilities::default(),
+                    )
+                    .expect_err("pronunciation must explicitly select locale-aware normalization");
+                    assert!(matches!(error, FttsError::Usage(_)));
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("--pronounce requires --normalize locale-aware")
+                    );
+                    assert!(output.is_empty());
+                    assert!(errors.is_empty());
+                }
+            }
         }
         let cli = Cli::parse_from([
             "ftts",
@@ -5271,6 +5320,39 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn pronunciation_global_mode_works_before_and_after_each_synthesis_subcommand() {
+        for command in ["say", "make-video"] {
+            for before_subcommand in [true, false] {
+                let mut arguments = vec!["ftts"];
+                if before_subcommand {
+                    arguments.extend(["--normalize", "locale-aware"]);
+                }
+                arguments.extend([command, "GPU"]);
+                if command == "make-video" {
+                    arguments.push("speech.y4m");
+                }
+                arguments.extend(["--pronounce", "GPU=gee pee you"]);
+                if !before_subcommand {
+                    arguments.extend(["--normalize", "locale-aware"]);
+                }
+                let cli =
+                    Cli::try_parse_from(arguments).expect("global mode works in either position");
+                let rules = match &cli.command {
+                    Command::Say(args) => &args.pronounce,
+                    Command::MakeVideo(args) => &args.pronounce,
+                    _ => unreachable!(),
+                };
+                let settings = EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
+                let normalization = normalization_for_say(&settings, rules).unwrap();
+                assert_eq!(
+                    preview_normalized_text("GPU", &normalization).unwrap(),
+                    "gee pee you",
+                );
+            }
+        }
     }
 
     #[test]
