@@ -154,6 +154,7 @@ pub(crate) fn run(
 
     let mut sources = Vec::with_capacity(args.reference_audio.len());
     let mut prepared = Vec::with_capacity(ReferenceSegment::MAX_CANDIDATES);
+    let mut enrollment = synth::ReferenceEnrollment::new(&bundle);
     let compare_recordings = args.reference_audio.len() > 1;
     for (index, path) in args.reference_audio.iter().enumerate() {
         check_cancelled(&cancellation)?;
@@ -182,8 +183,7 @@ pub(crate) fn run(
                 .transpose()?;
             let mut denoise_report = None;
             let mut dereverb_report = None;
-            let (embedding, cleaned_pcm) = synth::enroll_outputs_from_reference_pcm(
-                &bundle,
+            let (embedding, cleaned_pcm) = enrollment.encode(
                 clip.to_vec(),
                 synth::ReferenceCleanup {
                     denoise: denoise.then_some(&mut denoise_report),
@@ -223,6 +223,7 @@ pub(crate) fn run(
     }
     check_cancelled(&cancellation)?;
 
+    drop(enrollment);
     let loaded = synth::LoadedModel::load(&bundle)?;
     check_cancelled(&cancellation)?;
     let engine = TtsEngine::from_process_environment()

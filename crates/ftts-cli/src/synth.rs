@@ -580,53 +580,85 @@ pub fn enroll_outputs_from_reference_pcm(
     pcm: Vec<f32>,
     cleanup: ReferenceCleanup<'_>,
 ) -> Result<(Vec<f32>, Vec<f32>), FttsError> {
-    let ReferenceCleanup { denoise, dereverb } = cleanup;
-    let pcm = match dereverb {
-        Some(report) => {
-            let before = reverb_time_s(&pcm);
-            let dried = dereverb_reference(&pcm);
-            let after = reverb_time_s(&dried);
-            if let (Some(before), Some(after)) = (before, after) {
-                *report = Some(DereverbReport {
-                    before_rt60_s: before,
-                    after_rt60_s: after,
-                });
-            }
-            dried
+    ReferenceEnrollment::new(bundle).encode(pcm, cleanup)
+}
+
+/// Reuses the speaker encoder for a set of independent references to the same model.
+/// Weights load on the first valid feature matrix. All audio, features, and cleanup
+/// state remain per reference.
+pub(crate) struct ReferenceEnrollment<'a> {
+    bundle: &'a ModelBundle,
+    speaker: Option<SpeakerEncoder>,
+}
+
+impl<'a> ReferenceEnrollment<'a> {
+    pub(crate) fn new(bundle: &'a ModelBundle) -> Self {
+        Self {
+            bundle,
+            speaker: None,
         }
-        None => pcm,
-    };
-    let pcm = match denoise {
-        Some(report) => {
-            let before = pause_floor_dbfs(&pcm);
-            let (cleaned, engine) = match neural_denoise_reference(bundle, &pcm)? {
-                Some(cleaned) => (cleaned, "fastenhancer-s"),
-                None => (denoise_reference(&pcm), "omlsa"),
-            };
-            *report = Some(DenoiseReport {
-                engine,
-                before_dbfs: before,
-                after_dbfs: pause_floor_dbfs(&cleaned),
-            });
-            cleaned
-        }
-        None => pcm,
-    };
-    let mel = log_mel_from_24khz_pcm(&pcm)
-        .map_err(|error| FttsError::Input(format!("cannot extract speaker features: {error}")))?;
-    let encoder = match bundle.canonical_main.as_deref() {
-        Some(artifact) => SpeakerEncoder::load_fttsq(artifact),
-        None => SpeakerEncoder::load(&bundle.main),
     }
-    .map_err(checkpoint_error)?;
-    let vector = encoder.encode(&mel.values, mel.frames);
-    if vector.iter().all(|value| value.is_finite()) {
-        Ok((vector, pcm))
-    } else {
-        Err(FttsError::Input(
-            "speaker encoder produced a non-finite x-vector; refusing to condition synthesis"
-                .to_owned(),
-        ))
+
+    pub(crate) fn encode(
+        &mut self,
+        pcm: Vec<f32>,
+        cleanup: ReferenceCleanup<'_>,
+    ) -> Result<(Vec<f32>, Vec<f32>), FttsError> {
+        let ReferenceCleanup { denoise, dereverb } = cleanup;
+        let pcm = match dereverb {
+            Some(report) => {
+                let before = reverb_time_s(&pcm);
+                let dried = dereverb_reference(&pcm);
+                let after = reverb_time_s(&dried);
+                if let (Some(before), Some(after)) = (before, after) {
+                    *report = Some(DereverbReport {
+                        before_rt60_s: before,
+                        after_rt60_s: after,
+                    });
+                }
+                dried
+            }
+            None => pcm,
+        };
+        let pcm = match denoise {
+            Some(report) => {
+                let before = pause_floor_dbfs(&pcm);
+                let (cleaned, engine) = match neural_denoise_reference(self.bundle, &pcm)? {
+                    Some(cleaned) => (cleaned, "fastenhancer-s"),
+                    None => (denoise_reference(&pcm), "omlsa"),
+                };
+                *report = Some(DenoiseReport {
+                    engine,
+                    before_dbfs: before,
+                    after_dbfs: pause_floor_dbfs(&cleaned),
+                });
+                cleaned
+            }
+            None => pcm,
+        };
+        let mel = log_mel_from_24khz_pcm(&pcm).map_err(|error| {
+            FttsError::Input(format!("cannot extract speaker features: {error}"))
+        })?;
+        let encoder = match &mut self.speaker {
+            Some(loaded) => loaded,
+            slot @ None => {
+                let loaded = match self.bundle.canonical_main.as_deref() {
+                    Some(artifact) => SpeakerEncoder::load_fttsq(artifact),
+                    None => SpeakerEncoder::load(&self.bundle.main),
+                }
+                .map_err(checkpoint_error)?;
+                slot.insert(loaded)
+            }
+        };
+        let vector = encoder.encode(&mel.values, mel.frames);
+        if vector.iter().all(|value| value.is_finite()) {
+            Ok((vector, pcm))
+        } else {
+            Err(FttsError::Input(
+                "speaker encoder produced a non-finite x-vector; refusing to condition synthesis"
+                    .to_owned(),
+            ))
+        }
     }
 }
 
@@ -3511,6 +3543,35 @@ mod tests {
         }
         fs::write(&path, &bytes).expect("write");
         assert_eq!(read_speaker_vector(&path).expect("read"), expected);
+    }
+
+    #[test]
+    #[ignore = "requires the real speaker encoder; set FTTS_MODEL_DIR"]
+    fn audition_reused_encoder_matches_fresh_enrollment() {
+        let model = std::env::var_os("FTTS_MODEL_DIR").expect("set FTTS_MODEL_DIR for this test");
+        let bundle = ModelBundle::resolve(Path::new(&model)).unwrap();
+        let mut enrollment = ReferenceEnrollment::new(&bundle);
+        let signal = |step: f32| {
+            (0..2_048)
+                .map(|n| (n as f32 * step).sin() * 0.25)
+                .collect::<Vec<_>>()
+        };
+        let a = signal(0.03);
+        let b = signal(0.12);
+        let (first, _) = enrollment
+            .encode(a.clone(), ReferenceCleanup::default())
+            .unwrap();
+        let (second, cleaned) = enrollment
+            .encode(b.clone(), ReferenceCleanup::default())
+            .unwrap();
+        assert_eq!(cleaned, b);
+        assert_ne!(first, second);
+        let (again, _) = enrollment.encode(a, ReferenceCleanup::default()).unwrap();
+        assert_eq!(first, again);
+        drop(enrollment);
+        let (fresh, _) =
+            enroll_outputs_from_reference_pcm(&bundle, b, ReferenceCleanup::default()).unwrap();
+        assert_eq!(second, fresh);
     }
 
     #[test]
