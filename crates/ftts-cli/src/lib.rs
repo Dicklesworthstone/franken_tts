@@ -15,6 +15,7 @@ pub mod session_protocol;
 pub mod style;
 pub mod synth;
 pub mod talk;
+mod talk_transport;
 mod transcript_verifier;
 
 pub use error::{FttsError, FttsExitCode};
@@ -1857,7 +1858,7 @@ static SIGNAL_HOOK: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {
             // No `say` run is served: the strike belongs to a live `ftts talk`
             // session. Strike one cancels cooperatively through the router; any
             // later strike force-exits with the cancelled code.
-            let seen = TALK_STRIKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let seen = TALK_STRIKES.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             if next_strike_action(seen) == StrikeAction::ForceExit {
                 std::process::exit(i32::from(FttsExitCode::Cancelled.as_u8()));
             }
@@ -1867,7 +1868,14 @@ static SIGNAL_HOOK: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {
                 .and_then(|armed| armed.clone());
             match talk_inbox {
                 Some(inbox) => {
-                    let _ = inbox.send(crate::talk::RouterIn::Sigint);
+                    // TALK_STRIKES preserves a pending first cancellation when full.
+                    // Never park ctrlc's handler: the next strike must still force-exit.
+                    match inbox.try_send(crate::talk::RouterIn::Sigint) {
+                        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            std::process::exit(i32::from(FttsExitCode::Cancelled.as_u8()));
+                        }
+                    }
                 }
                 // The bridge is armed but the router is gone; honour the strike.
                 None => std::process::exit(i32::from(FttsExitCode::Cancelled.as_u8())),

@@ -25,10 +25,12 @@
 //! Text-feed backpressure never parks the control router: a full feed refuses the
 //! chunk without changing its tail or token accounting, and the caller can retry.
 //! Finishing an accepted text stream is a pending control, retried while the router
-//! continues receiving cancellation. PCM/event delivery still requires the client
-//! to drain both streams concurrently: blocking OS writes and the PCM drain fence
-//! are not made interruptible by this text-feed policy. Coalescable event classes
-//! (`progress`, `buffer`) are dropped under pressure.
+//! continues receiving cancellation. PCM/event queues and drain fences have a bounded
+//! transport deadline. A stalled output poisons the session, never produces a settled
+//! delivery receipt, and stops inference. OS writes already in progress cannot be
+//! interrupted by Rust deadlines: their tasks own their state and teardown can detach
+//! them, so process stdio is single-use even after startup fails. Clients must drain
+//! both streams concurrently. Coalescable events (`progress`, `buffer`) may be dropped.
 //!
 //! Statelessness: no transcript, no audio, no history is persisted anywhere; session
 //! lifetime is the process. stdin EOF == `shutdown`. The resident daemon is never
@@ -37,8 +39,8 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -49,6 +51,7 @@ use crate::session_protocol::{
     SessionEvent, SessionInput, read_session_input, utterance_seed, validate_session_op,
 };
 use crate::synth::{self, LoadedModel, PcmPacketSink};
+use crate::talk_transport::{self, Transport, TransportError};
 use ftts_core::{
     BoundedSender, CancellationToken, SynthesisEvent, SynthesisRequest, TextControl, TextPreparer,
     TtsEngine, text_control_queue,
@@ -67,6 +70,25 @@ const ROUTER_POLL: Duration = Duration::from_millis(10);
 const PCM_QUEUE_PACKETS: usize = 32;
 /// Event-line queue to the stdout owner.
 const EVENT_QUEUE_LINES: usize = 256;
+/// Raw NDJSON frames are capped at 1 MiB; keep their queued memory bounded on small hosts.
+const ROUTER_QUEUE_MESSAGES: usize = 16;
+/// A detached process-stdio reader/writer must never overlap a later session.
+static TALK_STDIO_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+fn transport_error(error: TransportError) -> FttsError {
+    match error {
+        TransportError::Cancelled => {
+            FttsError::Cancelled("synthesis cancelled while waiting for output".to_owned())
+        }
+        TransportError::Failed(message) => FttsError::SessionTransport(message),
+    }
+}
+
+#[derive(Clone)]
+struct EventSender {
+    sender: SyncSender<String>,
+    transport: Transport,
+}
 
 /// Work for the PCM writer: decoded packets, or a drain fence.
 enum PcmJob {
@@ -184,15 +206,26 @@ impl Drop for ActiveUtterance {
 fn next_router_message(
     inbox: &Receiver<RouterIn>,
     active: &mut Option<ActiveUtterance>,
-) -> Option<RouterIn> {
+    transport: &Transport,
+    sigint_strikes: &AtomicU32,
+) -> Result<Option<RouterIn>, FttsError> {
     loop {
+        transport.check().map_err(transport_error)?;
+        // The signal hook never blocks behind queued input. Its atomic strike
+        // record keeps the first cancellation visible even if try_send was full.
+        if sigint_strikes.load(Ordering::Acquire) > 0 {
+            return Ok(Some(RouterIn::Sigint));
+        }
         if let Some(utterance) = active.as_mut() {
             utterance.retry_finish();
         }
         match inbox.recv_timeout(ROUTER_POLL) {
-            Ok(message) => return Some(message),
+            Ok(message) => {
+                transport.check().map_err(transport_error)?;
+                return Ok(Some(message));
+            }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
         }
     }
 }
@@ -270,6 +303,8 @@ struct QueueSink {
     utterance: u64,
     started: Instant,
     first_sent: bool,
+    cancellation: CancellationToken,
+    transport: Transport,
 }
 
 impl PcmPacketSink for QueueSink {
@@ -281,21 +316,40 @@ impl PcmPacketSink for QueueSink {
         let ttfa_ms = if self.first_sent {
             None
         } else {
-            self.first_sent = true;
             Some(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
         };
-        self.queue
-            .send(PcmJob::Audio {
-                context: self.context.clone(),
-                utterance: self.utterance,
-                samples: samples.to_vec(),
-                frames,
-                ttfa_ms,
-            })
-            .map_err(|_| {
-                FttsError::SessionTransport("the PCM writer stopped accepting packets".to_owned())
-            })
+        self.transport
+            .send(
+                &self.queue,
+                PcmJob::Audio {
+                    context: self.context.clone(),
+                    utterance: self.utterance,
+                    samples: samples.to_vec(),
+                    frames,
+                    ttfa_ms,
+                },
+                || self.cancellation.is_cancelled(),
+                "PCM queue",
+            )
+            .map_err(transport_error)?;
+        self.first_sent = true;
+        Ok(())
     }
+}
+
+/// Drain already-accepted PCM even after request cancellation. A failed fence is a
+/// session fault: it cannot produce a cancelled receipt or admit another utterance.
+fn drain_pcm(queue: &SyncSender<PcmJob>, transport: &Transport) -> Result<(), TransportError> {
+    let (fence_tx, fence_rx) = sync_channel(1);
+    let deadline = transport.deadline();
+    transport.send_until(
+        queue,
+        PcmJob::Fence(fence_tx),
+        || false,
+        deadline,
+        "PCM drain",
+    )?;
+    transport.receive_until(&fence_rx, deadline, "PCM drain")
 }
 
 /// Shared counters the PCM writer maintains and the router reads for receipts.
@@ -319,25 +373,27 @@ impl Default for DeliveryLedger {
     }
 }
 
-/// Emit one event line to the stdout owner. Lifecycle events block (never dropped);
-/// pass `coalescable` for progress-class events that may be shed under pressure.
+/// Lifecycle delivery is bounded; a full queue that does not drain fails the
+/// session. Coalescable progress may be shed, but disconnection is still fatal.
 fn emit(
-    events: &SyncSender<String>,
+    events: &EventSender,
     object: serde_json::Map<String, Value>,
     coalescable: bool,
 ) -> Result<(), FttsError> {
+    events.transport.check().map_err(transport_error)?;
     let line = Value::Object(object).to_string();
     if coalescable {
-        match events.try_send(line) {
+        match events.sender.try_send(line) {
             Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
-            Err(TrySendError::Disconnected(_)) => Err(FttsError::SessionTransport(
-                "the event writer stopped".to_owned(),
+            Err(TrySendError::Disconnected(_)) => Err(transport_error(
+                events.transport.fail("the event writer stopped"),
             )),
         }
     } else {
         events
-            .send(line)
-            .map_err(|_| FttsError::SessionTransport("the event writer stopped".to_owned()))
+            .transport
+            .send(&events.sender, line, || false, "event queue")
+            .map_err(transport_error)
     }
 }
 
@@ -354,15 +410,33 @@ enum AudioChannel {
     File(std::fs::File),
 }
 
-impl AudioChannel {
-    fn write_all_flush(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+impl Write for AudioChannel {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::File(file) => {
-                file.write_all(bytes)?;
-                file.flush()
-            }
+            Self::File(file) => file.write(bytes),
         }
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+        }
+    }
+}
+
+/// Opening a named pipe can itself wait forever for a reader. Bound that startup
+/// independently of model hydration, while retaining ordinary path errors as usage errors.
+fn open_audio_with_deadline(
+    pcm_out: Option<&PathBuf>,
+    transport: &Transport,
+) -> Result<AudioChannel, FttsError> {
+    let path = pcm_out.cloned();
+    let open = transport.spawn_worker("open PCM output", move || {
+        Ok(open_audio_channel(path.as_ref()))
+    });
+    transport
+        .join_worker(open, "open PCM output")
+        .map_err(transport_error)?
 }
 
 /// Resolve the audio channel: `--pcm-out` wins; otherwise fd 3 via `/dev/fd/3` on Unix
@@ -415,11 +489,73 @@ fn split_tail(text: &str) -> (&str, &str) {
     }
 }
 
-/// Run one talk session to completion. Returns the process exit code.
-/// Owns the process's real stdio: a session is inherently a live transport, its lock
-/// types are `Send` (the background reader/writer threads need that), and injected
-/// `dyn` handles would not be. The test surface is process-level e2e (the 7pgn
-/// driver), same as the resident daemon.
+/// The production PCM owner is independent of model inference so fence ordering,
+/// failure accounting, and cancellation under pressure can be tested without weights.
+fn pcm_writer_loop(
+    mut audio: impl Write,
+    packets: Receiver<PcmJob>,
+    events: EventSender,
+    ledger: Arc<DeliveryLedger>,
+    seq: Arc<AtomicU64>,
+    sid: String,
+) -> Result<(), TransportError> {
+    let transport = events.transport.clone();
+    // At most one utterance is active; its successful fence retires this counter.
+    let mut frame_index = 0_u64;
+    while let Some(job) = transport.receive(&packets)? {
+        let PcmJob::Audio {
+            context,
+            utterance,
+            samples,
+            frames,
+            ttfa_ms,
+        } = job
+        else {
+            if let PcmJob::Fence(ack) = job {
+                transport.check()?;
+                ack.try_send(()).map_err(|error| {
+                    transport.fail(format!("PCM drain acknowledgement failed: {error}"))
+                })?;
+                frame_index = 0;
+            }
+            continue;
+        };
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for sample in &samples {
+            bytes.extend_from_slice(&ftts_core::audio::sample_to_i16(*sample).to_le_bytes());
+        }
+        let offset_before = ledger.session_bytes.load(Ordering::Relaxed);
+        // Written PCM precedes accounting, which precedes the audio event and fence.
+        // A timed-out OS write may return late; write_chunk refuses late success.
+        transport.write_chunk(&mut audio, &bytes, "PCM write")?;
+        ledger
+            .session_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        ledger
+            .utterance_frames
+            .fetch_add(frames as u64, Ordering::Relaxed);
+        if let Some(ttfa_ms) = ttfa_ms {
+            ledger.utterance_ttfa_ms.store(ttfa_ms, Ordering::Relaxed);
+        }
+        let mut event = SessionEvent::Audio.object(&sid, seq.fetch_add(1, Ordering::Relaxed));
+        event.insert("context".to_owned(), json!(context));
+        event.insert("utterance".to_owned(), json!(utterance));
+        event.insert("byte_offset".to_owned(), json!(offset_before));
+        event.insert("bytes".to_owned(), json!(bytes.len() as u64));
+        event.insert("frames".to_owned(), json!(frames as u64));
+        event.insert("frame_index".to_owned(), json!(frame_index));
+        if let Some(ttfa_ms) = ttfa_ms {
+            event.insert("ttfa_ms".to_owned(), json!(ttfa_ms));
+        }
+        frame_index += frames as u64;
+        emit(&events, event, false).map_err(|error| transport.fail(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Run the process-owned talk session to completion. Stdio is single-use even on
+/// failure because detached OS reads/writes cannot be safely reassigned. Model-free
+/// tests exercise the same PCM owner and transport helpers used by this entry point.
 pub fn run_talk(
     bundle: &synth::ModelBundle,
     pcm_out: Option<&PathBuf>,
@@ -428,18 +564,24 @@ pub fn run_talk(
     default_context_seed: u64,
     language: ftts_core::SynthesisLanguage,
 ) -> Result<(), FttsError> {
+    talk_transport::claim_stdio(&TALK_STDIO_CLAIMED).map_err(transport_error)?;
+    let transport = Transport::new(talk_transport::STALL_TIMEOUT);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut audio = open_audio_channel(pcm_out)?;
-    // Eager load, announced by session_start: a conversation's first turn must not pay
-    // the multi-second hydration silently. Memory-sensitive callers use one-shot `say`.
+    let audio = open_audio_with_deadline(pcm_out, &transport)?;
+    // Eager model hydration has no transport deadline: no writer owns an outstanding
+    // output yet, and loading a large model is not evidence of an output stall.
     let loaded = LoadedModel::load_with_human_progress(bundle)?;
     let engine = TtsEngine::from_process_environment()
         .map_err(|error| FttsError::Generic(format!("cannot start the engine: {error}")))?;
     let sid = session_id();
 
-    let (event_tx, event_rx) = sync_channel::<String>(EVENT_QUEUE_LINES);
-    let (router_tx, router_rx) = sync_channel::<RouterIn>(EVENT_QUEUE_LINES);
+    let (event_sender, event_rx) = sync_channel::<String>(EVENT_QUEUE_LINES);
+    let event_tx = EventSender {
+        sender: event_sender,
+        transport: transport.clone(),
+    };
+    let (router_tx, router_rx) = sync_channel::<RouterIn>(ROUTER_QUEUE_MESSAGES);
     let (pcm_tx, pcm_rx) = sync_channel::<PcmJob>(PCM_QUEUE_PACKETS);
     let (job_tx, job_rx) = sync_channel::<SpeakJob>(1);
     // SIGINT bridge: while this session lives, strikes arrive as RouterIn::Sigint
@@ -457,31 +599,28 @@ pub fn run_talk(
         }
     }
     let _disarm_talk_signals = DisarmTalkSignals;
-    let ledger = DeliveryLedger::default();
-    let seq = AtomicU64::new(0);
+    let ledger = Arc::new(DeliveryLedger::default());
+    let seq = Arc::new(AtomicU64::new(0));
     let next_seq = || seq.fetch_add(1, Ordering::Relaxed);
 
     std::thread::scope(|scope| -> Result<(), FttsError> {
         // --- stdout owner ---------------------------------------------------------
-        // The owned `Stdout` handle is Send; its lock is taken INSIDE the thread (the
-        // lock guards are deliberately !Send). One thread, one owner, atomic lines.
-        let writer = scope.spawn(move || -> Result<(), FttsError> {
-            let mut out = stdout.lock();
-            while let Ok(line) = event_rx.recv() {
-                writeln!(out, "{line}")
-                    .and_then(|()| out.flush())
-                    .map_err(|error| {
-                        FttsError::SessionTransport(format!("cannot write events: {error}"))
-                    })?;
+        // An OS write cannot be interrupted portably. The task owns its stream and
+        // all state, so bounded teardown may detach it after poisoning this session.
+        let writer_transport = transport.clone();
+        let writer = transport.spawn_worker("event writer", move || {
+            let mut out = stdout;
+            while let Some(mut line) = writer_transport.receive(&event_rx)? {
+                line.push('\n');
+                writer_transport.write_chunk(&mut out, line.as_bytes(), "event write")?;
             }
             Ok(())
         });
 
         // --- stdin reader ---------------------------------------------------------
-        // DETACHED, not scope-joined: a client that sends `shutdown` while keeping
-        // stdin open would otherwise pin the scope (and the process) on a blocked
-        // read_line forever. The reader owns the process Stdin ('static), its sends
-        // fail harmlessly once the router is gone, and process exit reaps it.
+        // Detached: shutdown must not wait for a client to close its input stream.
+        // The process-wide claim also prevents this old reader from consuming input
+        // belonging to a later run_talk invocation, including after failed startup.
         let stdin_tx = router_tx.clone();
         std::thread::spawn(move || {
             let mut stdin = stdin.lock();
@@ -506,79 +645,28 @@ pub fn run_talk(
 
         // --- PCM writer -----------------------------------------------------------
         let pcm_events = event_tx.clone();
-        let ledger_ref = &ledger;
-        let audio_ref = &mut audio;
+        let pcm_ledger = Arc::clone(&ledger);
+        let pcm_seq = Arc::clone(&seq);
         let sid_pcm = sid.clone();
-        let seq_ref = &seq;
-        let pcm_writer = scope.spawn(move || -> Result<(), FttsError> {
-            let mut frame_index_in_utterance: HashMap<(String, u64), u64> = HashMap::new();
-            while let Ok(job) = pcm_rx.recv() {
-                let PcmJob::Audio {
-                    context,
-                    utterance,
-                    samples,
-                    frames,
-                    ttfa_ms,
-                } = job
-                else {
-                    if let PcmJob::Fence(ack) = job {
-                        let _ = ack.send(());
-                    }
-                    continue;
-                };
-                let mut bytes = Vec::with_capacity(samples.len() * 2);
-                for sample in &samples {
-                    bytes
-                        .extend_from_slice(&ftts_core::audio::sample_to_i16(*sample).to_le_bytes());
-                }
-                let offset_before = ledger_ref.session_bytes.load(Ordering::Relaxed);
-                // Audio first, accounting second, event last: the event stream can lag
-                // audio, never the reverse.
-                audio_ref.write_all_flush(&bytes).map_err(|error| {
-                    FttsError::SessionTransport(format!("cannot write PCM: {error}"))
-                })?;
-                ledger_ref
-                    .session_bytes
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                ledger_ref
-                    .utterance_frames
-                    .fetch_add(frames as u64, Ordering::Relaxed);
-                if let Some(ttfa_ms) = ttfa_ms {
-                    ledger_ref
-                        .utterance_ttfa_ms
-                        .store(ttfa_ms, Ordering::Relaxed);
-                }
-                let key = (context.clone(), utterance);
-                let frame_index = frame_index_in_utterance.entry(key).or_insert(0);
-                let mut event =
-                    SessionEvent::Audio.object(&sid_pcm, seq_ref.fetch_add(1, Ordering::Relaxed));
-                event.insert("context".to_owned(), json!(context));
-                event.insert("utterance".to_owned(), json!(utterance));
-                event.insert("byte_offset".to_owned(), json!(offset_before));
-                event.insert("bytes".to_owned(), json!(bytes.len() as u64));
-                event.insert("frames".to_owned(), json!(frames as u64));
-                event.insert("frame_index".to_owned(), json!(*frame_index));
-                if let Some(ttfa_ms) = ttfa_ms {
-                    event.insert("ttfa_ms".to_owned(), json!(ttfa_ms));
-                }
-                *frame_index += frames as u64;
-                emit(&pcm_events, event, false)?;
-            }
-            Ok(())
+        let pcm_writer = transport.spawn_worker("PCM writer", move || {
+            pcm_writer_loop(audio, pcm_rx, pcm_events, pcm_ledger, pcm_seq, sid_pcm)
         });
 
-        // --- synthesis thread -------------------------------------------------------
+        // --- synthesis thread -----------------------------------------------------
         let synth_events = event_tx.clone();
         let synth_router = router_tx.clone();
         let loaded_ref = &loaded;
         let engine_ref = &engine;
         let pcm_tx_synth = pcm_tx.clone();
         let sid_synth = sid.clone();
+        let synth_seq = Arc::clone(&seq);
+        let synth_transport = transport.clone();
         let synthesis = scope.spawn(move || {
-            while let Ok(job) = job_rx.recv() {
+            let _panic_guard = synth_transport.panic_guard("synthesis");
+            while let Ok(Some(job)) = synth_transport.receive(&job_rx) {
                 let started = Instant::now();
                 let mut start = SessionEvent::SpeakStart
-                    .object(&sid_synth, seq_ref.fetch_add(1, Ordering::Relaxed));
+                    .object(&sid_synth, synth_seq.fetch_add(1, Ordering::Relaxed));
                 start.insert("context".to_owned(), json!(job.context));
                 start.insert("utterance".to_owned(), json!(job.utterance));
                 start.insert("seed".to_owned(), json!(job.effective_seed));
@@ -591,27 +679,27 @@ pub fn run_talk(
                     utterance: job.utterance,
                     started,
                     first_sent: false,
+                    cancellation: job.cancellation.clone(),
+                    transport: synth_transport.clone(),
                 };
-                // Underruns and stall receipts surface live from the engine's observer;
-                // progress-class, so shed under pressure rather than blocking frames.
-                let observer_state = Mutex::new(synth_events.clone());
+                // No observer lock spans transport waits. Underrun progress may be
+                // shed; admission receipts added by other observers are lifecycle data.
+                let observer_events = synth_events.clone();
                 let observer_sid = sid_synth.clone();
                 let observer_context = job.context.clone();
+                let observer_seq = Arc::clone(&synth_seq);
                 let observer = move |event: SynthesisEvent| {
                     let SynthesisEvent::TextUnderrun { waited } = event else {
                         return;
                     };
-                    let Ok(events) = observer_state.lock() else {
-                        return;
-                    };
                     let mut object = SessionEvent::TextUnderrun
-                        .object(&observer_sid, seq_ref.fetch_add(1, Ordering::Relaxed));
+                        .object(&observer_sid, observer_seq.fetch_add(1, Ordering::Relaxed));
                     object.insert("context".to_owned(), json!(observer_context));
                     object.insert(
                         "waited_ms".to_owned(),
                         json!(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)),
                     );
-                    let _ = emit(&events, object, true);
+                    let _ = emit(&observer_events, object, true);
                 };
                 let request = SynthesisRequest::new(job.text.clone())
                     .with_language(language)
@@ -631,11 +719,10 @@ pub fn run_talk(
                     Some(&job.feed_rx),
                     Some(&mut sink),
                 );
-                // Drain fence: every packet this utterance queued is written and
-                // accounted before the router hears Done — receipts never race audio.
-                let (fence_tx, fence_rx) = sync_channel::<()>(1);
-                if pcm_tx_synth.send(PcmJob::Fence(fence_tx)).is_ok() {
-                    let _ = fence_rx.recv();
+                // Even a cancelled synthesis must settle already-accepted PCM. A
+                // transport fault outranks cancellation and MUST NOT post Done.
+                if drain_pcm(&pcm_tx_synth, &synth_transport).is_err() {
+                    return;
                 }
                 let outcome = match result.and_then(synth::SynthesizedAudio::into_complete) {
                     Ok(done) => UtteranceOutcome::Complete {
@@ -652,12 +739,17 @@ pub fn run_talk(
                     }
                     Err(error) => UtteranceOutcome::Failed(error.to_string()),
                 };
-                if synth_router
-                    .send(RouterIn::Done {
-                        context: job.context,
-                        utterance: job.utterance,
-                        outcome,
-                    })
+                if synth_transport
+                    .send(
+                        &synth_router,
+                        RouterIn::Done {
+                            context: job.context,
+                            utterance: job.utterance,
+                            outcome,
+                        },
+                        || false,
+                        "utterance completion",
+                    )
                     .is_err()
                 {
                     return;
@@ -665,7 +757,7 @@ pub fn run_talk(
             }
         });
 
-        // --- router (this thread) ---------------------------------------------------
+        // --- router (this thread) --------------------------------------------------
         let result = route(
             &sid,
             &bundle.root.display().to_string(),
@@ -681,14 +773,27 @@ pub fn run_talk(
             &ledger,
             &next_seq,
         );
+        if let Err(error) = &result
+            && error.exit_code() != FttsExitCode::Cancelled
+        {
+            // Drop of the router's ActiveUtterance has already cancelled inference.
+            // Poisoning also wakes output/queue waits that otherwise have no traffic.
+            transport.fail(error.to_string());
+        }
 
-        // Shutdown order: close the job queue (synthesis exits), then PCM, then events.
+        // Close jobs, settle the model owner, then bound both owned output joins.
+        // Collect every teardown result so one failed writer cannot skip the other.
         drop(job_tx);
         drop(pcm_tx);
-        synthesis.join().expect("synthesis thread");
-        pcm_writer.join().expect("pcm writer")?;
+        if synthesis.join().is_err() {
+            transport.fail("synthesis worker panicked");
+        }
+        let pcm_result = transport.join_worker(pcm_writer, "PCM writer shutdown");
         drop(event_tx);
-        writer.join().expect("stdout owner")?;
+        let event_result = transport.join_worker(writer, "event writer shutdown");
+        transport.check().map_err(transport_error)?;
+        pcm_result.map_err(transport_error)?;
+        event_result.map_err(transport_error)?;
         result
     })
 }
@@ -704,7 +809,7 @@ fn route(
     voices: &dyn Fn(&str) -> Result<Vec<f32>, FttsError>,
     default_context_seed: u64,
     inbox: &Receiver<RouterIn>,
-    events: &SyncSender<String>,
+    events: &EventSender,
     jobs: &SyncSender<SpeakJob>,
     _pcm: &SyncSender<PcmJob>,
     ledger: &DeliveryLedger,
@@ -743,7 +848,9 @@ fn route(
     // Set when a SIGINT strike ends the session: the loop exits through the same
     // SessionEnd path as EOF, but the caller must surface exit code 6.
     let mut sigint_exit = false;
-    while let Some(message) = next_router_message(inbox, &mut active) {
+    while let Some(message) =
+        next_router_message(inbox, &mut active, &events.transport, &crate::TALK_STRIKES)?
+    {
         match message {
             RouterIn::InvalidInput(message) => {
                 emit(
@@ -1353,11 +1460,11 @@ fn settle_utterance(
     loaded: &LoadedModel,
     state: &ActiveUtterance,
     inbox: &Receiver<RouterIn>,
-    events: &SyncSender<String>,
+    events: &EventSender,
     ledger: &DeliveryLedger,
     next_seq: &dyn Fn() -> u64,
 ) -> Result<(), FttsError> {
-    while let Ok(message) = inbox.recv() {
+    while let Some(message) = events.transport.receive(inbox).map_err(transport_error)? {
         if let RouterIn::Done {
             context,
             utterance,
@@ -1379,7 +1486,9 @@ fn settle_utterance(
             return emit(events, receipt, false);
         }
     }
-    Ok(())
+    Err(transport_error(events.transport.fail(
+        "the utterance completion channel closed before delivery was settled",
+    )))
 }
 
 #[cfg(test)]
@@ -1464,7 +1573,13 @@ mod tests {
             inbox_tx.send(RouterIn::Sigint).unwrap();
 
             assert!(matches!(
-                next_router_message(&inbox_rx, &mut active),
+                next_router_message(
+                    &inbox_rx,
+                    &mut active,
+                    &Transport::new(talk_transport::STALL_TIMEOUT),
+                    &AtomicU32::new(0),
+                )
+                .unwrap(),
                 Some(RouterIn::Sigint)
             ));
             cancellation.cancel();
@@ -1499,5 +1614,204 @@ mod tests {
         assert!(!cancellation.is_cancelled());
         drop(active);
         assert!(cancellation.is_cancelled());
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedPcm(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for CapturedPcm {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_events(transport: &Transport, capacity: usize) -> (EventSender, Receiver<String>) {
+        let (sender, receiver) = sync_channel(capacity);
+        (
+            EventSender {
+                sender,
+                transport: transport.clone(),
+            },
+            receiver,
+        )
+    }
+
+    fn test_audio(utterance: u64) -> PcmJob {
+        PcmJob::Audio {
+            context: "test".to_owned(),
+            utterance,
+            samples: vec![0.5, -0.5],
+            frames: 1,
+            ttfa_ms: Some(7),
+        }
+    }
+
+    #[test]
+    fn pcm_fence_settles_bytes_events_and_retires_frame_indices() {
+        let transport = Transport::new(Duration::from_secs(1));
+        let (events, event_rx) = test_events(&transport, 8);
+        let (pcm_tx, pcm_rx) = sync_channel(4);
+        let ledger = Arc::new(DeliveryLedger::default());
+        let output = CapturedPcm::default();
+        let captured = output.clone();
+        let writer_ledger = Arc::clone(&ledger);
+        let writer = transport.spawn_worker("test PCM writer", move || {
+            pcm_writer_loop(
+                output,
+                pcm_rx,
+                events,
+                writer_ledger,
+                Arc::new(AtomicU64::new(0)),
+                "test-session".to_owned(),
+            )
+        });
+
+        pcm_tx.send(test_audio(0)).unwrap();
+        drain_pcm(&pcm_tx, &transport).unwrap();
+        assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), 4);
+        assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(ledger.utterance_ttfa_ms.load(Ordering::Relaxed), 7);
+        let first: Value = serde_json::from_str(&event_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(first["frame_index"], json!(0));
+        assert_eq!(first["byte_offset"], json!(0));
+
+        // The router resets utterance counters only after this same drain contract.
+        ledger.utterance_frames.store(0, Ordering::Relaxed);
+        pcm_tx.send(test_audio(1)).unwrap();
+        drain_pcm(&pcm_tx, &transport).unwrap();
+        let second: Value = serde_json::from_str(&event_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(second["utterance"], json!(1));
+        assert_eq!(second["frame_index"], json!(0));
+        assert_eq!(second["byte_offset"], json!(4));
+        assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), 8);
+        assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(captured.0.lock().unwrap().len(), 8);
+
+        drop(pcm_tx);
+        transport.join_worker(writer, "test PCM writer").unwrap();
+    }
+
+    #[test]
+    fn failed_pcm_write_never_acknowledges_delivery() {
+        struct BrokenPcm;
+        impl Write for BrokenPcm {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed PCM pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let transport = Transport::new(Duration::from_secs(1));
+        let (events, event_rx) = test_events(&transport, 8);
+        let (pcm_tx, pcm_rx) = sync_channel(4);
+        let ledger = Arc::new(DeliveryLedger::default());
+        let writer_ledger = Arc::clone(&ledger);
+        let writer = transport.spawn_worker("test PCM writer", move || {
+            pcm_writer_loop(
+                BrokenPcm,
+                pcm_rx,
+                events,
+                writer_ledger,
+                Arc::new(AtomicU64::new(0)),
+                "test-session".to_owned(),
+            )
+        });
+        pcm_tx.send(test_audio(0)).unwrap();
+        assert!(drain_pcm(&pcm_tx, &transport).is_err());
+        assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), 0);
+        assert!(event_rx.try_recv().is_err());
+        assert!(transport.join_worker(writer, "test PCM writer").is_err());
+    }
+
+    #[test]
+    fn stalled_audio_event_queue_prevents_a_successful_pcm_fence() {
+        let transport = Transport::new(Duration::from_millis(30));
+        let (events, event_rx) = test_events(&transport, 1);
+        events.sender.send("occupied".to_owned()).unwrap();
+        let (pcm_tx, pcm_rx) = sync_channel(4);
+        let ledger = Arc::new(DeliveryLedger::default());
+        let writer_ledger = Arc::clone(&ledger);
+        let writer = transport.spawn_worker("test PCM writer", move || {
+            pcm_writer_loop(
+                CapturedPcm::default(),
+                pcm_rx,
+                events,
+                writer_ledger,
+                Arc::new(AtomicU64::new(0)),
+                "test-session".to_owned(),
+            )
+        });
+        pcm_tx.send(test_audio(0)).unwrap();
+        assert!(drain_pcm(&pcm_tx, &transport).is_err());
+        assert!(transport.check().is_err());
+        assert_eq!(event_rx.try_recv().unwrap(), "occupied");
+        assert!(transport.join_worker(writer, "test PCM writer").is_err());
+    }
+
+    #[test]
+    fn cancelling_a_full_pcm_queue_refuses_only_the_unaccepted_packet() {
+        let transport = Transport::new(Duration::from_millis(30));
+        let (pcm_tx, pcm_rx) = sync_channel(1);
+        pcm_tx.send(test_audio(0)).unwrap();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let mut sink = QueueSink {
+            queue: pcm_tx,
+            context: "test".to_owned(),
+            utterance: 0,
+            started: Instant::now(),
+            first_sent: false,
+            cancellation,
+            transport: transport.clone(),
+        };
+        let error = sink.deliver(&[0.25], 1).unwrap_err();
+        assert_eq!(error.exit_code(), FttsExitCode::Cancelled);
+        assert!(!sink.first_sent);
+        assert!(transport.check().is_ok());
+        assert!(matches!(pcm_rx.try_recv(), Ok(PcmJob::Audio { .. })));
+        assert!(pcm_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn coalescable_events_may_drop_but_critical_event_stalls_poison_the_session() {
+        let transport = Transport::new(Duration::from_millis(30));
+        let (events, _event_rx) = test_events(&transport, 1);
+        events.sender.send("occupied".to_owned()).unwrap();
+        let progress = SessionEvent::TextUnderrun.object("test-session", 0);
+        emit(&events, progress, true).unwrap();
+        assert!(transport.check().is_ok());
+        let receipt = SessionEvent::SpeakComplete.object("test-session", 1);
+        assert!(emit(&events, receipt, false).is_err());
+        assert!(transport.check().is_err());
+    }
+
+    #[test]
+    fn pending_sigint_is_not_lost_behind_a_full_input_queue() {
+        let transport = Transport::new(Duration::from_secs(1));
+        let (sender, receiver) = sync_channel(1);
+        sender
+            .send(RouterIn::Line("queued input".to_owned()))
+            .unwrap();
+        // The handler's try_send failed because the input queue was already full.
+        assert!(matches!(
+            sender.try_send(RouterIn::Sigint),
+            Err(TrySendError::Full(_))
+        ));
+        let strikes = AtomicU32::new(1);
+        assert!(matches!(
+            next_router_message(&receiver, &mut None, &transport, &strikes).unwrap(),
+            Some(RouterIn::Sigint)
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(RouterIn::Line(_))));
     }
 }
