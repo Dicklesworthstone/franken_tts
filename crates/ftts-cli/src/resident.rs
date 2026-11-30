@@ -21,10 +21,11 @@
 //! synthesis error crosses the wire as an error, carrying its exit-code class.
 
 mod peer;
+mod reply;
 
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -293,7 +294,9 @@ pub(crate) fn try_synthesize_with_reference(
     // Reply-phase poll slice: small enough that a strike lands well inside any sane
     // exit-latency budget, large enough to never matter for a healthy daemon.
     const REPLY_POLL: Duration = Duration::from_millis(100);
-    stream.set_read_timeout(Some(REPLY_POLL)).ok();
+    if stream.set_read_timeout(Some(REPLY_POLL)).is_err() {
+        return Ok(None);
+    }
     roundtrip(stream, bundle, request, reference, tripped)
 }
 
@@ -489,33 +492,22 @@ fn roundtrip(
         return Ok(None);
     }
 
-    // The daemon replies only after the whole utterance is rendered, so this read is
-    // the long pole. The stream's timeout is the poll slice: each TimedOut/WouldBlock
-    // is one chance to honor a consumed SIGINT instead of sitting deaf for the rest of
-    // the render (partial bytes across polls are fine — read_line appends until '\n').
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    loop {
-        match reader.read_line(&mut line) {
-            Ok(0) if line.is_empty() => return Ok(None), // EOF before any reply
-            Ok(_) => break,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    || error.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(_) => return Ok(None),
-        }
+    let input = reply::ReplyInput::new(stream, client_read_timeout(), tripped);
+    let mut reader = BufReader::new(input);
+    let failed_read = || {
         if tripped() {
-            return Err(FttsError::Cancelled(
-                "cancelled while the resident engine was serving the request; its \
-                 pending audio was discarded"
+            Err(FttsError::Cancelled(
+                "cancelled while the resident engine was serving the request; its pending audio was discarded"
                     .to_owned(),
-            ));
+            ))
+        } else {
+            Ok(None)
         }
-    }
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+    };
+    let Ok(line) = reply::header(&mut reader) else {
+        return failed_read();
+    };
+    let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
         return Ok(None);
     };
     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -525,26 +517,18 @@ fn roundtrip(
         let Some((stop_reason, frame_limit)) = termination_from_reply(&reply) else {
             return Ok(None);
         };
-        // The sample count is wire data. Bound it before it sizes an allocation: at 24 kHz
-        // this cap is over two hours of audio, far past anything the engine can produce,
-        // and a corrupt or mismatched daemon claiming more falls back inline instead of
-        // driving a multi-gigabyte (or, unchecked, overflowing) allocation.
         const MAX_WIRE_SAMPLES: u64 = 200_000_000;
-        let samples = reply
+        let Some(samples) = reply
             .get("samples")
             .and_then(Value::as_u64)
-            .filter(|&n| n <= MAX_WIRE_SAMPLES)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0);
-        let mut bytes = vec![0u8; samples * 4];
-        if reader.read_exact(&mut bytes).is_err() {
+            .filter(|&count| count <= MAX_WIRE_SAMPLES)
+            .and_then(|count| usize::try_from(count).ok())
+        else {
             return Ok(None);
-        }
-        let (chunks, _remainder) = bytes.as_chunks::<4>();
-        let pcm = chunks
-            .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect();
+        };
+        let Ok(pcm) = reply::read_pcm(&mut reader, samples) else {
+            return failed_read();
+        };
         return Ok(Some(SynthesizedAudio {
             language: request.language,
             stop_reason,
@@ -1029,12 +1013,7 @@ fn handle_connection(
             if stream.write_all(format!("{header}\n").as_bytes()).is_err() {
                 return;
             }
-            let mut bytes = Vec::with_capacity(audio.pcm.len() * 4);
-            for sample in &audio.pcm {
-                bytes.extend_from_slice(&sample.to_le_bytes());
-            }
-            let _ = stream.write_all(&bytes);
-            let _ = stream.flush();
+            let _ = reply::write_pcm(&mut stream, &audio.pcm);
         }
         Err(error) => {
             let reply = json!({
@@ -1051,6 +1030,7 @@ fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
 
     #[test]
     fn language_is_required_on_the_resident_wire() {
