@@ -335,27 +335,28 @@ private final class StreamingPacketBox: EngineCancellationTarget, @unchecked Sen
     private let lock = NSLock()
     private var packets: [[Float]] = []
     private var firstPacketUptimeNanos: UInt64 = 0
-    private var cancellationRequested = false
+    let cancellation: OpaquePointer
+
+    init() throws {
+        guard let handle = ftts_cancellation_new() else {
+            throw EngineError.lastFromNative()
+        }
+        cancellation = handle
+    }
+
+    deinit { ftts_cancellation_free(cancellation) }
 
     func accept(_ samples: UnsafeBufferPointer<Float>) {
         let copy = Array(samples)
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         if firstPacketUptimeNanos == 0 { firstPacketUptimeNanos = now }
-        if !cancellationRequested { packets.append(copy) }
+        packets.append(copy)
         lock.unlock()
     }
 
     func requestCancellation() {
-        lock.lock()
-        cancellationRequested = true
-        lock.unlock()
-    }
-
-    func packetVerdict() -> Int32 {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancellationRequested ? 1 : 0
+        ftts_cancellation_request(cancellation)
     }
 
     /// Joined PCM and the first packet's monotonic uptime (0 when none arrived).
@@ -412,7 +413,7 @@ private let nativeStreamingPacketCallback: @convention(c) (
     guard let context, let samples, length > 0 else { return 1 }
     let box = Unmanaged<StreamingPacketBox>.fromOpaque(context).takeUnretainedValue()
     box.accept(UnsafeBufferPointer(start: samples, count: length))
-    return box.packetVerdict()
+    return 0
 }
 
 enum EngineError: LocalizedError {
@@ -606,13 +607,14 @@ actor Engine {
         guard ftts_engine_set_language(handle, language.rawValue) == 0 else {
             throw EngineError.lastFromNative()
         }
-        let box = StreamingPacketBox()
+        let box = try StreamingPacketBox()
         cancellationController.begin(box)
         defer { cancellationController.end(box) }
+        guard !Task.isCancelled else { throw EngineError.cancelled }
         let startUptime = DispatchTime.now().uptimeNanoseconds
         let context = Unmanaged.passUnretained(box).toOpaque()
         let code = speaker.withUnsafeBufferPointer { buffer in
-            ftts_synthesize_streaming(
+            ftts_synthesize_streaming_with_cancellation(
                 handle,
                 text,
                 buffer.baseAddress,
@@ -620,7 +622,8 @@ actor Engine {
                 seed,
                 packetFrames,
                 nativeStreamingPacketCallback,
-                context
+                context,
+                box.cancellation
             )
         }
         if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }

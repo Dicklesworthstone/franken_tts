@@ -23,6 +23,7 @@ extern "C" {
 #define FTTS_SPEAKER_WIDTH 1024
 
 typedef struct FttsEngine FttsEngine;
+typedef struct FttsCancellation FttsCancellation;
 
 /* Versioned, privacy-safe lifecycle telemetry. No event contains text, voice data,
  * token ids, audio samples, or other user content. `current` is always measured;
@@ -163,6 +164,20 @@ int32_t ftts_synthesize_streaming(FttsEngine *engine, const char *text,
                                   const float *speaker, size_t speaker_len,
                                   uint64_t seed, size_t packet_frames,
                                   FttsPacketFn on_packet, void *ctx);
+
+/* Optional out-of-band cancellation for streaming. Allocate one handle per call.
+ * A request is sticky and safe from any thread, including before synthesis starts.
+ * It uses the engine's cooperative checkpoints independently of PCM packet cadence.
+ * A packet callback already in flight can complete. Keep the handle and callback
+ * context alive until synthesis returns, and free the handle only after all calls
+ * referencing it have returned. NULL selects callback-only cancellation. */
+FttsCancellation *ftts_cancellation_new(void);
+void ftts_cancellation_request(const FttsCancellation *handle);
+void ftts_cancellation_free(FttsCancellation *handle);
+int32_t ftts_synthesize_streaming_with_cancellation(
+    FttsEngine *engine, const char *text, const float *speaker, size_t speaker_len,
+    uint64_t seed, size_t packet_frames, FttsPacketFn on_packet, void *ctx,
+    const FttsCancellation *handle);
 
 /* Selects a reference for transcript-free enrollment using the same signal ranking
  * as ftts enroll --select-segment. Pass raw mono 24 kHz PCM before any cleanup.

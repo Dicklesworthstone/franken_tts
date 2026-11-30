@@ -18,8 +18,10 @@ use std::ffi::{CString, c_void};
 use std::path::PathBuf;
 
 use ftts_ffi::{
-    FTTS_SYNTH_CANCELLED, FttsEngine, SPEAKER_WIDTH, ftts_engine_close, ftts_engine_open,
+    FTTS_SYNTH_CANCELLED, FttsCancellation, FttsEngine, SPEAKER_WIDTH, ftts_cancellation_free,
+    ftts_cancellation_new, ftts_cancellation_request, ftts_engine_close, ftts_engine_open,
     ftts_pcm_free, ftts_preset_vector, ftts_synthesize, ftts_synthesize_streaming,
+    ftts_synthesize_streaming_with_cancellation,
 };
 
 fn model_dir() -> Option<PathBuf> {
@@ -230,4 +232,67 @@ fn a_nonzero_callback_return_cancels_with_the_distinct_status() {
         "receipt: {{\"test\":\"ffi_stream_cancel\",\"outcome\":\"passed\",\"packets_before_stop\":{}}}",
         collector.packets
     );
+}
+
+#[test]
+#[allow(unsafe_code)] // Exercises the public C ABI with a serialized engine and live handles.
+fn external_cancellation_is_request_scoped_and_independent_of_callback_verdict() {
+    struct Context {
+        handle: *const FttsCancellation,
+        calls: usize,
+    }
+
+    unsafe extern "C" fn request_cancel(
+        ctx: *mut c_void,
+        _samples: *const f32,
+        _len: usize,
+        _frame_index: u64,
+    ) -> i32 {
+        // SAFETY: each call runs synchronously on the codec worker with the live context.
+        let context = unsafe { &mut *ctx.cast::<Context>() };
+        context.calls += 1;
+        // SAFETY: the test keeps this handle alive until synthesis returns.
+        unsafe { ftts_cancellation_request(context.handle) };
+        0
+    }
+
+    let Some(root) = model_dir() else {
+        eprintln!(
+            "receipt: {{\"test\":\"ffi_external_cancel\",\"outcome\":\"skipped\",\"reason\":\"model directory unavailable\"}}"
+        );
+        return;
+    };
+    let engine = open_engine(&root);
+    let speaker = preset();
+    let text = CString::new(TEXT).expect("no NUL");
+    for (pre_cancelled, expected_calls) in [(true, 0), (false, 1)] {
+        let handle = ftts_cancellation_new();
+        assert!(!handle.is_null());
+        let mut context = Context { handle, calls: 0 };
+        // SAFETY: this test owns the engine and handle, and the context remains live
+        // through every callback. There are no concurrent frees or engine calls.
+        let status = unsafe {
+            if pre_cancelled {
+                ftts_cancellation_request(handle);
+            }
+            let status = ftts_synthesize_streaming_with_cancellation(
+                engine,
+                text.as_ptr(),
+                speaker.as_ptr(),
+                speaker.len(),
+                SEED,
+                2,
+                Some(request_cancel),
+                (&raw mut context).cast(),
+                handle,
+            );
+            ftts_cancellation_free(handle);
+            status
+        };
+        assert_eq!(status, FTTS_SYNTH_CANCELLED);
+        assert_eq!(context.calls, expected_calls);
+    }
+    // SAFETY: all requests have returned; the engine is closed exactly once.
+    unsafe { ftts_engine_close(engine) };
+    eprintln!("receipt: {{\"test\":\"ffi_external_cancel\",\"outcome\":\"passed\"}}");
 }

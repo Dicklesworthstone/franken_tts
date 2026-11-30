@@ -991,6 +991,48 @@ pub unsafe extern "C" fn ftts_synthesize_many_with_progress(
     })
 }
 
+/// Opaque, thread-safe cancellation state for one streaming request.
+pub struct FttsCancellation {
+    token: CancellationToken,
+}
+
+/// Creates a fresh cancellation handle owned by the caller.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+pub extern "C" fn ftts_cancellation_new() -> *mut FttsCancellation {
+    guarded(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(FttsCancellation {
+            token: CancellationToken::new(),
+        }))
+    })
+}
+
+/// Requests cooperative cancellation, including before the first PCM packet.
+///
+/// # Safety
+/// A non-null handle must be live until this call returns. Concurrent requests are safe.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_cancellation_request(handle: *const FttsCancellation) {
+    // SAFETY: the caller keeps the allocation live; all access to its state is atomic.
+    if let Some(handle) = unsafe { handle.as_ref() } {
+        handle.token.cancel();
+    }
+}
+
+/// Releases a handle after all synthesis and cancellation calls using it have returned.
+///
+/// # Safety
+/// A non-null handle must have been returned by `ftts_cancellation_new` and be freed once.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_cancellation_free(handle: *mut FttsCancellation) {
+    if !handle.is_null() {
+        // SAFETY: the caller transfers sole ownership after concurrent uses have ended.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
 /// One decoded packet callback, C-shaped. See the header's contract comment.
 pub type FttsPacketFn = unsafe extern "C" fn(
     ctx: *mut std::ffi::c_void,
@@ -1013,7 +1055,6 @@ struct CallbackSink {
     ctx: *mut std::ffi::c_void,
     cancellation: CancellationToken,
     frames_delivered: u64,
-    cancelled_by_callback: bool,
 }
 
 // SAFETY: the sink crosses onto the engine's decode thread — exactly what the header
@@ -1031,6 +1072,11 @@ impl ftts_cli::synth::PcmPacketSink for CallbackSink {
     }
 
     fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), ftts_cli::FttsError> {
+        if self.cancellation.is_cancelled() {
+            return Err(ftts_cli::FttsError::Cancelled(
+                "streaming delivery cancelled".to_owned(),
+            ));
+        }
         // SAFETY: `on_packet` and `ctx` are the caller's pair per the header contract;
         // the samples pointer/len describe this packet's slice, valid for the call.
         #[allow(unsafe_code)]
@@ -1044,12 +1090,10 @@ impl ftts_cli::synth::PcmPacketSink for CallbackSink {
         };
         self.frames_delivered += frames as u64;
         if verdict != 0 {
-            self.cancelled_by_callback = true;
             self.cancellation.cancel();
             // Stop this worker immediately so a bounded generator queue cannot produce
             // another callback after the caller has revoked delivery. The shared token
-            // and `cancelled_by_callback` flag ensure the outer ABI still reports the
-            // documented cancellation status, never this internal unwind signal.
+            // ensures the outer ABI reports the documented cancellation status.
             return Err(ftts_cli::FttsError::Cancelled(
                 "packet callback requested cancellation".to_owned(),
             ));
@@ -1077,6 +1121,40 @@ pub unsafe extern "C" fn ftts_synthesize_streaming(
     packet_frames: usize,
     on_packet: Option<FttsPacketFn>,
     ctx: *mut std::ffi::c_void,
+) -> i32 {
+    // SAFETY: the arguments follow this entrypoint's identical caller contract.
+    unsafe {
+        ftts_synthesize_streaming_with_cancellation(
+            engine,
+            text,
+            speaker,
+            speaker_len,
+            seed,
+            packet_frames,
+            on_packet,
+            ctx,
+            std::ptr::null(),
+        )
+    }
+}
+
+/// Streams PCM with an optional caller-owned, thread-safe cancellation handle.
+///
+/// # Safety
+/// As [`ftts_synthesize_streaming`]. A non-null cancellation handle must remain live
+/// until synthesis and every concurrent cancellation request have returned.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_synthesize_streaming_with_cancellation(
+    engine: *mut FttsEngine,
+    text: *const c_char,
+    speaker: *const f32,
+    speaker_len: usize,
+    seed: u64,
+    packet_frames: usize,
+    on_packet: Option<FttsPacketFn>,
+    ctx: *mut std::ffi::c_void,
+    handle: *const FttsCancellation,
 ) -> i32 {
     guarded(1, || {
         let Some(on_packet) = on_packet else {
@@ -1122,14 +1200,19 @@ pub unsafe extern "C" fn ftts_synthesize_streaming(
             return 1;
         }
         let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
-        let cancellation = CancellationToken::new();
+        // SAFETY: the optional caller-owned handle remains live for this call.
+        let cancellation = unsafe { handle.as_ref() }
+            .map(|handle| handle.token.clone())
+            .unwrap_or_default();
+        if cancellation.is_cancelled() {
+            return FTTS_SYNTH_CANCELLED;
+        }
         let observer = |_event: ftts_core::SynthesisEvent| {};
         let mut sink = CallbackSink {
             on_packet,
             ctx,
             cancellation: cancellation.clone(),
             frames_delivered: 0,
-            cancelled_by_callback: false,
         };
         let result = synthesize(
             &engine.loaded,
@@ -1147,7 +1230,7 @@ pub unsafe extern "C" fn ftts_synthesize_streaming(
             // A callback request owns the outcome even if it arrived on the final
             // packet and the generator had no later checkpoint at which to turn its
             // otherwise-successful return into a cancellation error.
-            _ if sink.cancelled_by_callback => FTTS_SYNTH_CANCELLED,
+            _ if cancellation.is_cancelled() => FTTS_SYNTH_CANCELLED,
             Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
             Ok(_) => {
                 engine.last_profile_json = synthesis_profile_json();
@@ -1794,7 +1877,6 @@ mod tests {
             ctx: std::ptr::from_mut(&mut observed_frame).cast(),
             cancellation: cancellation.clone(),
             frames_delivered: 7,
-            cancelled_by_callback: false,
         };
 
         let error = ftts_cli::synth::PcmPacketSink::deliver(&mut sink, &[0.0; 16], 2)
@@ -1802,8 +1884,46 @@ mod tests {
         assert!(matches!(error, ftts_cli::FttsError::Cancelled(_)));
         assert_eq!(observed_frame, 7);
         assert_eq!(sink.frames_delivered, 9);
-        assert!(sink.cancelled_by_callback);
         assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn native_cancel_stops_the_next_packet_without_invoking_the_callback() {
+        unsafe extern "C" fn count(
+            ctx: *mut c_void,
+            _samples: *const f32,
+            _len: usize,
+            _frame: u64,
+        ) -> i32 {
+            // SAFETY: the synchronous callback receives a uniquely borrowed counter.
+            unsafe { *ctx.cast::<usize>() += 1 };
+            0
+        }
+
+        let handle = ftts_cancellation_new();
+        assert!(!handle.is_null());
+        // SAFETY: the allocation remains live until the scoped thread has joined.
+        let shared = unsafe { &*handle };
+        let mut calls = 0_usize;
+        let mut sink = CallbackSink {
+            on_packet: count,
+            ctx: std::ptr::from_mut(&mut calls).cast(),
+            cancellation: shared.token.clone(),
+            frames_delivered: 0,
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // SAFETY: the shared handle outlives this call and cancellation is atomic.
+                unsafe { ftts_cancellation_request(shared) };
+            });
+        });
+        let error = ftts_cli::synth::PcmPacketSink::deliver(&mut sink, &[0.0], 1)
+            .expect_err("an external cancellation must stop pending audio delivery");
+        assert!(matches!(error, ftts_cli::FttsError::Cancelled(_)));
+        assert_eq!(calls, 0);
+        assert_eq!(sink.frames_delivered, 0);
+        // SAFETY: all users have returned, and the handle is freed exactly once.
+        unsafe { ftts_cancellation_free(handle) };
     }
 
     #[test]
