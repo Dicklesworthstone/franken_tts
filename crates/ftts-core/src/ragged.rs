@@ -40,8 +40,9 @@ use crate::{
 pub enum SpeculativeStepOutcome {
     /// Full speculative acceptance: all 15 residual depths verified successfully.
     FullAccept(CodeFrame),
-    /// Partial acceptance up to `accepted_depth` ($< 15$).
-    /// The frame has valid codes up to `accepted_depth`; subsequent depths require sequential repair.
+    /// Partial acceptance of `accepted_depth` codes, with `accepted_depth` in `0..16`.
+    /// This is the next code index to repair: 0 is the primary, 15 the final residual.
+    /// A complete 16-code frame must use `FullAccept` instead.
     PartialAccept {
         accepted_codes: Vec<u32>,
         accepted_depth: usize,
@@ -63,7 +64,8 @@ pub trait SpeculativeFrameGenerator: FrameGenerator {
     /// `accepted_depth = 0` to route directly to sequential repair.
     fn step_speculative_block(&mut self) -> Result<SpeculativeStepOutcome, GenerationError>;
 
-    /// Advances one sequential repair step for the specified residual depth.
+    /// Advances one sequential repair step at code index `depth` in `0..16`.
+    /// Index 0 is the primary code; index 15 must return the completed frame.
     fn step_repair_depth(
         &mut self,
         depth: usize,
@@ -90,6 +92,7 @@ pub struct RaggedStream<G: SpeculativeFrameGenerator> {
     id: StreamId,
     generator: G,
     status: StreamStatus,
+    failure: Option<GenerationError>,
     lane: StreamLane,
     code_frames: Vec<CodeFrame>,
     speculation_enabled: bool,
@@ -105,6 +108,7 @@ impl<G: SpeculativeFrameGenerator> RaggedStream<G> {
             id,
             generator,
             status: StreamStatus::Queued,
+            failure: None,
             lane: StreamLane::BlockVerify,
             code_frames: Vec::new(),
             speculation_enabled,
@@ -123,6 +127,19 @@ impl<G: SpeculativeFrameGenerator> RaggedStream<G> {
     #[must_use]
     pub const fn status(&self) -> StreamStatus {
         self.status
+    }
+
+    /// The original generation failure, if this stream terminated unsuccessfully.
+    #[must_use]
+    pub fn error(&self) -> Option<&GenerationError> {
+        self.failure.as_ref()
+    }
+
+    fn fail(&mut self, error: GenerationError) {
+        self.status = StreamStatus::Failed;
+        self.failure = Some(error);
+        // Incomplete repair output is unusable; retain only completed frames.
+        self.lane = StreamLane::BlockVerify;
     }
 
     /// Number of code frames emitted.
@@ -153,10 +170,12 @@ pub struct RaggedSchedulerMetrics {
     pub total_frames_completed: u64,
     /// Total frames resolved via Lane 1 (speculative full-accept in 1 block step).
     pub lane1_full_accepts: u64,
-    /// Total frames that required Lane 2 (sequential repair).
+    /// Total frames sent to Lane 2 (including frames that fail during repair).
     pub lane2_repair_frames: u64,
-    /// Total repair depth-steps evaluated in Lane 2.
+    /// Total repair depth-steps attempted in Lane 2, including failed steps.
     pub total_repair_steps: u64,
+    /// Total streams terminated by a generation failure in either lane.
+    pub total_streams_failed: u64,
     /// Peak cohort size.
     pub peak_cohort_size: usize,
 }
@@ -172,7 +191,7 @@ impl RaggedSchedulerMetrics {
         }
     }
 
-    /// Mean sequential repair steps per frame across all completed frames.
+    /// Mean attempted repair steps per completed frame, including failed work.
     #[must_use]
     pub fn mean_repair_steps_per_frame(&self) -> f64 {
         if self.total_frames_completed == 0 {
@@ -247,9 +266,35 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         Ok(id)
     }
 
-    /// Takes completed frames for a stream.
+    /// Retrieves the lifecycle status of a stream, including terminal failures.
+    #[must_use]
+    pub fn stream_status(&self, id: StreamId) -> Option<StreamStatus> {
+        self.streams.get(&id).map(|stream| stream.status)
+    }
+
+    /// Retrieves the original failure for a failed stream until it is retired.
+    #[must_use]
+    pub fn stream_error(&self, id: StreamId) -> Option<&GenerationError> {
+        self.streams.get(&id).and_then(RaggedStream::error)
+    }
+
+    /// Takes completed frames for a stream, including frames emitted before failure.
     pub fn take_frames(&mut self, id: StreamId) -> Option<Vec<CodeFrame>> {
         self.streams.get_mut(&id).map(|s| s.take_code_frames())
+    }
+
+    /// Removes a finished, cancelled, or failed stream and releases its admission slot.
+    /// The returned stream retains any undrained frames and its original failure.
+    pub fn retire(&mut self, id: StreamId) -> Option<RaggedStream<G>> {
+        if let Some(stream) = self.streams.get(&id)
+            && matches!(
+                stream.status,
+                StreamStatus::Finished | StreamStatus::Cancelled | StreamStatus::Failed
+            )
+        {
+            return self.streams.remove(&id);
+        }
+        None
     }
 
     /// Forms the next scheduling cohort based on batching policy.
@@ -276,11 +321,18 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
     /// Steps one quantum using the dual-lane architecture.
     ///
     /// Phase 1: Lane 1 (Block-Verify Lane) executes batched speculative verification.
-    /// Streams with 15 accepted depths finish immediately.
-    /// Streams with $< 15$ accepted depths migrate to Lane 2.
+    /// Full-accept frames finish immediately.
+    /// Streams with an incomplete code prefix migrate to Lane 2.
     ///
     /// Phase 2: Lane 2 (Sequential-Repair Lane) dynamically steps only the sub-cohort
     /// of streams requiring repair at each remaining depth.
+    ///
+    /// A generator error terminates only that stream. Both lanes finish processing
+    /// the selected cohort before the first error is returned; successful frames
+    /// remain available through `take_frames`, and each failure through `stream_error`.
+    /// Failed generators are never retried and can be removed with `retire`.
+    /// Out-of-range partial acceptance and an unfinished final repair depth also
+    /// fail the stream rather than leaving it active without queued work.
     pub fn step_quantum(&mut self) -> Result<usize, EngineError> {
         self.metrics.total_quanta += 1;
         let cohort = self.form_cohort();
@@ -294,6 +346,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         // --- PHASE 1: Lane 1 (Block-Verify Lane) ---
         let mut repair_cohort = Vec::new();
         let mut finished_in_lane1 = Vec::new();
+        let mut first_error = None;
 
         for &id in &cohort {
             let stream = self.streams.get_mut(&id).expect("stream exists");
@@ -312,33 +365,48 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
                 continue;
             }
 
-            match stream
-                .generator
-                .step_speculative_block()
-                .map_err(EngineError::Generation)?
-            {
-                SpeculativeStepOutcome::FullAccept(frame) => {
+            match stream.generator.step_speculative_block() {
+                Ok(SpeculativeStepOutcome::FullAccept(frame)) => {
                     stream.code_frames.push(frame);
                     stream.full_accept_count += 1;
                     self.metrics.lane1_full_accepts += 1;
                     self.metrics.total_frames_completed += 1;
                     finished_in_lane1.push(id);
                 }
-                SpeculativeStepOutcome::PartialAccept {
+                Ok(SpeculativeStepOutcome::PartialAccept { accepted_depth, .. })
+                    if accepted_depth >= 16 =>
+                {
+                    let error = GenerationError::new(format!(
+                        "partial acceptance depth {accepted_depth} is outside repair depths 0..16"
+                    ));
+                    stream.fail(error.clone());
+                    self.metrics.total_streams_failed += 1;
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Ok(SpeculativeStepOutcome::PartialAccept {
                     accepted_codes,
                     accepted_depth,
-                } => {
+                }) => {
                     stream.lane = StreamLane::SequentialRepair {
                         partial_codes: accepted_codes,
                         next_depth: accepted_depth,
                     };
                     repair_cohort.push(id);
                 }
-                SpeculativeStepOutcome::Finished => {
+                Ok(SpeculativeStepOutcome::Finished) => {
                     stream.status = StreamStatus::Finished;
                 }
-                SpeculativeStepOutcome::AwaitingText => {
+                Ok(SpeculativeStepOutcome::AwaitingText) => {
                     stream.status = StreamStatus::AwaitingText;
+                }
+                Err(error) => {
+                    stream.fail(error.clone());
+                    self.metrics.total_streams_failed += 1;
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
         }
@@ -373,18 +441,37 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
                             self.metrics.total_repair_steps += 1;
                             stream.repair_step_count += 1;
 
-                            if let Some(completed_frame) = stream
+                            match stream
                                 .generator
                                 .step_repair_depth(*next_depth, partial_codes)
-                                .map_err(EngineError::Generation)?
                             {
-                                stream.code_frames.push(completed_frame);
-                                stream.lane = StreamLane::BlockVerify;
-                                self.metrics.total_frames_completed += 1;
-                                self.ready_queue.push_back(id);
-                            } else {
-                                *next_depth += 1;
-                                still_repairing = true;
+                                Ok(Some(completed_frame)) => {
+                                    stream.code_frames.push(completed_frame);
+                                    stream.lane = StreamLane::BlockVerify;
+                                    self.metrics.total_frames_completed += 1;
+                                    self.ready_queue.push_back(id);
+                                }
+                                Ok(None) if *next_depth == 15 => {
+                                    let error = GenerationError::new(
+                                        "sequential repair did not complete its frame at depth 15",
+                                    );
+                                    stream.fail(error.clone());
+                                    self.metrics.total_streams_failed += 1;
+                                    if first_error.is_none() {
+                                        first_error = Some(error);
+                                    }
+                                }
+                                Ok(None) => {
+                                    *next_depth += 1;
+                                    still_repairing = true;
+                                }
+                                Err(error) => {
+                                    stream.fail(error.clone());
+                                    self.metrics.total_streams_failed += 1;
+                                    if first_error.is_none() {
+                                        first_error = Some(error);
+                                    }
+                                }
                             }
                         } else {
                             still_repairing = true;
@@ -398,7 +485,10 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
             }
         }
 
-        Ok(cohort_size)
+        match first_error {
+            Some(error) => Err(EngineError::Generation(error)),
+            None => Ok(cohort_size),
+        }
     }
 }
 
@@ -742,5 +832,578 @@ mod tests {
             metrics_a.lane1_full_accepts,
             metrics_a.total_frames_completed,
         );
+    }
+    #[derive(Clone, Copy)]
+    enum FailurePoint {
+        Verify(usize),
+        Repair { frame: usize, depth: usize },
+        InvalidPartialDepth(usize),
+        IncompleteRepair,
+    }
+
+    /// Fails at a chosen frame/depth and rejects every subsequent generator call.
+    struct FaultingSpecGenerator {
+        inner: ConfigurableSpecGenerator,
+        failure: Option<FailurePoint>,
+        message: &'static str,
+        failed: bool,
+        verify_calls: usize,
+        repair_calls: Vec<(usize, usize)>,
+    }
+
+    impl FaultingSpecGenerator {
+        fn new(
+            id: usize,
+            frames: usize,
+            depths: Vec<usize>,
+            failure: Option<FailurePoint>,
+            message: &'static str,
+        ) -> Self {
+            Self {
+                inner: ConfigurableSpecGenerator::new(id, frames, depths),
+                failure,
+                message,
+                failed: false,
+                verify_calls: 0,
+                repair_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl FrameGenerator for FaultingSpecGenerator {
+        fn begin_utterance(
+            &mut self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            self.inner.begin_utterance(prepared, mode)
+        }
+
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            assert!(!self.failed, "failed generator must never be retried");
+            self.inner.append_text(prepared)
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            assert!(!self.failed, "failed generator must never be retried");
+            self.inner.finish_text()
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            assert!(!self.failed, "failed generator must never be retried");
+            self.inner.next_frame()
+        }
+    }
+
+    impl SpeculativeFrameGenerator for FaultingSpecGenerator {
+        fn is_finished(&self) -> bool {
+            assert!(!self.failed, "failed generator must never be retried");
+            self.inner.is_finished()
+        }
+
+        fn step_speculative_block(&mut self) -> Result<SpeculativeStepOutcome, GenerationError> {
+            assert!(!self.failed, "failed generator must never be retried");
+            self.verify_calls += 1;
+            if let Some(FailurePoint::InvalidPartialDepth(accepted_depth)) = self.failure {
+                self.failed = true;
+                return Ok(SpeculativeStepOutcome::PartialAccept {
+                    accepted_codes: Vec::new(),
+                    accepted_depth,
+                });
+            }
+            if matches!(
+                self.failure,
+                Some(FailurePoint::Verify(frame)) if frame == self.inner.current_frame
+            ) {
+                self.failed = true;
+                return Err(GenerationError::new(self.message));
+            }
+            self.inner.step_speculative_block()
+        }
+
+        fn step_repair_depth(
+            &mut self,
+            depth: usize,
+            partial_codes: &mut Vec<u32>,
+        ) -> Result<Option<CodeFrame>, GenerationError> {
+            assert!(!self.failed, "failed generator must never be retried");
+            self.repair_calls.push((self.inner.current_frame, depth));
+            if matches!(
+                self.failure,
+                Some(FailurePoint::Repair { frame, depth: failed_depth })
+                    if frame == self.inner.current_frame && failed_depth == depth
+            ) {
+                // Errors may arrive after mutating scratch. This must never become output.
+                partial_codes.push(u32::MAX);
+                self.failed = true;
+                return Err(GenerationError::new(self.message));
+            }
+            if matches!(self.failure, Some(FailurePoint::IncompleteRepair)) && depth == 15 {
+                partial_codes.push(u32::MAX);
+                self.failed = true;
+                return Ok(None);
+            }
+            self.inner.step_repair_depth(depth, partial_codes)
+        }
+    }
+
+    fn fault_test_config(
+        max_batch_size: usize,
+        max_admitted_streams: usize,
+    ) -> BatchSchedulerConfig {
+        BatchSchedulerConfig {
+            policy: BatchingPolicy::Throughput {
+                max_batch_size,
+                queue_delay: Duration::ZERO,
+            },
+            max_admitted_streams,
+            quantum_slice: Duration::ZERO,
+        }
+    }
+
+    fn sequential_frames(id: usize, frames: usize) -> Vec<CodeFrame> {
+        let mut generator = ConfigurableSpecGenerator::new(id, frames, Vec::new());
+        generator
+            .begin_utterance(&sample_prep(), UtteranceStart::Fresh)
+            .unwrap();
+        let mut output = Vec::new();
+        for _ in 0..frames {
+            let FrameStep::Frame(frame) = generator.next_frame().unwrap() else {
+                panic!("sequential reference ended before its configured frame count");
+            };
+            output.push(frame);
+        }
+        assert!(matches!(
+            generator.next_frame().unwrap(),
+            FrameStep::Finished
+        ));
+        output
+    }
+
+    fn finish_healthy(scheduler: &mut RaggedBatchScheduler<FaultingSpecGenerator>) {
+        // A lost ready-queue entry must fail a bounded assertion, not hang the suite.
+        for _ in 0..16 {
+            if scheduler.active_stream_count() == 0 {
+                return;
+            }
+            scheduler.step_quantum().unwrap();
+        }
+        assert_eq!(scheduler.active_stream_count(), 0, "healthy streams stranded");
+    }
+
+    #[test]
+    fn verify_error_preserves_both_lanes_and_waiting_queue_order() {
+        let prep = sample_prep();
+        let mut scheduler = RaggedBatchScheduler::new(fault_test_config(3, 4));
+        let full = scheduler
+            .admit(
+                FaultingSpecGenerator::new(1, 2, vec![16; 2], None, ""),
+                &prep,
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+        let failed = scheduler
+            .admit(
+                FaultingSpecGenerator::new(
+                    2,
+                    1,
+                    vec![16],
+                    Some(FailurePoint::Verify(0)),
+                    "verify failed",
+                ),
+                &prep,
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+        let repair = scheduler
+            .admit(
+                FaultingSpecGenerator::new(3, 2, vec![8; 2], None, ""),
+                &prep,
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+        let waiting = scheduler
+            .admit(
+                FaultingSpecGenerator::new(4, 1, vec![16], None, ""),
+                &prep,
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+
+        assert!(scheduler.retire(full).is_none());
+        let Err(EngineError::Generation(error)) = scheduler.step_quantum() else {
+            panic!("the original verify failure must be returned");
+        };
+        assert_eq!(error, GenerationError::new("verify failed"));
+        assert_eq!(scheduler.stream_status(failed), Some(StreamStatus::Failed));
+        assert_eq!(scheduler.stream_error(failed), Some(&error));
+        assert_eq!(scheduler.streams[&full].code_frames(), sequential_frames(1, 1));
+        assert_eq!(scheduler.streams[&repair].code_frames(), sequential_frames(3, 1));
+        assert!(scheduler.streams[&waiting].code_frames().is_empty());
+        assert_eq!(
+            scheduler.ready_queue,
+            VecDeque::from([waiting, full, repair]),
+            "waiting work stays ahead of Lane 1 completions, then repaired frames"
+        );
+        assert_eq!(
+            *scheduler.metrics(),
+            RaggedSchedulerMetrics {
+                total_quanta: 1,
+                total_frames_completed: 2,
+                lane1_full_accepts: 1,
+                lane2_repair_frames: 1,
+                total_repair_steps: 8,
+                total_streams_failed: 1,
+                peak_cohort_size: 3,
+            }
+        );
+
+        finish_healthy(&mut scheduler);
+        assert_eq!(scheduler.take_frames(full).unwrap(), sequential_frames(1, 2));
+        assert_eq!(scheduler.take_frames(repair).unwrap(), sequential_frames(3, 2));
+        assert_eq!(scheduler.take_frames(waiting).unwrap(), sequential_frames(4, 1));
+        assert!(scheduler.take_frames(failed).unwrap().is_empty());
+        assert_eq!(scheduler.streams[&failed].generator.verify_calls, 1);
+        assert_eq!(scheduler.metrics().total_frames_completed, 5);
+        assert_eq!(scheduler.metrics().lane1_full_accepts, 3);
+        assert_eq!(scheduler.metrics().lane2_repair_frames, 2);
+        assert_eq!(scheduler.metrics().total_repair_steps, 16);
+        assert_eq!(scheduler.metrics().total_streams_failed, 1);
+        assert_eq!(scheduler.stream_status(full), Some(StreamStatus::Finished));
+        assert!(scheduler.retire(full).is_some());
+        assert!(scheduler.stream_status(full).is_none());
+    }
+
+    #[test]
+    fn early_and_late_repair_errors_preserve_frames_and_release_capacity() {
+        let prep = sample_prep();
+        for failure_depth in [0, 15] {
+            for speculation_enabled in [false, true] {
+                let mut scheduler = RaggedBatchScheduler::new(fault_test_config(3, 3));
+                let failed = scheduler
+                    .admit(
+                        FaultingSpecGenerator::new(
+                            10,
+                            3,
+                            vec![0; 3],
+                            Some(FailurePoint::Repair {
+                                frame: 1,
+                                depth: failure_depth,
+                            }),
+                            "repair failed",
+                        ),
+                        &prep,
+                        UtteranceStart::Fresh,
+                        speculation_enabled,
+                    )
+                    .unwrap();
+                let repair = scheduler
+                    .admit(
+                        FaultingSpecGenerator::new(11, 2, vec![0; 2], None, ""),
+                        &prep,
+                        UtteranceStart::Fresh,
+                        false,
+                    )
+                    .unwrap();
+                let full = scheduler
+                    .admit(
+                        FaultingSpecGenerator::new(12, 2, vec![16; 2], None, ""),
+                        &prep,
+                        UtteranceStart::Fresh,
+                        true,
+                    )
+                    .unwrap();
+
+                assert_eq!(scheduler.step_quantum().unwrap(), 3);
+                let Err(EngineError::Generation(error)) = scheduler.step_quantum() else {
+                    panic!("repair error at depth {failure_depth} must be returned");
+                };
+                assert_eq!(error, GenerationError::new("repair failed"));
+                assert_eq!(scheduler.stream_status(failed), Some(StreamStatus::Failed));
+                assert_eq!(scheduler.stream_error(failed), Some(&error));
+                assert!(matches!(scheduler.streams[&failed].lane, StreamLane::BlockVerify));
+                assert_eq!(
+                    scheduler.streams[&failed].code_frames(),
+                    sequential_frames(10, 1),
+                    "completed frames survive; mutated partial repair output is discarded"
+                );
+                assert_eq!(scheduler.streams[&repair].code_frames(), sequential_frames(11, 2));
+                assert_eq!(scheduler.streams[&full].code_frames(), sequential_frames(12, 2));
+                assert_eq!(scheduler.ready_queue, VecDeque::from([full, repair]));
+                assert_eq!(scheduler.active_stream_count(), 2);
+                assert_eq!(scheduler.metrics().total_quanta, 2);
+                assert_eq!(scheduler.metrics().total_frames_completed, 5);
+                assert_eq!(scheduler.metrics().lane1_full_accepts, 2);
+                assert_eq!(scheduler.metrics().lane2_repair_frames, 4);
+                assert_eq!(
+                    scheduler.metrics().total_repair_steps,
+                    49 + failure_depth as u64
+                );
+                assert_eq!(scheduler.metrics().total_streams_failed, 1);
+                assert!(matches!(
+                    scheduler.admit(
+                        FaultingSpecGenerator::new(13, 1, vec![16], None, ""),
+                        &prep,
+                        UtteranceStart::Fresh,
+                        true,
+                    ),
+                    Err(EngineError::Busy)
+                ));
+
+                let mut retired = scheduler.retire(failed).unwrap();
+                assert_eq!(retired.id(), failed);
+                assert_eq!(retired.status(), StreamStatus::Failed);
+                assert_eq!(retired.error(), Some(&error));
+                assert_eq!(retired.frames_emitted(), 1);
+                assert_eq!(retired.take_code_frames(), sequential_frames(10, 1));
+                assert!(retired.code_frames().is_empty());
+                assert_eq!(retired.generator.repair_calls.len(), 17 + failure_depth);
+                assert_eq!(
+                    retired.generator.verify_calls,
+                    if speculation_enabled { 2 } else { 0 }
+                );
+                assert!(scheduler.stream_status(failed).is_none());
+                assert!(scheduler.stream_error(failed).is_none());
+                assert!(scheduler.retire(failed).is_none());
+                assert!(scheduler.retire(repair).is_none());
+
+                let replacement = scheduler
+                    .admit(
+                        FaultingSpecGenerator::new(13, 1, vec![16], None, ""),
+                        &prep,
+                        UtteranceStart::Fresh,
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(scheduler.active_stream_count(), 3);
+                finish_healthy(&mut scheduler);
+                assert_eq!(scheduler.take_frames(repair).unwrap(), sequential_frames(11, 2));
+                assert_eq!(scheduler.take_frames(full).unwrap(), sequential_frames(12, 2));
+                assert_eq!(scheduler.take_frames(replacement).unwrap(), sequential_frames(13, 1));
+                assert_eq!(scheduler.metrics().total_frames_completed, 6);
+                assert_eq!(scheduler.metrics().total_streams_failed, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_lane_errors_retain_each_failure_and_return_first_verify_error() {
+        let prep = sample_prep();
+        let mut scheduler = RaggedBatchScheduler::new(fault_test_config(6, 6));
+        // A repair failure has the lowest ID, but verify errors execute first.
+        let cases = [
+            (
+                20,
+                0,
+                Some(FailurePoint::Repair {
+                    frame: 0,
+                    depth: 15,
+                }),
+                "late repair",
+            ),
+            (21, 16, None, ""),
+            (22, 16, Some(FailurePoint::Verify(0)), "first verify"),
+            (23, 16, Some(FailurePoint::Verify(0)), "second verify"),
+            (
+                24,
+                0,
+                Some(FailurePoint::Repair { frame: 0, depth: 0 }),
+                "early repair",
+            ),
+            (25, 0, None, ""),
+        ];
+        let mut ids = Vec::new();
+        for (id, depth, failure, message) in cases {
+            ids.push(
+                scheduler
+                    .admit(
+                        FaultingSpecGenerator::new(id, 2, vec![depth; 2], failure, message),
+                        &prep,
+                        UtteranceStart::Fresh,
+                        true,
+                    )
+                    .unwrap(),
+            );
+        }
+
+        let Err(EngineError::Generation(error)) = scheduler.step_quantum() else {
+            panic!("one original generation error must be returned");
+        };
+        assert_eq!(error, GenerationError::new("first verify"));
+        for (index, message) in [
+            (0, "late repair"),
+            (2, "first verify"),
+            (3, "second verify"),
+            (4, "early repair"),
+        ] {
+            assert_eq!(scheduler.stream_status(ids[index]), Some(StreamStatus::Failed));
+            assert_eq!(
+                scheduler.stream_error(ids[index]),
+                Some(&GenerationError::new(message))
+            );
+            assert!(scheduler.streams[&ids[index]].code_frames().is_empty());
+        }
+        assert_eq!(scheduler.ready_queue, VecDeque::from([ids[1], ids[5]]));
+        assert_eq!(scheduler.active_stream_count(), 2);
+        assert_eq!(scheduler.metrics().total_streams_failed, 4);
+        assert_eq!(scheduler.metrics().total_frames_completed, 2);
+        assert_eq!(scheduler.metrics().lane1_full_accepts, 1);
+        assert_eq!(scheduler.metrics().lane2_repair_frames, 3);
+        assert_eq!(scheduler.metrics().total_repair_steps, 33);
+        assert_eq!(scheduler.metrics().peak_cohort_size, 6);
+
+        // Surviving generators must produce exactly one next frame, with no retries.
+        assert_eq!(scheduler.step_quantum().unwrap(), 2);
+        assert_eq!(scheduler.streams[&ids[1]].code_frames(), sequential_frames(21, 2));
+        assert_eq!(scheduler.streams[&ids[5]].code_frames(), sequential_frames(25, 2));
+        finish_healthy(&mut scheduler);
+        assert_eq!(scheduler.metrics().total_frames_completed, 4);
+        assert_eq!(scheduler.metrics().total_streams_failed, 4);
+        assert_eq!(scheduler.metrics().total_repair_steps, 49);
+        for id in ids {
+            assert!(scheduler.retire(id).is_some());
+        }
+        assert!(scheduler.streams.is_empty());
+        assert!(scheduler.ready_queue.is_empty());
+    }
+
+    #[test]
+    fn multiple_repair_errors_return_first_executed_depth_not_lowest_stream_id() {
+        let prep = sample_prep();
+        let mut scheduler = RaggedBatchScheduler::new(fault_test_config(2, 2));
+        let late = scheduler
+            .admit(
+                FaultingSpecGenerator::new(
+                    30,
+                    1,
+                    vec![0],
+                    Some(FailurePoint::Repair {
+                        frame: 0,
+                        depth: 15,
+                    }),
+                    "late repair",
+                ),
+                &prep,
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+        let early = scheduler
+            .admit(
+                FaultingSpecGenerator::new(
+                    31,
+                    1,
+                    vec![0],
+                    Some(FailurePoint::Repair { frame: 0, depth: 0 }),
+                    "early repair",
+                ),
+                &prep,
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+
+        let Err(EngineError::Generation(error)) = scheduler.step_quantum() else {
+            panic!("the earliest executed repair error must be returned");
+        };
+        assert_eq!(error, GenerationError::new("early repair"));
+        assert_eq!(scheduler.stream_error(early), Some(&error));
+        assert_eq!(
+            scheduler.stream_error(late),
+            Some(&GenerationError::new("late repair"))
+        );
+        assert_eq!(scheduler.active_stream_count(), 0);
+        assert!(scheduler.ready_queue.is_empty());
+        assert_eq!(scheduler.metrics().total_streams_failed, 2);
+        assert_eq!(scheduler.metrics().total_frames_completed, 0);
+        assert_eq!(scheduler.metrics().lane1_full_accepts, 0);
+        assert_eq!(scheduler.metrics().lane2_repair_frames, 2);
+        assert_eq!(scheduler.metrics().total_repair_steps, 17);
+        assert_eq!(scheduler.metrics().full_accept_rate(), 0.0);
+        assert_eq!(scheduler.metrics().mean_repair_steps_per_frame(), 0.0);
+        assert_eq!(scheduler.step_quantum().unwrap(), 0);
+        assert_eq!(scheduler.metrics().total_streams_failed, 2);
+        assert!(scheduler.retire(late).is_some());
+        assert!(scheduler.retire(early).is_some());
+    }
+
+    #[test]
+    fn invalid_partial_depth_and_incomplete_final_repair_fail_without_stranding_peers() {
+        let prep = sample_prep();
+        for (failure, failed_repair_steps) in [
+            (FailurePoint::InvalidPartialDepth(16), 0),
+            (FailurePoint::InvalidPartialDepth(usize::MAX), 0),
+            (FailurePoint::IncompleteRepair, 16),
+        ] {
+            let mut scheduler = RaggedBatchScheduler::new(fault_test_config(3, 3));
+            let full = scheduler
+                .admit(
+                    FaultingSpecGenerator::new(40, 2, vec![16; 2], None, ""),
+                    &prep,
+                    UtteranceStart::Fresh,
+                    true,
+                )
+                .unwrap();
+            let failed = scheduler
+                .admit(
+                    FaultingSpecGenerator::new(41, 1, vec![0], Some(failure), ""),
+                    &prep,
+                    UtteranceStart::Fresh,
+                    true,
+                )
+                .unwrap();
+            let repair = scheduler
+                .admit(
+                    // Depth 15 is valid and still requires its final code.
+                    FaultingSpecGenerator::new(42, 2, vec![15; 2], None, ""),
+                    &prep,
+                    UtteranceStart::Fresh,
+                    true,
+                )
+                .unwrap();
+
+            let Err(EngineError::Generation(error)) = scheduler.step_quantum() else {
+                panic!("invalid generator progress must become a terminal error");
+            };
+            let expected = match failure {
+                FailurePoint::InvalidPartialDepth(depth) => GenerationError::new(format!(
+                    "partial acceptance depth {depth} is outside repair depths 0..16"
+                )),
+                FailurePoint::IncompleteRepair => GenerationError::new(
+                    "sequential repair did not complete its frame at depth 15",
+                ),
+                _ => unreachable!(),
+            };
+            assert_eq!(error, expected);
+            assert_eq!(scheduler.stream_error(failed), Some(&expected));
+            assert_eq!(scheduler.stream_status(failed), Some(StreamStatus::Failed));
+            assert!(scheduler.streams[&failed].code_frames().is_empty());
+            assert!(matches!(scheduler.streams[&failed].lane, StreamLane::BlockVerify));
+            assert_eq!(scheduler.ready_queue, VecDeque::from([full, repair]));
+            assert_eq!(scheduler.streams[&full].code_frames(), sequential_frames(40, 1));
+            assert_eq!(scheduler.streams[&repair].code_frames(), sequential_frames(42, 1));
+            assert_eq!(scheduler.metrics().total_frames_completed, 2);
+            assert_eq!(scheduler.metrics().total_streams_failed, 1);
+            assert_eq!(scheduler.metrics().total_repair_steps, 1 + failed_repair_steps);
+            assert_eq!(
+                scheduler.metrics().lane2_repair_frames,
+                if failed_repair_steps == 0 { 1 } else { 2 }
+            );
+            finish_healthy(&mut scheduler);
+            assert_eq!(scheduler.take_frames(full).unwrap(), sequential_frames(40, 2));
+            assert_eq!(scheduler.take_frames(repair).unwrap(), sequential_frames(42, 2));
+            assert_eq!(scheduler.streams[&failed].generator.verify_calls, 1);
+            assert_eq!(
+                scheduler.streams[&failed].generator.repair_calls.len() as u64,
+                failed_repair_steps
+            );
+            assert_eq!(scheduler.metrics().total_frames_completed, 4);
+            assert_eq!(scheduler.metrics().total_streams_failed, 1);
+            assert!(scheduler.retire(failed).is_some());
+        }
     }
 }
