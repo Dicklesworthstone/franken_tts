@@ -229,6 +229,36 @@ not override a later synthesis request's target language. Prompt structure is co
 against the pinned source for all choices; multilingual listening quality is not yet
 certified by those structural checks.
 
+### Stream a conversation safely
+
+`ftts talk` keeps a warm model and accepts NDJSON operations on stdin. A first
+`say` chunk with `continue:true` can hold an unfinished word until more text
+arrives. `flush` also starts speech when the entire first chunk is withheld,
+including CJK text without spaces; `cancel` discards that pending text even
+before synthesis starts.
+
+The session retains at most **64 contexts**. Context and correlation identifiers
+are limited to **256 UTF-8 bytes**, voice names or paths to **4096 bytes**, and a
+text operation together with its saved suffix to **64 KiB**. Each wire frame is
+limited to **1 MiB**. Initial text and continuations must also fit the engine's
+token and memory admission limits, including already queued appends. A refused
+operation preserves the previously accepted text so it can be flushed, cancelled,
+or retried with a shorter chunk.
+
+Cancellation receipts include only text that the generator accepted; queueing an
+append alone does not add it to the spoken-prefix estimate. An unexpected engine
+refusal fails the utterance explicitly, and a cancelled or failed turn cannot
+leave an unfinished suffix attached to the next turn. The prefix remains an
+estimate of consumed text, not a word-level alignment of the delivered audio.
+
+Drain both the PCM channel and stdout events while the session runs. Output
+writes, opening an audio pipe, and delivery fences have a **five-second stall
+deadline**. An unconfirmed drain aborts the session with transport exit code `9`
+instead of reporting settled delivery or starting another utterance. Restart the
+process after a transport failure; an OS write already in progress may remain
+blocked until the process exits. Idle input and model loading are not subject to
+this output deadline. Event sequence numbers follow their order on stdout.
+
 ### Give an explicit pronunciation
 
 Use repeatable `--pronounce SURFACE=SPOKEN` rules with `--normalize locale-aware`

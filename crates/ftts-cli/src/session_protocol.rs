@@ -113,9 +113,23 @@ impl SessionTextLedger {
         self.failure.map_or(Ok(()), Err)
     }
 
-    fn fail(&mut self, message: &'static str) -> Result<(), &'static str> {
+    pub(crate) fn fail(&mut self, message: &'static str) -> Result<(), &'static str> {
         self.failure = Some(message);
+        self.pending.clear();
         Err(message)
+    }
+
+    /// Include every queued reservation in the engine's rolling resource check.
+    pub(crate) fn requested_tokens(&self, added: usize) -> Result<u64, &'static str> {
+        self.check_state()?;
+        self.accounted_tokens
+            .checked_add(added)
+            .and_then(|tokens| u64::try_from(tokens).ok())
+            .ok_or("the utterance token count overflowed")
+    }
+
+    pub(crate) fn failure(&self) -> Option<&'static str> {
+        self.failure
     }
 
     /// Reserve before sending a control, then release the mutex before trying the queue.

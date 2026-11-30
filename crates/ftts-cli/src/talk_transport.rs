@@ -521,4 +521,87 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         assert!(transport.check().is_err());
     }
+
+    /// Re-executed with stdout piped and deliberately unread. This reaches a real
+    /// blocking OS write without model weights or a simulated Write implementation.
+    #[test]
+    fn stalled_pipe_child() {
+        let Ok(mode) = std::env::var("FTTS_TEST_STALLED_PIPE_CHILD") else {
+            return;
+        };
+        let transport = Transport::new(Duration::from_secs(1));
+        let (entered, entered_rx) = sync_channel(1);
+        let delivered = Arc::new(AtomicBool::new(false));
+        let writer_delivered = Arc::clone(&delivered);
+        let writer_transport = transport.clone();
+        let writer = transport.spawn_worker("blocked pipe writer", move || {
+            entered.send(()).unwrap();
+            writer_transport.write_chunk(
+                &mut std::io::stdout(),
+                &vec![1; 4 * 1024 * 1024],
+                "blocked pipe write",
+            )?;
+            writer_delivered.store(true, Ordering::Release);
+            Ok(())
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        if mode == "pcm-cancel" {
+            let (queue, _receiver) = sync_channel(1);
+            queue.send(1).unwrap();
+            assert_eq!(
+                transport.send(&queue, 2, || true, "cancelled PCM queue"),
+                Err(TransportError::Cancelled),
+            );
+        }
+        assert!(transport.join_worker(writer, "pipe shutdown").is_err());
+        assert!(!delivered.load(Ordering::Acquire));
+        assert!(transport.check().is_err());
+        let (queue, receiver) = sync_channel(1);
+        assert!(transport.send(&queue, (), || false, "next utterance").is_err());
+        assert!(receiver.try_recv().is_err());
+        // A detached OS writer cannot pin process shutdown, and no successful
+        // delivery or next utterance was authorized before this fatal exit.
+        std::process::exit(9);
+    }
+
+    #[test]
+    fn unread_os_pipes_do_not_pin_cancel_or_shutdown() {
+        use std::process::{Command, Stdio};
+        for mode in ["pcm-cancel", "events-shutdown"] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "talk_transport::tests::stalled_pipe_child",
+                    "--nocapture",
+                ])
+                .env("FTTS_TEST_STALLED_PIPE_CHILD", mode)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    panic!(
+                        "{mode}: unread output pinned process shutdown: {}",
+                        String::from_utf8_lossy(&output.stderr),
+                    );
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(
+                status.code(),
+                Some(9),
+                "{mode}: expected the transport exit code: {}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
 }

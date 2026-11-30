@@ -58,6 +58,7 @@ use ftts_core::{
     BoundedSender, CancellationToken, SynthesisEvent, SynthesisRequest, TextControl, TextPreparer,
     TtsEngine, text_control_queue,
 };
+use ftts_model_qwen::tokenizer::QwenTokenizer;
 
 /// Interactive packet size: the session exists for conversation, so first audio must
 /// not wait for a 4-frame packet (the profile contract, bead frankentts-6xcf).
@@ -124,6 +125,7 @@ struct ActiveUtterance {
     cancellation: CancellationToken,
     /// Queued ids reserve space; only engine-accepted ids enter cancellation receipts.
     text_ledger: Arc<Mutex<SessionTextLedger>>,
+    geometry: ftts_core::PromptGeometry,
     /// Whether the client has finished the stream; later appends are refused.
     text_finished: bool,
     /// A finish accepted by the router but not yet enqueued behind existing text.
@@ -133,7 +135,12 @@ struct ActiveUtterance {
 impl ActiveUtterance {
     /// Refuse a full feed without changing receipt bookkeeping. The caller likewise
     /// keeps its withheld tail until this returns true, so retrying cannot lose text.
-    fn try_append(&mut self, raw: Vec<u32>, wrapped: Vec<u32>) -> Result<bool, FttsError> {
+    fn try_append(
+        &mut self,
+        engine: &TtsEngine,
+        raw: Vec<u32>,
+        wrapped: Vec<u32>,
+    ) -> Result<bool, FttsError> {
         if self.cancellation.is_cancelled() {
             return Err(FttsError::Cancelled("the utterance is ending".to_owned()));
         }
@@ -146,6 +153,19 @@ impl ActiveUtterance {
             let mut receipt = self.text_ledger.lock().map_err(|_| {
                 FttsError::SessionTransport("text receipt accounting lock was poisoned".to_owned())
             })?;
+            if self.cancellation.is_cancelled() {
+                return Err(FttsError::Cancelled("the utterance is ending".to_owned()));
+            }
+            let requested = receipt
+                .requested_tokens(raw.len())
+                .map_err(|message| FttsError::Input(message.to_owned()))?;
+            engine
+                .admit_prompt(self.geometry, requested)
+                .map_err(|error| {
+                    FttsError::Input(format!(
+                        "text append was not accepted: {error}; flush or cancel the current utterance"
+                    ))
+                })?;
             receipt
                 .reserve(raw)
                 .map_err(|message| FttsError::Input(message.to_owned()))?
@@ -322,6 +342,7 @@ struct SpeakJob {
 fn record_text_outcome(
     text_ledger: &Mutex<SessionTextLedger>,
     event: &SynthesisEvent,
+    cancellation: &CancellationToken,
 ) -> Result<(), FttsError> {
     let accepted = match event {
         SynthesisEvent::TextAppendAccepted { added_tokens } => Some(*added_tokens),
@@ -331,11 +352,18 @@ fn record_text_outcome(
     let mut receipt = text_ledger.lock().map_err(|_| {
         FttsError::SessionTransport("text receipt accounting lock was poisoned".to_owned())
     })?;
-    match accepted {
+    let result = match accepted {
         Some(added_tokens) => receipt.accept_next(added_tokens),
-        None => receipt.reject_next(),
+        None => receipt.reject_next().and_then(|()| {
+            receipt.fail(
+                "the engine refused queued text; this utterance must end before more text is accepted",
+            )
+        }),
+    };
+    if result.is_err() {
+        cancellation.cancel();
     }
-    .map_err(|message| FttsError::SessionTransport(message.to_owned()))
+    result.map_err(|message| FttsError::SessionTransport(message.to_owned()))
 }
 
 /// Sink bridging the codec worker to the PCM writer queue.
@@ -749,7 +777,11 @@ pub fn run_talk(
                 let observer_receipt = Arc::clone(&job.text_ledger);
                 let observer_cancellation = job.cancellation.clone();
                 let observer = move |event: SynthesisEvent| {
-                    if let Err(error) = record_text_outcome(&observer_receipt, &event) {
+                    if let Err(error) = record_text_outcome(
+                        &observer_receipt,
+                        &event,
+                        &observer_cancellation,
+                    ) {
                         observer_cancellation.cancel();
                         let mut object = SessionEvent::SessionError
                             .object(&observer_sid, observer_seq.fetch_add(1, Ordering::Relaxed));
@@ -768,24 +800,6 @@ pub fn run_talk(
                         return;
                     }
                     let (object, coalescable) = match event {
-                        SynthesisEvent::TextAppendRejected { requested_tokens } => {
-                            let mut object = SessionEvent::SessionError
-                                .object(&observer_sid, observer_seq.fetch_add(1, Ordering::Relaxed));
-                            object.insert("kind".to_owned(), json!("input"));
-                            object.insert(
-                                "message".to_owned(),
-                                json!(format!(
-                                    "context {observer_context} utterance {observer_utterance}: \
-                                     rolling admission refused an append at {requested_tokens} tokens; \
-                                     the refused text was not consumed"
-                                )),
-                            );
-                            object.insert(
-                                "remediation".to_owned(),
-                                json!("flush or cancel this utterance, wait for its receipt, then retry the refused text in a new utterance"),
-                            );
-                            (object, false)
-                        }
                         SynthesisEvent::TextUnderrun { waited } => {
                             let mut object = SessionEvent::TextUnderrun
                                 .object(&observer_sid, observer_seq.fetch_add(1, Ordering::Relaxed));
@@ -828,6 +842,17 @@ pub fn run_talk(
                 if drain_pcm(&pcm_tx_synth, &synth_transport).is_err() {
                     return;
                 }
+                // A rolling-admission disagreement must not become a successful
+                // completion, even if the generator had already reached EOS.
+                let text_failure = match job.text_ledger.lock() {
+                    Ok(receipt) => receipt.failure(),
+                    Err(_) => Some("text receipt accounting lock was poisoned"),
+                };
+                let result = if let Some(message) = text_failure {
+                    Err(FttsError::Input(message.to_owned()))
+                } else {
+                    result
+                };
                 let outcome = match result.and_then(synth::SynthesizedAudio::into_complete) {
                     Ok(done) => UtteranceOutcome::Complete {
                         frames: done.frames,
@@ -866,8 +891,9 @@ pub fn run_talk(
             &sid,
             &bundle.root.display().to_string(),
             &engine,
-            &loaded,
+            loaded.shared_tokenizer(),
             &normalization,
+            language,
             voices,
             default_context_seed,
             &router_rx,
@@ -967,9 +993,10 @@ fn report_unconsumed_text(
 fn route(
     sid: &str,
     model_label: &str,
-    _engine: &TtsEngine,
-    loaded: &LoadedModel,
+    engine: &TtsEngine,
+    tokenizer: &QwenTokenizer,
     normalization: &ftts_core::NormalizationOptions,
+    language: ftts_core::SynthesisLanguage,
     voices: &dyn Fn(&str) -> Result<Vec<f32>, FttsError>,
     default_context_seed: u64,
     inbox: &Receiver<RouterIn>,
@@ -1046,7 +1073,7 @@ fn route(
                 // EOF == shutdown: cancel anything in flight, EMIT ITS RECEIPT, then end.
                 if let Some(state) = active.take() {
                     state.cancellation.cancel();
-                    settle_utterance(sid, loaded, &state, inbox, events, ledger, next_seq)?;
+                    settle_utterance(sid, tokenizer, &state, inbox, events, ledger, next_seq)?;
                 }
                 break;
             }
@@ -1057,7 +1084,7 @@ fn route(
                 // the handler force-exits). Mirrors the `say` SIGINT contract.
                 if let Some(state) = active.take() {
                     state.cancellation.cancel();
-                    settle_utterance(sid, loaded, &state, inbox, events, ledger, next_seq)?;
+                    settle_utterance(sid, tokenizer, &state, inbox, events, ledger, next_seq)?;
                 }
                 sigint_exit = true;
                 break;
@@ -1067,11 +1094,15 @@ fn route(
                 utterance,
                 outcome,
             } => {
+                let interrupted = matches!(
+                    &outcome,
+                    UtteranceOutcome::Cancelled | UtteranceOutcome::Failed(_)
+                );
                 let state = active.take();
                 report_unconsumed_text(sid, state.as_ref(), &outcome, events, next_seq)?;
                 let receipt = finish_utterance(
                     sid,
-                    loaded,
+                    tokenizer,
                     state.as_ref(),
                     &context,
                     utterance,
@@ -1080,6 +1111,9 @@ fn route(
                     next_seq,
                 );
                 emit(events, receipt, false)?;
+                if interrupted && let Some(context) = contexts.get_mut(&context) {
+                    context.tail.clear();
+                }
             }
             RouterIn::Line(line) => {
                 let trimmed = line.trim();
@@ -1150,7 +1184,7 @@ fn route(
                         }
                         if let Some(state) = active.take() {
                             state.cancellation.cancel();
-                            settle_utterance(sid, loaded, &state, inbox, events, ledger, next_seq)?;
+                            settle_utterance(sid, tokenizer, &state, inbox, events, ledger, next_seq)?;
                         }
                         break;
                     }
@@ -1268,6 +1302,16 @@ fn route(
                                 }
                                 // The receipt follows via Done{Cancelled}.
                             }
+                            _ if contexts.get(&context_name).is_some_and(|state| !state.tail.is_empty()) => {
+                                // A wholly withheld first chunk is accepted session text
+                                // even though no synthesis job exists yet.
+                                if let Some(state) = contexts.get_mut(&context_name) {
+                                    state.tail.clear();
+                                }
+                                if let Some(ack) = maybe_ack(&next_seq) {
+                                    emit(events, ack, false)?;
+                                }
+                            }
                             _ => emit(
                                 events,
                                 error_event(
@@ -1282,10 +1326,17 @@ fn route(
                     }
                     "flush" => match (&mut active, contexts.get_mut(&context_name)) {
                         (Some(utterance), Some(state)) if utterance.context == context_name => {
+                            if utterance.cancellation.is_cancelled() {
+                                emit(events, error_event(
+                                    "ending", "the utterance is ending; this operation was not accepted".to_owned(),
+                                    "start the next say after the receipt", next_seq(),
+                                ), false)?;
+                                continue;
+                            }
                             let append = if state.tail.is_empty() {
                                 Ok(true)
                             } else {
-                                send_append(loaded, normalization, utterance, &state.tail)
+                                send_append(tokenizer, engine, normalization, utterance, &state.tail)
                             };
                             if let Some((kind, message, remediation)) = append_refusal(append) {
                                 emit(
@@ -1337,6 +1388,13 @@ fn route(
                         };
                         match &mut active {
                             Some(utterance) if utterance.context == context_name => {
+                                if utterance.cancellation.is_cancelled() {
+                                    emit(events, error_event(
+                                        "ending", "the utterance is ending; this operation was not accepted".to_owned(),
+                                        "start the next say after the receipt", next_seq(),
+                                    ), false)?;
+                                    continue;
+                                }
                                 if utterance.text_finished {
                                     emit(
                                         events,
@@ -1377,7 +1435,7 @@ fn route(
                                 let append = if head.is_empty() {
                                     Ok(true)
                                 } else {
-                                    send_append(loaded, normalization, utterance, head)
+                                    send_append(tokenizer, engine, normalization, utterance, head)
                                 };
                                 if let Some((kind, message, remediation)) = append_refusal(append) {
                                     emit(
@@ -1444,16 +1502,24 @@ fn route(
                                 }
                                 // Tokenize FIRST: a refused text must not burn an
                                 // utterance index or kill the session (kind "input").
-                                let text_ledger = match chunk_target_ids(
-                                    loaded,
+                                let (text_ledger, geometry) = match chunk_target_ids(
+                                    tokenizer,
                                     &head_owned,
                                     normalization,
                                 )
                                 .and_then(|(raw, wrapped)| {
+                                    let geometry = talk_prompt_geometry(language, !raw.is_empty());
+                                    engine.admit_prompt(
+                                        geometry,
+                                        u64::try_from(wrapped.len()).unwrap_or(u64::MAX),
+                                    ).map_err(|error| FttsError::Input(format!(
+                                        "text was not accepted: {error}"
+                                    )))?;
                                     SessionTextLedger::new(raw, wrapped.len())
+                                        .map(|receipt| (Arc::new(Mutex::new(receipt)), geometry))
                                         .map_err(|message| FttsError::Input(message.to_owned()))
                                 }) {
-                                    Ok(receipt) => Arc::new(Mutex::new(receipt)),
+                                    Ok(admitted) => admitted,
                                     Err(error) => {
                                         emit(
                                             events,
@@ -1490,6 +1556,7 @@ fn route(
                                     feed: feed_tx,
                                     cancellation: cancellation.clone(),
                                     text_ledger: Arc::clone(&text_ledger),
+                                    geometry,
                                     text_finished: false,
                                     finish_pending: false,
                                 };
@@ -1551,12 +1618,11 @@ fn route(
 /// Tokenize one chunk exactly as synthesis does, returning `(raw ids, wrapped ids)` —
 /// wrapped for the engine, raw for the truncation receipt (the wrapper is scaffolding).
 fn chunk_target_ids(
-    loaded: &LoadedModel,
+    tokenizer: &QwenTokenizer,
     text: &str,
     normalization: &ftts_core::NormalizationOptions,
 ) -> Result<(Vec<u32>, Vec<u32>), FttsError> {
-    let prepared = loaded
-        .shared_tokenizer()
+    let prepared = tokenizer
         .prepare(text, normalization)
         .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
     let wrapped =
@@ -1567,20 +1633,37 @@ fn chunk_target_ids(
 /// Try one already-hygienic chunk without parking the control router.
 /// False means the feed is full and neither text nor bookkeeping changed.
 fn send_append(
-    loaded: &LoadedModel,
+    tokenizer: &QwenTokenizer,
+    engine: &TtsEngine,
     normalization: &ftts_core::NormalizationOptions,
     utterance: &mut ActiveUtterance,
     chunk: &str,
 ) -> Result<bool, FttsError> {
-    let (raw, wrapped) = chunk_target_ids(loaded, chunk, normalization)?;
-    utterance.try_append(raw, wrapped)
+    let (raw, wrapped) = chunk_target_ids(tokenizer, chunk, normalization)?;
+    utterance.try_append(engine, raw, wrapped)
+}
+
+/// Streaming x-vector prefill consumes three role rows, the language-dependent codec
+/// header (excluding BOS), and the first target row. Later text feeds generated
+/// positions rather than adding prefill KV.
+fn talk_prompt_geometry(
+    language: ftts_core::SynthesisLanguage,
+    has_target: bool,
+) -> ftts_core::PromptGeometry {
+    ftts_core::PromptGeometry {
+        prefill_positions: 8
+            + u64::from(language != ftts_core::SynthesisLanguage::Auto)
+            + u64::from(has_target),
+        kv_dtype: Some(ftts_core::admission::KvDtype::F32),
+        continuation_prefills_text: false,
+    }
 }
 
 /// Build the terminal receipt for an utterance and clear the active slot.
 #[allow(clippy::too_many_arguments)]
 fn finish_utterance(
     sid: &str,
-    loaded: &LoadedModel,
+    tokenizer: &QwenTokenizer,
     state: Option<&ActiveUtterance>,
     context: &str,
     utterance: u64,
@@ -1628,7 +1711,7 @@ fn finish_utterance(
             object.insert("frames_delivered".to_owned(), json!(frames_delivered));
             object.insert("audio_ms".to_owned(), json!(frames_delivered * 80));
             let prefix = state
-                .map(|active| spoken_prefix(loaded, active, frames_delivered))
+                .map(|active| spoken_prefix(tokenizer, active, frames_delivered))
                 .unwrap_or_else(|| Ok((0, String::new())));
             let (spoken_tokens, spoken_text) = match prefix {
                 Ok(prefix) => prefix,
@@ -1674,7 +1757,7 @@ fn finish_utterance(
 /// frames DELIVERED bound the tokens the listener heard. Decoded defensively — a
 /// partial multi-byte sequence at the cut is dropped rather than emitted as mojibake.
 fn spoken_prefix(
-    loaded: &LoadedModel,
+    tokenizer: &QwenTokenizer,
     active: &ActiveUtterance,
     frames_delivered: u64,
 ) -> Result<(u64, String), FttsError> {
@@ -1691,8 +1774,7 @@ fn spoken_prefix(
         let take = usize::try_from(tokens).unwrap_or(usize::MAX);
         (tokens, ids.iter().copied().take(take).collect::<Vec<u32>>())
     };
-    let text = loaded
-        .shared_tokenizer()
+    let text = tokenizer
         .decode(&prefix_ids)
         .map_err(|error| {
             FttsError::SessionTransport(format!(
@@ -1708,7 +1790,7 @@ fn spoken_prefix(
 /// orchestrator's transcript truncation depends on it even when the session is ending.
 fn settle_utterance(
     sid: &str,
-    loaded: &LoadedModel,
+    tokenizer: &QwenTokenizer,
     state: &ActiveUtterance,
     inbox: &Receiver<RouterIn>,
     events: &EventSender,
@@ -1727,7 +1809,7 @@ fn settle_utterance(
             report_unconsumed_text(sid, Some(state), &outcome, events, next_seq)?;
             let receipt = finish_utterance(
                 sid,
-                loaded,
+                tokenizer,
                 Some(state),
                 &context,
                 utterance,
@@ -1747,6 +1829,18 @@ fn settle_utterance(
 mod tests {
     use super::*;
 
+    fn test_config() -> ftts_core::EngineConfig {
+        let mut config = ftts_core::EngineConfig::default();
+        config.admission.max_new_tokens = 16;
+        config.admission.heuristic_eos_backstop = false;
+        config.admission.budget_bytes = u64::MAX;
+        config
+    }
+
+    fn test_engine() -> TtsEngine {
+        TtsEngine::new(test_config()).unwrap()
+    }
+
     fn active_with_feed() -> (ActiveUtterance, ftts_core::BoundedReceiver<TextControl>) {
         let (feed, receiver) = text_control_queue(1).expect("bounded text feed");
         (
@@ -1756,6 +1850,7 @@ mod tests {
                 feed,
                 cancellation: CancellationToken::new(),
                 text_ledger: Arc::new(Mutex::new(SessionTextLedger::new(vec![10], 9).unwrap())),
+                geometry: talk_prompt_geometry(ftts_core::SynthesisLanguage::Auto, true),
                 text_finished: false,
                 finish_pending: false,
             },
@@ -1816,10 +1911,11 @@ mod tests {
 
     #[test]
     fn unconsumed_queued_text_is_reported_only_for_a_completed_utterance() {
+        let engine = test_engine();
         let transport = Transport::new(Duration::from_secs(1));
         let (events, event_rx) = test_events(&transport, 2);
         let (mut active, receiver) = active_with_feed();
-        assert!(active.try_append(vec![12, 13], vec![312, 313]).unwrap());
+        assert!(active.try_append(&engine, vec![12, 13], vec![312, 313]).unwrap());
         let complete = UtteranceOutcome::Complete {
             frames: 1,
             ttfa_ms: None,
@@ -1858,13 +1954,14 @@ mod tests {
         record_text_outcome(
             &active.text_ledger,
             &SynthesisEvent::TextAppendAccepted { added_tokens: 2 },
+            &active.cancellation,
         )
         .unwrap();
         report_unconsumed_text("test", Some(&active), &complete, &events, &|| 0).unwrap();
         assert!(event_rx.try_recv().is_err());
 
         let (mut empty, _empty_receiver) = active_with_feed();
-        assert!(empty.try_append(Vec::new(), Vec::new()).unwrap());
+        assert!(empty.try_append(&engine, Vec::new(), Vec::new()).unwrap());
         report_unconsumed_text("test", Some(&empty), &complete, &events, &|| 0).unwrap();
         assert!(
             event_rx.try_recv().is_err(),
@@ -1874,9 +1971,10 @@ mod tests {
 
     #[test]
     fn full_text_feed_refuses_without_inflating_receipts_and_accepts_a_retry() {
+        let engine = test_engine();
         let (mut active, receiver) = active_with_feed();
-        assert!(active.try_append(vec![12], vec![312]).unwrap());
-        assert!(!active.try_append(vec![13, 14], vec![313, 314]).unwrap());
+        assert!(active.try_append(&engine, vec![12], vec![312]).unwrap());
+        assert!(!active.try_append(&engine, vec![13, 14], vec![313, 314]).unwrap());
         assert_eq!(receipt_ids(&active), [10]);
         let Some(TextControl::Append(first)) = receiver.try_next().unwrap() else {
             panic!("first queued append");
@@ -1885,11 +1983,12 @@ mod tests {
         record_text_outcome(
             &active.text_ledger,
             &SynthesisEvent::TextAppendAccepted { added_tokens: 1 },
+            &active.cancellation,
         )
         .unwrap();
         assert_eq!(receipt_ids(&active), [10, 12]);
 
-        assert!(active.try_append(vec![13, 14], vec![313, 314]).unwrap());
+        assert!(active.try_append(&engine, vec![13, 14], vec![313, 314]).unwrap());
         assert_eq!(receipt_ids(&active), [10, 12]);
         let Some(TextControl::Append(second)) = receiver.try_next().unwrap() else {
             panic!("retried append");
@@ -1898,6 +1997,7 @@ mod tests {
         record_text_outcome(
             &active.text_ledger,
             &SynthesisEvent::TextAppendAccepted { added_tokens: 2 },
+            &active.cancellation,
         )
         .unwrap();
         assert_eq!(receipt_ids(&active), [10, 12, 13, 14]);
@@ -1905,43 +2005,48 @@ mod tests {
     }
 
     #[test]
-    fn engine_rejected_append_does_not_enter_receipt_or_shift_the_next_acceptance() {
+    fn engine_rejected_append_ends_the_utterance_before_later_text_is_accepted() {
+        let engine = test_engine();
         let (mut active, receiver) = active_with_feed();
-        assert!(active.try_append(vec![12], vec![312]).unwrap());
+        assert!(active.try_append(&engine, vec![12], vec![312]).unwrap());
         assert!(matches!(
             receiver.try_next().unwrap(),
             Some(TextControl::Append(_))
         ));
-        assert!(active.try_append(vec![13], vec![313]).unwrap());
-        record_text_outcome(
-            &active.text_ledger,
-            &SynthesisEvent::TextAppendRejected {
-                requested_tokens: 10,
-            },
-        )
-        .unwrap();
-        assert_eq!(receipt_ids(&active), [10]);
-        assert!(matches!(
-            receiver.try_next().unwrap(),
-            Some(TextControl::Append(_))
-        ));
-        record_text_outcome(
-            &active.text_ledger,
-            &SynthesisEvent::TextAppendAccepted { added_tokens: 1 },
-        )
-        .unwrap();
-        assert_eq!(receipt_ids(&active), [10, 13]);
+        assert!(active.try_append(&engine, vec![13], vec![313]).unwrap());
+        assert!(
+            record_text_outcome(
+                &active.text_ledger,
+                &SynthesisEvent::TextAppendRejected {
+                    requested_tokens: 10,
+                },
+                &active.cancellation,
+            )
+            .is_err()
+        );
+        assert!(active.cancellation.is_cancelled());
+        assert!(active.text_ledger.lock().unwrap().admitted_ids().is_err());
+        assert!(active.try_append(&engine, vec![14], vec![314]).is_err());
+        assert!(
+            record_text_outcome(
+                &active.text_ledger,
+                &SynthesisEvent::TextAppendAccepted { added_tokens: 1 },
+                &active.cancellation,
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn pending_finish_follows_accepted_text_exactly_once() {
+        let engine = test_engine();
         let (mut active, receiver) = active_with_feed();
-        assert!(active.try_append(vec![12], vec![312]).unwrap());
+        assert!(active.try_append(&engine, vec![12], vec![312]).unwrap());
         active.request_finish();
         active.request_finish();
         assert!(active.text_finished);
         assert!(active.finish_pending);
-        assert!(active.try_append(vec![13], vec![313]).is_err());
+        assert!(active.try_append(&engine, vec![13], vec![313]).is_err());
         assert_eq!(receipt_ids(&active), [10]);
         assert!(matches!(
             receiver.try_next().unwrap(),
@@ -1963,8 +2068,9 @@ mod tests {
     fn full_text_feed_does_not_delay_a_router_cancel_or_send_a_late_finish() {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
+            let engine = test_engine();
             let (mut utterance, receiver) = active_with_feed();
-            assert!(utterance.try_append(vec![12], vec![312]).unwrap());
+            assert!(utterance.try_append(&engine, vec![12], vec![312]).unwrap());
             utterance.request_finish();
             let cancellation = utterance.cancellation.clone();
             let mut active = Some(utterance);
@@ -1985,7 +2091,7 @@ mod tests {
             let utterance = active.as_mut().unwrap();
             utterance.retry_finish();
             assert!(!utterance.finish_pending);
-            assert!(utterance.try_append(vec![13], vec![313]).is_err());
+            assert!(utterance.try_append(&engine, vec![13], vec![313]).is_err());
             assert!(matches!(
                 receiver.try_next().unwrap(),
                 Some(TextControl::Append(_))
@@ -2002,16 +2108,312 @@ mod tests {
 
     #[test]
     fn disconnected_feed_does_not_count_text_and_owner_drop_cancels_work() {
+        let engine = test_engine();
         let (mut active, receiver) = active_with_feed();
         let cancellation = active.cancellation.clone();
         drop(receiver);
-        assert!(active.try_append(vec![12], vec![312]).is_err());
+        assert!(active.try_append(&engine, vec![12], vec![312]).is_err());
         assert_eq!(receipt_ids(&active), [10]);
         active.request_finish();
         assert!(!active.finish_pending);
         assert!(!cancellation.is_cancelled());
         drop(active);
         assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn pending_appends_reserve_the_actual_engine_memory_budget() {
+        let mut config = test_config();
+        config.admission.max_new_tokens = 512;
+        config.admission.heuristic_eos_backstop = true;
+        let geometry = talk_prompt_geometry(ftts_core::SynthesisLanguage::Auto, true);
+        let unbounded = TtsEngine::new(config.clone()).unwrap();
+        config.admission.budget_bytes = unbounded
+            .admit_prompt(geometry, 10)
+            .unwrap()
+            .predicted_peak_bytes;
+        let engine = TtsEngine::new(config).unwrap();
+        let (mut active, receiver) = active_with_feed();
+        assert!(active.try_append(&engine, vec![12], vec![312]).unwrap());
+        assert!(matches!(
+            active.try_append(&engine, vec![13], vec![313]),
+            Err(FttsError::Input(_))
+        ));
+        assert_eq!(
+            active.text_ledger.lock().unwrap().requested_tokens(0).unwrap(),
+            10
+        );
+        assert_eq!(receipt_ids(&active), [10]);
+        assert!(matches!(
+            receiver.try_next().unwrap(),
+            Some(TextControl::Append(_))
+        ));
+        assert!(receiver.try_next().unwrap().is_none());
+    }
+
+    fn test_tokenizer() -> QwenTokenizer {
+        QwenTokenizer::from_files(
+            ftts_model_qwen::tokenizer::TokenizerFiles {
+                vocab_json: r#"{"a":0,"b":1,"Ġ":2,"ä":3,"¸":4,"Ń":5}"#,
+                merges_txt: "#version: 0.2\n",
+                tokenizer_config_json: r#"{"added_tokens_decoder":{}}"#,
+            },
+            ftts_model_qwen::tokenizer::TokenizerRegex::Official,
+        )
+        .expect("small real tokenizer")
+    }
+
+    type RouterScriptResult = (Vec<Value>, Vec<(String, u64, u64)>, usize);
+
+    fn run_router_script(operations: Vec<Value>) -> RouterScriptResult {
+        run_router_script_with(operations, test_config(), None)
+    }
+
+    /// Run the real router with a tiny tokenizer and a cancellable fake synthesis
+    /// worker. A scripted first failure lets the next turn test terminal cleanup.
+    fn run_router_script_with(
+        operations: Vec<Value>,
+        config: ftts_core::EngineConfig,
+        failure_followup: Option<Vec<Value>>,
+    ) -> RouterScriptResult {
+        let (done_tx, done_rx) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let engine = TtsEngine::new(config).unwrap();
+            let tokenizer = test_tokenizer();
+            let (router_tx, router_rx) = sync_channel(operations.len() + 4);
+            for operation in operations {
+                router_tx
+                    .send(RouterIn::Line(operation.to_string()))
+                    .unwrap();
+            }
+            let transport = Transport::new(Duration::from_secs(5));
+            let (events, event_rx) = test_events(&transport, EVENT_QUEUE_LINES);
+            let (jobs, job_rx) = sync_channel::<SpeakJob>(1);
+            let (pcm, _pcm_rx) = sync_channel(PCM_QUEUE_PACKETS);
+            let synthesis = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut failure_followup = failure_followup;
+                while let Ok(job) = job_rx.recv() {
+                    let failed = failure_followup.take();
+                    if failed.is_none() {
+                        while !job.cancellation.is_cancelled() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    seen.push((
+                        job.text,
+                        job.utterance,
+                        job.text_ledger.lock().unwrap().requested_tokens(0).unwrap(),
+                    ));
+                    router_tx
+                        .send(RouterIn::Done {
+                            context: job.context,
+                            utterance: job.utterance,
+                            outcome: if failed.is_some() {
+                                UtteranceOutcome::Failed("scripted model failure".to_owned())
+                            } else {
+                                UtteranceOutcome::Cancelled
+                            },
+                        })
+                        .unwrap();
+                    if let Some(followup) = failed {
+                        for operation in followup {
+                            router_tx
+                                .send(RouterIn::Line(operation.to_string()))
+                                .unwrap();
+                        }
+                    }
+                }
+                seen
+            });
+            let voice_calls = std::cell::Cell::new(0_usize);
+            let voices = |_voice: &str| {
+                voice_calls.set(voice_calls.get() + 1);
+                Ok(vec![0.0; 1024])
+            };
+            let seq = std::cell::Cell::new(0_u64);
+            let next_seq = || {
+                let current = seq.get();
+                seq.set(current + 1);
+                current
+            };
+            route(
+                "test-session",
+                "no-model",
+                &engine,
+                &tokenizer,
+                &ftts_core::NormalizationOptions::default(),
+                ftts_core::SynthesisLanguage::English,
+                &voices,
+                0,
+                &router_rx,
+                &events,
+                &jobs,
+                &pcm,
+                &DeliveryLedger::default(),
+                &next_seq,
+            )
+            .expect("rejected input preserves the session");
+            drop(jobs);
+            drop(events);
+            let seen = synthesis.join().unwrap();
+            let emitted = event_rx.into_iter().map(Value::Object).collect();
+            done_tx.send((emitted, seen, voice_calls.get())).unwrap();
+        });
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rejected input must leave cancel and shutdown responsive");
+        worker.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn withheld_cjk_can_be_flushed_without_starting_an_earlier_job() {
+        let (events, jobs, _) = run_router_script(vec![
+            json!({"op":"open", "context":"c"}),
+            json!({"op":"say", "context":"c", "text":"中", "continue":true}),
+            json!({"op":"flush", "context":"c", "id":"flush"}),
+            json!({"op":"cancel", "context":"c"}),
+            json!({"op":"shutdown"}),
+        ]);
+        assert_eq!(jobs, [("中".to_owned(), 0, 11)]);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "flush")
+        );
+        assert!(!events.iter().any(|event| event["event"] == "session_error"));
+    }
+
+    #[test]
+    fn withheld_text_remains_retryable_after_tokenization_failure() {
+        let (events, jobs, _) = run_router_script(vec![
+            json!({"op":"open", "context":"c"}),
+            json!({"op":"say", "context":"c", "text":"a", "continue":true}),
+            json!({"op":"say", "context":"c", "text":"z", "id":"bad"}),
+            json!({"op":"flush", "context":"c", "id":"flush"}),
+            json!({"op":"cancel", "context":"c"}),
+            json!({"op":"shutdown"}),
+        ]);
+        assert_eq!(jobs, [("a".to_owned(), 0, 9)]);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "session_error" && event["kind"] == "input")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "bad")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "flush")
+        );
+    }
+
+    #[test]
+    fn repeated_cjk_fragments_hit_the_tail_bound_and_cancel_discards_them() {
+        let chunk = "中".repeat(1024);
+        let mut operations = vec![json!({"op":"open", "context":"c"})];
+        for _ in 0..(crate::session_protocol::MAX_SESSION_TEXT_BYTES / chunk.len() + 3) {
+            operations.push(json!({"op":"say", "context":"c", "text":chunk, "continue":true}));
+        }
+        operations.extend([
+            json!({"op":"cancel", "context":"c", "id":"clear"}),
+            json!({"op":"say", "context":"c", "text":"a"}),
+            json!({"op":"cancel", "context":"c"}),
+            json!({"op":"shutdown"}),
+        ]);
+        let (events, jobs, _) = run_router_script(operations);
+        assert_eq!(jobs, [("a".to_owned(), 0, 9)]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "session_error")
+                .count(),
+            3
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "clear")
+        );
+        assert_eq!(events.last().unwrap()["event"], "session_end");
+    }
+
+    #[test]
+    fn cancelled_utterances_refuse_wholly_withheld_continuations_and_empty_flushes() {
+        let (events, jobs, _) = run_router_script(vec![
+            json!({"op":"open", "context":"c"}),
+            json!({"op":"say", "context":"c", "text":"a ", "continue":true}),
+            json!({"op":"cancel", "context":"c"}),
+            json!({"op":"say", "context":"c", "text":"b", "continue":true, "id":"late"}),
+            json!({"op":"flush", "context":"c", "id":"late-flush"}),
+            json!({"op":"shutdown"}),
+        ]);
+        assert_eq!(jobs, [("a".to_owned(), 0, 9)]);
+        assert!(
+            !events.iter().any(|event| event["event"] == "ack"
+                && (event["id"] == "late" || event["id"] == "late-flush"))
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "session_error" && event["kind"] == "ending")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn initial_resource_refusal_does_not_acknowledge_or_start_text() {
+        let mut config = test_config();
+        config.admission.budget_bytes = 1;
+        let (events, jobs, _) = run_router_script_with(
+            vec![
+                json!({"op":"open", "context":"c"}),
+                json!({"op":"say", "context":"c", "text":"a", "id":"too-large"}),
+                json!({"op":"shutdown"}),
+            ],
+            config,
+            None,
+        );
+        assert!(jobs.is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "session_error" && event["kind"] == "input")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "too-large")
+        );
+    }
+
+    #[test]
+    fn failed_utterance_cannot_leak_its_tail_into_the_next_turn() {
+        let (events, jobs, _) = run_router_script_with(
+            vec![
+                json!({"op":"open", "context":"c"}),
+                json!({"op":"say", "context":"c", "text":"a b", "continue":true}),
+            ],
+            test_config(),
+            Some(vec![
+                json!({"op":"say", "context":"c", "text":"a"}),
+                json!({"op":"cancel", "context":"c"}),
+                json!({"op":"shutdown"}),
+            ]),
+        );
+        assert_eq!(jobs, [("a".to_owned(), 0, 9), ("a".to_owned(), 1, 9)]);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "session_error" && event["kind"] == "synthesis")
+        );
+        assert_eq!(events.last().unwrap()["event"], "session_end");
     }
 
     #[derive(Clone, Default)]
@@ -2102,6 +2504,55 @@ mod tests {
             },
             receiver,
         )
+    }
+
+    #[test]
+    fn event_sequences_follow_wire_order_after_reordered_producers_and_dropped_progress() {
+        let transport = Transport::new(Duration::from_secs(2));
+        let (events, event_rx) = test_events(&transport, 2);
+        let mut constructed_first = SessionEvent::Ack.object("test-session", 10);
+        constructed_first.insert("id".to_owned(), json!("constructed-first"));
+        constructed_first.insert("op".to_owned(), json!("say"));
+        let mut constructed_second = SessionEvent::Ack.object("test-session", 11);
+        constructed_second.insert("id".to_owned(), json!("constructed-second"));
+        constructed_second.insert("op".to_owned(), json!("say"));
+
+        // A producer can pause after constructing its event while another enqueues.
+        // Fill the queue before starting the writer to make this interleaving exact.
+        emit(&events, constructed_second, false).unwrap();
+        emit(&events, constructed_first, false).unwrap();
+        emit(
+            &events,
+            SessionEvent::TextUnderrun.object("test-session", 12),
+            true,
+        )
+        .unwrap();
+        let output = CapturedPcm::default();
+        let captured = output.clone();
+        let writer_transport = transport.clone();
+        let writer = transport.spawn_worker("test event writer", move || {
+            event_writer_loop(output, event_rx, &writer_transport)
+        });
+        let mut after_drop = SessionEvent::Ack.object("test-session", 13);
+        after_drop.insert("id".to_owned(), json!("after-drop"));
+        after_drop.insert("op".to_owned(), json!("say"));
+        emit(&events, after_drop, false).unwrap();
+        drop(events);
+        transport.join_worker(writer, "test event writer").unwrap();
+
+        let bytes = captured.0.lock().unwrap();
+        let wire: Vec<Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(wire.len(), 3, "the full queue shed only the progress event");
+        assert_eq!(wire[0]["id"], "constructed-second");
+        assert_eq!(wire[1]["id"], "constructed-first");
+        assert_eq!(wire[2]["id"], "after-drop");
+        for (sequence, event) in wire.iter().enumerate() {
+            assert_eq!(event["seq"], json!(sequence));
+        }
     }
 
     fn test_audio(utterance: u64) -> PcmJob {
