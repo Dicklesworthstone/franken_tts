@@ -2,6 +2,7 @@
 
 import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
+import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { PRESETS, PREVIEW_SENTENCE, previewClipUrl } from "./voices.js?v=@SITEV@";
 import {
   SYNTHESIS_LANGUAGES,
@@ -52,6 +53,34 @@ const ui = Object.fromEntries(
   ].map((id) => [id.replace(/-([a-z])/g, (_, c) => c.toUpperCase()), document.getElementById(id)]),
 );
 
+// Keep readiness separate from button state: asynchronous completions must not
+// re-enable a model whose cold embedding cache has just been removed.
+let engineReady = false;
+let engineBusy = false;
+let modelLoading = false;
+let cacheClearing = false;
+let recordingState = "idle";
+const RECORDING_NEEDS_MODEL = "Load the model before recording your voice.";
+
+function engineOccupied() {
+  return engineBusy || modelLoading || cacheClearing || recordingState !== "idle";
+}
+
+function updateEngineControls() {
+  const occupied = engineOccupied();
+  ui.speak.disabled = !engineReady || occupied;
+  ui.record.disabled = recordingState === "recording" ? false : !engineReady || occupied;
+  ui.loadModel.disabled = occupied;
+  ui.clearCache.disabled = occupied;
+  ui.consentYes.disabled = occupied;
+  ui.record.title = !engineReady ? RECORDING_NEEDS_MODEL : "Record a reference for your cloned voice";
+  if (recordingState === "idle") {
+    if (!engineReady && !occupied) ui.recordStatus.textContent = RECORDING_NEEDS_MODEL;
+    else if (ui.recordStatus.textContent === RECORDING_NEEDS_MODEL) ui.recordStatus.textContent = "";
+  }
+}
+updateEngineControls();
+
 const worker = new Worker("./engine-worker.js?v=@SITEV@", { type: "module" });
 const pending = new Map();
 let requestCounter = 0;
@@ -74,6 +103,8 @@ function call(type, payload = {}, transfer = [], onProgress) {
       ? setTimeout(() => {
           if (!pending.has(key)) return;
           pending.delete(key);
+          engineReady = false;
+          updateEngineControls();
           recordStage(`watchdog:${type}`);
           reject(
             new Error(
@@ -237,6 +268,8 @@ worker.onmessage = ({ data }) => {
 // a top-level import error in the worker script previously left `call("init")` pending
 // forever and the page stuck on "Model not loaded." with zero error surface.
 function failAllPending(reason) {
+  engineReady = false;
+  updateEngineControls();
   const error = reason instanceof Error ? reason : new Error(String(reason));
   for (const [, entry] of pending) entry.reject(error);
   pending.clear();
@@ -421,27 +454,33 @@ ui.player.addEventListener("play", stopPreview);
 /// engine is busy for those seconds, so the main Synthesize control waits too rather than
 /// queueing a second job behind this one.
 async function clonedPreviewUrl() {
-  if (!clonedVector) return null;
-  if (clonedPreview?.vector === clonedVector) return clonedPreview.url;
-  ui.speak.disabled = true;
+  const voiceVector = clonedVector;
+  if (!voiceVector) return null;
+  if (clonedPreview?.vector === voiceVector) return clonedPreview.url;
+  if (!engineReady || engineOccupied()) return null;
+  engineBusy = true;
+  updateEngineControls();
   ui.synthStatus.textContent = `synthesizing a preview of “${clonedName}”… (a few seconds)`;
   try {
     const { pcm, sampleRate } = await call("synthesize", {
       text: PREVIEW_SENTENCE,
       seed: 0,
-      voiceVector: clonedVector,
+      voiceVector,
       language: DEFAULT_SYNTHESIS_LANGUAGE,
     });
+    // A reply belongs to the voice captured at submission, even if a later
+    // enrollment or restored shared voice changed the selection while it ran.
+    if (clonedVector !== voiceVector) return null;
     if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
     clonedPreview = {
-      vector: clonedVector,
+      vector: voiceVector,
       url: URL.createObjectURL(pcmToWavBlob(new Float32Array(pcm), sampleRate)),
     };
     return clonedPreview.url;
   } finally {
     ui.synthStatus.textContent = "";
-    // Only reachable while the engine was loaded and idle (that is when the control is enabled).
-    ui.speak.disabled = false;
+    engineBusy = false;
+    updateEngineControls();
   }
 }
 
@@ -551,7 +590,7 @@ async function boot() {
       `automatically this time. Press “Download &amp; load model…” to try again, or ` +
       `<a href="reset.html">clear the cached model</a> if it keeps failing.`;
     ui.loadModel.classList.remove("hidden");
-    ui.loadModel.disabled = false;
+    updateEngineControls();
     return;
   }
   if (crash) {
@@ -670,8 +709,11 @@ async function downloadModel(onProgress) {
 }
 
 async function loadFromStore() {
+  if (engineOccupied()) return;
+  modelLoading = true;
+  engineReady = false;
+  updateEngineControls();
   releasePageMemoryForEngine();
-  ui.loadModel.disabled = true;
   ui.loadModel.classList.add("hidden");
   try {
     const files = await downloadModel(({ bytesDone, bytesTotal, phase, asset }) => {
@@ -698,11 +740,13 @@ async function loadFromStore() {
         : "Model loaded (single thread).") +
       (engineRoute ? ` int8 route: ${engineRoute}.` : "") +
       " Ready to speak.";
-    ui.speak.disabled = false;
+    engineReady = true;
   } catch (error) {
     showError(error);
-    ui.loadModel.disabled = false;
     ui.loadModel.classList.remove("hidden");
+  } finally {
+    modelLoading = false;
+    updateEngineControls();
   }
 }
 
@@ -850,6 +894,7 @@ function drawWaveform(samples) {
 // explicit consent, and progress then reports rate and estimated time remaining from a
 // rolling throughput window.
 ui.loadModel.addEventListener("click", () => {
+  if (engineOccupied()) return;
   clearError();
   ui.consent.classList.remove("hidden");
   ui.loadModel.classList.add("hidden");
@@ -861,8 +906,12 @@ ui.consentNo.addEventListener("click", () => {
 });
 
 ui.consentYes.addEventListener("click", async () => {
+  if (engineOccupied()) return;
+  modelLoading = true;
+  engineReady = false;
+  updateEngineControls();
+  releasePageMemoryForEngine();
   ui.consent.classList.add("hidden");
-  ui.loadModel.disabled = true;
   const samples = [];
   const eta = (bytesDone, bytesTotal) => {
     const now = performance.now();
@@ -903,17 +952,21 @@ ui.consentYes.addEventListener("click", async () => {
         : "Model loaded (single thread).") +
       (engineRoute ? ` int8 route: ${engineRoute}.` : "") +
       " Ready to speak.";
-    ui.speak.disabled = false;
+    engineReady = true;
   } catch (error) {
     showError(error);
-    ui.loadModel.disabled = false;
     ui.loadModel.classList.remove("hidden");
+  } finally {
+    modelLoading = false;
+    updateEngineControls();
   }
 });
 
 ui.speak.addEventListener("click", async () => {
+  if (!engineReady || engineOccupied()) return;
   clearError();
-  ui.speak.disabled = true;
+  engineBusy = true;
+  updateEngineControls();
   ui.synthBar.style.width = "10%";
   const startedAt = performance.now();
   const ticker = setInterval(() => {
@@ -975,7 +1028,8 @@ ui.speak.addEventListener("click", async () => {
     showError(error);
   } finally {
     clearInterval(ticker);
-    ui.speak.disabled = false;
+    engineBusy = false;
+    updateEngineControls();
   }
 });
 
@@ -992,63 +1046,47 @@ const ENROLLMENT_SCRIPT =
   "station.\n\nWhen the sunlight strikes raindrops in the air, they act as a prism and " +
   "form a rainbow. The rainbow is a division of white light into many beautiful colors.";
 
-let recorder = null; // {stop: () => void} while a recording is live
-
-ui.record.addEventListener("click", async () => {
-  clearError();
-  if (recorder) {
-    recorder.stop();
-    return;
-  }
-  // Hoisted out of the `try` so the catch can release them: without this, a failure after
-  // `getUserMedia` (an AudioContext that rejects the 24 kHz rate, a retired API) left the
-  // microphone LIVE — OS recording indicator on — until reload, on a page whose whole
-  // pitch is that nothing leaves the tab.
-  let stream = null;
-  let context = null;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    context = new AudioContext({ sampleRate: 24000 });
-    const source = context.createMediaStreamSource(stream);
-    const recorderNode = context.createScriptProcessor(4096, 1, 1);
-    const chunks = [];
-    recorderNode.onaudioprocess = (event) => {
-      chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-    };
-    source.connect(recorderNode);
-    recorderNode.connect(context.destination);
-
-    ui.script.textContent = ENROLLMENT_SCRIPT;
-    ui.scriptWrap.classList.remove("hidden");
-    ui.record.textContent = "⏹ Stop recording";
-    const startedAt = performance.now();
-    const ticker = setInterval(() => {
-      ui.recordStatus.textContent = `recording… ${((performance.now() - startedAt) / 1000).toFixed(0)}s. Read the script aloud, then press Stop`;
-    }, 500);
-
-    const finish = async () => {
-      clearInterval(ticker);
-      recorder = null;
-      ui.record.textContent = "🎙 Record & clone my voice";
-      ui.scriptWrap.classList.add("hidden");
-      recorderNode.disconnect();
-      source.disconnect();
-      for (const track of stream.getTracks()) track.stop();
-      await context.close();
-
-      const total = chunks.reduce((n, c) => n + c.length, 0);
-      if (total < 24000 * 3) {
-        ui.recordStatus.textContent = "";
-        throw new Error("recording too short; read at least a few seconds of the script");
+function makeVoiceRecorder() {
+  return createVoiceRecorder({
+    isReady: () => engineReady && !engineBusy && !modelLoading && !cacheClearing,
+    getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+    createAudioContext: (options) => new AudioContext(options),
+    enroll: async (pcm) => {
+      engineBusy = true;
+      updateEngineControls();
+      try {
+        return await call("enroll", { pcm: pcm.buffer }, [pcm.buffer]);
+      } finally {
+        engineBusy = false;
+        updateEngineControls();
       }
-      const pcm = new Float32Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        pcm.set(chunk, offset);
-        offset += chunk.length;
+    },
+    onState: (state) => {
+      recordingState = state;
+      ui.scriptWrap.classList.toggle("hidden", state !== "recording");
+      if (state === "recording") {
+        ui.script.textContent = ENROLLMENT_SCRIPT;
+        ui.record.textContent = "⏹ Stop recording";
+        ui.recordStatus.textContent = "recording… Read the script aloud, then press Stop.";
+      } else if (state === "acquiring") {
+        ui.record.textContent = "Waiting for microphone…";
+        ui.recordStatus.textContent = "Allow microphone access to start recording.";
+      } else if (state === "enrolling") {
+        ui.record.textContent = "Cloning your voice…";
+        ui.recordStatus.textContent = "computing your voice vector…";
+      } else {
+        ui.record.textContent = "🎙 Record & clone my voice";
+        if (state === "disposed") ui.recordStatus.textContent = "";
       }
-      ui.recordStatus.textContent = "computing your voice vector…";
-      const { vector } = await call("enroll", { pcm: pcm.buffer }, [pcm.buffer]);
+      updateEngineControls();
+    },
+    onProgress: (seconds) => {
+      ui.recordStatus.textContent =
+        `recording… ${Math.floor(seconds)}s / 60s. Read the script aloud, then press Stop.`;
+    },
+    onComplete: ({ vector }) => {
+      if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
+      clonedPreview = null;
       clonedVector = new Float32Array(vector);
       clonedName = (ui.cloneName.value || "my voice").trim().slice(0, 40);
       const clonedOption = [...ui.voice.options].find((o) => o.value === "__cloned__");
@@ -1057,23 +1095,28 @@ ui.record.addEventListener("click", async () => {
       ui.voice.value = "__cloned__";
       updateVoiceCharacter();
       ui.recordStatus.textContent = `cloned: “${clonedName}” is selected.`;
-    };
-    const session = { stop: () => finish().catch(showError) };
-    recorder = session;
-    // Backstop: the script reads in about half a minute; stop automatically at 60 s, which
-    // leaves room for slow readers. Guarded so a stale timer from an earlier recording can
-    // never stop a later one.
-    setTimeout(() => {
-      if (recorder === session) session.stop();
-    }, 60_000);
-  } catch (error) {
-    for (const track of stream?.getTracks() ?? []) track.stop();
-    await context?.close().catch(() => {});
-    showError(error);
-    ui.recordStatus.textContent = "";
-    recorder = null;
-    ui.record.textContent = "🎙 Record & clone my voice";
-  }
+    },
+    onError: (error) => {
+      ui.recordStatus.textContent = "";
+      showError(error);
+    },
+  });
+}
+
+let voiceRecorder = makeVoiceRecorder();
+ui.record.addEventListener("click", () => {
+  clearError();
+  if (voiceRecorder.state === "recording") void voiceRecorder.stop();
+  else void voiceRecorder.start();
+});
+// A permission prompt can resolve after navigation. Dispose owns that late
+// stream too; a page restored from the back/forward cache gets a fresh controller.
+window.addEventListener("pagehide", () => { void voiceRecorder.dispose(); });
+window.addEventListener("pageshow", () => {
+  if (voiceRecorder.state !== "disposed") return;
+  recordingState = "idle";
+  voiceRecorder = makeVoiceRecorder();
+  updateEngineControls();
 });
 
 ui.download.addEventListener("click", () => {
@@ -1218,11 +1261,23 @@ function applySharedFragment() {
 }
 
 ui.clearCache.addEventListener("click", async () => {
-  await clearCache();
-  ui.dlStatus.textContent = "Model cache cleared.";
-  ui.dlBar.style.width = "0%";
-  ui.speak.disabled = true;
-  ui.loadModel.disabled = false;
+  if (engineOccupied()) return;
+  clearError();
+  cacheClearing = true;
+  // Even a partially failed deletion may have removed cold embedding rows.
+  engineReady = false;
+  updateEngineControls();
+  try {
+    await clearCache();
+    ui.dlStatus.textContent = "Model cache cleared.";
+    ui.dlBar.style.width = "0%";
+  } catch (error) {
+    showError(error);
+  } finally {
+    cacheClearing = false;
+    ui.loadModel.classList.remove("hidden");
+    updateEngineControls();
+  }
 });
 
 function pcmToWavBlob(samples, sampleRate) {

@@ -1,0 +1,499 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import {
+  createVoiceRecorder,
+  RECORDING_SAMPLE_RATE,
+  MIN_RECORDING_SAMPLES,
+  MAX_RECORDING_SAMPLES,
+} from "./recording.js";
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function fixture(options = {}) {
+  const events = [], errors = [], completions = [], enrolled = [], timers = new Map();
+  let nextTimer = 0, mediaCalls = 0, contextCalls = 0;
+  const track = { stop: () => events.push("track:stop") };
+  const stream = { getTracks: () => [track] };
+  const source = {
+    connect: () => events.push("source:connect"),
+    disconnect: () => events.push("source:disconnect"),
+  };
+  const node = {
+    onaudioprocess: null,
+    connect: () => events.push("node:connect"),
+    disconnect: () => events.push("node:disconnect"),
+  };
+  const context = {
+    sampleRate: options.sampleRate ?? RECORDING_SAMPLE_RATE,
+    state: options.suspended ? "suspended" : "running",
+    destination: {},
+    createMediaStreamSource: () => source,
+    createScriptProcessor: () => {
+      if (options.processorError) throw options.processorError;
+      return node;
+    },
+    resume: () => options.resume?.promise ?? Promise.resolve(),
+    close: () => {
+      events.push("context:close");
+      return options.close?.promise ?? Promise.resolve();
+    },
+  };
+  const recorder = createVoiceRecorder({
+    isReady: () => options.ready !== false,
+    getUserMedia: () => {
+      mediaCalls += 1;
+      return options.permission?.promise ?? Promise.resolve(stream);
+    },
+    createAudioContext: () => { contextCalls += 1; return context; },
+    enroll: (pcm) => {
+      events.push("enroll");
+      enrolled.push(pcm);
+      return options.enrollment?.promise ?? Promise.resolve("voice");
+    },
+    onState: (state) => events.push("state:" + state),
+    onProgress: (seconds) => events.push("progress:" + seconds),
+    onComplete: (result) => completions.push(result),
+    onError: (error) => errors.push(error),
+    setTimer: (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
+    clearTimer: (id) => timers.delete(id),
+  });
+  return {
+    recorder, events, errors, completions, enrolled, timers, node, stream, context,
+    get mediaCalls() { return mediaCalls; },
+    get contextCalls() { return contextCalls; },
+    push: (pcm) => node.onaudioprocess?.({ inputBuffer: { getChannelData: () => pcm } }),
+  };
+}
+
+test("recording refuses an unloaded or busy engine before asking for the microphone", async () => {
+  const f = fixture({ ready: false });
+  assert.equal(await f.recorder.start(), false);
+  assert.equal(f.mediaCalls, 0);
+  assert.equal(f.recorder.state, "idle");
+  assert.match(f.errors[0].message, /Load the model/);
+});
+
+test("a pending permission prompt owns the session and rejects repeated start", async () => {
+  const permission = deferred();
+  const f = fixture({ permission });
+  const first = f.recorder.start();
+  assert.equal(f.recorder.state, "acquiring");
+  assert.equal(await f.recorder.start(), false);
+  assert.equal(f.mediaCalls, 1);
+  permission.resolve(f.stream);
+  assert.equal(await first, true);
+  assert.equal(await f.recorder.start(), false);
+  assert.equal(f.recorder.state, "recording");
+  await f.recorder.dispose();
+  assert.equal(f.events.filter((v) => v === "track:stop").length, 1);
+  assert.equal(f.events.filter((v) => v === "context:close").length, 1);
+});
+
+test("normal enrollment copies samples, stops every media resource, and completes once", async () => {
+  const f = fixture();
+  await f.recorder.start();
+  const samples = new Float32Array(MIN_RECORDING_SAMPLES).fill(0.25);
+  f.push(samples);
+  samples.fill(0.75); // AudioBuffer storage is reused by the browser.
+  await f.recorder.stop();
+  assert.equal(f.enrolled.length, 1);
+  assert.equal(f.enrolled[0].length, MIN_RECORDING_SAMPLES);
+  assert.equal(f.enrolled[0][0], 0.25);
+  assert.equal(f.enrolled[0].at(-1), 0.25);
+  assert.deepEqual(f.completions, ["voice"]);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.recorder.state, "idle");
+  assert.equal(f.node.onaudioprocess, null);
+  assert.equal(f.timers.size, 0);
+  assert.ok(f.events.indexOf("track:stop") < f.events.indexOf("enroll"));
+  assert.ok(f.events.indexOf("context:close") < f.events.indexOf("enroll"));
+  assert.ok(f.events.includes("source:disconnect"));
+  assert.ok(f.events.includes("node:disconnect"));
+});
+
+test("a short recording releases the microphone without starting enrollment", async () => {
+  const f = fixture();
+  await f.recorder.start();
+  f.push(new Float32Array(MIN_RECORDING_SAMPLES - 1));
+  await f.recorder.stop();
+  assert.equal(f.enrolled.length, 0);
+  assert.equal(f.recorder.state, "idle");
+  assert.match(f.errors[0].message, /too short/);
+  assert.ok(f.events.includes("track:stop"));
+});
+
+test("a model lost during recording is refused before sending the reference to the engine", async () => {
+  const options = { ready: true };
+  const f = fixture(options);
+  await f.recorder.start();
+  f.push(new Float32Array(MIN_RECORDING_SAMPLES));
+  options.ready = false;
+  await f.recorder.stop();
+  assert.equal(f.enrolled.length, 0);
+  assert.match(f.errors[0].message, /no longer ready/);
+  assert.ok(f.events.includes("track:stop"));
+  assert.equal(f.recorder.state, "idle");
+});
+
+test("sample count enforces sixty seconds even when background timers never fire", async () => {
+  const f = fixture();
+  await f.recorder.start();
+  const lateCallback = f.node.onaudioprocess;
+  f.push(new Float32Array(MAX_RECORDING_SAMPLES - 7).fill(0.25));
+  f.push(new Float32Array(4096).fill(0.5));
+  lateCallback({ inputBuffer: { getChannelData: () => new Float32Array(4096) } });
+  await f.recorder.stop();
+  assert.equal(f.enrolled.length, 1);
+  assert.equal(f.enrolled[0].length, MAX_RECORDING_SAMPLES);
+  assert.equal(f.enrolled[0][MAX_RECORDING_SAMPLES - 8], 0.25);
+  assert.equal(f.enrolled[0].at(-1), 0.5);
+  assert.ok(f.events.includes("progress:60"));
+  assert.equal(f.timers.size, 0);
+});
+
+test("the wall-clock backstop stops a recording and stale timers cannot stop its successor", async () => {
+  const f = fixture();
+  await f.recorder.start();
+  f.push(new Float32Array(MIN_RECORDING_SAMPLES));
+  const oldTimer = [...f.timers.values()][0];
+  assert.equal(oldTimer.ms, 60_000);
+  oldTimer.fn();
+  await f.recorder.stop();
+  assert.equal(f.enrolled.length, 1);
+  await f.recorder.start();
+  oldTimer.fn();
+  assert.equal(f.recorder.state, "recording");
+  await f.recorder.dispose();
+});
+
+test("repeated stop during asynchronous close cannot submit duplicate enrollments", async () => {
+  const close = deferred();
+  const f = fixture({ close });
+  await f.recorder.start();
+  f.push(new Float32Array(MIN_RECORDING_SAMPLES));
+  const first = f.recorder.stop();
+  const second = f.recorder.stop();
+  assert.equal(first, second);
+  assert.equal(f.recorder.state, "enrolling");
+  assert.equal(await f.recorder.start(), false);
+  assert.equal(f.enrolled.length, 0);
+  assert.ok(f.events.includes("track:stop"));
+  close.resolve();
+  await first;
+  assert.equal(f.enrolled.length, 1);
+});
+
+test("permission rejection restores idle and never allocates an AudioContext", async () => {
+  const permission = deferred();
+  const f = fixture({ permission });
+  const started = f.recorder.start();
+  permission.reject(new Error("permission denied"));
+  assert.equal(await started, false);
+  assert.equal(f.contextCalls, 0);
+  assert.equal(f.recorder.state, "idle");
+  assert.match(f.errors[0].message, /permission denied/);
+});
+
+test("partial audio setup failure stops the acquired stream and closes its context", async () => {
+  const f = fixture({ processorError: new Error("processor unavailable") });
+  assert.equal(await f.recorder.start(), false);
+  assert.equal(f.recorder.state, "idle");
+  assert.ok(f.events.includes("source:disconnect"));
+  assert.ok(f.events.includes("track:stop"));
+  assert.ok(f.events.includes("context:close"));
+  assert.match(f.errors[0].message, /processor unavailable/);
+});
+
+test("an unexpected sample rate is refused instead of silently mislabeling reference audio", async () => {
+  const f = fixture({ sampleRate: 48000 });
+  assert.equal(await f.recorder.start(), false);
+  assert.equal(f.enrolled.length, 0);
+  assert.ok(f.events.includes("track:stop"));
+  assert.ok(f.events.includes("context:close"));
+  assert.match(f.errors[0].message, /24 kHz/);
+});
+
+test("a failed AudioContext resume releases the microphone", async () => {
+  const resume = deferred();
+  const f = fixture({ suspended: true, resume });
+  const started = f.recorder.start();
+  await Promise.resolve();
+  resume.reject(new Error("resume refused"));
+  assert.equal(await started, false);
+  assert.equal(f.node.onaudioprocess, null);
+  assert.ok(f.events.includes("track:stop"));
+  assert.ok(f.events.includes("context:close"));
+  assert.equal(f.recorder.state, "idle");
+});
+
+test("navigation while permission is pending stops the late stream without publishing state", async () => {
+  const permission = deferred();
+  const f = fixture({ permission });
+  const started = f.recorder.start();
+  await f.recorder.dispose();
+  permission.resolve(f.stream);
+  assert.equal(await started, false);
+  assert.equal(f.contextCalls, 0);
+  assert.equal(f.events.filter((v) => v === "track:stop").length, 1);
+  assert.equal(f.recorder.state, "disposed");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.completions, []);
+  assert.equal(await f.recorder.start(), false);
+});
+
+test("navigation while resume is pending releases resources and ignores the late resume", async () => {
+  const resume = deferred();
+  const f = fixture({ suspended: true, resume });
+  const started = f.recorder.start();
+  await Promise.resolve();
+  await f.recorder.dispose();
+  resume.resolve();
+  assert.equal(await started, false);
+  assert.equal(f.events.filter((v) => v === "track:stop").length, 1);
+  assert.equal(f.events.filter((v) => v === "context:close").length, 1);
+  assert.equal(f.node.onaudioprocess, null);
+  assert.equal(f.recorder.state, "disposed");
+});
+
+test("navigation during asynchronous close prevents any enrollment from starting", async () => {
+  const close = deferred();
+  const f = fixture({ close });
+  await f.recorder.start();
+  f.push(new Float32Array(MIN_RECORDING_SAMPLES));
+  const stopped = f.recorder.stop();
+  await f.recorder.dispose();
+  close.resolve();
+  await stopped;
+  assert.equal(f.enrolled.length, 0);
+  assert.equal(f.recorder.state, "disposed");
+});
+
+test("navigation during enrollment ignores the eventual voice and keeps the controller disposed", async () => {
+  const enrollment = deferred();
+  const f = fixture({ enrollment });
+  await f.recorder.start();
+  f.push(new Float32Array(MIN_RECORDING_SAMPLES));
+  const stopped = f.recorder.stop();
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  assert.equal(f.enrolled.length, 1);
+  await f.recorder.dispose();
+  enrollment.resolve("stale voice");
+  await stopped;
+  assert.deepEqual(f.completions, []);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.recorder.state, "disposed");
+});
+
+test("engine enrollment errors leave no live capture and permit a fresh recording", async () => {
+  const enrollment = deferred();
+  const f = fixture({ enrollment });
+  await f.recorder.start();
+  f.push(new Float32Array(MIN_RECORDING_SAMPLES));
+  const stopped = f.recorder.stop();
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  enrollment.reject(new Error("engine refused reference"));
+  await stopped;
+  assert.match(f.errors[0].message, /engine refused reference/);
+  assert.deepEqual(f.completions, []);
+  assert.equal(f.recorder.state, "idle");
+  assert.ok(f.events.includes("track:stop"));
+  assert.equal(await f.recorder.start(), true);
+  await f.recorder.dispose();
+});
+
+// Execute the actual app control functions and event handler, with only DOM and
+// OPFS deletion doubled. No copied state-machine implementation lives in this test.
+const appSource = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+const controlsSource = appSource.slice(
+  appSource.indexOf("// Keep readiness separate"),
+  appSource.indexOf("const worker = new Worker"),
+);
+const clearSource = appSource.slice(
+  appSource.indexOf('ui.clearCache.addEventListener("click"'),
+  appSource.indexOf("function pcmToWavBlob("),
+);
+const previewSource = appSource.slice(
+  appSource.indexOf("async function clonedPreviewUrl()"),
+  appSource.indexOf("/// The preview control beside"),
+);
+
+function element() {
+  const hidden = new Set(["hidden"]);
+  return {
+    disabled: false, textContent: "", title: "", style: {}, click: null,
+    addEventListener(type, fn) { this[type] = fn; },
+    classList: {
+      remove: (value) => hidden.delete(value),
+      add: (value) => hidden.add(value),
+      contains: (value) => hidden.has(value),
+    },
+  };
+}
+
+function appFixture(clearCache = async () => {}) {
+  const ui = Object.fromEntries([
+    "speak", "record", "loadModel", "clearCache", "consentYes",
+    "recordStatus", "dlStatus", "dlBar", "synthStatus",
+  ].map((key) => [key, element()]));
+  const errors = [];
+  const api = new Function("ui", "clearCache", "clearError", "showError",
+    controlsSource + "\n" + clearSource + "\n" +
+    "return {" +
+    "setReady(value) { engineReady = value; updateEngineControls(); }," +
+    "setBusy(value) { engineBusy = value; updateEngineControls(); }," +
+    "setLoading(value) { modelLoading = value; updateEngineControls(); }," +
+    "setRecording(value) { recordingState = value; updateEngineControls(); }," +
+    "ready() { return engineReady; }" +
+    "};",
+  )(ui, clearCache, () => {}, (error) => errors.push(error));
+  return { ui, errors, ...api };
+}
+
+test("page readiness enables recording only with an idle loaded engine", () => {
+  const f = appFixture();
+  assert.equal(f.ui.record.disabled, true);
+  assert.match(f.ui.recordStatus.textContent, /Load the model/);
+  f.setReady(true);
+  assert.equal(f.ui.record.disabled, false);
+  assert.equal(f.ui.speak.disabled, false);
+  for (const state of ["acquiring", "recording", "enrolling"]) {
+    f.setRecording(state);
+    assert.equal(f.ui.record.disabled, state !== "recording");
+    assert.equal(f.ui.speak.disabled, true);
+    assert.equal(f.ui.clearCache.disabled, true);
+    assert.equal(f.ui.loadModel.disabled, true);
+    assert.equal(f.ui.consentYes.disabled, true);
+  }
+  f.setRecording("idle");
+  f.setBusy(true);
+  assert.equal(f.ui.record.disabled, true);
+  assert.equal(f.ui.clearCache.disabled, true);
+  f.setReady(false);
+  f.setBusy(false);
+  assert.equal(f.ui.record.disabled, true);
+  assert.equal(f.ui.speak.disabled, true);
+});
+
+test("cache clearing refuses active work and exposes reload without reviving stale readiness", async () => {
+  const deletion = deferred();
+  let calls = 0;
+  const f = appFixture(() => { calls += 1; return deletion.promise; });
+  f.setReady(true);
+  f.setBusy(true);
+  await f.ui.clearCache.click();
+  f.setBusy(false);
+  f.setLoading(true);
+  await f.ui.clearCache.click();
+  f.setLoading(false);
+  f.setRecording("recording");
+  await f.ui.clearCache.click();
+  f.setRecording("idle");
+  assert.equal(calls, 0);
+  const cleared = f.ui.clearCache.click();
+  assert.equal(f.ready(), false);
+  assert.equal(f.ui.record.disabled, true);
+  assert.equal(f.ui.loadModel.disabled, true);
+  await f.ui.clearCache.click();
+  assert.equal(calls, 1);
+  deletion.resolve();
+  await cleared;
+  assert.equal(f.ui.loadModel.disabled, false);
+  assert.equal(f.ui.loadModel.classList.contains("hidden"), false);
+  assert.equal(f.ui.speak.disabled, true);
+  assert.equal(f.ui.record.disabled, true);
+  assert.equal(f.ui.dlStatus.textContent, "Model cache cleared.");
+});
+
+test("cache deletion failure is reported and leaves a visible recovery control", async () => {
+  const f = appFixture(async () => { throw new Error("OPFS busy"); });
+  f.setReady(true);
+  await f.ui.clearCache.click();
+  assert.match(f.errors[0].message, /OPFS busy/);
+  assert.equal(f.ui.loadModel.disabled, false);
+  assert.equal(f.ui.loadModel.classList.contains("hidden"), false);
+  assert.equal(f.ready(), false);
+});
+
+test("a preview reply cannot be cached under a replacement clone or revive readiness", async () => {
+  const response = deferred();
+  const f = appFixture();
+  let submitted, urlCalls = 0;
+  const api = new Function("ui", "call", "URL", "pcmToWavBlob",
+    "PREVIEW_SENTENCE", "DEFAULT_SYNTHESIS_LANGUAGE",
+    controlsSource + "\n" +
+    "let clonedVector = new Float32Array([1]), clonedPreview = null, clonedName = 'one';\n" +
+    previewSource + "\n" +
+    "return {" +
+    "preview: clonedPreviewUrl," +
+    "setReady(value) { engineReady = value; updateEngineControls(); }," +
+    "replace() { clonedVector = new Float32Array([2]); }," +
+    "cached() { return clonedPreview; }" +
+    "};",
+  )(f.ui, (type, payload) => { submitted = payload; return response.promise; },
+    { createObjectURL: () => { urlCalls += 1; return "blob:test"; }, revokeObjectURL() {} },
+    () => ({}), "preview", "english");
+  api.setReady(true);
+  const preview = api.preview();
+  assert.equal(submitted.voiceVector[0], 1);
+  api.replace();
+  api.setReady(false);
+  response.resolve({ pcm: new Float32Array([0.25]).buffer, sampleRate: 24000 });
+  assert.equal(await preview, null);
+  assert.equal(api.cached(), null);
+  assert.equal(urlCalls, 0);
+  assert.equal(f.ui.speak.disabled, true);
+  assert.equal(f.ui.record.disabled, true);
+});
+
+
+test("a worker watchdog invalidates readiness and late replies cannot revive recording", async () => {
+  const f = appFixture();
+  const timers = [];
+  const worker = { postMessage() {} };
+  const callSource = appSource.slice(
+    appSource.indexOf("function call("), appSource.indexOf("// ── crash breadcrumbs"),
+  );
+  const replySource = appSource.slice(
+    appSource.indexOf("worker.onmessage ="), appSource.indexOf("// A worker that dies"),
+  );
+  const api = new Function("ui", "worker", "setTimeout", "clearTimeout",
+    "recordStage", "clearStage", "console",
+    controlsSource + "\n" +
+    "const pending = new Map(); let requestCounter = 0;\n" +
+    "const CALL_CEILINGS_MS = { synthesize: 900000 };\n" +
+    callSource + "\n" + replySource + "\n" +
+    "return {" +
+    "call, pending," +
+    "setReady(value) { engineReady = value; updateEngineControls(); }," +
+    "setBusy(value) { engineBusy = value; updateEngineControls(); }" +
+    "};",
+  )(f.ui, worker, (fn) => { timers.push(fn); return timers.length; },
+    () => {}, () => {}, () => {}, { error() {} });
+  api.setReady(true);
+  api.setBusy(true);
+  const result = api.call("synthesize").then(() => null, (error) => error);
+  timers[0]();
+  assert.match((await result).message, /did not answer/);
+  assert.equal(api.pending.size, 0);
+  // This is the preview/synthesis finally path, which must not imply readiness.
+  api.setBusy(false);
+  assert.equal(f.ui.record.disabled, true);
+  assert.equal(f.ui.speak.disabled, true);
+  worker.onmessage({ data: { type: "synthesize", requestId: 1, ok: true } });
+  assert.equal(f.ui.record.disabled, true);
+  assert.equal(f.ui.speak.disabled, true);
+
+  // A timer already cancelled by a successful reply cannot retire a healthy engine.
+  api.setReady(true);
+  const next = api.call("synthesize");
+  worker.onmessage({ data: { type: "synthesize", requestId: 2, ok: true } });
+  await next;
+  timers[1]();
+  assert.equal(f.ui.record.disabled, false);
+  assert.equal(f.ui.speak.disabled, false);
+});
