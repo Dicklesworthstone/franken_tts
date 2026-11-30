@@ -285,8 +285,8 @@ final class VoiceComparisonSession {
         guard isRunning else { return }
         isStopping = true
         activeStage = "Settling the current frame…"
-        model.engine.cancelCurrentWork()
         runTask?.cancel()
+        model.engine.cancelCurrentWork()
         // Fence progress and mastering callbacks immediately. A native PCM callback
         // already in flight may still finish its file, but it will delete that stale
         // file instead of repopulating a cancelled session.

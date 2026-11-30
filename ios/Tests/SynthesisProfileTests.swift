@@ -3,6 +3,44 @@ import XCTest
 @testable import FrankenTTS
 
 final class SynthesisProfileTests: XCTestCase {
+    private final class CancellationProbe: EngineCancellationTarget {
+        var requests = 0
+        func requestCancellation() { requests += 1 }
+    }
+
+    func testStopBeforeNativeCallbackRegistrationRefusesQueuedWork() async {
+        let controller = EngineCancellationController()
+        let queued = Task {
+            let probe = CancellationProbe()
+            withUnsafeCurrentTask { $0?.cancel() }
+            controller.cancel() // No callback has registered yet.
+            XCTAssertThrowsError(try controller.begin(probe)) { error in
+                guard case EngineError.cancelled = error else {
+                    return XCTFail("Expected native cancellation; received \(error)")
+                }
+            }
+            controller.cancel()
+            XCTAssertEqual(probe.requests, 0)
+        }
+        await queued.value
+    }
+
+    func testStopAfterRegistrationReachesOnlyTheActiveOperation() throws {
+        let controller = EngineCancellationController()
+        let first = CancellationProbe()
+        try controller.begin(first)
+        controller.cancel()
+        controller.end(first)
+        let next = CancellationProbe()
+        try controller.begin(next)
+        XCTAssertEqual(next.requests, 0)
+        controller.cancel()
+        controller.end(next)
+        controller.cancel()
+        XCTAssertEqual(first.requests, 1)
+        XCTAssertEqual(next.requests, 1)
+    }
+
     func testLegacyNativeProfileDefaultsNewDiagnosticsWithoutLosingCoreTimings() throws {
         let legacyJSON = Data(
             """

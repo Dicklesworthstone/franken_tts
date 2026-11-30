@@ -499,6 +499,7 @@ final class LabModel {
     private var importGeneration = 0
     private var importTask: Task<Void, Never>?
     private var cancellationRequested = false
+    private var synthesisTask: Task<Void, Never>?
     private var playbackPreparation: Task<Void, Error>?
     private var completedSynthesisFrames: UInt64 = 0
     private var engineWarmTask: Task<Void, Error>?
@@ -637,8 +638,9 @@ final class LabModel {
         }
         // The screen must not sleep mid-run: suspension kills a minutes-long synthesis.
         UIApplication.shared.isIdleTimerDisabled = true
-        Task {
+        synthesisTask = Task {
             defer {
+                synthesisTask = nil
                 ticker.invalidate()
                 UIApplication.shared.isIdleTimerDisabled = false
             }
@@ -757,7 +759,7 @@ final class LabModel {
                     headline: "Voice alive",
                     detail: "Your private on-device audio is ready"
                 )
-            } catch EngineError.cancelled {
+            } catch EngineError.cancelled, is CancellationError {
                 progressGeneration &+= 1
                 isEngineWarm = await engine.isLoaded
                 forge.phase = .cancelled
@@ -1023,6 +1025,7 @@ final class LabModel {
         guard isSynthesizing else { return }
         cancellationRequested = true
         forge.phase = .cancelling
+        synthesisTask?.cancel()
         playbackPreparation?.cancel()
         engineWarmTask?.cancel()
         engine.cancelCurrentWork()

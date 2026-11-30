@@ -224,7 +224,7 @@ struct EngineProgress: Sendable, Equatable {
     }
 }
 
-private protocol EngineCancellationTarget: AnyObject {
+protocol EngineCancellationTarget: AnyObject {
     func requestCancellation()
 }
 
@@ -262,14 +262,18 @@ private final class ProgressCallbackBox: EngineCancellationTarget, @unchecked Se
     }
 }
 
-private final class EngineCancellationController: @unchecked Sendable {
+final class EngineCancellationController: @unchecked Sendable {
     private let lock = NSLock()
     private weak var active: (any EngineCancellationTarget)?
 
-    func begin(_ box: any EngineCancellationTarget) {
+    func begin(_ box: any EngineCancellationTarget) throws {
         lock.lock()
+        defer { lock.unlock() }
+        // The UI cancels the owning Swift task before signaling this controller.
+        // A queued operation observes the task flag, while an operation that
+        // wins registration receives the signal through its native callback.
+        guard !Task.isCancelled else { throw EngineError.cancelled }
         active = box
-        lock.unlock()
     }
 
     func end(_ box: any EngineCancellationTarget) {
@@ -506,10 +510,8 @@ actor Engine {
         guard lifecycleFence.accept(lifecycleToken) else { throw EngineError.cancelled }
         guard handle == nil else { return }
         let callback = ProgressCallbackBox(publish: onProgress)
-        cancellationController.begin(callback)
+        try cancellationController.begin(callback)
         defer { cancellationController.end(callback) }
-        // Cover cancellation between the entry check and registration of this box.
-        guard !Task.isCancelled else { throw EngineError.cancelled }
         let context = Unmanaged.passUnretained(callback).toOpaque()
         guard let opened = ftts_engine_open_with_progress(
             modelDirectory.path,
@@ -555,7 +557,7 @@ actor Engine {
         var pcm: UnsafeMutablePointer<Float>?
         var length = 0
         let callback = ProgressCallbackBox(publish: onProgress)
-        cancellationController.begin(callback)
+        try cancellationController.begin(callback)
         defer { cancellationController.end(callback) }
         let context = Unmanaged.passUnretained(callback).toOpaque()
         let code = speaker.withUnsafeBufferPointer { buffer in
@@ -608,9 +610,8 @@ actor Engine {
             throw EngineError.lastFromNative()
         }
         let box = try StreamingPacketBox()
-        cancellationController.begin(box)
+        try cancellationController.begin(box)
         defer { cancellationController.end(box) }
-        guard !Task.isCancelled else { throw EngineError.cancelled }
         let startUptime = DispatchTime.now().uptimeNanoseconds
         let context = Unmanaged.passUnretained(box).toOpaque()
         let code = speaker.withUnsafeBufferPointer { buffer in
@@ -671,7 +672,7 @@ actor Engine {
             publishProgress: onProgress,
             publishVoice: onVoice
         )
-        cancellationController.begin(callback)
+        try cancellationController.begin(callback)
         defer { cancellationController.end(callback) }
         let context = Unmanaged.passUnretained(callback).toOpaque()
         let code = flatSpeakers.withUnsafeBufferPointer { speakers in
@@ -707,6 +708,7 @@ actor Engine {
     /// Runs the neural denoiser over mono 24 kHz PCM. Throws when unavailable or on
     /// failure; callers keep their original audio in that case.
     func denoise(pcm samples: [Float]) throws -> [Float] {
+        guard !Task.isCancelled else { throw EngineError.cancelled }
         guard let handle else { throw EngineError.native("engine not loaded") }
         var cleaned: UnsafeMutablePointer<Float>?
         let code = samples.withUnsafeBufferPointer { buffer in
