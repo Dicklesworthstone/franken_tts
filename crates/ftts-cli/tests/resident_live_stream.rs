@@ -46,6 +46,14 @@ enum Ending {
 }
 
 fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>) {
+    run_case_with_math_mode(file, ending, "fast")
+}
+
+fn run_case_with_math_mode(
+    file: Option<&str>,
+    ending: Ending,
+    math_mode: &'static str,
+) -> (Output, Vec<u8>, Vec<Value>) {
     let root = std::env::temp_dir().join(format!(
         "ftts-test-resident-output-{ending:?}-{}-{}",
         std::process::id(),
@@ -79,7 +87,10 @@ fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>)
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         });
     fs::write(
-        state.join(format!("resident-{digest:016x}.json")),
+        state.join(format!(
+            "resident-{digest:016x}{}.json",
+            if math_mode == "strict" { "-strict" } else { "" }
+        )),
         json!({
             "token": TOKEN, "port": listener.local_addr().unwrap().port()
         })
@@ -96,6 +107,7 @@ fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>)
         }
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_ftts"));
+    command.args(["--math-mode", math_mode]);
     if let Some(path) = &requested {
         command.arg("say").arg("--output").arg(path);
     } else {
@@ -117,6 +129,8 @@ fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>)
         .arg(&voice)
         .arg(TEXT)
         .env("FTTS_RESIDENT_DIR", state)
+        .env_remove("FTTS_CANONICAL_NORM")
+        .env_remove("FTTS_MATH_MODE")
         .env("FTTS_NO_RESIDENT", "0")
         .env("FTTS_TRIM_TAIL", "0")
         .env("FTTS_RESIDENT_SPAWN_WAIT_SECS", "1")
@@ -167,10 +181,14 @@ fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>)
         assert_eq!(request["token"], TOKEN);
         assert_eq!(request["text"], TEXT);
         assert_eq!(request["language"], "english");
+        assert_eq!(request["math_mode"], math_mode);
         assert_eq!(request["seed"], 37);
         assert_eq!(request["stream_frames"], FIRST_FRAMES);
         assert_eq!(request["speaker"].as_array().unwrap().len(), 1024);
-        write_line(&mut stream, json!({"stream": true, "language": "english"}));
+        write_line(
+            &mut stream,
+            json!({"stream": true, "language": "english", "math_mode": math_mode}),
+        );
         write_line(&mut stream, json!({"packet_frames": FIRST_FRAMES}));
         stream
             .write_all(
@@ -192,7 +210,7 @@ fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>)
             .unwrap();
         write_line(
             &mut stream,
-            json!({"ok": true, "language": "english", "frames": 3,
+            json!({"ok": true, "language": "english", "math_mode": math_mode, "frames": 3,
             "samples": 3*SAMPLES_PER_FRAME, "stop_reason": (if ending == Ending::Capped {"frame_cap_reached"} else {"end_of_speech"}),
             "frame_limit": (if ending == Ending::Capped {3} else {32}), "prepared_token_count": 5}),
         );
@@ -237,6 +255,22 @@ fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>)
         })
         .collect();
     (output, pcm, events)
+}
+
+#[test]
+fn strict_math_stream_uses_its_own_resident_and_preserves_the_contract() {
+    let (output, pcm, events) = run_case_with_math_mode(None, Ending::Clean, "strict");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(pcm.len(), 3 * SAMPLES_PER_FRAME * 2);
+    assert!(
+        events.iter().any(|e| {
+            e["event"] == "stage" && e["name"] == "resident-hit" && e["state"] == "end"
+        })
+    );
 }
 
 #[test]

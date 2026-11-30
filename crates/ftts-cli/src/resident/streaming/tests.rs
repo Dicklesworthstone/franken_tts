@@ -19,6 +19,7 @@ fn terminal(frames: u64) -> Value {
     json!({
         "ok": true, "frames": frames, "samples": frames * SAMPLES_PER_FRAME as u64,
         "stop_reason": "end_of_speech", "frame_limit": 8, "language": "french",
+        "math_mode": crate::resident::process_math_mode(),
         "prepared_token_count": 4
     })
 }
@@ -159,6 +160,8 @@ fn invalid_terminal_never_certifies_the_delivered_waveform() {
         ),
         ("stop_reason", json!("frame_cap_reached")),
         ("language", json!("english")),
+        ("math_mode", json!("unsupported")),
+        ("math_mode", Value::Null),
         ("stop_reason", json!("unknown")),
     ] {
         let mut record = terminal(1);

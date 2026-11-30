@@ -9,7 +9,8 @@ use ftts_core::audio::SAMPLES_PER_FRAME;
 use serde_json::Value;
 
 use super::{
-    FttsError, WireRequest, language_from_wire, reply, synthesis_error, termination_from_reply,
+    FttsError, WireRequest, language_from_wire, math_mode_matches, reply, synthesis_error,
+    termination_from_reply,
 };
 use crate::synth::{AUDIBLE_FLOOR, PcmPacketSink, SynthesizedAudio};
 
@@ -118,6 +119,7 @@ pub(super) fn receive(
         };
         if record["ok"].as_bool() != Some(true)
             || language_from_wire(&record) != Some(request.language)
+            || !math_mode_matches(&record)
             || record["frames"].as_u64() != Some(frames)
             || record["samples"].as_u64() != Some(frames * SAMPLES_PER_FRAME as u64)
             || frame_limit > ftts_core::admission::MAX_CONTEXT_TOKENS

@@ -731,9 +731,9 @@ pub const EVENTS: &[EventSpec] = &[
             },
             FieldSpec {
                 name: "kernel_plan",
-                ty: "string|null",
+                ty: "object|null",
                 required: true,
-                summary: "autotuned plan identity, null when unpacked",
+                summary: "selected kernels, arithmetic mode, and tuning provenance",
             },
             FieldSpec {
                 name: "pool_sizing",

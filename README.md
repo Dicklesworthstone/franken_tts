@@ -229,6 +229,28 @@ not override a later synthesis request's target language. Prompt structure is co
 against the pinned source for all choices; multilingual listening quality is not yet
 certified by those structural checks.
 
+### Select the arithmetic contract
+
+`--math-mode strict` selects the existing canonical arithmetic path before loading the
+model or starting worker threads. `--profile strict` selects it by default; the other
+profiles default to `fast`. An explicit `--math-mode` overrides `FTTS_MATH_MODE`, which
+overrides the profile's default.
+
+```bash
+ftts --profile strict say "A reproducible take." --seed 37 -o strict.wav
+ftts --math-mode strict robot backends
+```
+
+`robot backends` reports the active route in `kernel_plan.math_mode`, and generation
+receipts record it as well. Strict and fast requests use separate warm resident models;
+a daemon refuses requests with a different arithmetic contract. The legacy developer
+switch `FTTS_CANONICAL_NORM` still forces canonical arithmetic when present, including
+when a fast mode was requested; the reported mode then remains `strict`.
+
+Strict arithmetic retains the production sampler and its seed. Reproduction still
+requires the same model artifact, engine build, ISA path, sampler version, and seed;
+selecting a mode alone does not certify cross-platform audio identity.
+
 ### Stream a conversation safely
 
 `ftts talk` keeps a warm model and accepts NDJSON operations on stdin. A first

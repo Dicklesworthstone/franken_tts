@@ -760,8 +760,8 @@
         {
           "name": "kernel_plan",
           "required": true,
-          "summary": "autotuned plan identity, null when unpacked",
-          "type": "string|null"
+          "summary": "selected kernels, arithmetic mode, and tuning provenance",
+          "type": "object|null"
         },
         {
           "name": "pool_sizing",

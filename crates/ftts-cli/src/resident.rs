@@ -75,9 +75,24 @@ fn spawn_wait() -> Duration {
         .map_or(DEFAULT_SPAWN_WAIT, Duration::from_secs)
 }
 
-// The client negotiates packet delivery before sending any audio to stdout.
-const PROTOCOL: u64 = 7;
+// Packet delivery and arithmetic policy are negotiated before any audio reaches the caller.
+const PROTOCOL: u64 = 8;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// The arithmetic route already selected for this process, including the legacy
+/// canonical-norm environment switch. A resident cannot change it per request because
+/// the hydrated model and its caches may have been prepared under that route.
+fn process_math_mode() -> &'static str {
+    if ftts_kernels::f32ref::canonical_norm_requested() {
+        "strict"
+    } else {
+        "fast"
+    }
+}
+
+fn math_mode_matches(record: &Value) -> bool {
+    record.get("math_mode").and_then(Value::as_str) == Some(process_math_mode())
+}
 
 fn termination_from_reply(reply: &Value) -> Option<(ftts_core::admission::StopReason, u64)> {
     use ftts_core::admission::StopReason;
@@ -162,8 +177,18 @@ fn root_digest(root: &Path) -> u64 {
     hash
 }
 
+fn state_filename(root: &Path, canonical: bool) -> String {
+    let suffix = if canonical { "-strict" } else { "" };
+    format!("resident-{:016x}{suffix}.json", root_digest(root))
+}
+
 fn state_path(root: &Path) -> Option<PathBuf> {
-    resident_dir().map(|dir| dir.join(format!("resident-{:016x}.json", root_digest(root))))
+    resident_dir().map(|dir| {
+        dir.join(state_filename(
+            root,
+            ftts_kernels::f32ref::canonical_norm_requested(),
+        ))
+    })
 }
 
 struct DaemonState {
@@ -194,6 +219,7 @@ fn write_state(root: &Path, port: u16, token: &str) -> std::io::Result<PathBuf> 
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
         "bundle_root": root.to_string_lossy(),
+        "math_mode": process_math_mode(),
     })
     .to_string();
     // Write-then-rename so a client never reads a half-written file. The staging file is
@@ -390,6 +416,8 @@ fn spawn_daemon(root: &Path) -> Option<()> {
     let exe = std::env::current_exe().ok()?;
     let mut command = Command::new(exe);
     command
+        .arg("--math-mode")
+        .arg(process_math_mode())
         .arg("resident-daemon")
         .arg("--bundle-root")
         .arg(root)
@@ -451,6 +479,7 @@ fn request_line(
         "op": "synthesize",
         "cancel_on_disconnect": true,
         "synthesis_limits": synthesis_limits(&ftts_core::process_engine_config()),
+        "math_mode": process_math_mode(),
         "token": token,
         "version": env!("CARGO_PKG_VERSION"),
         "bundle_root": bundle.root.to_string_lossy(),
@@ -545,13 +574,14 @@ fn roundtrip(
     if let Some(output) = output {
         if reply["stream"].as_bool() == Some(true)
             && language_from_wire(&reply) == Some(request.language)
+            && math_mode_matches(&reply)
         {
             return streaming::receive(&mut reader, request, output, tripped, start);
         }
         return synthesis_error(&reply).map_or(Ok(None), Err);
     }
     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-        if language_from_wire(&reply) != Some(request.language) {
+        if language_from_wire(&reply) != Some(request.language) || !math_mode_matches(&reply) {
             return Ok(None);
         }
         let Some((stop_reason, frame_limit)) = termination_from_reply(&reply) else {
@@ -901,6 +931,17 @@ fn handle_connection(
         return;
     }
 
+    // Strict and fast requests must never share arithmetic silently. Keep the healthy
+    // daemon warm for matching callers and let a mismatched client run inline.
+    if !math_mode_matches(&request) {
+        refuse(
+            &mut stream,
+            "policy",
+            "resident arithmetic mode differs from the client's",
+        );
+        return;
+    }
+
     // The client says which bundle root it thinks it is talking to; a daemon keyed by a
     // colliding or stale state file must refuse rather than synthesize with the wrong
     // model. Compared canonically so a different spelling of the same directory passes.
@@ -1050,7 +1091,11 @@ fn handle_connection(
     let cancellation = ftts_core::CancellationToken::new();
     let observer = |_event: ftts_core::SynthesisEvent| {};
     if stream_frames.is_some() {
-        let ack = json!({"stream":true,"language":language.as_str()});
+        let ack = json!({
+            "stream": true,
+            "language": language.as_str(),
+            "math_mode": process_math_mode(),
+        });
         if writeln!(stream, "{ack}").is_err() {
             return;
         }
@@ -1096,6 +1141,7 @@ fn handle_connection(
             let header = json!({
                 "ok": true,
                 "language": audio.language.as_str(),
+                "math_mode": process_math_mode(),
                 "samples": sent_samples.unwrap_or(audio.pcm.len()),
                 "frames": audio.frames,
                 "stop_reason": audio.stop_reason.as_str(),
@@ -1158,6 +1204,7 @@ mod tests {
         )
         .unwrap();
         let wire: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(wire["math_mode"], process_math_mode());
         let options = normalization_from_wire(&wire, request.text).unwrap();
         assert_eq!(
             options,
@@ -1411,6 +1458,79 @@ mod tests {
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(reply["kind"], "policy");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn daemon_refuses_missing_or_mismatched_math_before_model_load() {
+        let opposite = if process_math_mode() == "strict" {
+            "fast"
+        } else {
+            "strict"
+        };
+        for mode in [
+            None,
+            Some(json!(opposite)),
+            Some(json!("unknown")),
+            Some(Value::Null),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let root = PathBuf::from("nonexistent-math-test");
+                let bundle = ModelBundle {
+                    main: root.join("model.safetensors"),
+                    codec: root.join("codec"),
+                    root,
+                    canonical_main: None,
+                };
+                let mut resident = None;
+                handle_connection(stream, &bundle, "token", 0, &mut resident);
+                assert!(resident.is_none(), "a policy refusal must not load weights");
+            });
+            let mut request = json!({
+                "protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION"),
+                "op": "synthesize", "token": "token", "text": "hello",
+                "normalize": "verbatim", "language": "english", "speaker": [0.5],
+                "synthesis_limits": synthesis_limits(&ftts_core::process_engine_config()),
+            });
+            if let Some(mode) = mode {
+                request["math_mode"] = mode;
+            }
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            writeln!(client, "{request}").unwrap();
+            let mut response = String::new();
+            BufReader::new(client).read_line(&mut response).unwrap();
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["kind"], "policy");
+            assert_eq!(
+                response["message"],
+                "resident arithmetic mode differs from the client's"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn resident_state_separates_strict_and_fast_arithmetic() {
+        let root = Path::new("/tmp/math-mode-model");
+        assert_ne!(state_filename(root, true), state_filename(root, false));
+        assert_eq!(
+            state_filename(root, false),
+            format!("resident-{:016x}.json", root_digest(root))
+        );
+        assert_eq!(
+            state_filename(root, true),
+            format!("resident-{:016x}-strict.json", root_digest(root))
+        );
+        assert!(math_mode_matches(
+            &json!({"math_mode": process_math_mode()})
+        ));
+        assert!(!math_mode_matches(&json!({})));
+        assert!(!math_mode_matches(&json!({"math_mode": "unknown"})));
     }
 
     /// Malformed speaker vectors are refused, never silently repaired.

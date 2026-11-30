@@ -254,6 +254,26 @@ pub fn cli_main() -> ExitCode {
         }
     };
 
+    // The arithmetic contract must be selected before any model weights, rotary tables,
+    // voice caches, or worker threads are initialized. Resolving it only while rendering
+    // run_start used to report "strict" while every kernel still took the fast route.
+    match EffectiveSettings::resolve(&cli, environment()) {
+        Ok(settings) => {
+            ftts_kernels::f32ref::set_canonical_norm_enabled(settings.math_mode == MathMode::Strict);
+        }
+        // These commands own a structured run-error contract. Let their existing
+        // dispatch wrappers report invalid settings without polluting NDJSON stderr.
+        Err(_)
+            if matches!(
+                &cli.command,
+                Command::Say(_) | Command::MakeVideo(_) | Command::Convert(_)
+            ) => {}
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "error: {error}");
+            return error.exit_code().as_exit_code();
+        }
+    }
+
     // `talk` owns the process's stdio from BACKGROUND threads (reader/writer), and the
     // std lock guards are reentrant only on their own thread: holding them here for the
     // whole dispatch would deadlock the session the moment its threads try to lock.
@@ -318,7 +338,8 @@ struct Cli {
     #[arg(long, global = true, value_enum)]
     packet_frames: Option<PacketFrames>,
 
-    /// Math contract used by this invocation.
+    /// Arithmetic contract: strict selects the canonical math route; fast uses the
+    /// optimized route. Defaults to strict for --profile strict, otherwise fast.
     #[arg(long, global = true, value_enum)]
     math_mode: Option<MathMode>,
 
@@ -982,6 +1003,14 @@ impl MathMode {
             Self::Fast => "fast",
         }
     }
+
+    fn active() -> Self {
+        if ftts_kernels::f32ref::canonical_norm_requested() {
+            Self::Strict
+        } else {
+            Self::Fast
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1037,6 +1066,9 @@ enum StreamMode {
 struct Environment {
     values: BTreeMap<&'static str, Option<OsString>>,
     stage_budget_values: BTreeMap<OsString, OsString>,
+    // Legacy restoration switch: the kernels intentionally interpret presence as on.
+    // Keep this developer switch out of the frozen user-facing environment catalogue.
+    canonical_norm: bool,
 }
 
 impl Environment {
@@ -1055,6 +1087,7 @@ impl Environment {
         Self {
             values,
             stage_budget_values,
+            canonical_norm: std::env::var_os("FTTS_CANONICAL_NORM").is_some(),
         }
     }
 
@@ -1118,14 +1151,26 @@ impl EffectiveSettings {
                 PacketFrames::value_variants(),
             )?)
             .unwrap_or_else(|| PacketFrames::default_for(profile));
-        let math_mode = cli
-            .math_mode
-            .or(parse_env_value(
+        let math_mode = match cli.math_mode {
+            Some(mode) => mode,
+            None => parse_env_value(
                 environment.value("FTTS_MATH_MODE"),
                 "FTTS_MATH_MODE",
                 MathMode::value_variants(),
-            )?)
-            .unwrap_or(MathMode::Fast);
+            )?
+            .unwrap_or(if profile == ExecutionProfile::Strict {
+                MathMode::Strict
+            } else {
+                MathMode::Fast
+            }),
+        };
+        // This restoration switch already forces canonical arithmetic inside the
+        // kernels, even with a fast profile. Report the contract that will actually run.
+        let math_mode = if environment.canonical_norm {
+            MathMode::Strict
+        } else {
+            math_mode
+        };
         let voice_pack = cli.voice_pack.unwrap_or(VoicePackProfile::Private);
         let normalize = cli.normalize.unwrap_or(NormalizeMode::Verbatim);
         Ok(Self {
@@ -4940,6 +4985,7 @@ fn run_robot(
                 "kernel_plan".to_owned(),
                 json!({
                     "version": 0,
+                    "math_mode": MathMode::active().as_str(),
                     "decode_gemv": plan.decode_gemv.as_str(),
                     "batch_gemm": plan.batch_gemm.as_str(),
                     "persisted": matches!(
@@ -5520,10 +5566,7 @@ mod tests {
 
     #[test]
     fn preset_names_resolve_and_unknown_names_do_not() {
-        let environment = Environment {
-            values: BTreeMap::new(),
-            stage_budget_values: BTreeMap::new(),
-        };
+        let environment = Environment::default();
         let resolved = resolve_requested_voice(Some(Path::new("aria")), &environment)
             .expect("preset name resolves")
             .expect("preset yields a path");
@@ -5852,6 +5895,66 @@ mod tests {
                 .normalization_options(),
             NormalizationOptions::default(),
             "CLI defaults must use the same verbatim options as the library"
+        );
+    }
+
+    #[test]
+    fn strict_profile_selects_canonical_math_unless_explicitly_overridden() {
+        for (profile, expected) in [
+            ("interactive", MathMode::Fast),
+            ("balanced", MathMode::Fast),
+            ("throughput", MathMode::Fast),
+            ("strict", MathMode::Strict),
+        ] {
+            let cli =
+                Cli::try_parse_from(["ftts", "--profile", profile, "robot", "backends"]).unwrap();
+            let resolved = EffectiveSettings::resolve(&cli, &Environment::default()).unwrap();
+            assert_eq!(resolved.math_mode, expected, "profile {profile}");
+        }
+
+        let mut environment = Environment::default();
+        environment
+            .values
+            .insert("FTTS_PROFILE", Some(OsString::from("strict")));
+        let cli = Cli::try_parse_from(["ftts", "robot", "backends"]).unwrap();
+        assert_eq!(
+            EffectiveSettings::resolve(&cli, &environment)
+                .unwrap()
+                .math_mode,
+            MathMode::Strict
+        );
+        environment
+            .values
+            .insert("FTTS_MATH_MODE", Some(OsString::from("fast")));
+        assert_eq!(
+            EffectiveSettings::resolve(&cli, &environment)
+                .unwrap()
+                .math_mode,
+            MathMode::Fast
+        );
+        let cli =
+            Cli::try_parse_from(["ftts", "robot", "backends", "--math-mode", "strict"]).unwrap();
+        assert_eq!(
+            EffectiveSettings::resolve(&cli, &environment)
+                .unwrap()
+                .math_mode,
+            MathMode::Strict
+        );
+    }
+
+    #[test]
+    fn legacy_canonical_switch_cannot_be_misreported_as_fast_math() {
+        let cli =
+            Cli::try_parse_from(["ftts", "--math-mode", "fast", "robot", "backends"]).unwrap();
+        let environment = Environment {
+            canonical_norm: true,
+            ..Environment::default()
+        };
+        assert_eq!(
+            EffectiveSettings::resolve(&cli, &environment)
+                .unwrap()
+                .math_mode,
+            MathMode::Strict
         );
     }
 
@@ -7673,10 +7776,7 @@ mod tests {
 
     #[test]
     fn doctor_reports_expected_json_and_human_format() {
-        let environment = Environment {
-            values: BTreeMap::new(),
-            stage_budget_values: BTreeMap::new(),
-        };
+        let environment = Environment::default();
 
         // JSON mode
         let mut json_out = Vec::new();

@@ -130,6 +130,7 @@ fn effective(audio: &SynthesizedAudio) -> Value {
     });
     json!({
         "language": audio.language.as_str(),
+        "math_mode": crate::MathMode::active().as_str(),
         "seed": audio.seed,
         "sampling": {"mode": match audio.sampling_mode {
             SamplingMode::Production => "production", SamplingMode::CanonicalGreedy => "canonical_greedy" },
