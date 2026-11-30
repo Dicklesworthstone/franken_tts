@@ -39,16 +39,18 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::error::{FttsError, FttsExitCode};
 use crate::session_protocol::{
-    SessionEvent, SessionInput, read_session_input, utterance_seed, validate_session_op,
+    SESSION_TEXT_FEED_CAPACITY, SessionEvent, SessionInput, SessionTextLedger,
+    check_session_context_capacity, combine_session_text, read_session_input, utterance_seed,
+    validate_session_op,
 };
 use crate::synth::{self, LoadedModel, PcmPacketSink};
 use crate::talk_transport::{self, Transport, TransportError};
@@ -60,9 +62,6 @@ use ftts_core::{
 /// Interactive packet size: the session exists for conversation, so first audio must
 /// not wait for a 4-frame packet (the profile contract, bead frankentts-6xcf).
 const PACKET_FRAMES: usize = 1;
-/// Capacity of the engine text feed. Excess chunks are refused for retry, keeping
-/// the control router responsive rather than parking it behind a busy synthesizer.
-const TEXT_FEED_CAPACITY: usize = 64;
 /// Retry pending finish controls even when no further client operations arrive.
 const ROUTER_POLL: Duration = Duration::from_millis(10);
 /// Decoded packets in flight between the codec worker and the PCM writer (one frame
@@ -123,13 +122,8 @@ struct ActiveUtterance {
     utterance: u64,
     feed: BoundedSender<TextControl>,
     cancellation: CancellationToken,
-    /// Target-token count admitted so far (initial text + accepted appends), for the
-    /// truncation receipt.
-    target_tokens: u64,
-    /// The RAW target ids (pre-wrapper) fed so far: what the listener can actually
-    /// hear, and what the spoken-prefix decode must draw from — the assistant wrapper
-    /// is prompt scaffolding, never speech.
-    target_ids: Vec<u32>,
+    /// Queued ids reserve space; only engine-accepted ids enter cancellation receipts.
+    text_ledger: Arc<Mutex<SessionTextLedger>>,
     /// Whether the client has finished the stream; later appends are refused.
     text_finished: bool,
     /// A finish accepted by the router but not yet enqueued behind existing text.
@@ -148,6 +142,14 @@ impl ActiveUtterance {
                 "the utterance's text stream is already finished".to_owned(),
             ));
         }
+        let reservation = {
+            let mut receipt = self.text_ledger.lock().map_err(|_| {
+                FttsError::SessionTransport("text receipt accounting lock was poisoned".to_owned())
+            })?;
+            receipt
+                .reserve(raw)
+                .map_err(|message| FttsError::Input(message.to_owned()))?
+        };
         let prepared = ftts_core::PreparedText::new(
             wrapped,
             ftts_core::NormalizationTrace {
@@ -156,16 +158,35 @@ impl ActiveUtterance {
                 changes: Vec::new(),
             },
         );
+        // Never hold the ledger lock across a queue operation. The synthesis thread
+        // may acknowledge older entries before this send reports Full or Disconnected.
         match self.feed.try_send(TextControl::Append(prepared)) {
-            Ok(()) => {
-                self.target_tokens += raw.len() as u64;
-                self.target_ids.extend_from_slice(&raw);
-                Ok(true)
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let rollback = self
+                    .text_ledger
+                    .lock()
+                    .map_err(|_| {
+                        FttsError::SessionTransport(
+                            "text receipt accounting lock was poisoned".to_owned(),
+                        )
+                    })
+                    .and_then(|mut receipt| {
+                        receipt
+                            .rollback(reservation)
+                            .map_err(|message| FttsError::SessionTransport(message.to_owned()))
+                    });
+                if let Err(error) = rollback {
+                    self.cancellation.cancel();
+                    return Err(error);
+                }
+                match error {
+                    TrySendError::Full(_) => Ok(false),
+                    TrySendError::Disconnected(_) => Err(FttsError::SessionTransport(
+                        "the utterance stopped accepting text".to_owned(),
+                    )),
+                }
             }
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(FttsError::SessionTransport(
-                "the utterance stopped accepting text".to_owned(),
-            )),
         }
     }
 
@@ -294,6 +315,27 @@ struct SpeakJob {
     speaker: Vec<f32>,
     feed_rx: ftts_core::BoundedReceiver<TextControl>,
     cancellation: CancellationToken,
+    text_ledger: Arc<Mutex<SessionTextLedger>>,
+}
+
+/// The observer releases this lock before emitting events or entering transport code.
+fn record_text_outcome(
+    text_ledger: &Mutex<SessionTextLedger>,
+    event: &SynthesisEvent,
+) -> Result<(), FttsError> {
+    let accepted = match event {
+        SynthesisEvent::TextAppendAccepted { added_tokens } => Some(*added_tokens),
+        SynthesisEvent::TextAppendRejected { .. } => None,
+        _ => return Ok(()),
+    };
+    let mut receipt = text_ledger.lock().map_err(|_| {
+        FttsError::SessionTransport("text receipt accounting lock was poisoned".to_owned())
+    })?;
+    match accepted {
+        Some(added_tokens) => receipt.accept_next(added_tokens),
+        None => receipt.reject_next(),
+    }
+    .map_err(|message| FttsError::SessionTransport(message.to_owned()))
 }
 
 /// Sink bridging the codec worker to the PCM writer queue.
@@ -687,19 +729,63 @@ pub fn run_talk(
                 let observer_events = synth_events.clone();
                 let observer_sid = sid_synth.clone();
                 let observer_context = job.context.clone();
+                let observer_utterance = job.utterance;
                 let observer_seq = Arc::clone(&synth_seq);
+                let observer_receipt = Arc::clone(&job.text_ledger);
+                let observer_cancellation = job.cancellation.clone();
                 let observer = move |event: SynthesisEvent| {
-                    let SynthesisEvent::TextUnderrun { waited } = event else {
+                    if let Err(error) = record_text_outcome(&observer_receipt, &event) {
+                        observer_cancellation.cancel();
+                        let mut object = SessionEvent::SessionError
+                            .object(&observer_sid, observer_seq.fetch_add(1, Ordering::Relaxed));
+                        object.insert("kind".to_owned(), json!("synthesis"));
+                        object.insert(
+                            "message".to_owned(),
+                            json!(format!(
+                                "context {observer_context} utterance {observer_utterance}: {error}"
+                            )),
+                        );
+                        object.insert(
+                            "remediation".to_owned(),
+                            json!("text accounting failed; do not infer a spoken prefix from this utterance"),
+                        );
+                        let _ = emit(&observer_events, object, false);
                         return;
+                    }
+                    let (object, coalescable) = match event {
+                        SynthesisEvent::TextAppendRejected { requested_tokens } => {
+                            let mut object = SessionEvent::SessionError
+                                .object(&observer_sid, observer_seq.fetch_add(1, Ordering::Relaxed));
+                            object.insert("kind".to_owned(), json!("input"));
+                            object.insert(
+                                "message".to_owned(),
+                                json!(format!(
+                                    "context {observer_context} utterance {observer_utterance}: \
+                                     rolling admission refused an append at {requested_tokens} tokens; \
+                                     the refused text was not consumed"
+                                )),
+                            );
+                            object.insert(
+                                "remediation".to_owned(),
+                                json!("flush or cancel this utterance, wait for its receipt, then retry the refused text in a new utterance"),
+                            );
+                            (object, false)
+                        }
+                        SynthesisEvent::TextUnderrun { waited } => {
+                            let mut object = SessionEvent::TextUnderrun
+                                .object(&observer_sid, observer_seq.fetch_add(1, Ordering::Relaxed));
+                            object.insert("context".to_owned(), json!(observer_context));
+                            object.insert(
+                                "waited_ms".to_owned(),
+                                json!(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)),
+                            );
+                            (object, true)
+                        }
+                        _ => return,
                     };
-                    let mut object = SessionEvent::TextUnderrun
-                        .object(&observer_sid, observer_seq.fetch_add(1, Ordering::Relaxed));
-                    object.insert("context".to_owned(), json!(observer_context));
-                    object.insert(
-                        "waited_ms".to_owned(),
-                        json!(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)),
-                    );
-                    let _ = emit(&observer_events, object, true);
+                    // record_text_outcome has dropped the receipt lock. A failed emit
+                    // latches the shared transport fault and prevents a settled receipt.
+                    let _ = emit(&observer_events, object, coalescable);
                 };
                 let request = SynthesisRequest::new(job.text.clone())
                     .with_language(language)
@@ -1001,6 +1087,22 @@ fn route(
                             )?;
                             continue;
                         }
+                        if let Err(message) = check_session_context_capacity(
+                            contexts.len(),
+                            contexts.contains_key(&context_name),
+                        ) {
+                            emit(
+                                events,
+                                error_event(
+                                    "input",
+                                    message.to_owned(),
+                                    "close an unused context before opening another",
+                                    next_seq(),
+                                ),
+                                false,
+                            )?;
+                            continue;
+                        }
                         let voice = value
                             .get("voice")
                             .and_then(Value::as_str)
@@ -1167,7 +1269,22 @@ fn route(
                                 }
                                 // Append path: keep the previous tail until the whole
                                 // operation is accepted. A full feed must be retryable.
-                                let combined = format!("{}{}", state.tail, text);
+                                let combined = match combine_session_text(&state.tail, &text) {
+                                    Ok(combined) => combined,
+                                    Err(message) => {
+                                        emit(
+                                            events,
+                                            error_event(
+                                                "input",
+                                                message.to_owned(),
+                                                "shorten this operation or cancel and reopen the context",
+                                                next_seq(),
+                                            ),
+                                            false,
+                                        )?;
+                                        continue;
+                                    }
+                                };
                                 let (head, tail) = if keep_open {
                                     split_tail(&combined)
                                 } else {
@@ -1211,8 +1328,22 @@ fn route(
                             None => {
                                 // New utterance. The head starts synthesis; a withheld
                                 // tail (continue:true) waits for the next chunk.
-                                let combined = format!("{}{}", state.tail, text);
-                                state.tail.clear();
+                                let combined = match combine_session_text(&state.tail, &text) {
+                                    Ok(combined) => combined,
+                                    Err(message) => {
+                                        emit(
+                                            events,
+                                            error_event(
+                                                "input",
+                                                message.to_owned(),
+                                                "shorten this operation or cancel and reopen the context",
+                                                next_seq(),
+                                            ),
+                                            false,
+                                        )?;
+                                        continue;
+                                    }
+                                };
                                 let (head_owned, tail) = if keep_open {
                                     let (head, tail) = split_tail(&combined);
                                     (head.to_owned(), tail.to_owned())
@@ -1227,46 +1358,54 @@ fn route(
                                     }
                                     continue;
                                 }
-                                state.tail = tail;
                                 // Tokenize FIRST: a refused text must not burn an
                                 // utterance index or kill the session (kind "input").
-                                let target_ids =
-                                    match chunk_target_ids(loaded, &head_owned, normalization) {
-                                        Ok((raw, _)) => raw,
-                                        Err(error) => {
-                                            emit(
-                                                events,
-                                                error_event(
-                                                    "input",
-                                                    error.to_string(),
-                                                    "fix the text; the context is unharmed",
-                                                    next_seq(),
-                                                ),
-                                                false,
-                                            )?;
-                                            continue;
-                                        }
-                                    };
+                                let text_ledger = match chunk_target_ids(
+                                    loaded,
+                                    &head_owned,
+                                    normalization,
+                                )
+                                .and_then(|(raw, wrapped)| {
+                                    SessionTextLedger::new(raw, wrapped.len())
+                                        .map_err(|message| FttsError::Input(message.to_owned()))
+                                }) {
+                                    Ok(receipt) => Arc::new(Mutex::new(receipt)),
+                                    Err(error) => {
+                                        emit(
+                                            events,
+                                            error_event(
+                                                "input",
+                                                error.to_string(),
+                                                "fix the text; the context and its saved tail are unchanged",
+                                                next_seq(),
+                                            ),
+                                            false,
+                                        )?;
+                                        continue;
+                                    }
+                                };
+                                state.tail = tail;
                                 let utterance_index = state.utterances_started;
                                 state.utterances_started += 1;
                                 let effective_seed = value
                                     .get("seed")
                                     .and_then(Value::as_u64)
                                     .unwrap_or_else(|| utterance_seed(state.seed, utterance_index));
-                                let (feed_tx, feed_rx) = text_control_queue(TEXT_FEED_CAPACITY)
-                                    .map_err(|error| {
-                                        FttsError::Generic(format!(
-                                            "cannot create the text feed: {error}"
-                                        ))
-                                    })?;
+                                let (feed_tx, feed_rx) = text_control_queue(
+                                    SESSION_TEXT_FEED_CAPACITY,
+                                )
+                                .map_err(|error| {
+                                    FttsError::Generic(format!(
+                                        "cannot create the text feed: {error}"
+                                    ))
+                                })?;
                                 let cancellation = CancellationToken::new();
                                 let mut utterance = ActiveUtterance {
                                     context: context_name.clone(),
                                     utterance: utterance_index,
                                     feed: feed_tx,
                                     cancellation: cancellation.clone(),
-                                    target_tokens: target_ids.len() as u64,
-                                    target_ids,
+                                    text_ledger: Arc::clone(&text_ledger),
                                     text_finished: false,
                                     finish_pending: false,
                                 };
@@ -1284,6 +1423,7 @@ fn route(
                                     speaker: state.speaker.clone(),
                                     feed_rx,
                                     cancellation,
+                                    text_ledger,
                                 })
                                 .map_err(|_| {
                                     FttsError::SessionTransport(
@@ -1403,9 +1543,25 @@ fn finish_utterance(
             object.insert("utterance".to_owned(), json!(utterance));
             object.insert("frames_delivered".to_owned(), json!(frames_delivered));
             object.insert("audio_ms".to_owned(), json!(frames_delivered * 80));
-            let (spoken_tokens, spoken_text) = state
+            let prefix = state
                 .map(|active| spoken_prefix(loaded, active, frames_delivered))
-                .unwrap_or((0, String::new()));
+                .unwrap_or_else(|| Ok((0, String::new())));
+            let (spoken_tokens, spoken_text) = match prefix {
+                Ok(prefix) => prefix,
+                Err(error) => {
+                    let mut failure = SessionEvent::SessionError.object(sid, next_seq());
+                    failure.insert("kind".to_owned(), json!("synthesis"));
+                    failure.insert(
+                        "message".to_owned(),
+                        json!(format!("context {context} utterance {utterance}: {error}")),
+                    );
+                    failure.insert(
+                        "remediation".to_owned(),
+                        json!("text accounting failed; do not infer a spoken prefix from this utterance"),
+                    );
+                    return failure;
+                }
+            };
             object.insert("text_spoken_tokens".to_owned(), json!(spoken_tokens));
             object.insert("spoken_text".to_owned(), json!(spoken_text));
             object
@@ -1437,20 +1593,31 @@ fn spoken_prefix(
     loaded: &LoadedModel,
     active: &ActiveUtterance,
     frames_delivered: u64,
-) -> (u64, String) {
-    // `target_ids` are the RAW target ids (wrapper scaffolding excluded at capture).
-    // Conservative rule: cap at delivered frames, never exceed the ids actually fed —
-    // and per the documented semantics this is a consumed-text UPPER BOUND on speech.
-    let tokens = frames_delivered.min(active.target_tokens);
-    let take = usize::try_from(tokens).unwrap_or(usize::MAX);
-    let prefix_ids: Vec<u32> = active.target_ids.iter().copied().take(take).collect();
+) -> Result<(u64, String), FttsError> {
+    let (tokens, prefix_ids) = {
+        let receipt = active.text_ledger.lock().map_err(|_| {
+            FttsError::SessionTransport("text receipt accounting lock was poisoned".to_owned())
+        })?;
+        let ids = receipt
+            .admitted_ids()
+            .map_err(|message| FttsError::SessionTransport(message.to_owned()))?;
+        // Raw ids exclude prompt scaffolding. Queued or rejected appends cannot
+        // inflate this consumed-text upper bound, even if older audio is delivered.
+        let tokens = frames_delivered.min(u64::try_from(ids.len()).unwrap_or(u64::MAX));
+        let take = usize::try_from(tokens).unwrap_or(usize::MAX);
+        (tokens, ids.iter().copied().take(take).collect::<Vec<u32>>())
+    };
     let text = loaded
         .shared_tokenizer()
         .decode(&prefix_ids)
-        .unwrap_or_default()
+        .map_err(|error| {
+            FttsError::SessionTransport(format!(
+                "cannot decode accepted text for the cancellation receipt: {error}"
+            ))
+        })?
         .trim_end_matches(char::REPLACEMENT_CHARACTER)
         .to_owned();
-    (tokens, text)
+    Ok((tokens, text))
 }
 
 /// Wait out a cancelled utterance during shutdown and emit its terminal receipt — the
@@ -1503,8 +1670,7 @@ mod tests {
                 utterance: 0,
                 feed,
                 cancellation: CancellationToken::new(),
-                target_tokens: 1,
-                target_ids: vec![10],
+                text_ledger: Arc::new(Mutex::new(SessionTextLedger::new(vec![10], 9).unwrap())),
                 text_finished: false,
                 finish_pending: false,
             },
@@ -1512,26 +1678,75 @@ mod tests {
         )
     }
 
+    fn receipt_ids(active: &ActiveUtterance) -> Vec<u32> {
+        active
+            .text_ledger
+            .lock()
+            .unwrap()
+            .admitted_ids()
+            .unwrap()
+            .to_vec()
+    }
+
     #[test]
     fn full_text_feed_refuses_without_inflating_receipts_and_accepts_a_retry() {
         let (mut active, receiver) = active_with_feed();
         assert!(active.try_append(vec![12], vec![312]).unwrap());
         assert!(!active.try_append(vec![13, 14], vec![313, 314]).unwrap());
-        assert_eq!(active.target_ids, [10, 12]);
-        assert_eq!(active.target_tokens, 2);
+        assert_eq!(receipt_ids(&active), [10]);
         let Some(TextControl::Append(first)) = receiver.try_next().unwrap() else {
-            panic!("first accepted append");
+            panic!("first queued append");
         };
         assert_eq!(first.token_ids, [312]);
+        record_text_outcome(
+            &active.text_ledger,
+            &SynthesisEvent::TextAppendAccepted { added_tokens: 1 },
+        )
+        .unwrap();
+        assert_eq!(receipt_ids(&active), [10, 12]);
 
         assert!(active.try_append(vec![13, 14], vec![313, 314]).unwrap());
-        assert_eq!(active.target_ids, [10, 12, 13, 14]);
-        assert_eq!(active.target_tokens, 4);
+        assert_eq!(receipt_ids(&active), [10, 12]);
         let Some(TextControl::Append(second)) = receiver.try_next().unwrap() else {
             panic!("retried append");
         };
         assert_eq!(second.token_ids, [313, 314]);
+        record_text_outcome(
+            &active.text_ledger,
+            &SynthesisEvent::TextAppendAccepted { added_tokens: 2 },
+        )
+        .unwrap();
+        assert_eq!(receipt_ids(&active), [10, 12, 13, 14]);
         assert!(receiver.try_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn engine_rejected_append_does_not_enter_receipt_or_shift_the_next_acceptance() {
+        let (mut active, receiver) = active_with_feed();
+        assert!(active.try_append(vec![12], vec![312]).unwrap());
+        assert!(matches!(
+            receiver.try_next().unwrap(),
+            Some(TextControl::Append(_))
+        ));
+        assert!(active.try_append(vec![13], vec![313]).unwrap());
+        record_text_outcome(
+            &active.text_ledger,
+            &SynthesisEvent::TextAppendRejected {
+                requested_tokens: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt_ids(&active), [10]);
+        assert!(matches!(
+            receiver.try_next().unwrap(),
+            Some(TextControl::Append(_))
+        ));
+        record_text_outcome(
+            &active.text_ledger,
+            &SynthesisEvent::TextAppendAccepted { added_tokens: 1 },
+        )
+        .unwrap();
+        assert_eq!(receipt_ids(&active), [10, 13]);
     }
 
     #[test]
@@ -1543,7 +1758,7 @@ mod tests {
         assert!(active.text_finished);
         assert!(active.finish_pending);
         assert!(active.try_append(vec![13], vec![313]).is_err());
-        assert_eq!(active.target_ids, [10, 12]);
+        assert_eq!(receipt_ids(&active), [10]);
         assert!(matches!(
             receiver.try_next().unwrap(),
             Some(TextControl::Append(_))
@@ -1607,8 +1822,7 @@ mod tests {
         let cancellation = active.cancellation.clone();
         drop(receiver);
         assert!(active.try_append(vec![12], vec![312]).is_err());
-        assert_eq!(active.target_tokens, 1);
-        assert_eq!(active.target_ids, [10]);
+        assert_eq!(receipt_ids(&active), [10]);
         active.request_finish();
         assert!(!active.finish_pending);
         assert!(!cancellation.is_cancelled());

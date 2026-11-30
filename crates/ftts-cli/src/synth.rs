@@ -1762,6 +1762,12 @@ impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
         Ok(())
     }
 
+    fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
+        // Keep rolling admission on the model's target-token count: prepared chunks also
+        // contain assistant wrappers, which do not add speech or consume trailing rows.
+        self.inner.appended_text_tokens(prepared)
+    }
+
     fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
         self.inner.append_text(prepared)
     }

@@ -26,6 +26,168 @@ pub const SESSION_SCHEMA_VERSION: u8 = 2;
 /// oversized frames without retaining them, so even a newline-free producer stays bounded.
 pub(crate) const MAX_SESSION_LINE_BYTES: usize = 1_048_576;
 
+/// A session can retain only this many resolved voices and incomplete text tails.
+pub(crate) const MAX_SESSION_CONTEXTS: usize = 64;
+/// Correlation and context identifiers are bounded in UTF-8 bytes, not characters.
+pub(crate) const MAX_SESSION_ID_BYTES: usize = 256;
+/// Bound a preset name or local voice path before resolving or quoting it in diagnostics.
+pub(crate) const MAX_SESSION_VOICE_BYTES: usize = 4096;
+/// Bound one text operation together with the partial word retained from earlier operations.
+pub(crate) const MAX_SESSION_TEXT_BYTES: usize = 65_536;
+/// The text feed and its receipt reservations use the same bounded capacity.
+pub(crate) const SESSION_TEXT_FEED_CAPACITY: usize = 64;
+const MAX_SESSION_PENDING_APPENDS: usize = SESSION_TEXT_FEED_CAPACITY + 2;
+const MAX_SESSION_DIAGNOSTIC_BYTES: usize = 8192;
+
+pub(crate) fn check_session_context_capacity(
+    open_contexts: usize,
+    replaces_existing: bool,
+) -> Result<(), &'static str> {
+    if !replaces_existing && open_contexts >= MAX_SESSION_CONTEXTS {
+        Err("the session has 64 open contexts; close a context before opening another")
+    } else {
+        Ok(())
+    }
+}
+
+/// Check before allocating or mutating the saved tail, so a refusal is retryable.
+pub(crate) fn combine_session_text(tail: &str, text: &str) -> Result<String, &'static str> {
+    let length = tail
+        .len()
+        .checked_add(text.len())
+        .filter(|&length| length <= MAX_SESSION_TEXT_BYTES)
+        .ok_or("text plus the withheld partial word exceeds 65536 UTF-8 bytes")?;
+    let mut combined = String::with_capacity(length);
+    combined.push_str(tail);
+    combined.push_str(text);
+    Ok(combined)
+}
+
+#[derive(Debug)]
+struct PendingSessionText {
+    reservation: u64,
+    ids: Vec<u32>,
+}
+
+/// Bounded receipt accounting shared by the router and the synthesis observer.
+///
+/// Enqueueing reserves capacity; it does not make text eligible for a spoken receipt.
+/// Only the engine's acceptance event promotes raw target ids into the admitted prefix.
+/// The initial wrapped length also counts against the model's strict context ceiling.
+#[derive(Debug)]
+pub(crate) struct SessionTextLedger {
+    admitted_ids: Vec<u32>,
+    pending: std::collections::VecDeque<PendingSessionText>,
+    accounted_tokens: usize,
+    next_reservation: u64,
+    failure: Option<&'static str>,
+}
+
+impl SessionTextLedger {
+    pub(crate) fn new(
+        initial_ids: Vec<u32>,
+        initial_wrapped_tokens: usize,
+    ) -> Result<Self, &'static str> {
+        if initial_wrapped_tokens < initial_ids.len() {
+            return Err("initial text accounting omitted target tokens");
+        }
+        Self::check_token_limit(initial_wrapped_tokens)?;
+        Ok(Self {
+            admitted_ids: initial_ids,
+            pending: std::collections::VecDeque::new(),
+            accounted_tokens: initial_wrapped_tokens,
+            next_reservation: 0,
+            failure: None,
+        })
+    }
+
+    fn check_token_limit(tokens: usize) -> Result<(), &'static str> {
+        if u64::try_from(tokens).unwrap_or(u64::MAX) >= ftts_core::admission::MAX_CONTEXT_TOKENS {
+            Err("the utterance reaches the model context limit; finish it before sending more text")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_state(&self) -> Result<(), &'static str> {
+        self.failure.map_or(Ok(()), Err)
+    }
+
+    fn fail(&mut self, message: &'static str) -> Result<(), &'static str> {
+        self.failure = Some(message);
+        Err(message)
+    }
+
+    /// Reserve before sending a control, then release the mutex before trying the queue.
+    /// An opaque id lets a failed send undo only its reservation while older acks arrive.
+    pub(crate) fn reserve(&mut self, ids: Vec<u32>) -> Result<u64, &'static str> {
+        self.check_state()?;
+        if self.pending.len() >= MAX_SESSION_PENDING_APPENDS {
+            return Err("too many pending text appends; wait for the text feed to drain");
+        }
+        let total = self
+            .accounted_tokens
+            .checked_add(ids.len())
+            .ok_or("the utterance token count overflowed")?;
+        Self::check_token_limit(total)?;
+        let reservation = self.next_reservation;
+        let next = reservation
+            .checked_add(1)
+            .ok_or("the utterance exhausted its text reservation identifiers")?;
+        self.pending
+            .push_back(PendingSessionText { reservation, ids });
+        self.accounted_tokens = total;
+        self.next_reservation = next;
+        Ok(reservation)
+    }
+
+    pub(crate) fn rollback(&mut self, reservation: u64) -> Result<(), &'static str> {
+        self.check_state()?;
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.reservation == reservation)
+        else {
+            return self.fail("a failed text send lost its receipt reservation");
+        };
+        let Some(pending) = self.pending.remove(index) else {
+            return self.fail("a failed text send could not release its receipt reservation");
+        };
+        self.accounted_tokens -= pending.ids.len();
+        Ok(())
+    }
+
+    pub(crate) fn accept_next(&mut self, added_tokens: u64) -> Result<(), &'static str> {
+        self.check_state()?;
+        let Some(pending) = self.pending.front() else {
+            return self.fail("the engine accepted text without a pending receipt reservation");
+        };
+        if u64::try_from(pending.ids.len()).unwrap_or(u64::MAX) != added_tokens {
+            return self.fail("the engine accepted a different number of target tokens");
+        }
+        let Some(mut pending) = self.pending.pop_front() else {
+            return self.fail("accepted text lost its receipt reservation");
+        };
+        self.admitted_ids.append(&mut pending.ids);
+        Ok(())
+    }
+
+    pub(crate) fn reject_next(&mut self) -> Result<(), &'static str> {
+        self.check_state()?;
+        let Some(pending) = self.pending.pop_front() else {
+            return self.fail("the engine rejected text without a pending receipt reservation");
+        };
+        self.accounted_tokens -= pending.ids.len();
+        Ok(())
+    }
+
+    /// Pending and refused chunks never appear here. Invariant failures invalidate receipts.
+    pub(crate) fn admitted_ids(&self) -> Result<&[u32], &'static str> {
+        self.check_state()?;
+        Ok(&self.admitted_ids)
+    }
+}
+
 /// A framed stdin item. Invalid frames are recoverable: the next call starts at the next line.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SessionInput {
@@ -715,7 +877,64 @@ pub fn validate_session_event(value: &Value) -> Vec<String> {
 
 /// Check one client op against the v2 catalogue. An empty result means it conforms.
 pub fn validate_session_op(value: &Value) -> Vec<String> {
-    validate_object(value, &session_op_contract())
+    let mut errors = validate_object(value, &session_op_contract());
+    for field in ["id", "context"] {
+        if value
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.len() > MAX_SESSION_ID_BYTES)
+        {
+            errors.push(format!(
+                "{field} exceeds {MAX_SESSION_ID_BYTES} UTF-8 bytes"
+            ));
+        }
+    }
+    if value
+        .get("voice")
+        .and_then(Value::as_str)
+        .is_some_and(|voice| voice.len() > MAX_SESSION_VOICE_BYTES)
+    {
+        errors.push(format!(
+            "voice exceeds {MAX_SESSION_VOICE_BYTES} UTF-8 bytes; use a shorter preset name or path"
+        ));
+    }
+    if value
+        .get("text")
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.len() > MAX_SESSION_TEXT_BYTES)
+    {
+        errors.push(format!("text exceeds {MAX_SESSION_TEXT_BYTES} UTF-8 bytes"));
+    }
+    bounded_session_diagnostics(errors)
+}
+
+/// Unknown operation and field names are caller-controlled too. Bound their echo
+/// before it enters the output queue, including the separators used by the router.
+fn bounded_session_diagnostics(errors: Vec<String>) -> Vec<String> {
+    const TRUNCATED: &str = " [truncated]";
+    let mut bounded = Vec::new();
+    let mut used = 0;
+    for error in errors {
+        let separator = if bounded.is_empty() { 0 } else { 2 };
+        let available = MAX_SESSION_DIAGNOSTIC_BYTES.saturating_sub(used + separator);
+        if error.len() <= available {
+            used += separator + error.len();
+            bounded.push(error);
+            continue;
+        }
+        if available >= TRUNCATED.len() {
+            let mut end = available - TRUNCATED.len();
+            while !error.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut brief = String::with_capacity(end + TRUNCATED.len());
+            brief.push_str(&error[..end]);
+            brief.push_str(TRUNCATED);
+            bounded.push(brief);
+        }
+        break;
+    }
+    bounded
 }
 
 /// The pinned per-utterance seed derivation, part of the frozen contract.
@@ -828,6 +1047,156 @@ pub fn session_schema_document(environment_variables: &[&str]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_input_limits_count_utf8_bytes_and_keep_control_ops_available() {
+        let mut operation = json!({
+            "op": "say",
+            "context": "c".repeat(MAX_SESSION_ID_BYTES),
+            "id": "i".repeat(MAX_SESSION_ID_BYTES),
+            "text": "x".repeat(MAX_SESSION_TEXT_BYTES),
+        });
+        assert!(validate_session_op(&operation).is_empty());
+        operation["context"] = json!("é".repeat(MAX_SESSION_ID_BYTES / 2 + 1));
+        operation["id"] = json!("x".repeat(MAX_SESSION_ID_BYTES + 1));
+        operation["text"] = json!("x".repeat(MAX_SESSION_TEXT_BYTES + 1));
+        let errors = validate_session_op(&operation);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.starts_with("context exceeds"))
+        );
+        assert!(errors.iter().any(|error| error.starts_with("id exceeds")));
+        assert!(errors.iter().any(|error| error.starts_with("text exceeds")));
+        assert!(validate_session_op(&json!({"op": "cancel", "context": "c"})).is_empty());
+        assert!(validate_session_op(&json!({"op": "shutdown"})).is_empty());
+        let mut open = json!({
+            "op": "open",
+            "context": "c",
+            "voice": "v".repeat(MAX_SESSION_VOICE_BYTES),
+        });
+        assert!(validate_session_op(&open).is_empty());
+        open["voice"] = json!("é".repeat(MAX_SESSION_VOICE_BYTES / 2 + 1));
+        assert!(
+            validate_session_op(&open)
+                .iter()
+                .any(|error| error.starts_with("voice exceeds"))
+        );
+    }
+
+    #[test]
+    fn oversized_unknown_names_cannot_amplify_the_event_queue() {
+        let mut operation = json!({"op": "shutdown"});
+        operation
+            .as_object_mut()
+            .unwrap()
+            .insert("é".repeat(MAX_SESSION_LINE_BYTES / 2 - 64), Value::Null);
+        let errors = validate_session_op(&operation);
+        let message = errors.join("; ");
+        assert!(message.contains("unknown field"));
+        assert!(message.ends_with(" [truncated]"));
+        assert!(message.len() <= MAX_SESSION_DIAGNOSTIC_BYTES);
+        assert!(std::str::from_utf8(message.as_bytes()).is_ok());
+
+        let many = bounded_session_diagnostics(vec!["problem".repeat(100); 100]);
+        assert!(many.len() > 1);
+        assert!(many.join("; ").len() <= MAX_SESSION_DIAGNOSTIC_BYTES);
+    }
+
+    #[test]
+    fn context_limit_allows_replacement_but_requires_closing_before_growth() {
+        assert!(check_session_context_capacity(MAX_SESSION_CONTEXTS - 1, false).is_ok());
+        assert!(check_session_context_capacity(MAX_SESSION_CONTEXTS, false).is_err());
+        assert!(check_session_context_capacity(MAX_SESSION_CONTEXTS, true).is_ok());
+    }
+
+    #[test]
+    fn repeated_partial_words_cannot_grow_a_context_tail_past_its_limit() {
+        let mut tail = String::new();
+        for _ in 0..64 {
+            tail = combine_session_text(&tail, &"x".repeat(1024)).unwrap();
+        }
+        assert_eq!(tail.len(), MAX_SESSION_TEXT_BYTES);
+        assert!(combine_session_text(&tail, "é").is_err());
+        assert_eq!(tail.len(), MAX_SESSION_TEXT_BYTES);
+        assert_eq!(combine_session_text("", &tail).unwrap(), tail);
+    }
+
+    #[test]
+    fn receipt_excludes_queued_and_rejected_text_but_keeps_later_accepted_ids() {
+        let mut ledger = SessionTextLedger::new(vec![10], 9).unwrap();
+        ledger.reserve(vec![11, 12]).unwrap();
+        ledger.reserve(vec![13]).unwrap();
+        assert_eq!(ledger.admitted_ids().unwrap(), [10]);
+        ledger.reject_next().unwrap();
+        assert_eq!(ledger.admitted_ids().unwrap(), [10]);
+        ledger.accept_next(1).unwrap();
+        assert_eq!(ledger.admitted_ids().unwrap(), [10, 13]);
+        assert_eq!(ledger.accounted_tokens, 10);
+        assert!(ledger.pending.is_empty());
+    }
+
+    #[test]
+    fn failed_send_rollback_survives_older_engine_acceptance() {
+        let mut ledger = SessionTextLedger::new(vec![10], 9).unwrap();
+        ledger.reserve(vec![11]).unwrap();
+        ledger.reserve(vec![12]).unwrap();
+        let unsent = ledger.reserve(vec![13, 14]).unwrap();
+        // The observer may retire older text after the router releases the mutex
+        // but before try_send reports Full or Disconnected.
+        ledger.accept_next(1).unwrap();
+        ledger.rollback(unsent).unwrap();
+        ledger.accept_next(1).unwrap();
+        assert_eq!(ledger.admitted_ids().unwrap(), [10, 11, 12]);
+        assert_eq!(ledger.accounted_tokens, 11);
+        assert!(ledger.pending.is_empty());
+    }
+
+    #[test]
+    fn initial_and_pending_tokens_share_the_strict_model_context_ceiling() {
+        let ceiling = usize::try_from(ftts_core::admission::MAX_CONTEXT_TOKENS).unwrap();
+        assert!(SessionTextLedger::new(vec![10], ceiling).is_err());
+        let mut ledger = SessionTextLedger::new(vec![10], ceiling - 2).unwrap();
+        ledger.reserve(vec![11]).unwrap();
+        assert!(ledger.reserve(vec![12]).is_err());
+        assert_eq!(ledger.admitted_ids().unwrap(), [10]);
+        ledger.reject_next().unwrap();
+        ledger.reserve(vec![13]).unwrap();
+        ledger.accept_next(1).unwrap();
+        assert_eq!(ledger.admitted_ids().unwrap(), [10, 13]);
+        assert!(ledger.reserve(vec![14]).is_err());
+    }
+
+    #[test]
+    fn empty_acceptance_retires_one_reservation_without_shifting_receipts() {
+        let mut ledger = SessionTextLedger::new(vec![10], 9).unwrap();
+        ledger.reserve(Vec::new()).unwrap();
+        ledger.reserve(vec![11]).unwrap();
+        ledger.accept_next(0).unwrap();
+        ledger.accept_next(1).unwrap();
+        assert_eq!(ledger.admitted_ids().unwrap(), [10, 11]);
+        assert!(ledger.pending.is_empty());
+    }
+
+    #[test]
+    fn pending_empty_chunks_and_inconsistent_engine_outcomes_are_bounded() {
+        let mut ledger = SessionTextLedger::new(vec![10], 9).unwrap();
+        for _ in 0..MAX_SESSION_PENDING_APPENDS {
+            ledger.reserve(Vec::new()).unwrap();
+        }
+        assert!(ledger.reserve(Vec::new()).is_err());
+        ledger.accept_next(0).unwrap();
+        assert!(ledger.reserve(Vec::new()).is_ok());
+
+        let mut mismatch = SessionTextLedger::new(vec![10], 9).unwrap();
+        mismatch.reserve(vec![11]).unwrap();
+        assert!(mismatch.accept_next(2).is_err());
+        assert!(mismatch.admitted_ids().is_err());
+        assert!(mismatch.reserve(vec![12]).is_err());
+        let mut missing = SessionTextLedger::new(vec![10], 9).unwrap();
+        assert!(missing.reject_next().is_err());
+        assert!(missing.admitted_ids().is_err());
+    }
 
     #[test]
     fn stdin_frames_survive_small_buffers_crlf_and_a_final_unterminated_line() {

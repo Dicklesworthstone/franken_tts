@@ -914,6 +914,11 @@ pub enum SynthesisEvent {
     /// disconnected / was never supplied): the engine finished the text stream itself so
     /// the utterance ends through the model's own EOS instead of hanging.
     TextStallEnded { waited: Duration },
+    /// An append reached the generator after rolling admission, or was an empty no-op.
+    ///
+    /// One outcome is emitted per consumed append control unless preparation or generation
+    /// fails. The count excludes any prompt wrapper, as reported by the frame generator.
+    TextAppendAccepted { added_tokens: u64 },
     /// An append was refused by rolling admission (context ceiling); the in-flight
     /// utterance continues unchanged with the text it already has.
     TextAppendRejected { requested_tokens: u64 },
@@ -1384,6 +1389,7 @@ impl TtsEngine {
                     .appended_text_tokens(&prepared)
                     .map_err(EngineError::Generation)?;
                 if added == 0 {
+                    observer.on_event(SynthesisEvent::TextAppendAccepted { added_tokens: 0 });
                     return Ok(false);
                 }
                 let Some(requested) = utterance_admission.text_tokens.checked_add(added) else {
@@ -1417,6 +1423,9 @@ impl TtsEngine {
                         *plan = new_plan;
                         utterance_admission.text_tokens = requested;
                         utterance_admission.geometry = geometry;
+                        observer.on_event(SynthesisEvent::TextAppendAccepted {
+                            added_tokens: added,
+                        });
                         Ok(false)
                     }
                     Err(_) => {
@@ -3171,6 +3180,9 @@ mod tests {
         let (feed_tx, feed_rx) = text_control_queue(8).expect("queue");
         let token = CancellationToken::new();
         feed_tx
+            .send(TextControl::Append(appended_text(0)), &token)
+            .expect("empty append queued");
+        feed_tx
             .send(TextControl::Append(appended_text(3)), &token)
             .expect("append queued");
         feed_tx
@@ -3193,12 +3205,55 @@ mod tests {
         assert_eq!(result.utterance_start, UtteranceStart::Continuation);
         assert_eq!(result.stop_reason, admission::StopReason::EndOfSpeech);
         assert_eq!(generator.appends, 1);
+        let accepted: Vec<u64> = observer
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                SynthesisEvent::TextAppendAccepted { added_tokens } => Some(added_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(accepted, [0, 3], "one receipt outcome per consumed append");
         assert!(
             !observer
                 .events()
                 .iter()
                 .any(|event| matches!(event, SynthesisEvent::TextUnderrun { .. })),
             "pre-queued text must not register as an underrun"
+        );
+    }
+
+    #[test]
+    fn generator_append_failure_does_not_report_accepted_text() {
+        let engine = stall_engine(Duration::from_secs(5));
+        let observer = RecordingObserver::default();
+        let mut generator = PacedFrameGenerator {
+            remaining: 1,
+            per_frame: Duration::ZERO,
+            stall: None,
+            began: false,
+        };
+        let (feed_tx, feed_rx) = text_control_queue(1).expect("queue");
+        feed_tx
+            .send(
+                TextControl::Append(appended_text(1)),
+                &CancellationToken::new(),
+            )
+            .expect("append queued");
+        let result = engine.synthesize(
+            SynthesisRequest::new(""),
+            &TestTextPreparer,
+            &mut generator,
+            &CancellationToken::new(),
+            &observer,
+            Some(&feed_rx),
+        );
+        assert!(matches!(result, Err(EngineError::Generation(_))));
+        assert!(
+            !observer
+                .events()
+                .iter()
+                .any(|event| matches!(event, SynthesisEvent::TextAppendAccepted { .. }))
         );
     }
 
@@ -3420,6 +3475,13 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, SynthesisEvent::TextAppendRejected { .. })),
             "the rejection must be on the record"
+        );
+        assert!(
+            !observer
+                .events()
+                .iter()
+                .any(|event| matches!(event, SynthesisEvent::TextAppendAccepted { .. })),
+            "a refused append must not enter a consumed-text receipt"
         );
     }
 }

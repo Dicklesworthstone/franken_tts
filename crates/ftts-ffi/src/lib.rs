@@ -268,6 +268,7 @@ fn translate_synthesis_event(
         }
         SynthesisEvent::TextUnderrun { .. }
         | SynthesisEvent::TextStallEnded { .. }
+        | SynthesisEvent::TextAppendAccepted { .. }
         | SynthesisEvent::TextAppendRejected { .. } => None,
     }
 }
