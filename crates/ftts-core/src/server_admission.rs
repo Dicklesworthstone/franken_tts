@@ -245,8 +245,17 @@ pub struct AdmissionTicket {
     pub admitted_at: Instant,
 }
 
+/// Result of a tracked submission. Both variants identify the same request for
+/// its entire lifetime, so an embedder can route a drained ticket to its owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerSubmission {
+    Admitted(AdmissionTicket),
+    Queued(StreamId),
+}
+
 /// State of an incoming request waiting in queue.
 struct QueuedRequest {
+    stream_id: StreamId,
     plan: AdmissionPlan,
     enqueued_at: Instant,
 }
@@ -443,6 +452,19 @@ impl ServerAdmissionController {
         &mut self,
         request: ServerAdmissionRequest,
     ) -> Result<Option<AdmissionTicket>, ServerAdmissionRejection> {
+        self.submit_tracked(request).map(|outcome| match outcome {
+            ServerSubmission::Admitted(ticket) => Some(ticket),
+            ServerSubmission::Queued(_) => None,
+        })
+    }
+
+    /// Submits a request and assigns its ID before returning to the caller.
+    /// A queued request can be withdrawn with [`Self::cancel_queued`], or matched
+    /// to the eventual ticket returned by [`Self::drain_cohort`].
+    pub fn submit_tracked(
+        &mut self,
+        request: ServerAdmissionRequest,
+    ) -> Result<ServerSubmission, ServerAdmissionRejection> {
         if self.draining {
             self.total_rejections += 1;
             return Err(ServerAdmissionRejection::Draining);
@@ -478,7 +500,13 @@ impl ServerAdmissionController {
             && self.queue.is_empty()
             && Self::stream_bytes(&plan) <= socket_stream_budget - self.active_stream_bytes
         {
-            return Ok(Some(self.activate(plan, Instant::now(), 0.0)));
+            let id = self.allocate_id();
+            return Ok(ServerSubmission::Admitted(self.activate(
+                id,
+                plan,
+                Instant::now(),
+                0.0,
+            )));
         }
 
         // 3. Check queue capacity
@@ -487,11 +515,30 @@ impl ServerAdmissionController {
         }
 
         // 4. Enqueue request
+        let stream_id = self.allocate_id();
         self.queue.push_back(QueuedRequest {
+            stream_id,
             plan,
             enqueued_at: Instant::now(),
         });
-        Ok(None)
+        Ok(ServerSubmission::Queued(stream_id))
+    }
+
+    /// Removes a waiting request. Returns false for an unknown, previously
+    /// cancelled, or already active stream. An active stream retains its memory
+    /// reservation until its owner has stopped inference and calls [`Self::release`].
+    pub fn cancel_queued(&mut self, id: StreamId) -> bool {
+        let Some(index) = self.queue.iter().position(|entry| entry.stream_id == id) else {
+            return false;
+        };
+        self.queue.remove(index);
+        true
+    }
+
+    fn allocate_id(&mut self) -> StreamId {
+        let id = StreamId(self.next_stream_id);
+        self.next_stream_id += 1;
+        id
     }
 
     fn socket_stream_budget(&self) -> u64 {
@@ -521,9 +568,13 @@ impl ServerAdmissionController {
         }
     }
 
-    fn activate(&mut self, plan: AdmissionPlan, now: Instant, wait_ms: f64) -> AdmissionTicket {
-        let stream_id = StreamId(self.next_stream_id);
-        self.next_stream_id += 1;
+    fn activate(
+        &mut self,
+        stream_id: StreamId,
+        plan: AdmissionPlan,
+        now: Instant,
+        wait_ms: f64,
+    ) -> AdmissionTicket {
         let ticket = AdmissionTicket {
             stream_id,
             plan,
@@ -558,7 +609,7 @@ impl ServerAdmissionController {
             }
             let queued = self.queue.pop_front().expect("inspected front");
             let wait_ms = now.duration_since(queued.enqueued_at).as_secs_f64() * 1000.0;
-            cohort.push(self.activate(queued.plan, now, wait_ms));
+            cohort.push(self.activate(queued.stream_id, queued.plan, now, wait_ms));
         }
         cohort
     }
@@ -693,6 +744,43 @@ mod tests {
                 .max_validated_streams,
             2
         );
+    }
+
+    #[test]
+    fn disconnected_queued_client_never_runs_and_survivors_keep_their_ticket_ids() {
+        let mut controller = ServerAdmissionController::new(
+            ServerQueueingConfig {
+                max_admitted_streams: 1,
+                max_queue_depth: 2,
+                ..Default::default()
+            },
+            AdmissionPolicy::default(),
+            ServerCapacityModel::new(SocketTopology::apple_m3_max()),
+        );
+        let request = ServerAdmissionRequest {
+            prompt_tokens: 1,
+            max_new_tokens: 1,
+            per_stream_budget_bytes: u64::MAX,
+        };
+        let first = controller.submit(request.clone()).unwrap().unwrap();
+        let queued =
+            |c: &mut ServerAdmissionController| match c.submit_tracked(request.clone()).unwrap() {
+                ServerSubmission::Queued(id) => id,
+                ServerSubmission::Admitted(_) => panic!("occupied socket"),
+            };
+        let gone = queued(&mut controller);
+        let kept = queued(&mut controller);
+        assert!(!controller.cancel_queued(first.stream_id));
+        assert!(controller.cancel_queued(gone));
+        assert!(!controller.cancel_queued(gone));
+        let last = queued(&mut controller);
+        assert!(controller.release(first.stream_id));
+        let cohort = controller.drain_cohort(2);
+        assert_eq!(cohort.len(), 1);
+        assert_eq!(cohort[0].stream_id, kept);
+        assert!(!controller.cancel_queued(kept));
+        assert!(controller.release(kept));
+        assert_eq!(controller.drain_cohort(2)[0].stream_id, last);
     }
 
     #[test]

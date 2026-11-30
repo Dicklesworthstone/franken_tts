@@ -44,7 +44,7 @@ use core::fmt;
 pub use crate::server_admission::{
     AdmissionTicket, CapacityCertificate, QueueingLatencySummary, ServerAdmissionController,
     ServerAdmissionRejection, ServerAdmissionRequest, ServerCapacityModel, ServerQueueingConfig,
-    SocketTopology,
+    ServerSubmission, SocketTopology,
 };
 
 /// Talker KV values retained per token.
