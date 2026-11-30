@@ -776,6 +776,7 @@ dependencies = [
  "ftts-voicecard",
  "png",
  "rustfft",
+ "rustix",
  "serde_json",
  "symphonia",
  "zune-jpeg",

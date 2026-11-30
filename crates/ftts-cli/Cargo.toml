@@ -31,6 +31,9 @@ rustfft = "6.2"
 serde_json = "1.0"
 symphonia = { version = "0.5.4", default-features = false, features = ["flac", "pcm", "wav"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "event"] }
+
 [[bin]]
 name = "franken_tts"
 path = "src/main.rs"

@@ -49,13 +49,17 @@ fn run_case(file: Option<&str>, ending: Ending) -> (Output, Vec<u8>, Vec<Value>)
     run_case_with_math_mode(file, ending, "fast")
 }
 
-fn run_case_with_math_mode(
-    file: Option<&str>,
-    ending: Ending,
-    math_mode: &'static str,
-) -> (Output, Vec<u8>, Vec<Value>) {
+struct Fixture {
+    root: std::path::PathBuf,
+    model: std::path::PathBuf,
+    state: std::path::PathBuf,
+    voice: std::path::PathBuf,
+    listener: TcpListener,
+}
+
+fn register_fixture(label: &str, math_mode: &str) -> Fixture {
     let root = std::env::temp_dir().join(format!(
-        "ftts-test-resident-output-{ending:?}-{}-{}",
+        "ftts-test-resident-output-{label}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -98,6 +102,27 @@ fn run_case_with_math_mode(
     )
     .unwrap();
 
+    Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    }
+}
+
+fn run_case_with_math_mode(
+    file: Option<&str>,
+    ending: Ending,
+    math_mode: &'static str,
+) -> (Output, Vec<u8>, Vec<Value>) {
+    let Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    } = register_fixture(&format!("{ending:?}"), math_mode);
     let requested = file.map(|name| root.join(name));
     let staged = file.map(|name| {
         if name.ends_with(".wav") {
@@ -371,4 +396,175 @@ fn interrupted_file_requests_keep_a_valid_staged_wav_and_skip_the_encoder() {
         assert_eq!(pcm.len(), frames * SAMPLES_PER_FRAME * 2);
         assert_eq!(events.last().unwrap()["event"], "run_error");
     }
+}
+
+/// Saturate the real pipe while retaining its original flags and both live endpoints.
+/// Filling its last few bytes also prevents a short event from fitting.
+#[cfg(unix)]
+fn fill_pipe(pipe: &std::io::PipeWriter) {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::io::{Errno, write};
+    let flags = fcntl_getfl(pipe).unwrap();
+    fcntl_setfl(pipe, flags | OFlags::NONBLOCK).unwrap();
+    for bytes in [&[0; 4096][..], &[0][..]] {
+        loop {
+            match write(pipe, bytes) {
+                Ok(n) => assert!(n > 0),
+                Err(Errno::AGAIN) => break,
+                Err(error) => panic!("filling pipe: {error}"),
+            }
+        }
+    }
+    fcntl_setfl(pipe, flags).unwrap();
+}
+
+#[cfg(unix)]
+fn cancel_and_reap(child: &mut std::process::Child) {
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(6));
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("first SIGINT did not end the stalled raw stream within 2 seconds");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn first_signal_survives_an_unread_inline_event_pipe() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args(["say", "--stream", "raw", "--no-resident", "--check", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(writer.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = rustix::event::Timespec::try_from(DEADLINE).unwrap();
+    let ready = rustix::event::poll(
+        &mut [rustix::event::PollFd::new(
+            &reader,
+            rustix::event::PollFlags::IN,
+        )],
+        Some(&deadline),
+    )
+    .unwrap();
+    if ready == 0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("inline child emitted no startup event");
+    }
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["event"],
+        "run_start"
+    );
+    fill_pipe(&writer);
+    // The child has registered the signal handler and cannot get past its next event.
+    child.stdin.take().unwrap().write_all(b"hello").unwrap();
+    cancel_and_reap(&mut child);
+    drop(reader);
+}
+
+#[cfg(unix)]
+#[test]
+fn first_signal_survives_an_unread_resident_pcm_pipe() {
+    let Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    } = register_fixture("stalled", "fast");
+    let (reader, writer) = std::io::pipe().unwrap();
+    fill_pipe(&writer);
+    let events = root.join("events.ndjson");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args([
+            "--math-mode",
+            "fast",
+            "say",
+            "--stream",
+            "raw",
+            "--packet-frames",
+            "2",
+            "--model",
+        ])
+        .arg(model)
+        .arg("--voice")
+        .arg(voice)
+        .arg(TEXT)
+        .env("FTTS_RESIDENT_DIR", state)
+        .env("FTTS_NO_RESIDENT", "0")
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(fs::File::create(&events).unwrap())
+        .spawn()
+        .unwrap();
+    let (mut stream, _) = receive_request(listener);
+    write_line(
+        &mut stream,
+        json!({"stream": true, "language": "english", "math_mode": "fast"}),
+    );
+    write_line(&mut stream, json!({"packet_frames": FIRST_FRAMES}));
+    stream
+        .write_all(
+            &1.0_f32
+                .to_le_bytes()
+                .repeat(FIRST_FRAMES * SAMPLES_PER_FRAME),
+        )
+        .unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let log = fs::read_to_string(&events).unwrap();
+        if log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|e| e["name"] == "output" && e["state"] == "begin")
+        {
+            break;
+        }
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child failed to reach raw output: {log}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    cancel_and_reap(&mut child);
+    let log = fs::read_to_string(events).unwrap();
+    let events: Vec<Value> = log
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .all(|e| e["event"] != "audio_chunk" && e["event"] != "run_complete")
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["event"], "run_error");
+    assert_eq!(terminal["exit_code"], 6);
+    assert!(
+        terminal["message"]
+            .as_str()
+            .unwrap()
+            .contains("0 raw PCM bytes")
+    );
+    drop(reader);
 }

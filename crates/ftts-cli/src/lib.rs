@@ -8,6 +8,8 @@ pub mod diagnostics;
 mod error;
 mod pronunciation;
 mod provenance;
+#[cfg(unix)]
+mod raw_output;
 pub mod resident;
 pub mod robot;
 mod segments;
@@ -259,7 +261,9 @@ pub fn cli_main() -> ExitCode {
     // run_start used to report "strict" while every kernel still took the fast route.
     match EffectiveSettings::resolve(&cli, environment()) {
         Ok(settings) => {
-            ftts_kernels::f32ref::set_canonical_norm_enabled(settings.math_mode == MathMode::Strict);
+            ftts_kernels::f32ref::set_canonical_norm_enabled(
+                settings.math_mode == MathMode::Strict,
+            );
         }
         // These commands own a structured run-error contract. Let their existing
         // dispatch wrappers report invalid settings without polluting NDJSON stderr.
@@ -294,30 +298,56 @@ pub fn cli_main() -> ExitCode {
         human_output: io::stdout().is_terminal(),
         can_confirm: io::stdin().is_terminal() && io::stdout().is_terminal(),
     };
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
     // `say` reports its own failures as a `run_error` NDJSON event on stderr — that IS the
     // machine contract, and under `--stream raw` stderr carries nothing but events. The
     // plain-text duplicate below would be a non-JSON line in that same stream, so for `say`
     // it only appears when a human (a terminal) is reading stderr.
     let already_on_contract = matches!(cli.command, Command::Say(_));
-    match dispatch(
+    match dispatch_process(cli, capabilities) {
+        Ok(()) => FttsExitCode::Success.as_exit_code(),
+        Err(error) => {
+            if !already_on_contract || io::stderr().is_terminal() {
+                let _ = writeln!(io::stderr().lock(), "error: {error}");
+            }
+            error.exit_code().as_exit_code()
+        }
+    }
+}
+
+fn dispatch_process(cli: Cli, capabilities: IoCapabilities) -> Result<(), FttsError> {
+    let mut stdin = io::stdin().lock();
+    // Both descriptors belong to the command's delivery protocol in raw mode:
+    // PCM on stdout, ordered lifecycle receipts on stderr. Either pipe can fill.
+    #[cfg(unix)]
+    if matches!(&cli.command, Command::Say(args) if args.stream == Some(StreamMode::Raw)) {
+        let cancelled = || {
+            ACTIVE_CANCEL
+                .lock()
+                .ok()
+                .is_some_and(|state| state.as_ref().is_some_and(|state| state.was_tripped()))
+        };
+        let mut pcm = raw_output::RawOutput::new(io::stdout(), cancelled).map_err(output_error)?;
+        let mut events =
+            raw_output::RawOutput::new(io::stderr(), cancelled).map_err(output_error)?;
+        return dispatch(
+            cli,
+            environment(),
+            &mut stdin,
+            &mut pcm,
+            &mut events,
+            capabilities,
+        );
+    }
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    dispatch(
         cli,
         environment(),
         &mut stdin,
         &mut stdout,
         &mut stderr,
         capabilities,
-    ) {
-        Ok(()) => FttsExitCode::Success.as_exit_code(),
-        Err(error) => {
-            if !already_on_contract || io::stderr().is_terminal() {
-                let _ = writeln!(stderr, "error: {error}");
-            }
-            error.exit_code().as_exit_code()
-        }
-    }
+    )
 }
 
 #[derive(Debug, Parser)]
@@ -1181,7 +1211,6 @@ impl EffectiveSettings {
             normalize,
         })
     }
-
 }
 
 /// Validate after clap has propagated global options to the parsed command. A
@@ -2002,8 +2031,7 @@ fn trip_cancel_state(state: &CancelState) {
 /// partial artifact beats a torn file. Compressed targets keep that partial WAV at its
 /// staging path and skip the system encoder entirely — handing a truncated file to the
 /// encoder would produce garbage or nothing, never a valid `.m4a`, and the event says
-/// so. Raw streams already ended at a packet boundary; the streamed byte count is the
-/// accounting receipt.
+/// so. Raw streams count every accepted byte, including any prefix of the final packet.
 fn cancelled_run_disposition(audio: AudioOutput, plan: Option<&OutputPlan>) -> FttsError {
     let streamed_bytes = audio.byte_offset();
     let samples = match audio.finish_recording(false) {
@@ -2056,6 +2084,8 @@ fn run_say(
     capabilities: IoCapabilities,
 ) -> Result<(), FttsError> {
     let run = robot::RunContext::generate();
+    let cancel = std::sync::Arc::new(CancelState::new());
+    install_cancel_handler(cancel.clone());
     // `--stream raw` puts PCM on stdout, so events move to stderr. One contract, chosen once here
     // so no later emission can pick the other stream and interleave NDJSON with audio bytes. The
     // two branches also settle the borrows: in raw mode audio owns `stdout` and events own
@@ -2068,6 +2098,7 @@ fn run_say(
             stdin,
             &run,
             SayEventOutput {
+                cancel: &cancel,
                 raw_audio: stdout,
                 human_progress: false,
             },
@@ -2082,6 +2113,7 @@ fn run_say(
             stdin,
             &run,
             SayEventOutput {
+                cancel: &cancel,
                 raw_audio: &mut discard,
                 human_progress: false,
             },
@@ -2105,6 +2137,7 @@ fn run_say(
             stdin,
             &run,
             SayEventOutput {
+                cancel: &cancel,
                 raw_audio: &mut discard,
                 human_progress: true,
             },
@@ -2116,6 +2149,12 @@ fn run_say(
         )
     };
 
+    let outcome = match outcome {
+        Err(error) if cancel.was_tripped() && !matches!(error, FttsError::Cancelled(_)) => {
+            Err(FttsError::Cancelled("cancelled by signal".into()))
+        }
+        result => result,
+    };
     if let Err(error) = &outcome {
         // The error is reported on the machine contract, not only as a human line: run_error is a
         // stderr event by definition (see the catalogue), so it goes to stderr on both stream
@@ -2126,7 +2165,10 @@ fn run_say(
         event.insert("message".to_owned(), json!(error.to_string()));
         event.insert("remediation".to_owned(), json!(error.remediation()));
         event.insert("elapsed_ms".to_owned(), json!(run.elapsed_ms()));
-        write_json_line(stderr, &Value::Object(event))?;
+        let reported = write_json_line(stderr, &Value::Object(event));
+        if !matches!(error, FttsError::Cancelled(_)) {
+            reported?;
+        }
     }
 
     outcome
@@ -2420,6 +2462,7 @@ fn emit_frame_progress(
 /// Split out so the caller owns stream selection and the single `run_error` emission point: a
 /// pipeline that emitted its own errors would have to know which stream it was on at every `?`.
 struct SayEventOutput<'a> {
+    cancel: &'a CancelState,
     raw_audio: &'a mut dyn Write,
     human_progress: bool,
 }
@@ -2617,11 +2660,7 @@ fn run_say_events(
     // reproducibility remains scoped to build + ISA + sampler version + seed.
     let seed = cli.seed.unwrap_or(0);
 
-    // The signal bridge goes up before anything slow: a SIGINT during the resident
-    // round-trip closes the connection so the daemon cancels its active render.
-    // Inline synthesis shares this token.
-    let cancel = std::sync::Arc::new(CancelState::new());
-    install_cancel_handler(cancel.clone());
+    let cancel = output.cancel;
 
     emit_stage(run, emit, "synthesis", "begin", &mut seq)?;
     let resident_audio = if use_resident {
@@ -3219,12 +3258,11 @@ impl AudioOutput {
             emit_stage(run, emit, "output", "begin", seq)?;
         }
         let event = self.write_packet(pcm, raw, run.run_id(), frames)?;
-        emit(&event)?;
         if matches!(self.sink, AudioSink::RawPcm) {
             raw.flush()
                 .map_err(|error| FttsError::Generic(format!("cannot flush raw PCM: {error}")))?;
         }
-        Ok(())
+        emit(&event)
     }
 
     /// Write one packet and return its `audio_chunk` event.
@@ -3262,14 +3300,32 @@ impl AudioOutput {
                     buffer
                         .extend_from_slice(&ftts_core::audio::sample_to_i16(*sample).to_le_bytes());
                 }
-                raw.write_all(&buffer).map_err(|error| {
-                    FttsError::Generic(format!("cannot write raw PCM: {error}"))
-                })?;
+                let mut remaining = buffer.as_slice();
+                while !remaining.is_empty() {
+                    let count = match raw.write(remaining) {
+                        Ok(0) => {
+                            return Err(FttsError::Generic(
+                                "raw PCM writer made no progress".into(),
+                            ));
+                        }
+                        Ok(count) => count,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            return Err(FttsError::Generic(format!(
+                                "cannot write raw PCM: {error}"
+                            )));
+                        }
+                    };
+                    self.byte_offset += count as u64;
+                    remaining = &remaining[count..];
+                }
             }
             AudioSink::None => {}
         }
 
-        self.byte_offset += bytes;
+        if !matches!(self.sink, AudioSink::RawPcm) {
+            self.byte_offset += bytes;
+        }
         self.samples_written += pcm.len() as u64;
 
         let mut event = robot::EventType::AudioChunk.event();
@@ -5153,9 +5209,10 @@ fn run_doctor(
 }
 
 fn write_json_line(writer: &mut dyn Write, value: &Value) -> Result<(), FttsError> {
-    serde_json::to_writer(&mut *writer, value)
+    let mut line = serde_json::to_vec(value)
         .map_err(|error| FttsError::Generic(format!("cannot serialize CLI JSON: {error}")))?;
-    writer.write_all(b"\n").map_err(output_error)
+    line.push(b'\n');
+    writer.write_all(&line).map_err(output_error)
 }
 
 fn output_error(error: io::Error) -> FttsError {
@@ -5860,6 +5917,37 @@ mod tests {
         assert!(
             discard.is_empty(),
             "a file sink must not also emit raw PCM to the stream"
+        );
+    }
+
+    #[test]
+    fn interrupted_raw_packet_counts_only_bytes_that_reached_the_consumer() {
+        struct Partial(bool);
+        impl Write for Partial {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 {
+                    self.0 = false;
+                    Ok(3.min(bytes.len()))
+                } else {
+                    Err(io::Error::other("downstream stopped"))
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut audio = AudioOutput::raw();
+        assert!(
+            audio
+                .write_packet(&[0.0; 4], &mut Partial(true), "run", 1)
+                .is_err()
+        );
+        assert_eq!(audio.byte_offset(), 3);
+        assert!(
+            cancelled_run_disposition(audio, None)
+                .to_string()
+                .contains("3 raw PCM bytes")
         );
     }
 
