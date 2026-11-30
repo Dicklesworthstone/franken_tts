@@ -22,30 +22,32 @@
 //!   keeps the delivered-byte accounting, and emits `audio` events.
 //! - **stdout writer**: the one owner of stdout, so NDJSON lines stay atomic.
 //!
-//! Deadlock obligations: audio delivery never waits on the event stream (the PCM
-//! writer's event sends are lossless but its AUDIO write happens first), and control
-//! stays live while audio is parked (cancel trips the engine's per-frame checkpoint
-//! and the sink's bounded send). A stalled stdout consumer can pause synthesis —
-//! bounded and cancel-aware — which the fail-closed consumer contract (drain both
-//! streams concurrently) already forbids; the coalescable event classes (`progress`,
-//! `buffer`) are dropped under pressure rather than blocking audio.
+//! Text-feed backpressure never parks the control router: a full feed refuses the
+//! chunk without changing its tail or token accounting, and the caller can retry.
+//! Finishing an accepted text stream is a pending control, retried while the router
+//! continues receiving cancellation. PCM/event delivery still requires the client
+//! to drain both streams concurrently: blocking OS writes and the PCM drain fence
+//! are not made interruptible by this text-feed policy. Coalescable event classes
+//! (`progress`, `buffer`) are dropped under pressure.
 //!
 //! Statelessness: no transcript, no audio, no history is persisted anywhere; session
 //! lifetime is the process. stdin EOF == `shutdown`. The resident daemon is never
 //! consulted or spawned — this process IS the warm engine for its conversation.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::error::{FttsError, FttsExitCode};
-use crate::session_protocol::{SessionEvent, utterance_seed, validate_session_op};
+use crate::session_protocol::{
+    SessionEvent, SessionInput, read_session_input, utterance_seed, validate_session_op,
+};
 use crate::synth::{self, LoadedModel, PcmPacketSink};
 use ftts_core::{
     BoundedSender, CancellationToken, SynthesisEvent, SynthesisRequest, TextControl, TextPreparer,
@@ -55,9 +57,11 @@ use ftts_core::{
 /// Interactive packet size: the session exists for conversation, so first audio must
 /// not wait for a 4-frame packet (the profile contract, bead frankentts-6xcf).
 const PACKET_FRAMES: usize = 1;
-/// Capacity of the engine text feed: far more sentence chunks than any LLM sends
-/// between frame boundaries; bounded so a runaway producer parks instead of ballooning.
+/// Capacity of the engine text feed. Excess chunks are refused for retry, keeping
+/// the control router responsive rather than parking it behind a busy synthesizer.
 const TEXT_FEED_CAPACITY: usize = 64;
+/// Retry pending finish controls even when no further client operations arrive.
+const ROUTER_POLL: Duration = Duration::from_millis(10);
 /// Decoded packets in flight between the codec worker and the PCM writer (one frame
 /// each under the interactive packet size — a small, deliberate delivery lead).
 const PCM_QUEUE_PACKETS: usize = 32;
@@ -104,8 +108,118 @@ struct ActiveUtterance {
     /// hear, and what the spoken-prefix decode must draw from — the assistant wrapper
     /// is prompt scaffolding, never speech.
     target_ids: Vec<u32>,
-    /// Whether the text stream was finished (continue:false, flush, or EOF rule).
+    /// Whether the client has finished the stream; later appends are refused.
     text_finished: bool,
+    /// A finish accepted by the router but not yet enqueued behind existing text.
+    finish_pending: bool,
+}
+
+impl ActiveUtterance {
+    /// Refuse a full feed without changing receipt bookkeeping. The caller likewise
+    /// keeps its withheld tail until this returns true, so retrying cannot lose text.
+    fn try_append(&mut self, raw: Vec<u32>, wrapped: Vec<u32>) -> Result<bool, FttsError> {
+        if self.cancellation.is_cancelled() {
+            return Err(FttsError::Cancelled("the utterance is ending".to_owned()));
+        }
+        if self.text_finished {
+            return Err(FttsError::SessionTransport(
+                "the utterance's text stream is already finished".to_owned(),
+            ));
+        }
+        let prepared = ftts_core::PreparedText::new(
+            wrapped,
+            ftts_core::NormalizationTrace {
+                mode: ftts_core::NormalizationMode::Verbatim,
+                unicode_version: String::new(),
+                changes: Vec::new(),
+            },
+        );
+        match self.feed.try_send(TextControl::Append(prepared)) {
+            Ok(()) => {
+                self.target_tokens += raw.len() as u64;
+                self.target_ids.extend_from_slice(&raw);
+                Ok(true)
+            }
+            Err(TrySendError::Full(_)) => Ok(false),
+            Err(TrySendError::Disconnected(_)) => Err(FttsError::SessionTransport(
+                "the utterance stopped accepting text".to_owned(),
+            )),
+        }
+    }
+
+    /// Acceptance closes the text stream immediately; the Finish control may wait
+    /// for capacity. Repeated flush operations must not enqueue duplicate finishes.
+    fn request_finish(&mut self) {
+        if !self.text_finished {
+            self.text_finished = true;
+            self.finish_pending = true;
+        }
+        self.retry_finish();
+    }
+
+    fn retry_finish(&mut self) {
+        if !self.finish_pending {
+            return;
+        }
+        if self.cancellation.is_cancelled() {
+            self.finish_pending = false;
+            return;
+        }
+        match self.feed.try_send(TextControl::Finish) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => self.finish_pending = false,
+            Err(TrySendError::Full(_)) => {}
+        }
+    }
+}
+
+impl Drop for ActiveUtterance {
+    fn drop(&mut self) {
+        // A router error must not leave the worker generating after its owner exits.
+        self.cancellation.cancel();
+    }
+}
+
+/// Service pending finish controls without delaying an already-arrived cancel or
+/// shutdown. The timeout also retries a finish when the client has gone quiet.
+fn next_router_message(
+    inbox: &Receiver<RouterIn>,
+    active: &mut Option<ActiveUtterance>,
+) -> Option<RouterIn> {
+    loop {
+        if let Some(utterance) = active.as_mut() {
+            utterance.retry_finish();
+        }
+        match inbox.recv_timeout(ROUTER_POLL) {
+            Ok(message) => return Some(message),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// A rejected chunk is not acknowledged. In particular, a full feed leaves the
+/// previous tail intact, and a caller retries the same operation once capacity frees.
+fn append_refusal(result: Result<bool, FttsError>) -> Option<(&'static str, String, &'static str)> {
+    match result {
+        Ok(true) => None,
+        Ok(false) => Some((
+            "backpressure",
+            "the text feed is full; this operation was not accepted".to_owned(),
+            "retry this same say or flush operation; cancel and shutdown remain available",
+        )),
+        Err(error) => {
+            let kind = if matches!(&error, FttsError::Input(_)) {
+                "input"
+            } else {
+                "ending"
+            };
+            Some((
+                kind,
+                error.to_string(),
+                "the utterance's receipt is authoritative; say again after it arrives",
+            ))
+        }
+    }
 }
 
 /// What the synthesis thread reports back to the router when an utterance ends.
@@ -123,6 +237,8 @@ pub(crate) enum UtteranceOutcome {
 /// queue.
 pub(crate) enum RouterIn {
     Line(String),
+    InvalidInput(&'static str),
+    InputFailed(String),
     StdinClosed,
     /// First SIGINT strike, delivered by the shared signal bridge
     /// ([`crate::TALK_SIGNAL_INBOX`]): cancel in flight, settle its receipt, end the
@@ -369,19 +485,21 @@ pub fn run_talk(
         let stdin_tx = router_tx.clone();
         std::thread::spawn(move || {
             let mut stdin = stdin.lock();
-            let mut line = String::new();
             loop {
-                line.clear();
-                match stdin.read_line(&mut line) {
-                    Ok(0) | Err(_) => {
+                let message = match read_session_input(&mut stdin) {
+                    Ok(SessionInput::Line(line)) => RouterIn::Line(line),
+                    Ok(SessionInput::Invalid(message)) => RouterIn::InvalidInput(message),
+                    Ok(SessionInput::Eof) => {
                         let _ = stdin_tx.send(RouterIn::StdinClosed);
                         return;
                     }
-                    Ok(_) => {
-                        if stdin_tx.send(RouterIn::Line(line.clone())).is_err() {
-                            return;
-                        }
+                    Err(error) => {
+                        let _ = stdin_tx.send(RouterIn::InputFailed(error.to_string()));
+                        return;
                     }
+                };
+                if stdin_tx.send(message).is_err() {
+                    return;
                 }
             }
         });
@@ -625,8 +743,34 @@ fn route(
     // Set when a SIGINT strike ends the session: the loop exits through the same
     // SessionEnd path as EOF, but the caller must surface exit code 6.
     let mut sigint_exit = false;
-    while let Ok(message) = inbox.recv() {
+    while let Some(message) = next_router_message(inbox, &mut active) {
         match message {
+            RouterIn::InvalidInput(message) => {
+                emit(
+                    events,
+                    error_event(
+                        "input",
+                        message.to_owned(),
+                        "send one UTF-8 JSON object per line, no larger than 1048576 bytes",
+                        next_seq(),
+                    ),
+                    false,
+                )?;
+            }
+            RouterIn::InputFailed(message) => {
+                let message = format!("cannot read session input: {message}");
+                emit(
+                    events,
+                    error_event(
+                        "transport",
+                        message.clone(),
+                        "restart the session with a readable UTF-8 stdin stream",
+                        next_seq(),
+                    ),
+                    false,
+                )?;
+                return Err(FttsError::SessionTransport(message));
+            }
             RouterIn::StdinClosed => {
                 // EOF == shutdown: cancel anything in flight, EMIT ITS RECEIPT, then end.
                 if let Some(state) = active.take() {
@@ -845,21 +989,21 @@ fn route(
                     }
                     "flush" => match (&mut active, contexts.get_mut(&context_name)) {
                         (Some(utterance), Some(state)) if utterance.context == context_name => {
-                            let tail = std::mem::take(&mut state.tail);
-                            if !tail.is_empty()
-                                && send_append(loaded, normalization, utterance, &tail).is_err()
-                            {
-                                // The utterance is ending under us (benign race) or the
-                                // tail failed to prepare; either way it belonged to the
-                                // dying utterance — drop it, the receipt is the truth.
+                            let append = if state.tail.is_empty() {
+                                Ok(true)
+                            } else {
+                                send_append(loaded, normalization, utterance, &state.tail)
+                            };
+                            if let Some((kind, message, remediation)) = append_refusal(append) {
+                                emit(
+                                    events,
+                                    error_event(kind, message, remediation, next_seq()),
+                                    false,
+                                )?;
+                                continue;
                             }
-                            if utterance
-                                .feed
-                                .send(TextControl::Finish, &utterance.cancellation)
-                                .is_ok()
-                            {
-                                utterance.text_finished = true;
-                            }
+                            state.tail.clear();
+                            utterance.request_finish();
                             if let Some(ack) = maybe_ack(&next_seq) {
                                 emit(events, ack, false)?;
                             }
@@ -914,50 +1058,32 @@ fn route(
                                     )?;
                                     continue;
                                 }
-                                // Append path: withheld tail + new text, verbatim concat.
+                                // Append path: keep the previous tail until the whole
+                                // operation is accepted. A full feed must be retryable.
                                 let combined = format!("{}{}", state.tail, text);
-                                state.tail.clear();
                                 let (head, tail) = if keep_open {
                                     split_tail(&combined)
                                 } else {
                                     (combined.as_str(), "")
                                 };
-                                if !head.is_empty()
-                                    && let Err(error) =
-                                        send_append(loaded, normalization, utterance, head)
-                                {
-                                    // NEVER fatal: a bad chunk (kind "input") or an
-                                    // append racing the utterance's end (the cancel-
-                                    // aware send trips, or the engine finished and
-                                    // dropped the feed) must not kill the session.
-                                    let kind = match &error {
-                                        FttsError::Input(_) => "input",
-                                        _ => "ending",
-                                    };
+                                let append = if head.is_empty() {
+                                    Ok(true)
+                                } else {
+                                    send_append(loaded, normalization, utterance, head)
+                                };
+                                if let Some((kind, message, remediation)) = append_refusal(append) {
                                     emit(
                                         events,
-                                        error_event(
-                                            kind,
-                                            error.to_string(),
-                                            "the utterance's receipt is authoritative; \
-                                             say again after it arrives",
-                                            next_seq(),
-                                        ),
+                                        error_event(kind, message, remediation, next_seq()),
                                         false,
                                     )?;
                                     continue;
                                 }
                                 state.tail = tail.to_owned();
                                 if !keep_open {
-                                    // A failed Finish means the utterance is already
-                                    // ending on its own; the receipt is the truth.
-                                    if utterance
-                                        .feed
-                                        .send(TextControl::Finish, &utterance.cancellation)
-                                        .is_ok()
-                                    {
-                                        utterance.text_finished = true;
-                                    }
+                                    // Finish follows the accepted append when capacity
+                                    // becomes available, without blocking cancellation.
+                                    utterance.request_finish();
                                 }
                                 if let Some(ack) = maybe_ack(&next_seq) {
                                     emit(events, ack, false)?;
@@ -1035,20 +1161,10 @@ fn route(
                                     target_tokens: target_ids.len() as u64,
                                     target_ids,
                                     text_finished: false,
+                                    finish_pending: false,
                                 };
                                 if !keep_open {
-                                    // Infallible in practice: the receiver is still in
-                                    // our hands (feed_rx below) and the token is fresh,
-                                    // so a failure here is a wiring bug worth dying on.
-                                    utterance
-                                        .feed
-                                        .send(TextControl::Finish, &cancellation)
-                                        .map_err(|error| {
-                                            FttsError::SessionTransport(format!(
-                                                "cannot finish the text stream: {error}"
-                                            ))
-                                        })?;
-                                    utterance.text_finished = true;
+                                    utterance.request_finish();
                                 }
                                 ledger.utterance_frames.store(0, Ordering::Relaxed);
                                 ledger.utterance_ttfa_ms.store(u64::MAX, Ordering::Relaxed);
@@ -1117,33 +1233,16 @@ fn chunk_target_ids(
     Ok((prepared.token_ids, wrapped))
 }
 
-/// Send one already-hygienic chunk into the active utterance's feed.
+/// Try one already-hygienic chunk without parking the control router.
+/// False means the feed is full and neither text nor bookkeeping changed.
 fn send_append(
     loaded: &LoadedModel,
     normalization: &ftts_core::NormalizationOptions,
     utterance: &mut ActiveUtterance,
     chunk: &str,
-) -> Result<(), FttsError> {
+) -> Result<bool, FttsError> {
     let (raw, wrapped) = chunk_target_ids(loaded, chunk, normalization)?;
-    let prepared = ftts_core::PreparedText::new(
-        wrapped,
-        ftts_core::NormalizationTrace {
-            mode: ftts_core::NormalizationMode::Verbatim,
-            unicode_version: String::new(),
-            changes: Vec::new(),
-        },
-    );
-    utterance
-        .feed
-        .send(TextControl::Append(prepared), &utterance.cancellation)
-        .map_err(|error| {
-            FttsError::SessionTransport(format!("cannot append to the text stream: {error}"))
-        })?;
-    // Receipt bookkeeping only AFTER the send: a failed append never reached the
-    // model, so counting it would inflate the truncation upper bound.
-    utterance.target_tokens += raw.len() as u64;
-    utterance.target_ids.extend_from_slice(&raw);
-    Ok(())
+    utterance.try_append(raw, wrapped)
 }
 
 /// Build the terminal receipt for an utterance and clear the active slot.
@@ -1281,4 +1380,124 @@ fn settle_utterance(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_with_feed() -> (ActiveUtterance, ftts_core::BoundedReceiver<TextControl>) {
+        let (feed, receiver) = text_control_queue(1).expect("bounded text feed");
+        (
+            ActiveUtterance {
+                context: "test".to_owned(),
+                utterance: 0,
+                feed,
+                cancellation: CancellationToken::new(),
+                target_tokens: 1,
+                target_ids: vec![10],
+                text_finished: false,
+                finish_pending: false,
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn full_text_feed_refuses_without_inflating_receipts_and_accepts_a_retry() {
+        let (mut active, receiver) = active_with_feed();
+        assert!(active.try_append(vec![12], vec![312]).unwrap());
+        assert!(!active.try_append(vec![13, 14], vec![313, 314]).unwrap());
+        assert_eq!(active.target_ids, [10, 12]);
+        assert_eq!(active.target_tokens, 2);
+        let Some(TextControl::Append(first)) = receiver.try_next().unwrap() else {
+            panic!("first accepted append");
+        };
+        assert_eq!(first.token_ids, [312]);
+
+        assert!(active.try_append(vec![13, 14], vec![313, 314]).unwrap());
+        assert_eq!(active.target_ids, [10, 12, 13, 14]);
+        assert_eq!(active.target_tokens, 4);
+        let Some(TextControl::Append(second)) = receiver.try_next().unwrap() else {
+            panic!("retried append");
+        };
+        assert_eq!(second.token_ids, [313, 314]);
+        assert!(receiver.try_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_finish_follows_accepted_text_exactly_once() {
+        let (mut active, receiver) = active_with_feed();
+        assert!(active.try_append(vec![12], vec![312]).unwrap());
+        active.request_finish();
+        active.request_finish();
+        assert!(active.text_finished);
+        assert!(active.finish_pending);
+        assert!(active.try_append(vec![13], vec![313]).is_err());
+        assert_eq!(active.target_ids, [10, 12]);
+        assert!(matches!(
+            receiver.try_next().unwrap(),
+            Some(TextControl::Append(_))
+        ));
+
+        active.retry_finish();
+        assert!(!active.finish_pending);
+        active.request_finish();
+        assert!(matches!(
+            receiver.try_next().unwrap(),
+            Some(TextControl::Finish)
+        ));
+        active.retry_finish();
+        assert!(receiver.try_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn full_text_feed_does_not_delay_a_router_cancel_or_send_a_late_finish() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (mut utterance, receiver) = active_with_feed();
+            assert!(utterance.try_append(vec![12], vec![312]).unwrap());
+            utterance.request_finish();
+            let cancellation = utterance.cancellation.clone();
+            let mut active = Some(utterance);
+            let (inbox_tx, inbox_rx) = sync_channel(1);
+            inbox_tx.send(RouterIn::Sigint).unwrap();
+
+            assert!(matches!(
+                next_router_message(&inbox_rx, &mut active),
+                Some(RouterIn::Sigint)
+            ));
+            cancellation.cancel();
+            let utterance = active.as_mut().unwrap();
+            utterance.retry_finish();
+            assert!(!utterance.finish_pending);
+            assert!(utterance.try_append(vec![13], vec![313]).is_err());
+            assert!(matches!(
+                receiver.try_next().unwrap(),
+                Some(TextControl::Append(_))
+            ));
+            utterance.retry_finish();
+            assert!(receiver.try_next().unwrap().is_none());
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a full text feed must not park the control router");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn disconnected_feed_does_not_count_text_and_owner_drop_cancels_work() {
+        let (mut active, receiver) = active_with_feed();
+        let cancellation = active.cancellation.clone();
+        drop(receiver);
+        assert!(active.try_append(vec![12], vec![312]).is_err());
+        assert_eq!(active.target_tokens, 1);
+        assert_eq!(active.target_ids, [10]);
+        active.request_finish();
+        assert!(!active.finish_pending);
+        assert!(!cancellation.is_cancelled());
+        drop(active);
+        assert!(cancellation.is_cancelled());
+    }
 }

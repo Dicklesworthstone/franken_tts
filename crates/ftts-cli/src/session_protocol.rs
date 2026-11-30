@@ -22,6 +22,64 @@ use crate::robot::{EventSpec, FieldSpec, Kind, Stream, WireContract, validate_ob
 /// The session contract's version, carried by every emitted object.
 pub const SESSION_SCHEMA_VERSION: u8 = 2;
 
+/// Maximum wire bytes in one client operation, including its newline. The reader drains
+/// oversized frames without retaining them, so even a newline-free producer stays bounded.
+pub(crate) const MAX_SESSION_LINE_BYTES: usize = 1_048_576;
+
+/// A framed stdin item. Invalid frames are recoverable: the next call starts at the next line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionInput {
+    Line(String),
+    Invalid(&'static str),
+    Eof,
+}
+
+/// Read exactly one bounded NDJSON frame without letting `read_line` allocate an unbounded
+/// string. Keep UTF-8 decoding after framing so a malformed byte sequence cannot discard a
+/// later cancel or shutdown operation. This runs only on the dedicated stdin reader thread.
+pub(crate) fn read_session_input(reader: &mut impl std::io::BufRead) -> std::io::Result<SessionInput> {
+    let mut bytes = Vec::new();
+    let mut oversized = false;
+    let mut saw_bytes = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            if !saw_bytes {
+                return Ok(SessionInput::Eof);
+            }
+            break;
+        }
+        saw_bytes = true;
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let consumed = newline.map_or(available.len(), |index| index + 1);
+        if !oversized {
+            if consumed > MAX_SESSION_LINE_BYTES - bytes.len() {
+                oversized = true;
+                bytes.clear();
+            } else {
+                bytes.extend_from_slice(&available[..consumed]);
+            }
+        }
+        reader.consume(consumed);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if oversized {
+        return Ok(SessionInput::Invalid(
+            "stdin operation exceeds the 1048576-byte line limit",
+        ));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(line) => SessionInput::Line(line),
+        Err(_) => SessionInput::Invalid("stdin operation is not valid UTF-8"),
+    })
+}
+
 /// Envelope fields on every session event, beyond v1's `schema_version` + `event`.
 pub const SESSION_COMMON_FIELDS: &[FieldSpec] = &[
     FieldSpec {
@@ -768,6 +826,102 @@ pub fn session_schema_document(environment_variables: &[&str]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_frames_survive_small_buffers_crlf_and_a_final_unterminated_line() {
+        use std::io::{BufReader, Cursor};
+        let mut input = BufReader::with_capacity(
+            1,
+            Cursor::new("你好\r\n\n{\"op\":\"shutdown\"}".as_bytes()),
+        );
+        assert_eq!(
+            read_session_input(&mut input).unwrap(),
+            SessionInput::Line("你好\r\n".to_owned())
+        );
+        assert_eq!(
+            read_session_input(&mut input).unwrap(),
+            SessionInput::Line("\n".to_owned())
+        );
+        assert_eq!(
+            read_session_input(&mut input).unwrap(),
+            SessionInput::Line("{\"op\":\"shutdown\"}".to_owned())
+        );
+        assert_eq!(read_session_input(&mut input).unwrap(), SessionInput::Eof);
+    }
+
+    #[test]
+    fn stdin_line_limit_includes_delimiter_and_accepts_the_exact_boundary() {
+        use std::io::{BufReader, Cursor};
+        let mut boundary = vec![b'x'; MAX_SESSION_LINE_BYTES - 1];
+        boundary.push(b'\n');
+        let mut input = BufReader::with_capacity(31, Cursor::new(boundary));
+        let SessionInput::Line(line) = read_session_input(&mut input).unwrap() else {
+            panic!("exactly bounded frame must be accepted");
+        };
+        assert_eq!(line.len(), MAX_SESSION_LINE_BYTES);
+        assert_eq!(read_session_input(&mut input).unwrap(), SessionInput::Eof);
+    }
+
+    #[test]
+    fn oversized_stdin_frame_is_drained_before_the_following_cancel() {
+        use std::io::{BufReader, Cursor, Read};
+        // Generate the oversized input lazily; the reader must discard it chunk by chunk.
+        let source = std::io::repeat(b'x')
+            .take((MAX_SESSION_LINE_BYTES as u64) * 4)
+            .chain(Cursor::new(b"\n{\"op\":\"cancel\",\"context\":\"c\"}\n"));
+        let mut input = BufReader::with_capacity(37, source);
+        assert!(matches!(
+            read_session_input(&mut input).unwrap(),
+            SessionInput::Invalid(_)
+        ));
+        assert_eq!(
+            read_session_input(&mut input).unwrap(),
+            SessionInput::Line("{\"op\":\"cancel\",\"context\":\"c\"}\n".to_owned())
+        );
+        assert_eq!(read_session_input(&mut input).unwrap(), SessionInput::Eof);
+    }
+
+    #[test]
+    fn invalid_utf8_stdin_frame_does_not_hide_a_later_shutdown() {
+        use std::io::{BufReader, Cursor};
+        let mut input =
+            BufReader::with_capacity(2, Cursor::new(b"\xff\n{\"op\":\"shutdown\"}\n"));
+        assert!(matches!(
+            read_session_input(&mut input).unwrap(),
+            SessionInput::Invalid(_)
+        ));
+        assert_eq!(
+            read_session_input(&mut input).unwrap(),
+            SessionInput::Line("{\"op\":\"shutdown\"}\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn oversized_unterminated_stdin_frame_is_rejected_at_eof() {
+        use std::io::{BufReader, Read};
+        let source = std::io::repeat(b'x').take(MAX_SESSION_LINE_BYTES as u64 + 1);
+        let mut input = BufReader::with_capacity(41, source);
+        assert!(matches!(
+            read_session_input(&mut input).unwrap(),
+            SessionInput::Invalid(_)
+        ));
+        assert_eq!(read_session_input(&mut input).unwrap(), SessionInput::Eof);
+    }
+
+    #[test]
+    fn stdin_io_failure_is_not_reported_as_clean_eof() {
+        struct BrokenInput;
+        impl std::io::Read for BrokenInput {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let mut input = std::io::BufReader::new(BrokenInput);
+        assert_eq!(
+            read_session_input(&mut input).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
 
     /// The derivation is a frozen contract: these vectors are load-bearing for replay.
     #[test]

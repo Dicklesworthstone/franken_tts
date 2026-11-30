@@ -331,11 +331,21 @@ pub struct BoundedSender<T> {
 }
 
 impl<T> BoundedSender<T> {
+    /// Attempts one enqueue without parking the caller.
+    ///
+    /// Control routers use this to remain responsive to cancellation while a consumer is busy.
+    /// Both errors retain the unsent item: `Full` permits a later retry; `Disconnected` means
+    /// the receiver has closed. This immediate operation does not inspect a cancellation token;
+    /// callers own that check, or can use [`Self::send`] when waiting is appropriate.
+    pub fn try_send(&self, item: T) -> Result<(), mpsc::TrySendError<T>> {
+        self.sender.try_send(item)
+    }
+
     /// Sends one item, parking while the bounded queue is full.
     pub fn send(&self, mut item: T, cancellation: &CancellationToken) -> Result<(), EngineError> {
         loop {
             cancellation.checkpoint()?;
-            match self.sender.try_send(item) {
+            match self.try_send(item) {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Full(returned)) => {
                     item = returned;
@@ -2465,6 +2475,27 @@ mod tests {
         assert!(observer.events().contains(&SynthesisEvent::Health {
             event: HealthEvent::BudgetExceeded,
         }));
+    }
+
+    #[test]
+    fn nonblocking_send_retains_refused_items_and_recovers_after_capacity_is_available() {
+        let (sender, receiver) = bounded_queue(1, StreamKind::Text);
+        sender.try_send(String::from("first")).expect("first item");
+        let pending = match sender.try_send(String::from("second")) {
+            Err(mpsc::TrySendError::Full(item)) => item,
+            other => panic!("a full queue must refuse immediately, got {other:?}"),
+        };
+        assert_eq!(pending, "second");
+        assert_eq!(receiver.try_next().unwrap().as_deref(), Some("first"));
+        sender.try_send(pending).expect("retry after drain");
+        assert_eq!(receiver.try_next().unwrap().as_deref(), Some("second"));
+        assert_eq!(receiver.try_next().unwrap(), None);
+
+        drop(receiver);
+        assert_eq!(
+            sender.try_send(String::from("third")),
+            Err(mpsc::TrySendError::Disconnected(String::from("third")))
+        );
     }
 
     #[test]
