@@ -86,7 +86,7 @@ function makeStore({ syncWrites = false } = {}) {
   const root = {
     async getFileHandle(name, options = {}) {
       if (!files.has(name)) {
-        if (!options.create) throw new Error(`NotFound: ${name}`);
+        if (!options.create) throw new DOMException(`NotFound: ${name}`, "NotFoundError");
         files.set(name, new Uint8Array(0));
       }
       return {
@@ -142,7 +142,7 @@ function makeStore({ syncWrites = false } = {}) {
       };
     },
     async removeEntry(name) {
-      if (!files.has(name)) throw new Error(`NotFound: ${name}`);
+      if (!files.has(name)) throw new DOMException(`NotFound: ${name}`, "NotFoundError");
       files.delete(name);
       removed.push(name);
     },
@@ -175,7 +175,7 @@ Object.defineProperty(globalThis, "navigator", {
   value: { storage: { getDirectory: async () => store.root } },
 });
 
-const { ensureModel } = await import("../loader.js?v=resume-test");
+const { ensureModel, clearCache } = await import("../loader.js?v=resume-test");
 const quiet = () => {};
 
 // A: a partial survives and resumes from its own length.
@@ -666,3 +666,161 @@ console.log("PASS  O: zero-byte chunks cannot keep a stalled download alive");
   assert.equal(store.openWriters.size, 0);
 }
 console.log("PASS  P: immediately resolved empty reads cannot starve timers or outrun the deadline");
+
+
+// A JSON document is not necessarily an object. Null, primitive and array
+// ledgers must all recover through the normal resume path, as must broken JSON.
+for (const marker of ["null", "true", "false", "7", "1e309", '"ready"', "[]", "[1,2]", "{broken"]) {
+  store = makeStore();
+  store.files.set("verified.json", new TextEncoder().encode(marker));
+  store.files.set("test.bin", CONTENT.slice(0, 300));
+  const ranges = [];
+  installFetch(CONTENT, ranges);
+  await ensureModel(quiet);
+  assert.equal(ranges[0][0], 300, "Q: malformed metadata must not discard the completed prefix");
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  const repaired = JSON.parse(new TextDecoder().decode(store.files.get("verified.json")));
+  assert.equal(Array.isArray(repaired), false);
+  assert.deepEqual(repaired["test.bin"], { bytes: CONTENT.length, sha256: FIXTURE.MODEL_FILES[0].sha256 });
+  assert.equal(store.openWriters.size, 0);
+}
+console.log("PASS  Q: malformed ledger roots recover without losing a resumable prefix");
+
+// Invalid entries must not be trusted, and a pending marker takes precedence
+// over stale completed-receipt fields. Keep the existing endpoint fallback for
+// a missing/invalid receipt; only a pending download mandates a full digest.
+for (const entry of [
+  null, [], true, 7, "ready", {},
+  { bytes: String(CONTENT.length), sha256: FIXTURE.MODEL_FILES[0].sha256 },
+  { bytes: -1, sha256: FIXTURE.MODEL_FILES[0].sha256 },
+  { bytes: 1000.5, sha256: FIXTURE.MODEL_FILES[0].sha256 },
+  { bytes: Number.MAX_SAFE_INTEGER + 1, sha256: FIXTURE.MODEL_FILES[0].sha256 },
+  { bytes: CONTENT.length, sha256: null },
+  { bytes: CONTENT.length, sha256: "not-a-digest" },
+]) {
+  store = makeStore();
+  store.files.set("verified.json", new TextEncoder().encode(JSON.stringify({ "test.bin": entry })));
+  store.files.set("test.bin", CONTENT.slice());
+  const phases = [];
+  globalThis.fetch = () => assert.fail("R: a correct cached file does not need a download");
+  await ensureModel(({ phase }) => phases.push(phase));
+  assert.deepEqual(phases, ["verifying", "cached"]);
+  const repaired = JSON.parse(new TextDecoder().decode(store.files.get("verified.json")));
+  assert.deepEqual(repaired["test.bin"], { bytes: CONTENT.length, sha256: FIXTURE.MODEL_FILES[0].sha256 });
+}
+{
+  store = makeStore();
+  const corrupt = CONTENT.slice();
+  corrupt[500] ^= 0xff; // both endpoint windows still match
+  store.files.set("test.bin", corrupt);
+  store.files.set("verified.json", new TextEncoder().encode(JSON.stringify({
+    "test.bin": { downloading: true, bytes: CONTENT.length, sha256: FIXTURE.MODEL_FILES[0].sha256 },
+  })));
+  installFetch(CONTENT, []);
+  await ensureModel(quiet);
+  assert.deepEqual(store.removed, ["test.bin"]);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+}
+console.log("PASS  R: invalid receipts are reverified and pending downloads cannot inherit stale trust");
+
+// Valid completed receipts retain the existing memo fast path.
+{
+  store = makeStore();
+  store.files.set("test.bin", CONTENT.slice());
+  store.files.set("verified.json", new TextEncoder().encode(JSON.stringify({
+    "test.bin": { bytes: CONTENT.length, sha256: FIXTURE.MODEL_FILES[0].sha256 },
+  })));
+  globalThis.fetch = () => assert.fail("S: a verified cache must not download");
+  const phases = [];
+  await ensureModel(({ phase }) => phases.push(phase));
+  assert.deepEqual(phases, ["cached"], "S: a valid receipt must not trigger a rehash");
+  assert.deepEqual(store.modelWrites, []);
+}
+console.log("PASS  S: completed cache receipts preserve the existing fast path");
+
+// Clearing removes only the known model assets, old staging names and ledger;
+// absent entries are a successful no-op, including repeated clears.
+{
+  store = makeStore();
+  const unrelated = new Uint8Array([9, 8, 7]);
+  store.files.set("notes.txt", unrelated);
+  store.files.set("test.bin", CONTENT.slice());
+  store.files.set("test.bin.part", CONTENT.slice(0, 100));
+  store.files.set("verified.json", new TextEncoder().encode("{}"));
+  await clearCache();
+  assert.deepEqual(store.removed, ["verified.json", "test.bin", "test.bin.part"]);
+  assert.deepEqual([...store.files.keys()], ["notes.txt"]);
+  assert.deepEqual(store.files.get("notes.txt"), unrelated);
+  await clearCache();
+  assert.deepEqual([...store.files.keys()], ["notes.txt"]);
+}
+console.log("PASS  T: cache clearing tolerates absent assets and preserves unrelated files");
+
+// A real removal failure must reach the caller. The failed file stays intact,
+// the origin lock releases, and a later retry can finish the clear.
+{
+  store = makeStore();
+  store.files.set("notes.txt", new Uint8Array([9]));
+  store.files.set("test.bin", CONTENT.slice());
+  store.files.set("test.bin.part", CONTENT.slice(0, 100));
+  store.files.set("verified.json", new TextEncoder().encode("{}"));
+  const remove = store.root.removeEntry;
+  const blocked = new DOMException("file is busy", "NoModificationAllowedError");
+  store.root.removeEntry = async (name) => {
+    if (name === "test.bin") throw blocked;
+    return remove(name);
+  };
+  let lockHeld = false;
+  navigator.locks = {
+    async request(name, operation) {
+      assert.equal(name, "ftts-model-cache");
+      assert.equal(lockHeld, false);
+      lockHeld = true;
+      try { return await operation(); } finally { lockHeld = false; }
+    },
+  };
+  try {
+    let failure;
+    try { await clearCache(); } catch (error) { failure = error; }
+    assert.ok(failure, "U: an occupied model file must not report a successful clear");
+    assert.ok(/test.bin.*file is busy/.test(failure.message));
+    assert.equal(failure.cause, blocked);
+    assert.equal(lockHeld, false);
+    assert.deepEqual(store.removed, ["verified.json"], "U: failed clear must invalidate old trust");
+    assert.deepEqual(store.files.get("test.bin"), CONTENT);
+    assert.deepEqual(store.files.get("test.bin.part"), CONTENT.slice(0, 100));
+    assert.deepEqual(store.files.get("notes.txt"), new Uint8Array([9]));
+    store.root.removeEntry = remove;
+    await clearCache();
+    assert.deepEqual([...store.files.keys()], ["notes.txt"]);
+    assert.equal(lockHeld, false);
+  } finally {
+    delete navigator.locks;
+  }
+}
+console.log("PASS  U: removal failures are reported, release the cache lock and allow retry");
+
+// Invalidate trust before touching model bytes. If the marker itself cannot be
+// removed, stop immediately instead of leaving stale receipts for deleted files.
+{
+  store = makeStore();
+  store.files.set("verified.json", new TextEncoder().encode("{}"));
+  store.files.set("test.bin", CONTENT.slice());
+  store.files.set("notes.txt", new Uint8Array([4, 5, 6]));
+  const remove = store.root.removeEntry;
+  const attempted = [];
+  store.root.removeEntry = async (name) => {
+    attempted.push(name);
+    if (name === "verified.json") throw new DOMException("permission denied", "NotAllowedError");
+    return remove(name);
+  };
+  await assert.rejects(() => clearCache(), /verified.json.*permission denied/);
+  assert.deepEqual(attempted, ["verified.json"]);
+  assert.deepEqual(store.removed, []);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  assert.deepEqual(store.files.get("notes.txt"), new Uint8Array([4, 5, 6]));
+  store.root.removeEntry = remove;
+  await clearCache();
+  assert.deepEqual([...store.files.keys()], ["notes.txt"]);
+}
+console.log("PASS  V: a marker-removal failure stops before modifying model assets");

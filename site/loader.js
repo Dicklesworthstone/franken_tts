@@ -24,7 +24,25 @@ const FULL_VERIFY = new URLSearchParams(globalThis.location?.search ?? "").has("
 async function readVerified(root) {
   try {
     const handle = await root.getFileHandle(VERIFIED_MARKER);
-    return JSON.parse(await (await handle.getFile()).text());
+    const parsed = JSON.parse(await (await handle.getFile()).text());
+    // A truncated or malformed memo is a cache miss, not a reason to brick
+    // resume. Always return a writable object: JSON can also contain null,
+    // primitives or arrays (whose named properties would not be serialized).
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const ledger = {};
+    for (const file of MODEL_FILES) {
+      const entry = parsed[file.asset];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      // A pending download must still be hashed in full even if its memo also
+      // contains stale completed-receipt fields.
+      if (entry.downloading) {
+        ledger[file.asset] = { downloading: true };
+      } else if (Number.isSafeInteger(entry.bytes) && entry.bytes >= 0 &&
+                 typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/.test(entry.sha256)) {
+        ledger[file.asset] = { bytes: entry.bytes, sha256: entry.sha256 };
+      }
+    }
+    return ledger;
   } catch {
     return {};
   }
@@ -438,8 +456,12 @@ async function removeCachedFiles() {
   ]) {
     try {
       await root.removeEntry(name);
-    } catch {
-      /* absent */
+    } catch (error) {
+      if (error?.name === "NotFoundError") continue;
+      throw new Error(
+        `Could not clear model cache entry "${name}": ${error?.message ?? error}`,
+        { cause: error },
+      );
     }
   }
 }
