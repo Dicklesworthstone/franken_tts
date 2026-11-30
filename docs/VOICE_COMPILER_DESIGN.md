@@ -184,12 +184,14 @@ sample ranges on the decoded mono 24 kHz source timeline. The ordinary speech
 activity regions remain relative to the enrolled audio. Minimal packs omit the recipe.
 
 The selector scans six-second windows on a three-second hop and includes the final
-window at the end of the file. It requires two seconds of detected activity and
-excludes windows with at least 2% samples at the clipping rail. Remaining windows
+window at the end of the file. If none qualifies in a recording longer than six seconds,
+it tries three-second windows. A rolling count chooses the least-clipped start within
+each 1.5-second interval so a short take can start between grid points. Both passes
+require two seconds of detected activity and exclude windows with at least 2% samples at the clipping rail. Remaining windows
 are ranked by active duration, clipping, estimated SNR, sustained tonality, and
 reverberation, with earlier windows winning tied scores. The score (0–10,000) ranks
-signal properties only. Speaker separation, synthesized auditions and calibration
-against listener preferences remain open. Short inputs and recordings with no
+signal properties only. `ftts voice audition` can render the candidates for comparison.
+Speaker separation and calibration against listener preferences remain open. Short inputs and recordings with no
 eligible window use the existing whole-recording path and its diagnostics. QUALITY
 and whole-recording transcripts require an exact audio/text pair; use the preview
 to choose an excerpt and supply a matching transcript when preparing an ICL pack.

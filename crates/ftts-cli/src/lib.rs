@@ -758,7 +758,8 @@ struct EnrollArgs {
     #[arg(long, value_enum, default_value_t = EnrollMode::Auto)]
     mode: EnrollMode,
 
-    /// Enroll the highest-ranked six-second excerpt for transcript-free conditioning.
+    /// Enroll the best six-second excerpt for transcript-free conditioning. If none
+    /// qualifies in a longer recording, try three-second excerpts.
     /// Short recordings and recordings without a suitable window use the whole file.
     /// Preview the candidates with `ftts voice segments REFERENCE_AUDIO`.
     #[arg(long, conflicts_with_all = ["transcript_text", "transcript_file", "transcript_verifier"])]

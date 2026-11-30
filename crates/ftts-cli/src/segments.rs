@@ -9,29 +9,81 @@ const RATE: usize = SPEAKER_SAMPLE_RATE_HZ as usize;
 const WINDOW: usize = 6 * RATE;
 const HOP: usize = WINDOW / 2;
 
-/// Scan overlapping six-second windows and score windows containing speech.
-/// Empty means use the complete recording. Scores rank signal properties only.
+const SHORT_WINDOW: usize = 3 * RATE;
+
+fn at_rail(sample: f32) -> bool {
+    sample.abs() >= 0.985
+}
+
+/// Prefer six-second candidates. For longer sources with no eligible six-second
+/// candidate, search for clean three-second excerpts before using the whole recording.
 pub fn ranked(pcm: &[f32]) -> Vec<ReferenceSegment> {
     if pcm.len() <= WINDOW {
         return Vec::new();
     }
     let last_start = pcm.len() - WINDOW;
-    let mut candidates = Vec::new();
-    for start in (0..last_start).step_by(HOP).chain([last_start]) {
-        let clip = &pcm[start..start + WINDOW];
+    let long = rank_windows(
+        pcm,
+        WINDOW,
+        (0..last_start).step_by(HOP).chain([last_start]),
+    );
+    if !long.is_empty() {
+        return long;
+    }
+    rank_windows(pcm, SHORT_WINDOW, short_starts(pcm))
+}
+
+/// Evaluate one short window per half-window of possible start positions.
+/// A rolling count finds the least clipped start even between grid points,
+/// e.g. when a usable three-second take is bracketed by saturated samples.
+fn short_starts(pcm: &[f32]) -> impl Iterator<Item = usize> + '_ {
+    let last = pcm.len() - SHORT_WINDOW;
+    let hop = SHORT_WINDOW / 2;
+    let mut rails = pcm[..SHORT_WINDOW].iter().filter(|s| at_rail(**s)).count();
+    (0..=last).step_by(hop).map(move |first| {
+        let mut best = first;
+        let mut fewest = usize::MAX;
+        for start in first..=(first + hop - 1).min(last) {
+            if start > 0 {
+                rails -= usize::from(at_rail(pcm[start - 1]));
+                rails += usize::from(at_rail(pcm[start + SHORT_WINDOW - 1]));
+            }
+            if rails < fewest {
+                best = start;
+                fewest = rails;
+            }
+        }
+        best
+    })
+}
+
+fn rank_windows(
+    pcm: &[f32],
+    window: usize,
+    starts: impl IntoIterator<Item = usize>,
+) -> Vec<ReferenceSegment> {
+    // Starts occur at most once per half-window bucket (the long grid also
+    // includes its last endpoint). A chosen window rules out at most five
+    // ranked candidates, including itself: their starts must lie strictly
+    // within one window length on either side. Retaining the best 5*(k-1)+1
+    // therefore preserves all k greedy picks, even for an hours-long input.
+    const SHORTLIST: usize = 5 * (ReferenceSegment::MAX_CANDIDATES - 1) + 1;
+    let mut candidates = Vec::with_capacity(SHORTLIST);
+    for start in starts {
+        let clip = &pcm[start..start + window];
         if clip.iter().any(|sample| !sample.is_finite()) {
+            continue;
+        }
+        let rails = clip.iter().filter(|s| at_rail(**s)).count();
+        // 2% full-scale samples is a severely distorted excerpt. Even a
+        // mildly clipped window should lose to otherwise equivalent clean speech.
+        let rail_penalty = (rails as f64 / window as f64 / 0.02).min(1.0);
+        if rail_penalty >= 1.0 {
             continue;
         }
         let regions = diagnostics::voice_activity_regions(clip);
         let active: usize = regions.iter().map(|(begin, end)| end - begin).sum();
         if active < 2 * RATE {
-            continue;
-        }
-        let rails = clip.iter().filter(|s| s.abs() >= 0.985).count();
-        // 2% full-scale samples is a severely distorted excerpt. Even a
-        // mildly clipped window should lose to otherwise equivalent clean speech.
-        let rail_penalty = (rails as f64 / WINDOW as f64 / 0.02).min(1.0);
-        if rail_penalty >= 1.0 {
             continue;
         }
         let coverage = (active as f64 / (4 * RATE) as f64).min(1.0);
@@ -46,13 +98,25 @@ pub fn ranked(pcm: &[f32]) -> Vec<ReferenceSegment> {
         let score = coverage
             * (1.0 - rail_penalty)
             * (0.5 + 0.25 * clarity + 0.15 * (1.0 - music) + 0.10 * dryness);
-        candidates.push(ReferenceSegment {
+        let candidate = ReferenceSegment {
             start_sample: start as u64,
-            end_sample: (start + WINDOW) as u64,
+            end_sample: (start + window) as u64,
             score_bps: (score * 10_000.0).round() as u16,
+        };
+        let key = (
+            std::cmp::Reverse(candidate.score_bps),
+            candidate.start_sample,
+        );
+        let index = candidates.partition_point(|other: &ReferenceSegment| {
+            (std::cmp::Reverse(other.score_bps), other.start_sample) <= key
         });
+        if index < SHORTLIST {
+            if candidates.len() == SHORTLIST {
+                candidates.pop();
+            }
+            candidates.insert(index, candidate);
+        }
     }
-    candidates.sort_by_key(|c| (std::cmp::Reverse(c.score_bps), c.start_sample));
     let mut distinct = Vec::new();
     for candidate in candidates {
         if distinct.iter().all(|other: &ReferenceSegment| {
@@ -91,6 +155,48 @@ mod tests {
         assert!(ranks.len() >= 2);
         assert!(ranks[0].score_bps > ranks[1].score_bps);
         assert_eq!(ranks, ranked(&pcm));
+    }
+
+    #[test]
+    fn clean_three_second_take_between_clipped_regions_survives_off_grid() {
+        let mut pcm = vec![1.0; 12 * RATE];
+        let start = 3 * RATE + 2047;
+        for (i, sample) in pcm[start..start + SHORT_WINDOW].iter_mut().enumerate() {
+            *sample = if i % RATE < RATE * 4 / 5 {
+                (i as f32 * 0.04).sin() * 0.3
+            } else {
+                0.0
+            };
+        }
+        let selected = ranked(&pcm);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].start_sample, start as u64);
+        assert_eq!(selected[0].end_sample, (start + SHORT_WINDOW) as u64);
+        assert!(selected[0].score_bps > 0);
+    }
+
+    #[test]
+    fn plentiful_clean_speech_keeps_only_the_preferred_six_second_windows() {
+        let pcm = (0..60 * RATE)
+            .map(|i| {
+                if i % RATE < RATE * 4 / 5 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        let ranks = ranked(&pcm);
+        assert_eq!(ranks.len(), ReferenceSegment::MAX_CANDIDATES);
+        for (index, window) in ranks.iter().enumerate() {
+            assert_eq!(window.end_sample - window.start_sample, WINDOW as u64);
+            for other in &ranks[..index] {
+                assert!(
+                    window.end_sample <= other.start_sample
+                        || other.end_sample <= window.start_sample
+                );
+            }
+        }
     }
 
     #[test]
