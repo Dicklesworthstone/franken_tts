@@ -37,7 +37,9 @@ pub(crate) enum SessionInput {
 /// Read exactly one bounded NDJSON frame without letting `read_line` allocate an unbounded
 /// string. Keep UTF-8 decoding after framing so a malformed byte sequence cannot discard a
 /// later cancel or shutdown operation. This runs only on the dedicated stdin reader thread.
-pub(crate) fn read_session_input(reader: &mut impl std::io::BufRead) -> std::io::Result<SessionInput> {
+pub(crate) fn read_session_input(
+    reader: &mut impl std::io::BufRead,
+) -> std::io::Result<SessionInput> {
     let mut bytes = Vec::new();
     let mut oversized = false;
     let mut saw_bytes = false;
@@ -830,10 +832,8 @@ mod tests {
     #[test]
     fn stdin_frames_survive_small_buffers_crlf_and_a_final_unterminated_line() {
         use std::io::{BufReader, Cursor};
-        let mut input = BufReader::with_capacity(
-            1,
-            Cursor::new("你好\r\n\n{\"op\":\"shutdown\"}".as_bytes()),
-        );
+        let mut input =
+            BufReader::with_capacity(1, Cursor::new("你好\r\n\n{\"op\":\"shutdown\"}".as_bytes()));
         assert_eq!(
             read_session_input(&mut input).unwrap(),
             SessionInput::Line("你好\r\n".to_owned())
@@ -884,8 +884,7 @@ mod tests {
     #[test]
     fn invalid_utf8_stdin_frame_does_not_hide_a_later_shutdown() {
         use std::io::{BufReader, Cursor};
-        let mut input =
-            BufReader::with_capacity(2, Cursor::new(b"\xff\n{\"op\":\"shutdown\"}\n"));
+        let mut input = BufReader::with_capacity(2, Cursor::new(b"\xff\n{\"op\":\"shutdown\"}\n"));
         assert!(matches!(
             read_session_input(&mut input).unwrap(),
             SessionInput::Invalid(_)

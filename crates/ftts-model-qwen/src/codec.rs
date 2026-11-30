@@ -8,6 +8,7 @@
 use ftts_kernels::f32ref;
 use ftts_kernels::int8::{KernelPlanV0, QuantizedMatrix, autotuned_plan, linear_q8_dynamic};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The number of codec groups emitted per 80 ms frame.
@@ -2585,6 +2586,60 @@ impl CodecStreamingState {
         Ok(discarded.len())
     }
 
+    /// Prime a reference one frame at a time, checking for interruption at every boundary.
+    ///
+    /// The streaming codec's packet-invariance contract makes a completed prime identical to
+    /// [`Self::prime_reference`], while discarded PCM and transient decode buffers cover only
+    /// one frame. `checkpoint` runs before the first frame and after every decoded frame,
+    /// including the last. Returning [`ControlFlow::Break`] clears all partial reference state
+    /// and returns `Break(())`; only `Continue(discarded_samples)` is a cacheable result.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], on malformed codes. Any error clears the state; invalid-code coordinates
+    /// refer to the whole reference, rather than the individual one-frame packet.
+    pub fn prime_reference_interruptible(
+        &mut self,
+        quantizer: SplitResidualVectorQuantizer<'_>,
+        weights: &CodecDecoderWeights<'_>,
+        codes: &[i32],
+        frames: usize,
+        mut checkpoint: impl FnMut() -> ControlFlow<()>,
+    ) -> Result<ControlFlow<(), usize>, CodecError> {
+        if checkpoint().is_break() {
+            self.clear();
+            return Ok(ControlFlow::Break(()));
+        }
+        if self.config.groups == 0 || frames.checked_mul(self.config.groups) != Some(codes.len()) {
+            self.clear();
+            return Err(CodecError::CodeLayout);
+        }
+
+        let mut discarded = Vec::new();
+        let mut discarded_samples = 0_usize;
+        for (frame, row) in codes.chunks_exact(self.config.groups).enumerate() {
+            if let Err(error) = self.push(quantizer, weights, row, 1, &mut discarded) {
+                self.clear();
+                return Err(match error {
+                    CodecError::InvalidCode { group, code, .. } => {
+                        CodecError::InvalidCode { frame, group, code }
+                    }
+                    error => error,
+                });
+            }
+            let Some(total) = discarded_samples.checked_add(discarded.len()) else {
+                self.clear();
+                return Err(CodecError::CodeLayout);
+            };
+            discarded_samples = total;
+            if checkpoint().is_break() {
+                self.clear();
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(discarded_samples))
+    }
+
     /// Decode a nonempty packet of `frames` code rows and write its finalized PCM to `output`.
     pub fn push(
         &mut self,
@@ -3001,8 +3056,9 @@ mod tests {
         assert_eq!(packeted, whole_sequence);
     }
 
-    #[test]
-    fn offline_codec_graph_emits_exactly_1920_samples_per_frame() {
+    fn with_small_decoder(
+        run: impl FnOnce(CodecConfig, SplitResidualVectorQuantizer<'_>, CodecDecoderWeights<'_>),
+    ) {
         let config = small_config();
         let first = MaterializedCodebook::from_unnormalized(&[1.0, 0.0, 0.0, 0.0], &[1.0; 2], 2, 2)
             .expect("first codebook");
@@ -3184,99 +3240,215 @@ mod tests {
             },
         };
 
-        let codes = [0, 0, 0, 0];
-        let waveform = decode_codec_offline(config, quantizer, &weights, &codes, 2)
-            .expect("well-shaped model graph");
-        assert_eq!(waveform.len(), 3_840);
-        assert!(waveform.iter().all(|sample| sample.is_finite()));
-        assert!(
-            waveform
-                .iter()
-                .any(|sample| sample.is_normal() || sample.is_subnormal())
-        );
+        run(config, quantizer, weights);
+    }
 
-        let mut stream = CodecStreamingState::new(config, &weights);
-        let mut packet = Vec::new();
-        let mut packeted = Vec::new();
-        stream
-            .push(quantizer, &weights, &codes[..2], 1, &mut packet)
-            .expect("first codec packet");
-        packeted.extend_from_slice(&packet);
-        stream
-            .push(quantizer, &weights, &codes[2..], 1, &mut packet)
-            .expect("second codec packet");
-        packeted.extend_from_slice(&packet);
-        assert_eq!(packeted, waveform);
-
-        stream.clear();
-        stream
-            .push(quantizer, &weights, &codes, 2, &mut packet)
-            .expect("reset codec stream");
-        assert_eq!(packet, waveform);
-
-        // Save/restore (the `.ftvoice-cache` primed-state payload): a state restored from a
-        // saved blob continues bit-identically to the state it was saved from.
-        stream.clear();
-        stream
-            .push(quantizer, &weights, &codes[..2], 1, &mut packet)
-            .expect("priming packet");
-        let blob = stream.save();
-        let mut restored = CodecStreamingState::new(config, &weights);
-        restored
-            .restore(&blob)
-            .expect("a state accepts its own blob");
-        assert_eq!(
-            restored.save(),
-            blob,
-            "restore must reproduce the saved state exactly"
-        );
-        let (mut continued, mut resumed) = (Vec::new(), Vec::new());
-        stream
-            .push(quantizer, &weights, &codes[2..], 1, &mut continued)
-            .expect("continuation");
-        restored
-            .push(quantizer, &weights, &codes[2..], 1, &mut resumed)
-            .expect("restored continuation");
-        assert_eq!(
-            continued.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            resumed.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
-        assert_eq!(continued, waveform[1_920..]);
-
-        // Untrusted blobs: truncation, trailing bytes, a foreign magic, and an impossible buffer
-        // length are refused, and a refused restore leaves the state cleared, not half-written.
-        let mut trailing = blob.clone();
-        trailing.push(0);
-        let mut foreign = blob.clone();
-        foreign[0] ^= 0xff;
-        let mut oversized = blob.clone();
-        // frames_seen (8) + pre_conv history length lives right after magic (8) + version (4).
-        oversized[20..28].copy_from_slice(&u64::MAX.to_le_bytes());
-        for hostile in [
-            &blob[..blob.len() - 1],
-            &trailing[..],
-            &foreign[..],
-            &oversized[..],
-        ] {
-            let mut target = CodecStreamingState::new(config, &weights);
-            target.restore(&blob).expect("valid blob");
-            assert!(matches!(
-                target.restore(hostile),
-                Err(CodecError::StateBlob { .. })
-            ));
-            let mut fresh = CodecStreamingState::new(config, &weights);
-            let (mut from_target, mut from_fresh) = (Vec::new(), Vec::new());
-            target
-                .push(quantizer, &weights, &codes[..2], 1, &mut from_target)
-                .expect("cleared state decodes");
-            fresh
-                .push(quantizer, &weights, &codes[..2], 1, &mut from_fresh)
-                .expect("fresh state decodes");
-            assert_eq!(
-                from_target, from_fresh,
-                "a refused restore must leave a clear state"
+    #[test]
+    fn offline_codec_graph_emits_exactly_1920_samples_per_frame() {
+        with_small_decoder(|config, quantizer, weights| {
+            let codes = [0, 0, 0, 0];
+            let waveform = decode_codec_offline(config, quantizer, &weights, &codes, 2)
+                .expect("well-shaped model graph");
+            assert_eq!(waveform.len(), 3_840);
+            assert!(waveform.iter().all(|sample| sample.is_finite()));
+            assert!(
+                waveform
+                    .iter()
+                    .any(|sample| sample.is_normal() || sample.is_subnormal())
             );
-        }
+
+            let mut stream = CodecStreamingState::new(config, &weights);
+            let mut packet = Vec::new();
+            let mut packeted = Vec::new();
+            stream
+                .push(quantizer, &weights, &codes[..2], 1, &mut packet)
+                .expect("first codec packet");
+            packeted.extend_from_slice(&packet);
+            stream
+                .push(quantizer, &weights, &codes[2..], 1, &mut packet)
+                .expect("second codec packet");
+            packeted.extend_from_slice(&packet);
+            assert_eq!(packeted, waveform);
+
+            stream.clear();
+            stream
+                .push(quantizer, &weights, &codes, 2, &mut packet)
+                .expect("reset codec stream");
+            assert_eq!(packet, waveform);
+
+            // Save/restore (the `.ftvoice-cache` primed-state payload): a state restored from a
+            // saved blob continues bit-identically to the state it was saved from.
+            stream.clear();
+            stream
+                .push(quantizer, &weights, &codes[..2], 1, &mut packet)
+                .expect("priming packet");
+            let blob = stream.save();
+            let mut restored = CodecStreamingState::new(config, &weights);
+            restored
+                .restore(&blob)
+                .expect("a state accepts its own blob");
+            assert_eq!(
+                restored.save(),
+                blob,
+                "restore must reproduce the saved state exactly"
+            );
+            let (mut continued, mut resumed) = (Vec::new(), Vec::new());
+            stream
+                .push(quantizer, &weights, &codes[2..], 1, &mut continued)
+                .expect("continuation");
+            restored
+                .push(quantizer, &weights, &codes[2..], 1, &mut resumed)
+                .expect("restored continuation");
+            assert_eq!(
+                continued.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                resumed.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(continued, waveform[1_920..]);
+
+            // Untrusted blobs: truncation, trailing bytes, a foreign magic, and an impossible buffer
+            // length are refused, and a refused restore leaves the state cleared, not half-written.
+            let mut trailing = blob.clone();
+            trailing.push(0);
+            let mut foreign = blob.clone();
+            foreign[0] ^= 0xff;
+            let mut oversized = blob.clone();
+            // frames_seen (8) + pre_conv history length lives right after magic (8) + version (4).
+            oversized[20..28].copy_from_slice(&u64::MAX.to_le_bytes());
+            for hostile in [
+                &blob[..blob.len() - 1],
+                &trailing[..],
+                &foreign[..],
+                &oversized[..],
+            ] {
+                let mut target = CodecStreamingState::new(config, &weights);
+                target.restore(&blob).expect("valid blob");
+                assert!(matches!(
+                    target.restore(hostile),
+                    Err(CodecError::StateBlob { .. })
+                ));
+                let mut fresh = CodecStreamingState::new(config, &weights);
+                let (mut from_target, mut from_fresh) = (Vec::new(), Vec::new());
+                target
+                    .push(quantizer, &weights, &codes[..2], 1, &mut from_target)
+                    .expect("cleared state decodes");
+                fresh
+                    .push(quantizer, &weights, &codes[..2], 1, &mut from_fresh)
+                    .expect("fresh state decodes");
+                assert_eq!(
+                    from_target, from_fresh,
+                    "a refused restore must leave a clear state"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn interruptible_reference_prime_preserves_pcm_and_clears_partial_state() {
+        with_small_decoder(|config, quantizer, weights| {
+            let weights = &weights;
+            const FRAMES: usize = 9;
+            let codes: Vec<i32> = (0..FRAMES * config.groups)
+                .map(|index| (index % 3 == 0) as i32)
+                .collect();
+            let mut whole = CodecStreamingState::new(config, weights);
+            let discarded = whole
+                .prime_reference(quantizer, weights, &codes, FRAMES)
+                .expect("whole-reference prime");
+            let mut bounded = CodecStreamingState::new(config, weights);
+            let mut boundaries = 0;
+            let outcome = bounded
+                .prime_reference_interruptible(quantizer, weights, &codes, FRAMES, || {
+                    boundaries += 1;
+                    ControlFlow::Continue(())
+                })
+                .expect("bounded reference prime");
+            assert_eq!(outcome, ControlFlow::Continue(discarded));
+            assert_eq!(
+                boundaries,
+                FRAMES + 1,
+                "before-first and after-each-frame checks"
+            );
+            assert_eq!(
+                bounded.save(),
+                whole.save(),
+                "the complete state stays bit-exact"
+            );
+            let (mut whole_pcm, mut bounded_pcm) = (Vec::new(), Vec::new());
+            whole
+                .push(quantizer, weights, &[0, 1], 1, &mut whole_pcm)
+                .expect("whole-prime continuation");
+            bounded
+                .push(quantizer, weights, &[0, 1], 1, &mut bounded_pcm)
+                .expect("bounded-prime continuation");
+            assert_eq!(
+                whole_pcm
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                bounded_pcm
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "priming packetization cannot change the generated waveform"
+            );
+
+            let empty = CodecStreamingState::new(config, weights).save();
+            for stop_after in [0, 1, 4, FRAMES] {
+                let mut interrupted = CodecStreamingState::new(config, weights);
+                let mut boundary = 0;
+                let outcome = interrupted
+                    .prime_reference_interruptible(quantizer, weights, &codes, FRAMES, || {
+                        if boundary == stop_after {
+                            ControlFlow::Break(())
+                        } else {
+                            boundary += 1;
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .expect("interruption is not a malformed-reference error");
+                assert_eq!(
+                    outcome,
+                    ControlFlow::Break(()),
+                    "cancel after {stop_after} frames"
+                );
+                assert_eq!(
+                    boundary, stop_after,
+                    "no frame after cancellation was started"
+                );
+                assert_eq!(
+                    interrupted.save(),
+                    empty,
+                    "partial reference must not survive cancellation"
+                );
+            }
+
+            let mut invalid = codes;
+            invalid[5 * config.groups + 1] = 99;
+            let mut state = CodecStreamingState::new(config, weights);
+            assert_eq!(
+                state.prime_reference_interruptible(quantizer, weights, &invalid, FRAMES, || {
+                    ControlFlow::Continue(())
+                }),
+                Err(CodecError::InvalidCode {
+                    frame: 5,
+                    group: 1,
+                    code: 99
+                }),
+                "invalid-code coordinates stay relative to the full reference"
+            );
+            assert_eq!(
+                state.save(),
+                empty,
+                "an invalid later frame clears earlier priming"
+            );
+            assert_eq!(
+                state.prime_reference_interruptible(quantizer, weights, &[], usize::MAX, || {
+                    ControlFlow::Continue(())
+                }),
+                Err(CodecError::CodeLayout),
+                "layout overflow is rejected before allocation or slicing"
+            );
+        });
     }
 
     #[test]

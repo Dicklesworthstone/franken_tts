@@ -2644,6 +2644,30 @@ impl CodecCheckpoint {
             .map_err(CheckpointError::Codec)
     }
 
+    /// Prime an ICL reference with bounded scratch and a checkpoint at each frame boundary.
+    ///
+    /// A completed prime is identical to [`Self::stream_prime_reference`]. An interrupted prime
+    /// returns `Break(())` with the state cleared, so its partial reference cannot be cached.
+    /// See [`crate::codec::CodecStreamingState::prime_reference_interruptible`].
+    ///
+    /// # Errors
+    ///
+    /// If the reference's code layout is malformed.
+    pub fn stream_prime_reference_interruptible(
+        &self,
+        state: &mut crate::codec::CodecStreamingState,
+        codes: &[i32],
+        frames: usize,
+        checkpoint: impl FnMut() -> std::ops::ControlFlow<()>,
+    ) -> Result<std::ops::ControlFlow<(), usize>, CheckpointError> {
+        let layers: Vec<CodecTransformerLayerWeights<'_>> =
+            self.layers.iter().map(OwnedCodecLayer::borrow).collect();
+        let weights = self.decoder_weights(&layers);
+        state
+            .prime_reference_interruptible(self.quantizer(), &weights, codes, frames, checkpoint)
+            .map_err(CheckpointError::Codec)
+    }
+
     /// Decodes one nonempty packet of `frames` code rows, appending finalized PCM to `output`.
     ///
     /// # Errors

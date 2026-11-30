@@ -17,6 +17,7 @@
 
 #![cfg(feature = "ultra-tests")]
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 
 use ftts_model_qwen::checkpoint::CodecCheckpoint;
@@ -118,6 +119,90 @@ fn primed_stream_equals_the_concatenated_decode_tail_bit_for_bit() {
         "receipt: {{\"test\":\"icl_prefix_decode\",\"case\":\"prefix_identity\",\
          \"outcome\":\"passed\",\"samples_compared\":{},\"discarded\":{discarded}}}",
         ours.len()
+    );
+}
+
+#[test]
+fn interruptible_priming_only_retains_a_complete_reference_state() {
+    let Some(path) = checkpoint_path() else {
+        eprintln!(
+            "receipt: {{\"test\":\"icl_prefix_decode\",\"outcome\":\"skipped\",\
+             \"reason\":\"speech_tokenizer checkpoint unavailable\"}}"
+        );
+        return;
+    };
+    let checkpoint = CodecCheckpoint::load(&path).expect("codec checkpoint loads");
+    let reference = synthetic_codes(REFERENCE_FRAMES, 0xA5A5_5A5A_DEAD_BEEF);
+    let mut whole = checkpoint.stream_state();
+    let discarded = checkpoint
+        .stream_prime_reference(&mut whole, &reference, REFERENCE_FRAMES)
+        .expect("whole-reference prime");
+
+    let mut bounded = checkpoint.stream_state();
+    assert_eq!(
+        checkpoint
+            .stream_prime_reference_interruptible(
+                &mut bounded,
+                &reference,
+                REFERENCE_FRAMES,
+                || ControlFlow::Continue(()),
+            )
+            .expect("bounded reference prime"),
+        ControlFlow::Continue(discarded)
+    );
+    assert_eq!(
+        bounded.save(),
+        whole.save(),
+        "bounded priming preserves every cached codec state bit"
+    );
+    let generated = synthetic_codes(GENERATED_FRAMES, 0x0123_4567_89AB_CDEF);
+    let (mut whole_pcm, mut bounded_pcm) = (Vec::new(), Vec::new());
+    checkpoint
+        .stream_push(&mut whole, &generated, GENERATED_FRAMES, &mut whole_pcm)
+        .expect("whole-prime continuation");
+    checkpoint
+        .stream_push(&mut bounded, &generated, GENERATED_FRAMES, &mut bounded_pcm)
+        .expect("bounded-prime continuation");
+    assert_eq!(
+        first_divergence(&whole_pcm, &bounded_pcm),
+        None,
+        "bounded priming preserves generated PCM bit for bit"
+    );
+
+    let empty = checkpoint.stream_state().save();
+    for stop_after in [0, 1, 4, REFERENCE_FRAMES] {
+        let mut interrupted = checkpoint.stream_state();
+        let mut boundary = 0;
+        let outcome = checkpoint
+            .stream_prime_reference_interruptible(
+                &mut interrupted,
+                &reference,
+                REFERENCE_FRAMES,
+                || {
+                    if boundary == stop_after {
+                        ControlFlow::Break(())
+                    } else {
+                        boundary += 1;
+                        ControlFlow::Continue(())
+                    }
+                },
+            )
+            .expect("cancellation is not a decode error");
+        assert_eq!(outcome, ControlFlow::Break(()));
+        assert_eq!(
+            boundary, stop_after,
+            "stopped at the requested frame boundary"
+        );
+        assert_eq!(
+            interrupted.save(),
+            empty,
+            "partial priming must not survive"
+        );
+    }
+    eprintln!(
+        "receipt: {{\"test\":\"icl_prefix_decode\",\"case\":\"interruptible_prime\",\
+         \"outcome\":\"passed\",\"reference_frames\":{REFERENCE_FRAMES},\
+         \"cancellation_boundaries\":4}}"
     );
 }
 

@@ -2228,6 +2228,14 @@ fn synthesize_inner(
     pcm_sink: Option<&mut dyn PcmPacketSink>,
 ) -> Result<SynthesizedAudio, FttsError> {
     LAST_SYNTHESIS_PROFILE.with(|slot| slot.set(SynthesisProfile::EMPTY));
+    cancellation
+        .checkpoint()
+        .inspect_err(|_| {
+            observer.on_event(ftts_core::SynthesisEvent::Health {
+                event: ftts_core::HealthEvent::Cancelled,
+            });
+        })
+        .map_err(engine_error)?;
     let call_started = Instant::now();
     let packet_code_capacity = codec_packet_code_capacity(packet_frames)?;
     // 1–2. Text and its sparse cold rows. A batch-owned x-vector plan lends both;
@@ -2486,7 +2494,7 @@ fn synthesize_inner(
                 // generator's prefill instead of delaying it.
                 if let Some((codes, frames)) = icl_reference.as_ref().filter(|(_, n)| *n > 0) {
                     let priming_started = Instant::now();
-                    prime_icl_codec_state(codec, &mut state, codes, *frames)?;
+                    prime_icl_codec_state(codec, &mut state, codes, *frames, cancellation)?;
                     codec_active += priming_started.elapsed();
                 }
                 let mut pcm = Vec::new();
@@ -2720,21 +2728,39 @@ const ICL_CODEC_STATE_BLOB: &str = "codec_primed_state";
 /// restored state is bit-identical to a freshly primed one (`CodecStreamingState::restore`), so
 /// the cache changes time, never audio. Any miss, mismatch, or I/O failure falls back to priming;
 /// writes are atomic and best-effort. `FTTS_VOICE_CACHE=0` disables both reading and writing.
+/// Cancellation is checked around cache work and at every reference-frame boundary; a partial
+/// prime is cleared by the decoder and never published as a reusable cache.
 fn prime_icl_codec_state(
     codec: &CodecCheckpoint,
     state: &mut ftts_model_qwen::codec::CodecStreamingState,
     codes: &[i32],
     frames: usize,
+    cancellation: &CancellationToken,
 ) -> Result<(), FttsError> {
+    cancellation.checkpoint().map_err(engine_error)?;
     let cache = icl_codec_cache_path(codec, codes)?;
+    cancellation.checkpoint().map_err(engine_error)?;
     if let Some((path, key)) = &cache
         && restore_icl_codec_state(path, key, state)
     {
+        cancellation.checkpoint().map_err(engine_error)?;
         return Ok(());
     }
-    codec
-        .stream_prime_reference(state, codes, frames)
+    let primed = codec
+        .stream_prime_reference_interruptible(state, codes, frames, || {
+            if cancellation.is_cancelled() {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
         .map_err(checkpoint_error)?;
+    if primed.is_break() {
+        return Err(FttsError::Cancelled(
+            "synthesis cancelled while preparing the reference voice".to_owned(),
+        ));
+    }
+    cancellation.checkpoint().map_err(engine_error)?;
     if let Some((path, key)) = cache {
         store_icl_codec_state(&path, &key, state);
     }

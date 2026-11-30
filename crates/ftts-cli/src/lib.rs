@@ -7317,7 +7317,11 @@ mod tests {
         symlink(&original, &destination).unwrap();
         assert!(write_voice_pack_new(&destination, b"pack").is_err());
         assert_eq!(std::fs::read(&original).unwrap(), b"owned source recording");
-        assert!(std::fs::symlink_metadata(&destination).unwrap().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&destination)
+                .unwrap()
+                .is_symlink()
+        );
 
         let private = dir.join("private.ftvoice");
         write_voice_pack_new(&private, b"derived voice identity").unwrap();
