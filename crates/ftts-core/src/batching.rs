@@ -75,6 +75,8 @@ pub enum StreamStatus {
     Finished,
     /// Cancelled by caller or watchdog timeout.
     Cancelled,
+    /// Frame generation failed; the original error is retained for inspection.
+    Failed,
 }
 
 /// State tracking for a single stream within the continuous batch scheduler.
@@ -82,6 +84,7 @@ pub struct BatchedStream<G: FrameGenerator> {
     id: StreamId,
     generator: G,
     status: StreamStatus,
+    failure: Option<GenerationError>,
     code_frames: Vec<CodeFrame>,
     arrival_time: Instant,
     first_frame_time: Option<Instant>,
@@ -96,6 +99,7 @@ impl<G: FrameGenerator> BatchedStream<G> {
             id,
             generator,
             status: StreamStatus::Queued,
+            failure: None,
             code_frames: Vec::new(),
             arrival_time: Instant::now(),
             first_frame_time: None,
@@ -113,6 +117,27 @@ impl<G: FrameGenerator> BatchedStream<G> {
     #[must_use]
     pub const fn status(&self) -> StreamStatus {
         self.status
+    }
+
+    /// Original frame-generation error, if the stream failed.
+    #[must_use]
+    pub fn error(&self) -> Option<&GenerationError> {
+        self.failure.as_ref()
+    }
+
+    fn ensure_text_open(&self) -> Result<(), EngineError> {
+        if let Some(error) = &self.failure {
+            return Err(EngineError::Generation(error.clone()));
+        }
+        if matches!(
+            self.status,
+            StreamStatus::Finished | StreamStatus::Cancelled | StreamStatus::Failed
+        ) {
+            return Err(EngineError::Generation(GenerationError::new(
+                "cannot update text of a terminal stream",
+            )));
+        }
+        Ok(())
     }
 
     /// Total frames generated so far for this stream.
@@ -140,7 +165,7 @@ impl<G: FrameGenerator> BatchedStream<G> {
             .map(|t| t.duration_since(self.arrival_time))
     }
 
-    /// Total wall-clock duration of the stream from admission to completion.
+    /// Total wall-clock duration from admission to a terminal state, including failure.
     #[must_use]
     pub fn total_duration(&self) -> Option<Duration> {
         self.completion_time
@@ -176,8 +201,10 @@ pub struct BatchSchedulerMetrics {
     pub total_quanta: u64,
     /// Total frames emitted across all streams.
     pub total_frames_emitted: u64,
-    /// Total stream-step evaluations performed.
+    /// Total stream-step evaluations attempted, including failed calls.
     pub total_stream_steps_evaluated: u64,
+    /// Streams terminated by a frame-generation error.
+    pub total_streams_failed: u64,
     /// Peak cohort batch size observed.
     pub peak_batch_size: usize,
     /// Sum of cohort sizes for active quanta (for computing mean batch size).
@@ -258,7 +285,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         &self.metrics
     }
 
-    /// Total number of streams currently managed (queued, active, or awaiting completion).
+    /// Total managed streams, including terminal streams retained until retirement.
     #[must_use]
     pub fn stream_count(&self) -> usize {
         self.streams.len()
@@ -310,6 +337,10 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     }
 
     /// Appends text to an active continuation stream.
+    ///
+    /// # Errors
+    /// Rejects unknown or terminal streams before calling the generator. A failed stream
+    /// returns its original generation error.
     pub fn append_text(
         &mut self,
         id: StreamId,
@@ -320,6 +351,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             .get_mut(&id)
             .ok_or_else(|| EngineError::Generation(GenerationError::new("unknown stream id")))?;
 
+        stream.ensure_text_open()?;
         stream
             .generator
             .append_text(prepared)
@@ -334,12 +366,17 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     }
 
     /// Marks an open continuation stream's text finished.
+    ///
+    /// # Errors
+    /// Rejects unknown or terminal streams before calling the generator. A failed stream
+    /// returns its original generation error.
     pub fn finish_text(&mut self, id: StreamId) -> Result<(), EngineError> {
         let stream = self
             .streams
             .get_mut(&id)
             .ok_or_else(|| EngineError::Generation(GenerationError::new("unknown stream id")))?;
 
+        stream.ensure_text_open()?;
         stream
             .generator
             .finish_text()
@@ -358,6 +395,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         if let Some(stream) = self.streams.get_mut(&id)
             && stream.status != StreamStatus::Finished
             && stream.status != StreamStatus::Cancelled
+            && stream.status != StreamStatus::Failed
         {
             stream.status = StreamStatus::Cancelled;
             stream.completion_time = Some(Instant::now());
@@ -372,17 +410,23 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         self.streams.get(&id).map(|s| s.status)
     }
 
-    /// Takes all completed code frames for a stream if finished.
+    /// Retrieves the original error for a failed stream until it is retired.
+    #[must_use]
+    pub fn stream_error(&self, id: StreamId) -> Option<&GenerationError> {
+        self.streams.get(&id).and_then(BatchedStream::error)
+    }
+
+    /// Takes all buffered code frames, including frames emitted before a stream failed.
     pub fn take_frames(&mut self, id: StreamId) -> Option<Vec<CodeFrame>> {
         self.streams.get_mut(&id).map(|s| s.take_code_frames())
     }
 
-    /// Removes a finished or cancelled stream from the scheduler.
+    /// Removes a finished, cancelled, or failed stream, preserving its frames and error.
     pub fn retire(&mut self, id: StreamId) -> Option<BatchedStream<G>> {
         if let Some(stream) = self.streams.get(&id)
             && matches!(
                 stream.status,
-                StreamStatus::Finished | StreamStatus::Cancelled
+                StreamStatus::Finished | StreamStatus::Cancelled | StreamStatus::Failed
             )
         {
             return self.streams.remove(&id);
@@ -421,6 +465,13 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     ///    (In a batched int8/f32 backend, this executes the batched GEMM across cohort size $M$).
     /// 3. Updates per-stream state (recording frames, advancing arrival times, handling EOS/stalls).
     /// 4. Updates batching telemetry.
+    ///
+    /// # Errors
+    /// A generation error terminates only its stream. Every other member of the selected
+    /// cohort still advances once, and healthy streams retain their queue order. After all
+    /// cohort members and metrics are updated, returns the first generation error in cohort
+    /// order. Each failed stream's error remains available through [`Self::stream_error`].
+    /// Healthy streams may therefore emit frames even when this call returns an error.
     pub fn step_quantum(&mut self) -> Result<QuantumOutcome, EngineError> {
         self.metrics.total_quanta += 1;
         self.last_quantum_time = Instant::now();
@@ -436,6 +487,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         self.metrics.peak_batch_size = self.metrics.peak_batch_size.max(cohort_size);
 
         let mut completed_count = 0;
+        let mut first_error = None;
 
         // Step each stream in the cohort.
         // In strict mode, each stream's generator step executes the exact autoregressive chain.
@@ -449,12 +501,8 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
 
             self.metrics.total_stream_steps_evaluated += 1;
 
-            match stream
-                .generator
-                .next_frame()
-                .map_err(EngineError::Generation)?
-            {
-                FrameStep::Frame(frame) => {
+            match stream.generator.next_frame() {
+                Ok(FrameStep::Frame(frame)) => {
                     if stream.first_frame_time.is_none() {
                         stream.first_frame_time = Some(Instant::now());
                     }
@@ -463,16 +511,29 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
                     // Re-enqueue for next quantum
                     self.ready_queue.push_back(id);
                 }
-                FrameStep::Finished => {
+                Ok(FrameStep::Finished) => {
                     stream.status = StreamStatus::Finished;
                     stream.completion_time = Some(Instant::now());
                     completed_count += 1;
                 }
-                FrameStep::AwaitingText => {
+                Ok(FrameStep::AwaitingText) => {
                     stream.status = StreamStatus::AwaitingText;
                     // Awaiting text streams leave the ready queue until appended
                 }
+                Err(error) => {
+                    stream.status = StreamStatus::Failed;
+                    stream.completion_time = Some(Instant::now());
+                    self.metrics.total_streams_failed += 1;
+                    if first_error.is_none() {
+                        first_error = Some(error.clone());
+                    }
+                    stream.failure = Some(error);
+                }
             }
+        }
+
+        if let Some(error) = first_error {
+            return Err(EngineError::Generation(error));
         }
 
         let active_remaining = self.active_stream_count();
@@ -496,7 +557,11 @@ mod tests {
         total_frames: usize,
         current_frame: usize,
         stall_at_frame: Option<usize>,
+        failure_at_frame: Option<usize>,
         is_finished_text: bool,
+        next_calls: usize,
+        append_calls: usize,
+        finish_calls: usize,
     }
 
     impl MockGenerator {
@@ -506,17 +571,26 @@ mod tests {
                 total_frames,
                 current_frame: 0,
                 stall_at_frame: None,
+                failure_at_frame: None,
                 is_finished_text: true,
+                next_calls: 0,
+                append_calls: 0,
+                finish_calls: 0,
             }
         }
 
         fn with_stall(id: usize, total_frames: usize, stall_at: usize) -> Self {
             Self {
-                id,
-                total_frames,
-                current_frame: 0,
                 stall_at_frame: Some(stall_at),
                 is_finished_text: false,
+                ..Self::new(id, total_frames)
+            }
+        }
+
+        fn with_failure(id: usize, total_frames: usize, failure_at: usize) -> Self {
+            Self {
+                failure_at_frame: Some(failure_at),
+                ..Self::new(id, total_frames)
             }
         }
     }
@@ -532,17 +606,27 @@ mod tests {
         }
 
         fn append_text(&mut self, _prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.append_calls += 1;
             self.stall_at_frame = None;
             Ok(())
         }
 
         fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.finish_calls += 1;
             self.is_finished_text = true;
             self.stall_at_frame = None;
             Ok(())
         }
 
         fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            self.next_calls += 1;
+            if self.failure_at_frame == Some(self.current_frame) {
+                return Err(GenerationError::new(format!(
+                    "stream {} failed at frame {}",
+                    self.id, self.current_frame,
+                )));
+            }
+
             if let Some(stall) = self.stall_at_frame
                 && self.current_frame == stall
                 && !self.is_finished_text
@@ -577,6 +661,36 @@ mod tests {
                 changes: Vec::new(),
             },
         )
+    }
+
+    fn test_scheduler(
+        max_batch_size: usize,
+        max_admitted_streams: usize,
+    ) -> ContinuousBatchScheduler<MockGenerator> {
+        ContinuousBatchScheduler::new(BatchSchedulerConfig {
+            policy: BatchingPolicy::Throughput {
+                max_batch_size,
+                queue_delay: Duration::ZERO,
+            },
+            max_admitted_streams,
+            ..Default::default()
+        })
+    }
+
+    fn singleton_frames(id: usize, total_frames: usize) -> Vec<CodeFrame> {
+        let mut generator = MockGenerator::new(id, total_frames);
+        generator
+            .begin_utterance(&dummy_prepared(), UtteranceStart::Fresh)
+            .unwrap();
+        let mut frames = Vec::new();
+        for _ in 0..total_frames {
+            let FrameStep::Frame(frame) = generator.next_frame().unwrap() else {
+                panic!("singleton generator ended before its expected frame count");
+            };
+            frames.push(frame);
+        }
+        assert_eq!(generator.next_frame().unwrap(), FrameStep::Finished);
+        frames
     }
 
     #[test]
@@ -800,5 +914,374 @@ mod tests {
             }
             _ => panic!("expected stepped"),
         }
+    }
+
+    #[test]
+    fn failures_at_every_cohort_position_preserve_peers_and_queue_order() {
+        for failed_index in 0..3 {
+            let text = dummy_prepared();
+            let mut scheduler = test_scheduler(3, 4);
+            let mut ids = Vec::new();
+            for generator_id in 1..=4 {
+                let generator = if generator_id == failed_index + 1 {
+                    MockGenerator::with_failure(generator_id, 3, 0)
+                } else {
+                    MockGenerator::new(generator_id, 3)
+                };
+                ids.push(
+                    scheduler
+                        .admit(generator, &text, UtteranceStart::Fresh)
+                        .unwrap(),
+                );
+            }
+            let failed_id = ids[failed_index];
+            let error = GenerationError::new(format!(
+                "stream {} failed at frame 0",
+                failed_index + 1,
+            ));
+
+            assert_eq!(
+                scheduler.step_quantum(),
+                Err(EngineError::Generation(error.clone())),
+            );
+            assert_eq!(scheduler.stream_status(failed_id), Some(StreamStatus::Failed));
+            assert_eq!(scheduler.stream_error(failed_id), Some(&error));
+            assert_eq!(scheduler.active_stream_count(), 3);
+            for id in &ids[..3] {
+                assert_eq!(scheduler.streams[id].generator.next_calls, 1);
+            }
+            assert_eq!(scheduler.streams[&ids[3]].generator.next_calls, 0);
+
+            // The peer outside the selected cohort keeps its place ahead of survivors.
+            let mut expected_ready = vec![ids[3]];
+            expected_ready.extend(ids[..3].iter().copied().filter(|id| *id != failed_id));
+            assert_eq!(
+                scheduler.ready_queue.iter().copied().collect::<Vec<_>>(),
+                expected_ready,
+            );
+
+            // A fixed bound makes a stranded Active peer fail instead of hanging.
+            for _ in 0..4 {
+                assert!(matches!(
+                    scheduler.step_quantum().unwrap(),
+                    QuantumOutcome::Stepped { .. },
+                ));
+            }
+            assert_eq!(scheduler.active_stream_count(), 0);
+            assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+            assert_eq!(scheduler.streams[&failed_id].generator.next_calls, 1);
+            for (index, &id) in ids.iter().enumerate() {
+                if id != failed_id {
+                    assert_eq!(scheduler.stream_status(id), Some(StreamStatus::Finished));
+                    assert_eq!(scheduler.stream_error(id), None);
+                    assert_eq!(scheduler.take_frames(id).unwrap(), singleton_frames(index + 1, 3));
+                }
+            }
+            assert_eq!(
+                *scheduler.metrics(),
+                BatchSchedulerMetrics {
+                    total_quanta: 6,
+                    total_frames_emitted: 9,
+                    total_stream_steps_evaluated: 13,
+                    total_streams_failed: 1,
+                    peak_batch_size: 3,
+                    sum_cohort_sizes: 13,
+                    active_quanta: 5,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn failures_in_later_quanta_do_not_strand_waiting_peers() {
+        let text = dummy_prepared();
+        let mut scheduler = test_scheduler(2, 4);
+        let first = scheduler
+            .admit(
+                MockGenerator::with_failure(1, 3, 0),
+                &text,
+                UtteranceStart::Fresh,
+            )
+            .unwrap();
+        let healthy = scheduler
+            .admit(MockGenerator::new(2, 3), &text, UtteranceStart::Fresh)
+            .unwrap();
+        let later = scheduler
+            .admit(
+                MockGenerator::with_failure(3, 3, 1),
+                &text,
+                UtteranceStart::Fresh,
+            )
+            .unwrap();
+        let waiting = scheduler
+            .admit(MockGenerator::new(4, 2), &text, UtteranceStart::Fresh)
+            .unwrap();
+        let first_error = GenerationError::new("stream 1 failed at frame 0");
+        let later_error = GenerationError::new("stream 3 failed at frame 1");
+
+        assert_eq!(
+            scheduler.step_quantum(),
+            Err(EngineError::Generation(first_error.clone())),
+        );
+        assert_eq!(
+            scheduler.ready_queue.iter().copied().collect::<Vec<_>>(),
+            vec![later, waiting, healthy],
+        );
+        scheduler.step_quantum().unwrap();
+        assert_eq!(
+            scheduler.step_quantum(),
+            Err(EngineError::Generation(later_error.clone())),
+        );
+        assert_eq!(
+            scheduler.ready_queue.iter().copied().collect::<Vec<_>>(),
+            vec![waiting, healthy],
+        );
+        for _ in 0..2 {
+            scheduler.step_quantum().unwrap();
+        }
+
+        assert_eq!(scheduler.active_stream_count(), 0);
+        assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+        assert_eq!(scheduler.take_frames(healthy).unwrap(), singleton_frames(2, 3));
+        assert_eq!(scheduler.take_frames(waiting).unwrap(), singleton_frames(4, 2));
+        assert_eq!(scheduler.take_frames(later).unwrap(), singleton_frames(3, 1));
+        assert!(scheduler.take_frames(first).unwrap().is_empty());
+        assert_eq!(scheduler.stream_error(first), Some(&first_error));
+        assert_eq!(scheduler.stream_error(later), Some(&later_error));
+        assert_eq!(scheduler.streams[&first].generator.next_calls, 1);
+        assert_eq!(scheduler.streams[&later].generator.next_calls, 2);
+        assert_eq!(scheduler.metrics().total_stream_steps_evaluated, 10);
+        assert_eq!(scheduler.metrics().total_frames_emitted, 6);
+        assert_eq!(scheduler.metrics().total_streams_failed, 2);
+        assert_eq!(scheduler.metrics().sum_cohort_sizes, 10);
+    }
+
+    #[test]
+    fn multiple_failures_are_retained_and_first_error_follows_queue_order() {
+        let text = dummy_prepared();
+        let mut scheduler = test_scheduler(3, 4);
+        let first = scheduler
+            .admit(
+                MockGenerator::with_failure(1, 3, 1),
+                &text,
+                UtteranceStart::Fresh,
+            )
+            .unwrap();
+        let second = scheduler
+            .admit(
+                MockGenerator::with_failure(2, 3, 1),
+                &text,
+                UtteranceStart::Fresh,
+            )
+            .unwrap();
+        let healthy = scheduler
+            .admit(MockGenerator::new(3, 2), &text, UtteranceStart::Fresh)
+            .unwrap();
+        let newest = scheduler
+            .admit(
+                MockGenerator::with_failure(4, 3, 0),
+                &text,
+                UtteranceStart::Fresh,
+            )
+            .unwrap();
+
+        scheduler.step_quantum().unwrap();
+        // Rotation puts the highest ID first: returning BTreeMap order would be wrong.
+        assert_eq!(
+            scheduler.ready_queue.iter().copied().collect::<Vec<_>>(),
+            vec![newest, first, second, healthy],
+        );
+        assert_eq!(
+            scheduler.step_quantum(),
+            Err(EngineError::Generation(GenerationError::new(
+                "stream 4 failed at frame 0",
+            ))),
+        );
+        for (id, message, calls) in [
+            (first, "stream 1 failed at frame 1", 2),
+            (second, "stream 2 failed at frame 1", 2),
+            (newest, "stream 4 failed at frame 0", 1),
+        ] {
+            assert_eq!(scheduler.stream_status(id), Some(StreamStatus::Failed));
+            assert_eq!(scheduler.stream_error(id), Some(&GenerationError::new(message)));
+            assert_eq!(scheduler.streams[&id].generator.next_calls, calls);
+        }
+        assert_eq!(
+            scheduler.ready_queue.iter().copied().collect::<Vec<_>>(),
+            vec![healthy],
+        );
+        for _ in 0..2 {
+            scheduler.step_quantum().unwrap();
+        }
+        assert_eq!(scheduler.active_stream_count(), 0);
+        assert_eq!(scheduler.take_frames(healthy).unwrap(), singleton_frames(3, 2));
+        assert_eq!(scheduler.take_frames(first).unwrap(), singleton_frames(1, 1));
+        assert_eq!(scheduler.take_frames(second).unwrap(), singleton_frames(2, 1));
+        assert!(scheduler.take_frames(newest).unwrap().is_empty());
+        assert_eq!(scheduler.metrics().total_stream_steps_evaluated, 8);
+        assert_eq!(scheduler.metrics().total_frames_emitted, 4);
+        assert_eq!(scheduler.metrics().total_streams_failed, 3);
+    }
+
+    #[test]
+    fn failed_cohort_still_records_completion_and_awaiting_text() {
+        let text = dummy_prepared();
+        let mut scheduler = test_scheduler(4, 4);
+        let failed = scheduler
+            .admit(
+                MockGenerator::with_failure(1, 3, 0),
+                &text,
+                UtteranceStart::Fresh,
+            )
+            .unwrap();
+        let finished = scheduler
+            .admit(MockGenerator::new(2, 0), &text, UtteranceStart::Fresh)
+            .unwrap();
+        let awaiting = scheduler
+            .admit(
+                MockGenerator::with_stall(3, 1, 0),
+                &text,
+                UtteranceStart::Continuation,
+            )
+            .unwrap();
+        let healthy = scheduler
+            .admit(MockGenerator::new(4, 1), &text, UtteranceStart::Fresh)
+            .unwrap();
+
+        assert_eq!(
+            scheduler.step_quantum(),
+            Err(EngineError::Generation(GenerationError::new(
+                "stream 1 failed at frame 0",
+            ))),
+        );
+        assert_eq!(scheduler.stream_status(failed), Some(StreamStatus::Failed));
+        assert_eq!(scheduler.stream_status(finished), Some(StreamStatus::Finished));
+        assert!(scheduler.streams[&finished].total_duration().is_some());
+        assert_eq!(scheduler.stream_status(awaiting), Some(StreamStatus::AwaitingText));
+        assert_eq!(scheduler.streams[&awaiting].total_duration(), None);
+        assert_eq!(scheduler.active_stream_count(), 1);
+        scheduler.step_quantum().unwrap();
+        assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+
+        scheduler.finish_text(awaiting).unwrap();
+        for _ in 0..2 {
+            scheduler.step_quantum().unwrap();
+        }
+        assert_eq!(scheduler.stream_status(awaiting), Some(StreamStatus::Finished));
+        assert_eq!(scheduler.stream_status(healthy), Some(StreamStatus::Finished));
+        assert_eq!(scheduler.take_frames(awaiting).unwrap(), singleton_frames(3, 1));
+        assert_eq!(scheduler.take_frames(healthy).unwrap(), singleton_frames(4, 1));
+        assert_eq!(scheduler.streams[&failed].generator.next_calls, 1);
+        assert_eq!(scheduler.metrics().total_stream_steps_evaluated, 7);
+        assert_eq!(scheduler.metrics().total_frames_emitted, 2);
+        assert_eq!(scheduler.metrics().total_streams_failed, 1);
+    }
+
+    #[test]
+    fn failed_stream_retains_partial_output_and_releases_capacity_on_retirement() {
+        let text = dummy_prepared();
+        let mut scheduler = test_scheduler(2, 2);
+        let failed = scheduler
+            .admit(
+                MockGenerator::with_failure(1, 3, 1),
+                &text,
+                UtteranceStart::Fresh,
+            )
+            .unwrap();
+        let healthy = scheduler
+            .admit(MockGenerator::new(2, 3), &text, UtteranceStart::Fresh)
+            .unwrap();
+        let error = GenerationError::new("stream 1 failed at frame 1");
+
+        scheduler.step_quantum().unwrap();
+        assert_eq!(
+            scheduler.step_quantum(),
+            Err(EngineError::Generation(error.clone())),
+        );
+        let completion_time = scheduler.streams[&failed].completion_time;
+        assert!(completion_time.is_some());
+        assert!(scheduler.streams[&failed].time_to_first_frame().is_some());
+        assert_eq!(
+            scheduler.append_text(failed, &text),
+            Err(EngineError::Generation(error.clone())),
+        );
+        assert_eq!(
+            scheduler.finish_text(failed),
+            Err(EngineError::Generation(error.clone())),
+        );
+        assert!(!scheduler.cancel(failed));
+        assert_eq!(scheduler.stream_status(failed), Some(StreamStatus::Failed));
+        assert_eq!(scheduler.stream_error(failed), Some(&error));
+        assert_eq!(scheduler.streams[&failed].completion_time, completion_time);
+        assert_eq!(scheduler.streams[&failed].generator.append_calls, 0);
+        assert_eq!(scheduler.streams[&failed].generator.finish_calls, 0);
+        assert_eq!(
+            scheduler.admit(MockGenerator::new(3, 1), &text, UtteranceStart::Fresh),
+            Err(EngineError::Busy),
+        );
+
+        let mut retired = scheduler.retire(failed).unwrap();
+        assert_eq!(retired.status(), StreamStatus::Failed);
+        assert_eq!(retired.error(), Some(&error));
+        assert!(retired.total_duration().is_some());
+        assert_eq!(retired.completion_time, completion_time);
+        assert_eq!(retired.generator.next_calls, 2);
+        assert_eq!(retired.take_code_frames(), singleton_frames(1, 1));
+        assert_eq!(scheduler.stream_status(failed), None);
+        assert_eq!(scheduler.stream_error(failed), None);
+        assert!(scheduler.retire(failed).is_none());
+
+        let replacement = scheduler
+            .admit(MockGenerator::new(3, 1), &text, UtteranceStart::Fresh)
+            .unwrap();
+        assert_ne!(replacement, failed);
+        for _ in 0..2 {
+            scheduler.step_quantum().unwrap();
+        }
+        assert_eq!(scheduler.active_stream_count(), 0);
+        assert_eq!(scheduler.take_frames(healthy).unwrap(), singleton_frames(2, 3));
+        assert_eq!(scheduler.take_frames(replacement).unwrap(), singleton_frames(3, 1));
+        assert_eq!(scheduler.metrics().total_stream_steps_evaluated, 8);
+        assert_eq!(scheduler.metrics().total_frames_emitted, 5);
+        assert_eq!(scheduler.metrics().total_streams_failed, 1);
+    }
+
+    #[test]
+    fn finished_and_cancelled_streams_reject_text_without_touching_generators() {
+        let text = dummy_prepared();
+        let mut scheduler = test_scheduler(2, 2);
+        let finished = scheduler
+            .admit(MockGenerator::new(1, 0), &text, UtteranceStart::Fresh)
+            .unwrap();
+        let cancelled = scheduler
+            .admit(MockGenerator::new(2, 3), &text, UtteranceStart::Fresh)
+            .unwrap();
+        assert!(scheduler.cancel(cancelled));
+        scheduler.step_quantum().unwrap();
+
+        for (id, status) in [
+            (finished, StreamStatus::Finished),
+            (cancelled, StreamStatus::Cancelled),
+        ] {
+            let completion_time = scheduler.streams[&id].completion_time;
+            assert!(matches!(
+                scheduler.append_text(id, &text),
+                Err(EngineError::Generation(_)),
+            ));
+            assert!(matches!(
+                scheduler.finish_text(id),
+                Err(EngineError::Generation(_)),
+            ));
+            assert!(!scheduler.cancel(id));
+            assert_eq!(scheduler.stream_status(id), Some(status));
+            assert_eq!(scheduler.stream_error(id), None);
+            assert_eq!(scheduler.streams[&id].completion_time, completion_time);
+            assert_eq!(scheduler.streams[&id].generator.append_calls, 0);
+            assert_eq!(scheduler.streams[&id].generator.finish_calls, 0);
+        }
+        assert_eq!(scheduler.streams[&finished].generator.next_calls, 1);
+        assert_eq!(scheduler.streams[&cancelled].generator.next_calls, 0);
+        assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+        assert_eq!(scheduler.metrics().total_streams_failed, 0);
     }
 }
