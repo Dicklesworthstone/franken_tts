@@ -82,6 +82,9 @@ async function opfsRoot() {
 const RANGE_RETRY_DELAYS_MS = [250, 1000];
 const MAX_RETRY_AFTER_MS = 30_000;
 const TRANSIENT_HTTP = new Set([408, 429, 500, 502, 503, 504]);
+// This is an inactivity deadline, not a total download budget. A slow connection
+// may spend minutes on a range as long as it continues delivering bytes.
+const RANGE_IDLE_TIMEOUT_MS = 60_000;
 
 class RetryableRangeError extends Error {
   constructor(message, retryAfterMs = 0, cause) {
@@ -98,10 +101,38 @@ function retryAfterMs(header) {
 }
 
 function rangeTransportError(file, start, end, error) {
-  if (error?.name === "AbortError") return error;
+  if (error?.name === "AbortError" || error instanceof RetryableRangeError) return error;
   return new RetryableRangeError(
     `range fetch for ${file.asset} bytes ${start}-${end}: ${error?.message ?? error}`, 0, error,
   );
+}
+
+async function rangeIO(operation, controller, deadline, description) {
+  const stalled = () => new RetryableRangeError(
+    `${description} stalled for ${RANGE_IDLE_TIMEOUT_MS} ms`,
+  );
+  // A queued read may resolve immediately, even after the deadline. Check
+  // before starting it so it cannot repeatedly win a race against timer tasks.
+  if (performance.now() >= deadline) {
+    controller.abort();
+    throw stalled();
+  }
+  let timer;
+  try {
+    return await Promise.race([
+      operation(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          // Settle with the retryable timeout before aborting the fetch: its
+          // AbortError must not look like an intentional cancellation.
+          reject(stalled());
+          controller.abort();
+        }, Math.max(0, deadline - performance.now()));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function fetchRange(file, start, end) {
@@ -118,67 +149,97 @@ async function fetchRange(file, start, end) {
 }
 
 async function readRange(file, start, end) {
+  const controller = new AbortController();
+  const context = `range fetch for ${file.asset} bytes ${start}-${end}`;
   let response;
+  let reader;
+  let complete = false;
   try {
-    response = await fetch(`model/${file.asset}`, { headers: { Range: `bytes=${start}-${end}` } });
-  } catch (error) {
-    throw rangeTransportError(file, start, end, error);
-  }
-  if (TRANSIENT_HTTP.has(response.status)) {
-    await response.body?.cancel();
-    throw new RetryableRangeError(
-      `range fetch for ${file.asset} bytes ${start}-${end}: HTTP ${response.status}`,
-      retryAfterMs(response.headers.get("Retry-After")),
-    );
-  }
-  const length = end - start + 1;
-  const rangeHeader = response.headers.get("Content-Range");
-  const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(rangeHeader ?? "");
-  // The codec is a prefix of a larger mirror object, so its total can
-  // exceed file.bytes. The requested window must match exactly.
-  const validPartial = response.status === 206 && range &&
-    Number(range[1]) === start && Number(range[2]) === end &&
-    (range[3] === "*" || Number(range[3]) >= file.bytes);
-  const validWhole = response.status === 200 && start === 0 && length === file.bytes;
-  if (!validPartial && !validWhole) {
-    await response.body?.cancel();
-    throw new Error(
-      `range fetch for ${file.asset}: expected bytes ${start}-${end}, ` +
-      `got HTTP ${response.status} (${rangeHeader ?? "no Content-Range"})`,
-    );
-  }
+    try {
+      response = await rangeIO(
+        () => fetch(`model/${file.asset}`, {
+          headers: { Range: `bytes=${start}-${end}` },
+          signal: controller.signal,
+        }),
+        controller,
+        performance.now() + RANGE_IDLE_TIMEOUT_MS,
+        `${context}: response headers`,
+      );
+    } catch (error) {
+      throw rangeTransportError(file, start, end, error);
+    }
+    if (TRANSIENT_HTTP.has(response.status)) {
+      throw new RetryableRangeError(
+        `${context}: HTTP ${response.status}`,
+        retryAfterMs(response.headers.get("Retry-After")),
+      );
+    }
+    const length = end - start + 1;
+    const rangeHeader = response.headers.get("Content-Range");
+    const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(rangeHeader ?? "");
+    // The codec is a prefix of a larger mirror object, so its total can
+    // exceed file.bytes. The requested window must match exactly.
+    const validPartial = response.status === 206 && range &&
+      Number(range[1]) === start && Number(range[2]) === end &&
+      (range[3] === "*" || Number(range[3]) >= file.bytes);
+    const validWhole = response.status === 200 && start === 0 && length === file.bytes;
+    if (!validPartial && !validWhole) {
+      throw new Error(
+        `range fetch for ${file.asset}: expected bytes ${start}-${end}, ` +
+        `got HTTP ${response.status} (${rangeHeader ?? "no Content-Range"})`,
+      );
+    }
 
-  // Content-Length can be absent or describe compressed bytes. Bound the
-  // decoded stream itself: arrayBuffer() could materialize an entire model
-  // before we discover that a mirror ignored the requested window.
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error(`range fetch for ${file.asset}: missing body`);
-  const bytes = new Uint8Array(length);
-  let filled = 0;
-  try {
+    // Content-Length can be absent or describe compressed bytes. Bound the
+    // decoded stream itself: arrayBuffer() could materialize an entire model
+    // before we discover that a mirror ignored the requested window.
+    reader = response.body?.getReader();
+    if (!reader) throw new Error(`range fetch for ${file.asset}: missing body`);
+    const bytes = new Uint8Array(length);
+    let filled = 0;
+    let deadline = performance.now() + RANGE_IDLE_TIMEOUT_MS;
     while (true) {
       let piece;
       try {
-        piece = await reader.read();
+        piece = await rangeIO(() => reader.read(), controller, deadline, `${context}: response body`);
       } catch (error) {
         throw rangeTransportError(file, start, end, error);
       }
       const { value, done } = piece;
       if (done) break;
       if (value.byteLength > length - filled) {
-        await reader.cancel();
         throw new Error(`range fetch for ${file.asset}: response exceeds ${length} bytes`);
       }
       bytes.set(value, filled);
       filled += value.byteLength;
+      // Empty chunks are not progress and cannot keep a stalled peer alive.
+      // Yield on them so an immediately resolving stream cannot starve timers.
+      if (value.byteLength > 0) deadline = performance.now() + RANGE_IDLE_TIMEOUT_MS;
+      else await yieldToEventLoop();
     }
+    if (filled !== length) {
+      throw new RetryableRangeError(`range fetch for ${file.asset}: expected ${length} bytes, received ${filled}`);
+    }
+    complete = true;
+    return bytes;
   } finally {
-    reader.releaseLock();
+    if (!complete) {
+      // Abort the network even if the response never produced headers. Do not
+      // await cancel(): a broken stream's cancellation promise can itself hang,
+      // stranding the retry, the OPFS handle and the origin-wide cache lock.
+      controller.abort();
+      try {
+        Promise.resolve(reader ? reader.cancel() : response?.body?.cancel()).catch(() => {});
+      } catch {
+        /* the aborted stream may already be closed */
+      }
+    }
+    try {
+      reader?.releaseLock();
+    } catch {
+      /* preserve the original transport error if the reader is already gone */
+    }
   }
-  if (filled !== length) {
-    throw new RetryableRangeError(`range fetch for ${file.asset}: expected ${length} bytes, received ${filled}`);
-  }
-  return bytes;
 }
 
 // All tabs share one origin-wide cache and verification ledger. Hold the same

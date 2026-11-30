@@ -82,6 +82,7 @@ function makeStore({ syncWrites = false } = {}) {
   const files = new Map(); // name -> Uint8Array
   const removed = [];
   const modelWrites = [];
+  const openWriters = new Set();
   const root = {
     async getFileHandle(name, options = {}) {
       if (!files.has(name)) {
@@ -90,6 +91,8 @@ function makeStore({ syncWrites = false } = {}) {
       }
       return {
         createSyncAccessHandle: !syncWrites ? undefined : async () => {
+          const writer = Symbol(name);
+          openWriters.add(writer);
           let contents = files.get(name).slice();
           return {
             write(bytes, { at }) {
@@ -101,13 +104,15 @@ function makeStore({ syncWrites = false } = {}) {
               return bytes.length;
             },
             flush() { files.set(name, contents.slice()); },
-            close() {},
+            close() { openWriters.delete(writer); },
           };
         },
         async getFile() {
           return makeBlob(files.get(name));
         },
         async createWritable({ keepExistingData = false } = {}) {
+          const writer = Symbol(name);
+          openWriters.add(writer);
           let buffer = keepExistingData ? files.get(name).slice() : new Uint8Array(0);
           return {
             async write(payload) {
@@ -130,6 +135,7 @@ function makeStore({ syncWrites = false } = {}) {
             },
             async close() {
               files.set(name, buffer);
+              openWriters.delete(writer);
             },
           };
         },
@@ -141,7 +147,7 @@ function makeStore({ syncWrites = false } = {}) {
       removed.push(name);
     },
   };
-  return { root, files, removed, modelWrites };
+  return { root, files, removed, modelWrites, openWriters };
 }
 
 // ---------------------------------------------------------------------- fetch mock
@@ -378,3 +384,285 @@ for (const [failure, expected] of [
   assert.deepEqual(store.modelWrites, []);
 }
 console.log("PASS  J: abort and excessive Retry-After return control with the prefix intact");
+
+
+// Drive real loader timers with a virtual monotonic clock. Yield through the
+// original timer between ticks so every pending microtask runs before moving
+// time forward; no test waits a real minute for the inactivity deadline.
+async function withRangeClock(run) {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const performanceDescriptor = Object.getOwnPropertyDescriptor(globalThis, "performance");
+  const timers = new Map();
+  let now = 0;
+  let nextId = 0;
+  globalThis.setTimeout = (fn, delay = 0) => {
+    const id = ++nextId;
+    timers.set(id, { at: now + delay, fn });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => timers.delete(id);
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { now: () => now },
+  });
+  const settle = async (promise) => {
+    let done = false;
+    let value;
+    let rejected = false;
+    let failure;
+    promise.then(
+      (result) => { done = true; value = result; },
+      (error) => { done = true; rejected = true; failure = error; },
+    );
+    for (let turn = 0; turn < 512 && !done; turn++) {
+      await new Promise((resolve) => realSetTimeout(resolve, 0));
+      if (done) break;
+      const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      assert.ok(next, "a pending download must have a deadline or a retry timer");
+      now = Math.max(now, next[1].at);
+      timers.delete(next[0]);
+      next[1].fn();
+    }
+    assert.ok(done, "the download must settle within the finite retry budget");
+    assert.equal(timers.size, 0, "settled downloads must leave no deadline timers");
+    if (rejected) throw failure;
+    return value;
+  };
+  try {
+    return await run({ settle, now: () => now, elapse: (ms) => { now += ms; } });
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    if (performanceDescriptor) Object.defineProperty(globalThis, "performance", performanceDescriptor);
+    else delete globalThis.performance;
+  }
+}
+
+// Headers that never arrive must abort and retry the same range. The complete
+// prefix remains durable in both OPFS modes and no timed-out bytes are counted.
+for (const syncWrites of [false, true]) {
+  store = makeStore({ syncWrites });
+  store.files.set("test.bin", CONTENT.slice(0, 64));
+  const ranges = [];
+  installFetch(CONTENT, ranges);
+  const rangedFetch = globalThis.fetch;
+  const stalledSignals = [];
+  let attempts = 0;
+  globalThis.fetch = (url, options) => {
+    if (options.headers.Range === "bytes=64-127" && ++attempts === 1) {
+      stalledSignals.push(options.signal);
+      return new Promise(() => {});
+    }
+    return rangedFetch(url, options);
+  };
+  await withRangeClock(async ({ settle, now }) => {
+    await settle(ensureModel(quiet));
+    assert.ok(now() >= 60_000, "K: the first range must have hit its inactivity deadline");
+  });
+  assert.equal(stalledSignals.length, 1);
+  assert.equal(stalledSignals[0].aborted, true, "K: stalled header fetch must be aborted");
+  assert.equal(ranges[0][0], 64, "K: retry starts at the previously committed prefix");
+  assert.deepEqual(store.modelWrites, ranges.map(([start]) => start));
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  assert.equal(store.openWriters.size, 0);
+}
+console.log("PASS  K: stalled headers are aborted and the same range recovers without losing its prefix");
+
+// A body that yields only part of its range and then stalls must never be
+// committed. Deliberately make cancel() hang too: cleanup cannot hold the
+// origin-wide cache lock or either OPFS writer hostage.
+for (const syncWrites of [false, true]) {
+  store = makeStore({ syncWrites });
+  store.files.set("test.bin", CONTENT.slice(0, 64));
+  const signals = [];
+  let cancelled = 0;
+  let released = 0;
+  let lockHeld = false;
+  navigator.locks = {
+    async request(name, operation) {
+      assert.equal(name, "ftts-model-cache");
+      assert.equal(lockHeld, false);
+      lockHeld = true;
+      try {
+        return await operation();
+      } finally {
+        lockHeld = false;
+      }
+    },
+  };
+  globalThis.fetch = async (url, options) => {
+    signals.push(options.signal);
+    let reads = 0;
+    return {
+      status: 206,
+      headers: { get: () => "bytes 64-127/1000" },
+      body: {
+        getReader: () => ({
+          read: () => ++reads === 1
+            ? Promise.resolve({ done: false, value: new Uint8Array(11).fill(0xff) })
+            : new Promise(() => {}),
+          cancel: () => { cancelled++; return new Promise(() => {}); },
+          releaseLock: () => { released++; },
+        }),
+      },
+    };
+  };
+  try {
+    await withRangeClock(async ({ settle }) => {
+      await assert.rejects(() => settle(ensureModel(quiet)), /response body stalled/);
+    });
+    assert.equal(signals.length, 3, "L: a stalled body exhausts the same finite retry budget");
+    assert.ok(signals.every((signal) => signal.aborted));
+    assert.equal(cancelled, 3);
+    assert.equal(released, 3);
+    assert.equal(lockHeld, false, "L: another cache operation can acquire the origin lock");
+    assert.equal(store.openWriters.size, 0, "L: every OPFS writer must be closed");
+    assert.deepEqual(store.modelWrites, []);
+    assert.deepEqual(store.files.get("test.bin"), CONTENT.slice(0, 64));
+    const ranges = [];
+    installFetch(CONTENT, ranges);
+    await ensureModel(quiet);
+    assert.equal(ranges[0][0], 64);
+    assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  } finally {
+    delete navigator.locks;
+  }
+}
+console.log("PASS  L: stalled bodies release transport, cache lock and OPFS handles with a resumable prefix");
+
+// Healthy progress refreshes the deadline. This one range takes 80 seconds,
+// longer than the 60-second inactivity budget, but delivers bytes every 20.
+{
+  store = makeStore();
+  installFetch(CONTENT, []);
+  const rangedFetch = globalThis.fetch;
+  let signal;
+  let released = 0;
+  globalThis.fetch = async (url, options) => {
+    if (options.headers.Range !== "bytes=0-63") return rangedFetch(url, options);
+    signal = options.signal;
+    let offset = 0;
+    return {
+      status: 206,
+      headers: { get: () => "bytes 0-63/1000" },
+      body: {
+        getReader: () => ({
+          read: () => {
+            if (offset === 64) return Promise.resolve({ done: true });
+            const value = CONTENT.slice(offset, offset + 16);
+            offset += value.length;
+            return new Promise((resolve) => setTimeout(() => resolve({ done: false, value }), 20_000));
+          },
+          cancel: () => assert.fail("M: healthy response must not be cancelled"),
+          releaseLock: () => { released++; },
+        }),
+      },
+    };
+  };
+  await withRangeClock(async ({ settle, now }) => {
+    await settle(ensureModel(quiet));
+    assert.ok(now() >= 80_000);
+  });
+  assert.equal(signal.aborted, false, "M: duration alone must not abort a progressing range");
+  assert.equal(released, 1);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+}
+console.log("PASS  M: slow but progressing ranges outlive the inactivity budget");
+
+// An HTTP failure's body cancellation can also stall. Retrying the request
+// must not depend on that cancellation promise ever settling.
+{
+  store = makeStore();
+  installFetch(CONTENT, []);
+  const rangedFetch = globalThis.fetch;
+  let calls = 0;
+  let cancelled = 0;
+  let signal;
+  globalThis.fetch = async (url, options) => {
+    if (calls++ > 0) return rangedFetch(url, options);
+    signal = options.signal;
+    return {
+      status: 503,
+      headers: { get: () => null },
+      body: { cancel: () => { cancelled++; return new Promise(() => {}); } },
+    };
+  };
+  await withRangeClock(async ({ settle }) => { await settle(ensureModel(quiet)); });
+  assert.equal(signal.aborted, true);
+  assert.equal(cancelled, 1);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+}
+console.log("PASS  N: a hanging HTTP-error cleanup cannot prevent a successful retry");
+
+// Empty reads are not evidence of progress and must not defeat the watchdog.
+{
+  store = makeStore();
+  const signals = [];
+  globalThis.fetch = async (url, options) => {
+    signals.push(options.signal);
+    let timer;
+    return {
+      status: 206,
+      headers: { get: () => "bytes 0-63/1000" },
+      body: {
+        getReader: () => ({
+          read: () => new Promise((resolve) => {
+            timer = setTimeout(() => resolve({ done: false, value: new Uint8Array(0) }), 20_000);
+          }),
+          cancel: () => { clearTimeout(timer); return Promise.resolve(); },
+          releaseLock: () => {},
+        }),
+      },
+    };
+  };
+  await withRangeClock(async ({ settle }) => {
+    await assert.rejects(() => settle(ensureModel(quiet)), /response body stalled/);
+  });
+  assert.equal(signals.length, 3);
+  assert.ok(signals.every((signal) => signal.aborted));
+  assert.deepEqual(store.modelWrites, []);
+  assert.equal(store.openWriters.size, 0);
+}
+console.log("PASS  O: zero-byte chunks cannot keep a stalled download alive");
+
+
+// Already-queued empty reads can resolve before every timer task. The loader
+// must both yield to those tasks and check the absolute deadline before reading
+// again. Charge deterministic processing time to each immediate empty read.
+{
+  store = makeStore();
+  const signals = [];
+  let reads = 0;
+  await withRangeClock(async ({ settle, elapse }) => {
+    globalThis.fetch = async (url, options) => {
+      signals.push(options.signal);
+      let yielded = false;
+      let rangeReads = 0;
+      setTimeout(() => { yielded = true; }, 0);
+      return {
+        status: 206,
+        headers: { get: () => "bytes 0-63/1000" },
+        body: {
+          getReader: () => ({
+            read: () => {
+              if (rangeReads++ > 0) assert.ok(yielded, "P: empty reads must yield to timer tasks");
+              reads++;
+              elapse(20_000);
+              return Promise.resolve({ done: false, value: new Uint8Array(0) });
+            },
+            cancel: () => Promise.resolve(),
+            releaseLock: () => {},
+          }),
+        },
+      };
+    };
+    await assert.rejects(() => settle(ensureModel(quiet)), /response body stalled/);
+  });
+  assert.equal(signals.length, 3);
+  assert.equal(reads, 9, "P: no additional read may begin at an expired deadline");
+  assert.ok(signals.every((signal) => signal.aborted));
+  assert.deepEqual(store.modelWrites, []);
+  assert.equal(store.openWriters.size, 0);
+}
+console.log("PASS  P: immediately resolved empty reads cannot starve timers or outrun the deadline");
