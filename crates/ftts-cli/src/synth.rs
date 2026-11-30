@@ -2247,7 +2247,12 @@ fn admit_synthesis_prompt(
         reference.map(|(_, frames)| frames),
         continuation,
     )
-    .map_err(|error| FttsError::Input(error.to_string()))?;
+    .map_err(|error| match error {
+        ftts_model_qwen::prompt::PromptError::IclTextExceedsContext { .. } => {
+            FttsError::BudgetTimeout(error.to_string())
+        }
+        other => FttsError::Input(other.to_string()),
+    })?;
     policy.kv_dtype = ftts_core::admission::KvDtype::F32;
     let result = policy
         .admit_with_text_tokens(positions as u64, wrapped_target.len() as u64)
@@ -3106,6 +3111,34 @@ mod tests {
                     }
                 ))
         );
+    }
+
+    #[test]
+    fn icl_preflight_classifies_context_and_malformed_transcripts_separately() {
+        let target = TalkerCheckpoint::wrap_target_ids(&[9707]);
+        let check = |reference: &[u32]| {
+            admit_synthesis_prompt(
+                ftts_core::admission::AdmissionPolicy::default(),
+                &target,
+                ftts_core::SynthesisLanguage::English,
+                Some((reference, 1)),
+                false,
+                &|_| {},
+            )
+        };
+        let limit = ftts_core::admission::MAX_CONTEXT_TOKENS as usize;
+        let mut reference = vec![151_644, 77_091, 198];
+        // Nine header positions, one target token, and one EOS leave limit - 11
+        // reference tokens. Repeated IDs must each count as a projected position.
+        reference.resize(3 + limit - 11, 9707);
+        reference.extend([151_645, 198]);
+        assert!(check(&reference).is_ok());
+        reference.insert(3, 9707);
+        assert!(matches!(check(&reference), Err(FttsError::BudgetTimeout(message))
+            if message.contains("ICL transcript")));
+        reference.pop();
+        assert!(matches!(check(&reference), Err(FttsError::Input(message))
+            if message.contains("reference") && message.contains("wrapper")));
     }
 
     #[test]
