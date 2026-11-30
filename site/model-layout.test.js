@@ -58,6 +58,7 @@ async function exerciseModelLayoutContract(workerSource) {
   // accidentally allocate the malformed sizes they are meant to reject.
   function makeRoot(files, syncMode, short = () => false) {
     const stats = { opens: 0, closes: 0, files: 0, reads: [] };
+    const syncFiles = new Set();
     function fill(name, offset, requested, destination) {
       const source = files[name];
       let length = Math.max(0, Math.min(requested, source.size - offset));
@@ -89,6 +90,8 @@ async function exerciseModelLayoutContract(workerSource) {
           },
         };
         if (syncMode) fileHandle.createSyncAccessHandle = async () => {
+          if (syncFiles.has(name)) throw new Error("exclusive sync handle already open: " + name);
+          syncFiles.add(name);
           stats.opens++;
           let closed = false;
           return {
@@ -97,6 +100,7 @@ async function exerciseModelLayoutContract(workerSource) {
             close() {
               check(!closed, "a sync handle is closed exactly once");
               closed = true;
+              syncFiles.delete(name);
               stats.closes++;
             },
           };
@@ -110,31 +114,50 @@ async function exerciseModelLayoutContract(workerSource) {
   const importLine = 'import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";';
   check(workerSource.split(importLine).length === 2, "one language import boundary");
   check(workerSource.split("} = await import(PKG);").length === 2, "one Wasm import boundary");
+  const loaderImport = 'const { ensureModel } = await import("./loader.js?v=@SITEV@");';
+  check(workerSource.split(loaderImport).length === 2, "one loader import boundary");
   const executable = workerSource
     .replace(importLine, "")
     .replace("} = await import(PKG);", "} = dependencies;")
+    .replace(loaderImport, "const { ensureModel } = loader;")
     .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const evaluate = new AsyncFunction("dependencies", "self", "navigator", "console", "TextDecoder",
+    "requireSynthesisLanguage", "performance", "loader",
     executable + "\nreturn { planCodecDecoderOnly, readColdLayout, readColdRows, handleMessage };");
-  function makeWorker(root) {
+  function makeWorker(root, { locks, onHydration = () => {}, onSynthesis = () => {},
+    ensureModel } = {}) {
     const replies = [];
     const staging = { created: 0, freed: 0, pushed: [] };
+    const model = {
+      text_row_ids: () => new Uint32Array([0, 7]),
+      synthesize_with_text_rows(...args) {
+        onSynthesis(args);
+        return new Float32Array([0.125, -0.125]);
+      },
+      free() {},
+    };
     class ModelStaging {
-      constructor() { staging.created++; }
-      reserve_fttsq_hot_prefix() {}
-      push_fttsq() {}
-      finish_artifact() {}
-      push_codec_tensor(name, bytes) { staging.pushed.push({ name, bytes: [...bytes] }); }
-      finish_codec() {}
+      constructor() { onHydration("create"); staging.created++; }
+      reserve_fttsq_hot_prefix() { onHydration("reserve"); }
+      push_fttsq() { onHydration("artifact"); }
+      finish_artifact() { onHydration("hydrate-artifact"); }
+      push_codec_tensor(name, bytes) {
+        onHydration("codec");
+        staging.pushed.push({ name, bytes: [...bytes] });
+      }
+      finish_codec() { onHydration("hydrate-codec"); }
       filled() { return 0; }
       free() { staging.freed++; }
     }
-    const dependencies = { ModelStaging, WasmEngine: { from_staging: () => ({}) } };
+    const dependencies = { ModelStaging, WasmEngine: {
+      from_staging: () => { onHydration("assemble"); return model; },
+    } };
     return evaluate(
       dependencies, { crossOriginIsolated: false, postMessage: (data) => replies.push(data) },
-      { userAgent: "model-layout-test", storage: { getDirectory: async () => root } },
-      { error() {} }, TextDecoder,
+      { userAgent: "model-layout-test", storage: { getDirectory: async () => root }, locks },
+      { error() {} }, TextDecoder, (language = "english") => language,
+      { now: () => 0 }, { ensureModel },
     ).then((api) => ({ api, replies, staging }));
   }
   const { api } = await makeWorker({});
@@ -334,6 +357,204 @@ async function exerciseModelLayoutContract(workerSource) {
     check(st.stats.reads.length === 2, "metadata validation never reads a tensor payload");
     check(st.stats.opens === st.stats.closes, "large-tensor plan closes its handle");
   }
+
+  // The same lock used by loader download/clear protects worker reads. Exercise
+  // the actual message handlers; locking a parser alone would leave gaps between
+  // metadata and payload reads where another tab could remove the cache.
+  function deferred() {
+    let resolve;
+    const promise = new Promise((done) => { resolve = done; });
+    return { promise, resolve };
+  }
+  function makeLocks() {
+    let tail = Promise.resolve();
+    const state = { active: 0, owner: null, requests: 0, releases: 0, rejectNext: false };
+    const locks = {
+      request(name, operation) {
+        check(name === "ftts-model-cache", "all cache users share the loader lock name");
+        const ticket = ++state.requests;
+        if (state.rejectNext) {
+          state.rejectNext = false;
+          return Promise.reject(new Error("cache lock unavailable"));
+        }
+        const result = tail.then(async () => {
+          check(state.active === 0, "only one cache operation owns the lock");
+          state.active++;
+          state.owner = ticket;
+          try { return await operation({ name, mode: "exclusive" }); }
+          finally { state.active--; state.owner = null; state.releases++; }
+        });
+        tail = result.catch(() => {});
+        return result;
+      },
+    };
+    return { locks, state };
+  }
+  function loadMessage(files, requestId) {
+    return { data: { type: "load", requestId,
+      fttsq: { asset: "model", bytes: files.model.size },
+      codec: { asset: "codec", bytes: files.codec.size },
+      vocab: "{}", merges: "", tokenizerConfig: "{}" } };
+  }
+  function synthesisMessage(requestId) {
+    return { data: { type: "synthesize", requestId, text: "Hello.",
+      voiceVector: new Float32Array(1024) } };
+  }
+  const response = (worker, requestId) =>
+    worker.replies.find((entry) => entry.requestId === requestId && entry.ok !== undefined);
+
+  for (const syncMode of [true, false]) {
+    const files = { model: artifact(), codec: codec() };
+    const storage = makeRoot(files, syncMode);
+    const cache = makeLocks();
+    const phases = [];
+    const guardedRoot = {
+      async getFileHandle(name) {
+        check(cache.state.owner === 2, "every hydration read owns its own cache lock");
+        return storage.root.getFileHandle(name);
+      },
+    };
+    const worker = await makeWorker(guardedRoot, {
+      locks: cache.locks,
+      onHydration(phase) {
+        check(cache.state.owner === 2, "hydration remains locked through " + phase);
+        phases.push(phase);
+      },
+    });
+    const entered = deferred();
+    const release = deferred();
+    const download = cache.locks.request("ftts-model-cache", async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    await entered.promise;
+    const loading = worker.api.handleMessage(loadMessage(files, 10));
+    let removed = false;
+    const clearing = cache.locks.request("ftts-model-cache", () => {
+      check(phases.at(-1) === "assemble", "clear waits until all hydration inputs are consumed");
+      delete files.model;
+      delete files.codec;
+      removed = true;
+    });
+    await Promise.resolve();
+    check(storage.stats.reads.length === 0 && worker.staging.created === 0,
+      "a queued load does not read or allocate while a download owns the cache");
+    check(!removed, "queued cache removal cannot pass the waiting load");
+    release.resolve();
+    await Promise.all([download, loading, clearing]);
+    check(response(worker, 10)?.ok === true && removed,
+      "hydration completes before the queued cache removal runs");
+    check(cache.state.active === 0 && cache.state.releases === 3,
+      "download, hydration, and removal all release the lock");
+    check(storage.stats.opens === storage.stats.closes, "serialized hydration closes every file");
+
+    // Two independent workers share OPFS. The fake sync handles reject a second
+    // simultaneous opener just as the browser does; both real load handlers must succeed.
+    const sharedFiles = { model: artifact(), codec: codec() };
+    const sharedStorage = makeRoot(sharedFiles, syncMode);
+    const sharedCache = makeLocks();
+    const first = await makeWorker(sharedStorage.root, { locks: sharedCache.locks });
+    const second = await makeWorker(sharedStorage.root, { locks: sharedCache.locks });
+    await Promise.all([
+      first.api.handleMessage(loadMessage(sharedFiles, 11)),
+      second.api.handleMessage(loadMessage(sharedFiles, 12)),
+    ]);
+    check(response(first, 11)?.ok === true && response(second, 12)?.ok === true,
+      "two tabs hydrate without colliding on exclusive OPFS handles");
+    check(sharedCache.state.requests === 2 && sharedCache.state.releases === 2,
+      "each hydration takes one lock, without nested acquisition");
+    check(sharedStorage.stats.opens === sharedStorage.stats.closes, "both workers release file handles");
+
+    // Acquiring the lock may itself fail. Preserve the normal correlated error
+    // reply and do not touch the model or leave the next request poisoned.
+    const refusalCache = makeLocks();
+    refusalCache.state.rejectNext = true;
+    const refusalStorage = makeRoot(sharedFiles, syncMode);
+    const refusing = await makeWorker(refusalStorage.root, { locks: refusalCache.locks });
+    await refusing.api.handleMessage(loadMessage(sharedFiles, 13));
+    check(response(refusing, 13)?.ok === false &&
+      response(refusing, 13)?.error.includes("cache lock unavailable"),
+      "load lock rejection emits the correlated load error");
+    check(refusalStorage.stats.reads.length === 0 && refusing.staging.created === 0,
+      "lock rejection precedes model reads and staging");
+    await refusing.api.handleMessage(loadMessage(sharedFiles, 14));
+    check(response(refusing, 14)?.ok === true, "load can retry after lock acquisition failure");
+
+    let shortRows = false;
+    const rowStorage = makeRoot(sharedFiles, syncMode,
+      (name, at) => shortRows && name === "model" && at === 8192);
+    const rowCache = makeLocks();
+    let synthesisCalls = 0;
+    let rowOwner = 1; // The initial hydration is this cache's first request.
+    const rowRoot = {
+      async getFileHandle(name) {
+        check(rowCache.state.owner === rowOwner, "worker owns the cache lock before cold-file access");
+        return rowStorage.root.getFileHandle(name);
+      },
+    };
+    const rowWorker = await makeWorker(rowRoot, {
+      locks: rowCache.locks,
+      onSynthesis(args) {
+        check(rowCache.state.active === 0, "CPU synthesis runs after releasing the cache lock");
+        check(args[4].length === 2 * 4096, "synthesis receives only its selected cold rows");
+        synthesisCalls++;
+      },
+    });
+    await rowWorker.api.handleMessage(loadMessage(sharedFiles, 15));
+    const rowEntered = deferred();
+    const rowRelease = deferred();
+    const repair = rowCache.locks.request("ftts-model-cache", async () => {
+      rowEntered.resolve();
+      await rowRelease.promise;
+    });
+    await rowEntered.promise;
+    const readsBefore = rowStorage.stats.reads.length;
+    rowOwner = rowCache.state.requests + 1;
+    const speaking = rowWorker.api.handleMessage(synthesisMessage(16));
+    await Promise.resolve();
+    check(rowStorage.stats.reads.length === readsBefore && synthesisCalls === 0,
+      "cold-row reads wait for another tab's cache repair");
+    rowRelease.resolve();
+    await Promise.all([repair, speaking]);
+    check(response(rowWorker, 16)?.ok === true && synthesisCalls === 1,
+      "synthesis resumes after the cache reader lock is granted");
+    check(rowStorage.stats.reads.length === readsBefore + 2,
+      "the locked read copies exactly the requested rows");
+    check(rowCache.state.active === 0, "successful cold-row read releases the lock");
+
+    rowCache.state.rejectNext = true;
+    await rowWorker.api.handleMessage(synthesisMessage(17));
+    check(response(rowWorker, 17)?.ok === false &&
+      response(rowWorker, 17)?.error.includes("cache lock unavailable"),
+      "synthesis lock rejection emits its correlated error");
+    check(synthesisCalls === 1, "refused row-lock acquisition never enters model computation");
+    shortRows = true;
+    rowOwner = rowCache.state.requests + 1;
+    await rowWorker.api.handleMessage(synthesisMessage(18));
+    check(response(rowWorker, 18)?.ok === false && rowCache.state.active === 0,
+      "a short cold-row read fails and releases its cache lock");
+    check(rowStorage.stats.opens === rowStorage.stats.closes, "failed row read also closes its file handle");
+    shortRows = false;
+    rowOwner = rowCache.state.requests + 1;
+    await rowWorker.api.handleMessage(synthesisMessage(19));
+    check(response(rowWorker, 19)?.ok === true && synthesisCalls === 2,
+      "the worker can synthesize after a failed cache read");
+
+    // Download already acquires the cache lock inside ensureModel. The worker
+    // must not wrap this handler in a second acquisition of the same lock.
+    const ownCache = makeLocks();
+    const downloader = await makeWorker({}, {
+      locks: ownCache.locks,
+      ensureModel: async () => {
+        check(ownCache.state.active === 0, "download enters ensureModel without holding its lock");
+        return ownCache.locks.request("ftts-model-cache", () => ({ ready: true }));
+      },
+    });
+    await downloader.api.handleMessage({ data: { type: "download", requestId: 20 } });
+    check(response(downloader, 20)?.ok === true && ownCache.state.requests === 1,
+      "download keeps its single loader-owned cache lock");
+  }
+
   return checks;
 }
 

@@ -541,6 +541,16 @@ deliver = (event) => {
 // Drain whatever arrived while the module was still evaluating, in the order it arrived.
 for (const event of inbox.splice(0)) deliver(event);
 
+// The loader and cache removal use the same origin-wide exclusive lock.
+// Hold it across hydration so another tab cannot replace/remove a file between
+// metadata and payload reads or collide with an exclusive OPFS sync handle.
+// Older browsers without Web Locks retain the existing single-worker behavior.
+function withModelCacheLock(operation) {
+  return navigator.locks
+    ? navigator.locks.request("ftts-model-cache", operation)
+    : operation();
+}
+
 async function handleMessage({ data }) {
   // Announced before anything is dispatched, so the page can see WHICH messages the worker
   // actually received and in what order — the fact that no amount of reasoning could supply.
@@ -613,216 +623,218 @@ async function handleMessage({ data }) {
         break;
       }
       case "load": {
-        // A superseded engine's wasm-side buffers (~2 GB) must not wait for the
-        // FinalizationRegistry: a second load alongside the orphan doubles peak memory,
-        // which is exactly the reclaim threshold on iOS.
-        if (engine) {
-          const superseded = engine;
-          engine = null;
-          try {
-            superseded.free();
-          } catch {
-            /* already freed */
-          }
-        }
-        // The large files are streamed OUT of OPFS and straight INTO wasm linear memory. They are
-        // never materialized as JS ArrayBuffers: doing that put a 1.3 GB artifact in memory twice
-        // (once for JS, once for wasm-bindgen's copy) and is what reclaimed the tab on iOS.
-        // The engine still re-verifies the artifact's own digests in wasm before reading a tensor.
-        const root = await navigator.storage.getDirectory();
-
-        // CODEC FIRST, and hydrated before the artifact is even reserved.
-        //
-        // The order is load-bearing, not stylistic. `CodecCheckpoint` widens every BF16 tensor
-        // into owned f32, so hydrating it while the 1.31 GB artifact is also resident puts three
-        // large allocations in flight at once (~3.35 GB) — past what iOS Safari grants a tab, and
-        // the reason the page died the moment it reported "hydrating". Draining the codec's source
-        // bytes first drops the high-water mark to ~2.67 GB with nothing read twice. See the
-        // ModelStaging docs in crates/ftts-wasm/src/lib.rs for the arithmetic.
-        stage("staging-new", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
-        // Freed explicitly on ANY failure below: the handle owns up to ~2 GB of wasm-side
-        // staging buffers, and leaving it to the FinalizationRegistry means the retry the
-        // error message invites allocates a second 2 GB alongside the orphan → tab death.
-        // (`from_staging` consumes the handle on success, making the later free a no-op.)
-        const codecPlan = await planCodecDecoderOnly(root, data.codec.asset);
-        const staging = new ModelStaging();
-        loadStaging = staging;
-        // What will actually be ingested: the decoder-only codec, plus the artifact's hot prefix
-        // once the layout is known. Before that it is the codec alone, which is all that streamed.
-        const stagedTotal = () => codecPlan.totalBytes + (coldLayout?.hotBytes ?? 0);
-        // Read through ONE reused buffer, never through Blob.
-        //
-        // The previous shape — `getFileHandle().getFile()` then `blob.slice(a, b).arrayBuffer()`
-        // per chunk — asks the browser for a fresh 16 MB ArrayBuffer on every iteration, on top of
-        // whatever the File object itself materializes for a 1.3 GB OPFS entry. On a phone that is
-        // allocation pressure layered directly on the largest allocation the page ever makes, and
-        // it is where an iPhone died: during streaming, at roughly 1.4 GB, comfortably BELOW the
-        // 1.86 GB peak the same build reaches on a desktop. Dying under your own high-water mark
-        // is the signature of the reader, not the totals.
-        //
-        // `createSyncAccessHandle` reads straight into a buffer we own and reuse, so the steady
-        // state is one 8 MB staging buffer regardless of file size and the GC has nothing to
-        // chase. It is worker-only, which is fine because this IS the worker — and it is what the
-        // browser-side LLM runtimes settled on for the same reason.
-        const scratch = new Uint8Array(INGEST_SLICE);
-        const drain = async (meta, push, limit) => {
-          const handle = await root.getFileHandle(meta.asset);
-          const sync = handle.createSyncAccessHandle
-            ? await handle.createSyncAccessHandle()
-            : null;
-          try {
-            const size = sync ? sync.getSize() : (await handle.getFile()).size;
-            const stop = limit ?? size;
-            modelRange(0, stop, size, "artifact prefix");
-            for (let offset = 0; offset < stop; offset += INGEST_SLICE) {
-              const want = Math.min(INGEST_SLICE, stop - offset);
-              if (sync) {
-                // subarray is a VIEW, not a copy: nothing is allocated per chunk.
-                const view = scratch.subarray(0, want);
-                const read = sync.read(view, { at: offset });
-                if (read !== want) throw new Error(`short read at ${offset}: ${read}/${want}`);
-                push(view);
-              } else {
-                // Fallback for engines without sync access handles. Same bytes, more garbage.
-                const file = await handle.getFile();
-                const bytes = new Uint8Array(await file.slice(offset, offset + want).arrayBuffer());
-                if (bytes.length !== want) {
-                  throw new Error(`short read at ${offset}: ${bytes.length}/${want}`);
-                }
-                push(bytes);
-              }
-              // The total is reported alongside, because staging no longer ingests the whole
-              // artifact: the elided cold section would otherwise leave the bar stalled at ~85%
-              // with nothing wrong. Memory rides along so a crash breadcrumb records the size the
-              // tab actually died at, which is the number that decides what to cut next.
-              reply("loadProgress", {
-                bytesDone: staging.filled(),
-                bytesTotal: stagedTotal(),
-                wasmBytes: memoryBytes(),
-              });
+        await withModelCacheLock(async () => {
+          // A superseded engine's wasm-side buffers (~2 GB) must not wait for the
+          // FinalizationRegistry: a second load alongside the orphan doubles peak memory,
+          // which is exactly the reclaim threshold on iOS.
+          if (engine) {
+            const superseded = engine;
+            engine = null;
+            try {
+              superseded.free();
+            } catch {
+              /* already freed */
             }
-          } finally {
-            // The handle holds an EXCLUSIVE lock on the file; leaving it open makes every later
-            // read — including the cold embedding rows — fail for the life of the page.
-            sync?.close();
           }
-        };
+          // The large files are streamed OUT of OPFS and straight INTO wasm linear memory. They are
+          // never materialized as JS ArrayBuffers: doing that put a 1.3 GB artifact in memory twice
+          // (once for JS, once for wasm-bindgen's copy) and is what reclaimed the tab on iOS.
+          // The engine still re-verifies the artifact's own digests in wasm before reading a tensor.
+          const root = await navigator.storage.getDirectory();
 
-        // Hand the codec over one tensor at a time, widening each on arrival.
-        //
-        // A tensor is read whole because the engine widens whole tensors; the largest is ~75 MB,
-        // so the transient is that rather than the 0.46 GB the staged file used to cost. Nothing
-        // accumulates on this side: each buffer is dropped as soon as wasm has copied it.
-        const pushCodecTensors = async (asset, tensors, staging) => {
-          const handle = await root.getFileHandle(asset);
-          const sync = handle.createSyncAccessHandle
-            ? await handle.createSyncAccessHandle()
-            : null;
-          // ONE buffer, sized to the largest tensor, reused for all 271 of them.
+          // CODEC FIRST, and hydrated before the artifact is even reserved.
           //
-          // Allocating per tensor asked the browser for 271 fresh buffers totalling 0.46 GB, the
-          // largest 75.5 MB, right at the page's high-water mark. That is the same per-chunk
-          // allocation pattern already removed from the artifact drain, reintroduced here — and
-          // it is what put a phone back over its limit after the peak had come DOWN. The wasm
-          // side copies out of this synchronously, so one buffer is safe to reuse.
-          const widest = tensors.reduce((most, t) => Math.max(most, t.length), 0);
-          let pushedSinceReport = 0;
-          try {
-            const scratchTensor = sync ? new Uint8Array(widest) : null;
-            for (const tensor of tensors) {
-              let bytes;
-              if (sync) {
-                // A VIEW, not a copy: nothing is allocated per tensor.
-                bytes = scratchTensor.subarray(0, tensor.length);
-                const read = sync.read(bytes, { at: tensor.at });
-                if (read !== tensor.length) {
-                  throw new Error(`short codec tensor ${tensor.name}: ${read}/${tensor.length}`);
+          // The order is load-bearing, not stylistic. `CodecCheckpoint` widens every BF16 tensor
+          // into owned f32, so hydrating it while the 1.31 GB artifact is also resident puts three
+          // large allocations in flight at once (~3.35 GB) — past what iOS Safari grants a tab, and
+          // the reason the page died the moment it reported "hydrating". Draining the codec's source
+          // bytes first drops the high-water mark to ~2.67 GB with nothing read twice. See the
+          // ModelStaging docs in crates/ftts-wasm/src/lib.rs for the arithmetic.
+          stage("staging-new", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
+          // Freed explicitly on ANY failure below: the handle owns up to ~2 GB of wasm-side
+          // staging buffers, and leaving it to the FinalizationRegistry means the retry the
+          // error message invites allocates a second 2 GB alongside the orphan → tab death.
+          // (`from_staging` consumes the handle on success, making the later free a no-op.)
+          const codecPlan = await planCodecDecoderOnly(root, data.codec.asset);
+          const staging = new ModelStaging();
+          loadStaging = staging;
+          // What will actually be ingested: the decoder-only codec, plus the artifact's hot prefix
+          // once the layout is known. Before that it is the codec alone, which is all that streamed.
+          const stagedTotal = () => codecPlan.totalBytes + (coldLayout?.hotBytes ?? 0);
+          // Read through ONE reused buffer, never through Blob.
+          //
+          // The previous shape — `getFileHandle().getFile()` then `blob.slice(a, b).arrayBuffer()`
+          // per chunk — asks the browser for a fresh 16 MB ArrayBuffer on every iteration, on top of
+          // whatever the File object itself materializes for a 1.3 GB OPFS entry. On a phone that is
+          // allocation pressure layered directly on the largest allocation the page ever makes, and
+          // it is where an iPhone died: during streaming, at roughly 1.4 GB, comfortably BELOW the
+          // 1.86 GB peak the same build reaches on a desktop. Dying under your own high-water mark
+          // is the signature of the reader, not the totals.
+          //
+          // `createSyncAccessHandle` reads straight into a buffer we own and reuse, so the steady
+          // state is one 8 MB staging buffer regardless of file size and the GC has nothing to
+          // chase. It is worker-only, which is fine because this IS the worker — and it is what the
+          // browser-side LLM runtimes settled on for the same reason.
+          const scratch = new Uint8Array(INGEST_SLICE);
+          const drain = async (meta, push, limit) => {
+            const handle = await root.getFileHandle(meta.asset);
+            const sync = handle.createSyncAccessHandle
+              ? await handle.createSyncAccessHandle()
+              : null;
+            try {
+              const size = sync ? sync.getSize() : (await handle.getFile()).size;
+              const stop = limit ?? size;
+              modelRange(0, stop, size, "artifact prefix");
+              for (let offset = 0; offset < stop; offset += INGEST_SLICE) {
+                const want = Math.min(INGEST_SLICE, stop - offset);
+                if (sync) {
+                  // subarray is a VIEW, not a copy: nothing is allocated per chunk.
+                  const view = scratch.subarray(0, want);
+                  const read = sync.read(view, { at: offset });
+                  if (read !== want) throw new Error(`short read at ${offset}: ${read}/${want}`);
+                  push(view);
+                } else {
+                  // Fallback for engines without sync access handles. Same bytes, more garbage.
+                  const file = await handle.getFile();
+                  const bytes = new Uint8Array(await file.slice(offset, offset + want).arrayBuffer());
+                  if (bytes.length !== want) {
+                    throw new Error(`short read at ${offset}: ${bytes.length}/${want}`);
+                  }
+                  push(bytes);
                 }
-              } else {
-                const file = await handle.getFile();
-                bytes = new Uint8Array(
-                  await file.slice(tensor.at, tensor.at + tensor.length).arrayBuffer(),
-                );
-                if (bytes.length !== tensor.length) {
-                  throw new Error(`short codec tensor ${tensor.name}: ${bytes.length}/${tensor.length}`);
-                }
-              }
-              staging.push_codec_tensor(tensor.name, bytes);
-              // Report on a byte cadence rather than per tensor: 271 postMessages, each
-              // allocating a structured-clone payload, is churn of exactly the kind this loop
-              // was just cleaned of.
-              pushedSinceReport += tensor.length;
-              if (pushedSinceReport >= INGEST_SLICE) {
-                pushedSinceReport = 0;
+                // The total is reported alongside, because staging no longer ingests the whole
+                // artifact: the elided cold section would otherwise leave the bar stalled at ~85%
+                // with nothing wrong. Memory rides along so a crash breadcrumb records the size the
+                // tab actually died at, which is the number that decides what to cut next.
                 reply("loadProgress", {
                   bytesDone: staging.filled(),
                   bytesTotal: stagedTotal(),
                   wasmBytes: memoryBytes(),
                 });
               }
+            } finally {
+              // The handle holds an EXCLUSIVE lock on the file; leaving it open makes every later
+              // read — including the cold embedding rows — fail for the life of the page.
+              sync?.close();
             }
-          } finally {
-            sync?.close();
-          }
-        };
+          };
 
-        // ARTIFACT FIRST, codec second — the reverse of the original order, and worth ~0.45 GB.
-        //
-        // wasm memory only ever grows, so a freed buffer is not returned to anyone; it is a hole,
-        // and a hole is only useful if a later allocation can land in it. The codec's staged bytes
-        // are freed the instant the checkpoint is built, and that checkpoint is ~0.04 GB against
-        // ~0.46 GB of source — so the codec's buffer is the hole, and it wants to be the LAST big
-        // claim, where the talker's 0.34 GB of widened tensors can reuse it.
-        //
-        // Codec-first committed that hole before the artifact ever grew, and the artifact (0.69 GB)
-        // could not fit in it, so the page paid for both and streamed the artifact while already
-        // carrying ~1.19 GB. That is the phase an iPhone died in, which is the whole reason the
-        // order changed.
-        //
-        // The prefix leaves the cold text embedding on disk: 622 MB, 47% of the artifact, read a
-        // few hundred 4 KB rows at a time. A native host pays only for the rows it touches because
-        // it maps the file; wasm cannot map and its heap is grow-only, so every staged byte is
-        // resident for the life of the page.
-        //
-        // Both of these run on EVERY browser rather than only the small ones. A path that runs
-        // exclusively on phones is a path nothing tests, and this session already paid for that
-        // lesson when a Chromium-only harness hid a WebKit-only failure (NE-007).
-        coldLayout = await readColdLayout(root, data.fttsq.asset);
-        stage("reserve-artifact", `${(coldLayout.hotBytes / 1e9).toFixed(2)} GB hot prefix`);
-        // The full length rides along with the prefix length: the directory's declared ranges are
-        // validated against the REAL artifact, since the section left behind necessarily runs past
-        // what is staged. Passing the prefix as if it were the whole file is what made the first
-        // attempt reject its own artifact.
-        staging.reserve_fttsq_hot_prefix(coldLayout.hotBytes, BigInt(data.fttsq.bytes));
-        stage("stream-artifact");
-        await drain(data.fttsq, (chunk) => staging.push_fttsq(chunk), coldLayout.hotBytes);
+          // Hand the codec over one tensor at a time, widening each on arrival.
+          //
+          // A tensor is read whole because the engine widens whole tensors; the largest is ~75 MB,
+          // so the transient is that rather than the 0.46 GB the staged file used to cost. Nothing
+          // accumulates on this side: each buffer is dropped as soon as wasm has copied it.
+          const pushCodecTensors = async (asset, tensors, staging) => {
+            const handle = await root.getFileHandle(asset);
+            const sync = handle.createSyncAccessHandle
+              ? await handle.createSyncAccessHandle()
+              : null;
+            // ONE buffer, sized to the largest tensor, reused for all 271 of them.
+            //
+            // Allocating per tensor asked the browser for 271 fresh buffers totalling 0.46 GB, the
+            // largest 75.5 MB, right at the page's high-water mark. That is the same per-chunk
+            // allocation pattern already removed from the artifact drain, reintroduced here — and
+            // it is what put a phone back over its limit after the peak had come DOWN. The wasm
+            // side copies out of this synchronously, so one buffer is safe to reuse.
+            const widest = tensors.reduce((most, t) => Math.max(most, t.length), 0);
+            let pushedSinceReport = 0;
+            try {
+              const scratchTensor = sync ? new Uint8Array(widest) : null;
+              for (const tensor of tensors) {
+                let bytes;
+                if (sync) {
+                  // A VIEW, not a copy: nothing is allocated per tensor.
+                  bytes = scratchTensor.subarray(0, tensor.length);
+                  const read = sync.read(bytes, { at: tensor.at });
+                  if (read !== tensor.length) {
+                    throw new Error(`short codec tensor ${tensor.name}: ${read}/${tensor.length}`);
+                  }
+                } else {
+                  const file = await handle.getFile();
+                  bytes = new Uint8Array(
+                    await file.slice(tensor.at, tensor.at + tensor.length).arrayBuffer(),
+                  );
+                  if (bytes.length !== tensor.length) {
+                    throw new Error(`short codec tensor ${tensor.name}: ${bytes.length}/${tensor.length}`);
+                  }
+                }
+                staging.push_codec_tensor(tensor.name, bytes);
+                // Report on a byte cadence rather than per tensor: 271 postMessages, each
+                // allocating a structured-clone payload, is churn of exactly the kind this loop
+                // was just cleaned of.
+                pushedSinceReport += tensor.length;
+                if (pushedSinceReport >= INGEST_SLICE) {
+                  pushedSinceReport = 0;
+                  reply("loadProgress", {
+                    bytesDone: staging.filled(),
+                    bytesTotal: stagedTotal(),
+                    wasmBytes: memoryBytes(),
+                  });
+                }
+              }
+            } finally {
+              sync?.close();
+            }
+          };
 
-        // Hydrate the talker and RELEASE the artifact before the codec is staged at all.
-        //
-        // This is the ordering the whole memory story turns on. Fusing the int8 tables makes the
-        // artifact's 0.69 GB hot prefix dead, and wasm memory only grows — so the hole that
-        // release leaves is worth whatever gets allocated next. Staging the codec after it means
-        // the codec's source and checkpoint land inside that hole. The other way round, they land
-        // on top and the peak was 2.10 GB.
-        stage("hydrate-talker", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
-        staging.finish_artifact();
+          // ARTIFACT FIRST, codec second — the reverse of the original order, and worth ~0.45 GB.
+          //
+          // wasm memory only ever grows, so a freed buffer is not returned to anyone; it is a hole,
+          // and a hole is only useful if a later allocation can land in it. The codec's staged bytes
+          // are freed the instant the checkpoint is built, and that checkpoint is ~0.04 GB against
+          // ~0.46 GB of source — so the codec's buffer is the hole, and it wants to be the LAST big
+          // claim, where the talker's 0.34 GB of widened tensors can reuse it.
+          //
+          // Codec-first committed that hole before the artifact ever grew, and the artifact (0.69 GB)
+          // could not fit in it, so the page paid for both and streamed the artifact while already
+          // carrying ~1.19 GB. That is the phase an iPhone died in, which is the whole reason the
+          // order changed.
+          //
+          // The prefix leaves the cold text embedding on disk: 622 MB, 47% of the artifact, read a
+          // few hundred 4 KB rows at a time. A native host pays only for the rows it touches because
+          // it maps the file; wasm cannot map and its heap is grow-only, so every staged byte is
+          // resident for the life of the page.
+          //
+          // Both of these run on EVERY browser rather than only the small ones. A path that runs
+          // exclusively on phones is a path nothing tests, and this session already paid for that
+          // lesson when a Chromium-only harness hid a WebKit-only failure (NE-007).
+          coldLayout = await readColdLayout(root, data.fttsq.asset);
+          stage("reserve-artifact", `${(coldLayout.hotBytes / 1e9).toFixed(2)} GB hot prefix`);
+          // The full length rides along with the prefix length: the directory's declared ranges are
+          // validated against the REAL artifact, since the section left behind necessarily runs past
+          // what is staged. Passing the prefix as if it were the whole file is what made the first
+          // attempt reject its own artifact.
+          staging.reserve_fttsq_hot_prefix(coldLayout.hotBytes, BigInt(data.fttsq.bytes));
+          stage("stream-artifact");
+          await drain(data.fttsq, (chunk) => staging.push_fttsq(chunk), coldLayout.hotBytes);
 
-        stage(
-          "stream-codec",
-          `${(codecPlan.totalBytes / 1e9).toFixed(2)} GB decoder of ${(data.codec.bytes / 1e9).toFixed(2)} GB`,
-        );
-        await pushCodecTensors(data.codec.asset, codecPlan.tensors, staging);
-        stage("widen-codec", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
-        staging.finish_codec();
+          // Hydrate the talker and RELEASE the artifact before the codec is staged at all.
+          //
+          // This is the ordering the whole memory story turns on. Fusing the int8 tables makes the
+          // artifact's 0.69 GB hot prefix dead, and wasm memory only grows — so the hole that
+          // release leaves is worth whatever gets allocated next. Staging the codec after it means
+          // the codec's source and checkpoint land inside that hole. The other way round, they land
+          // on top and the peak was 2.10 GB.
+          stage("hydrate-talker", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
+          staging.finish_artifact();
 
-        stage("assemble-engine", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
-        engine = WasmEngine.from_staging(
-          staging,
-          data.vocab,
-          data.merges,
-          data.tokenizerConfig,
-        );
-        loadStaging = null; // consumed by from_staging
+          stage(
+            "stream-codec",
+            `${(codecPlan.totalBytes / 1e9).toFixed(2)} GB decoder of ${(data.codec.bytes / 1e9).toFixed(2)} GB`,
+          );
+          await pushCodecTensors(data.codec.asset, codecPlan.tensors, staging);
+          stage("widen-codec", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
+          staging.finish_codec();
+
+          stage("assemble-engine", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
+          engine = WasmEngine.from_staging(
+            staging,
+            data.vocab,
+            data.merges,
+            data.tokenizerConfig,
+          );
+          loadStaging = null; // consumed by from_staging
+        });
         // Now that linear memory has finished growing, it is safe to park worker threads on it.
         let threads = 1;
         if (teamPending) {
@@ -853,11 +865,14 @@ async function handleMessage({ data }) {
         // from the engine's own tokenizer rather than from anything here: the two sides must agree
         // exactly, and asking the tokenizer that will actually run is the only way to be sure.
         const rowIds = engine.text_row_ids(data.text);
-        const rows = await readColdRows(
+        // Release the cache lock as soon as the selected rows are copied.
+        // CPU synthesis owns no OPFS handles and must not block another tab's
+        // download, hydration, or explicit cache removal.
+        const rows = await withModelCacheLock(async () => readColdRows(
           await navigator.storage.getDirectory(),
           coldLayout,
           rowIds,
-        );
+        ));
         // Synthesis has its own high-water mark, separate from hydration's, and it is now the one
         // that matters: a phone that reaches "ready to speak" and dies on the first press is being
         // killed by what THIS allocates, not by the model. Recorded before and after so a crash
