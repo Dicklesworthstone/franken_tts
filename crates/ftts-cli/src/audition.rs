@@ -292,11 +292,9 @@ pub(crate) fn run(
             let reference = baseline_embeddings
                 .get(&candidate.source_id)
                 .unwrap_or(&candidate.pack.embedding);
-            let cosine = audio
-                .speaker_cosine(encoder, reference)
-                .map_err(|error| {
-                    FttsError::Input(format!("cannot score audition candidate {id}: {error}"))
-                })?;
+            let cosine = audio.speaker_cosine(encoder, reference).map_err(|error| {
+                FttsError::Input(format!("cannot score audition candidate {id}: {error}"))
+            })?;
             identity_scores.push((id, cosine));
             check_cancelled(&cancellation)?;
         }
@@ -606,9 +604,14 @@ fn add_identity_comparison(report: &mut Value, mut scores: Vec<(usize, f64)>) {
 
 fn add_baseline_comparison(report: &mut Value, baselines: &[(usize, usize)]) {
     report["schema_version"] = json!(4);
-    report["whole_recording_baselines"] = json!(baselines.iter().map(|&(source_id, candidate)| {
-        json!({ "source_id": source_id, "candidate": candidate })
-    }).collect::<Vec<_>>());
+    report["whole_recording_baselines"] = json!(
+        baselines
+            .iter()
+            .map(|&(source_id, candidate)| {
+                json!({ "source_id": source_id, "candidate": candidate })
+            })
+            .collect::<Vec<_>>()
+    );
     report["candidate_order"] = json!("by_source_signal_rank_then_whole_recording");
     if let Some(comparison) = report.get_mut("identity_comparison") {
         comparison["reference"] = json!("same_source_whole_recording_embedding");
@@ -849,9 +852,12 @@ mod tests {
             }
             add_baseline_comparison(&mut report, &[(1, 1), (2, 5)]);
             assert_eq!(report["schema_version"], 4);
-            assert_eq!(report["whole_recording_baselines"], json!([
-                {"source_id": 1, "candidate": 1}, {"source_id": 2, "candidate": 5}
-            ]));
+            assert_eq!(
+                report["whole_recording_baselines"],
+                json!([
+                    {"source_id": 1, "candidate": 1}, {"source_id": 2, "candidate": 5}
+                ])
+            );
             assert_eq!(report["probe"]["seed"], 19);
             if scored {
                 assert_eq!(

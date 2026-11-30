@@ -381,10 +381,10 @@ impl SeRes2NetBlock {
     }
 
     fn forward(&self, input: &[f32], frames: usize) -> Vec<f32> {
-        let hidden = self.tdnn1.apply_relu(input, frames);
-        let hidden = self.res2net(&hidden, frames);
-        let hidden = self.tdnn2.apply_relu(&hidden, frames);
-        let mut hidden = self.squeeze_excite(&hidden, frames);
+        let mut hidden = self.tdnn1.apply_relu(input, frames);
+        hidden = self.res2net(&hidden, frames);
+        hidden = self.tdnn2.apply_relu(&hidden, frames);
+        self.squeeze_excite(&mut hidden, frames);
         // `return hidden_state + residual` — the residual is the block's *input*, not tdnn1's.
         for (slot, &residual) in hidden.iter_mut().zip(input.iter()) {
             *slot += residual;
@@ -401,46 +401,42 @@ impl SeRes2NetBlock {
     fn res2net(&self, input: &[f32], frames: usize) -> Vec<f32> {
         let split = self.channels / RES2NET_SCALE;
         let mut out = vec![0.0f32; frames * self.channels];
-        let mut carry = vec![0.0f32; frames * split];
         let mut branch_input = vec![0.0f32; frames * split];
 
-        for chunk in 0..RES2NET_SCALE {
+        // Chunk zero passes through. Later branches read their predecessor directly
+        // from the completed output, including the residual from earlier chunks.
+        for (target, source) in out
+            .chunks_exact_mut(self.channels)
+            .zip(input.chunks_exact(self.channels))
+        {
+            target[..split].copy_from_slice(&source[..split]);
+        }
+        for chunk in 1..RES2NET_SCALE {
             let offset = chunk * split;
-            let part = if chunk == 0 {
-                // Identity chunk.
-                for frame in 0..frames {
-                    carry[frame * split..][..split]
-                        .copy_from_slice(&input[frame * self.channels + offset..][..split]);
-                }
-                carry.clone()
-            } else {
-                for frame in 0..frames {
-                    let source = &input[frame * self.channels + offset..][..split];
-                    let target = &mut branch_input[frame * split..][..split];
-                    if chunk == 1 {
-                        target.copy_from_slice(source);
-                    } else {
-                        let previous = &carry[frame * split..][..split];
-                        for ((slot, &value), &prior) in
-                            target.iter_mut().zip(source.iter()).zip(previous.iter())
-                        {
-                            *slot = value + prior;
-                        }
+            for frame in 0..frames {
+                let base = frame * self.channels + offset;
+                let source = &input[base..base + split];
+                let target = &mut branch_input[frame * split..][..split];
+                if chunk == 1 {
+                    target.copy_from_slice(source);
+                } else {
+                    let previous = &out[base - split..base];
+                    for ((slot, &value), &prior) in target.iter_mut().zip(source).zip(previous) {
+                        *slot = value + prior;
                     }
                 }
-                self.res2net[chunk - 1].apply_relu(&branch_input, frames)
-            };
+            }
+            let part = self.res2net[chunk - 1].apply_relu(&branch_input, frames);
             for frame in 0..frames {
                 out[frame * self.channels + offset..][..split]
                     .copy_from_slice(&part[frame * split..][..split]);
             }
-            carry.copy_from_slice(&part);
         }
         out
     }
 
     /// `SqueezeExcitationBlock::forward` — channel means through a 1x1 bottleneck, then a gate.
-    fn squeeze_excite(&self, input: &[f32], frames: usize) -> Vec<f32> {
+    fn squeeze_excite(&self, input: &mut [f32], frames: usize) {
         let mut pooled = vec![0.0f32; self.channels];
         for frame in 0..frames {
             for (slot, &value) in pooled
@@ -461,16 +457,14 @@ impl SeRes2NetBlock {
         for slot in &mut gate {
             *slot = sigmoid(*slot);
         }
-        let mut out = input.to_vec();
         for frame in 0..frames {
-            for (slot, &scale) in out[frame * self.channels..][..self.channels]
+            for (slot, &scale) in input[frame * self.channels..][..self.channels]
                 .iter_mut()
                 .zip(gate.iter())
             {
                 *slot *= scale;
             }
         }
-        out
     }
 }
 
@@ -674,6 +668,7 @@ impl Encoder {
             row[width * 2..].copy_from_slice(&h3[frame * width..][..width]);
         }
         let hidden = self.mfa.apply_relu(&aggregated, frames);
+        drop(aggregated);
         let pooled = self.attentive_statistics_pooling(&hidden, frames);
         self.fc.apply(&pooled, 1)
     }
@@ -687,6 +682,7 @@ impl Encoder {
     pub fn encode(&self, mel: &[f32], frames: usize) -> Vec<f32> {
         let h0 = self.initial_block(mel, frames);
         let h1 = self.se_res2net_block(1, &h0, frames);
+        drop(h0);
         let h2 = self.se_res2net_block(2, &h1, frames);
         let h3 = self.se_res2net_block(3, &h2, frames);
         self.aggregate(&h1, &h2, &h3, frames)
@@ -723,10 +719,11 @@ impl Encoder {
         }
 
         let mut attention = self.asp_tdnn.apply_relu(&context, frames);
+        drop(context);
         for slot in &mut attention {
             *slot = slot.tanh();
         }
-        let mut attention = self.asp_conv.apply(&attention, frames);
+        attention = self.asp_conv.apply(&attention, frames);
 
         // Softmax over **time**, per channel. The activations are time-major, so this reduction
         // strides; transposing first would be the same arithmetic in a different order and this
@@ -861,6 +858,22 @@ fn same_conv1d(
         assert_eq!(bias.len(), output_channels, "conv bias shape");
     }
 
+    // For a pointwise kernel, im2col is exactly the time-major input. In
+    // attentive pooling this avoids a second [frames, 4608] allocation.
+    if kernel == 1 {
+        f32ref::linear_with_accumulation(
+            input,
+            weight,
+            bias,
+            frames,
+            input_channels,
+            output_channels,
+            f32ref::F32LinearAccumulation::AccelerateBiasSeeded,
+            output,
+        );
+        return;
+    }
+
     let left_pad = (dilation * (kernel - 1)) / 2;
     let reduction = input_channels * kernel;
     let mut columns = vec![0.0f32; frames * reduction];
@@ -962,6 +975,78 @@ mod tests {
                 "kernel {kernel} dilation {dilation}: {} vs {expected}",
                 output[centre]
             );
+        }
+    }
+
+    #[test]
+    fn res2net_keeps_the_previous_branch_output_separate_for_each_frame() {
+        let identity = Conv {
+            weight: vec![1.0],
+            bias: vec![0.0],
+            in_channels: 1,
+            out_channels: 1,
+            kernel: 1,
+            dilation: 1,
+        };
+        let block = SeRes2NetBlock {
+            tdnn1: identity.clone(),
+            tdnn2: identity.clone(),
+            se_conv1: identity.clone(),
+            se_conv2: identity.clone(),
+            res2net: vec![identity; RES2NET_SCALE - 1],
+            channels: RES2NET_SCALE,
+        };
+        let input = [
+            100.0, -3.0, 2.0, 3.0, -7.0, 5.0, 0.0, -1.0, -99.0, 2.0, 3.0, 4.0, 0.0, -1.0, -9.0, 1.0,
+        ];
+        assert_eq!(
+            block.res2net(&input, 2),
+            [
+                100.0, 0.0, 2.0, 5.0, 0.0, 5.0, 5.0, 4.0, -99.0, 2.0, 5.0, 9.0, 9.0, 8.0, 0.0, 1.0,
+            ]
+        );
+    }
+
+    #[test]
+    fn pointwise_convolution_matches_materialized_im2col_with_and_without_bias() {
+        let input = (0..35)
+            .map(|i| (i as f32 - 17.0) * 0.03)
+            .collect::<Vec<_>>();
+        let weight = (0..15).map(|i| (i as f32 - 7.0) * 0.12).collect::<Vec<_>>();
+        let bias = [0.125, -0.375, 0.25];
+        for bias in [None, Some(bias.as_slice())] {
+            for frames in [1, 7] {
+                let columns = input[..frames * 5].to_vec();
+                let mut expected = vec![0.0; frames * 3];
+                f32ref::linear_with_accumulation(
+                    &columns,
+                    &weight,
+                    bias,
+                    frames,
+                    5,
+                    3,
+                    f32ref::F32LinearAccumulation::AccelerateBiasSeeded,
+                    &mut expected,
+                );
+                let mut actual = vec![0.0; frames * 3];
+                same_conv1d(
+                    &input[..frames * 5],
+                    frames,
+                    5,
+                    &weight,
+                    bias,
+                    3,
+                    1,
+                    2,
+                    &mut actual,
+                );
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, e)| a.to_bits() == e.to_bits())
+                );
+            }
         }
     }
 
