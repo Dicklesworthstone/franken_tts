@@ -3796,36 +3796,146 @@ fn assemble_enrollment_pack(input: AssemblePackInput) -> ftts_artifacts::voice::
     }
 }
 
-/// Writes a `.ftvoice` pack without replacing an existing file (staged temp + rename, so a
-/// crash cannot leave a half-written voice).
+/// A uniquely created sibling file containing one complete, synced pack. Cleanup touches only
+/// this invocation's staging file, never another enrollment's partial output.
+struct StagedVoicePack {
+    path: PathBuf,
+}
+
+impl Drop for StagedVoicePack {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn stage_voice_pack(path: &Path, bytes: &[u8]) -> Result<StagedVoicePack, FttsError> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..32 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(
+            ".partial.{}.{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let staged = PathBuf::from(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&staged) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(FttsError::Input(format!(
+                    "cannot stage enrolled voice {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let staged = StagedVoicePack { path: staged };
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        // Close before cleanup or publication; Windows cannot unlink an open staging file.
+        drop(file);
+        result.map_err(|error| {
+            FttsError::Input(format!(
+                "cannot stage enrolled voice {}: {error}",
+                path.display()
+            ))
+        })?;
+        return Ok(staged);
+    }
+    Err(FttsError::Input(format!(
+        "cannot reserve a unique staging file for enrolled voice {}",
+        path.display()
+    )))
+}
+
+/// Publish complete bytes atomically without replacing an occupied destination. A hard link
+/// supplies the no-clobber operation rename lacks on Unix; staging is on the same filesystem.
 fn write_voice_pack_new(path: &Path, bytes: &[u8]) -> Result<(), FttsError> {
-    let staged = path.with_extension("ftvoice.partial");
-    std::fs::write(&staged, bytes).map_err(|error| {
-        FttsError::Input(format!(
-            "cannot stage enrolled voice {}: {error}",
-            staged.display()
-        ))
-    })?;
-    std::fs::rename(&staged, path).map_err(|error| {
-        FttsError::Input(format!(
-            "cannot finalize enrolled voice {}: {error}",
-            path.display()
-        ))
+    let staged = stage_voice_pack(path, bytes)?;
+    std::fs::hard_link(&staged.path, path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            FttsError::Input(format!(
+                "{} already exists; choose a different output or explicitly request --overwrite",
+                path.display()
+            ))
+        } else {
+            FttsError::Input(format!(
+                "cannot atomically publish enrolled voice {}: {error}; choose an output filesystem \
+                 with hard-link support (the existing destination has not been replaced)",
+                path.display()
+            ))
+        }
     })
 }
 
-/// Replaces an existing `.ftvoice`, keeping the displaced pack alongside it as `<path>.bak`.
+/// Replace an explicitly approved voice, retaining earlier backups. The first backup is
+/// <path>.bak; subsequent replacements use .bak.1, .bak.2, and so on without clobbering them.
 fn replace_voice_pack(path: &Path, bytes: &[u8]) -> Result<PathBuf, FttsError> {
-    let mut backup_name = path.as_os_str().to_owned();
-    backup_name.push(".bak");
-    let backup = PathBuf::from(backup_name);
-    std::fs::copy(path, &backup).map_err(|error| {
+    let staged = stage_voice_pack(path, bytes)?;
+    let mut source = std::fs::File::open(path).map_err(|error| {
         FttsError::Input(format!(
-            "cannot back up displaced voice {}: {error}",
+            "cannot open displaced voice {}: {error}",
             path.display()
         ))
     })?;
-    write_voice_pack_new(path, bytes)?;
+    let mut backup = None;
+    for index in 0..10_000 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(if index == 0 {
+            ".bak".to_owned()
+        } else {
+            format!(".bak.{index}")
+        });
+        let candidate = PathBuf::from(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut destination = match options.open(&candidate) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(FttsError::Input(format!(
+                    "cannot back up displaced voice {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        std::io::copy(&mut source, &mut destination)
+            .and_then(|_| destination.sync_all())
+            .map_err(|error| {
+                FttsError::Input(format!(
+                    "cannot finish voice backup {}; original voice is unchanged: {error}",
+                    candidate.display()
+                ))
+            })?;
+        backup = Some(candidate);
+        break;
+    }
+    let backup = backup.ok_or_else(|| {
+        FttsError::Input(format!(
+            "cannot reserve another backup for {}; original voice is unchanged",
+            path.display()
+        ))
+    })?;
+    drop(source);
+    // This is the only replacing operation: the caller has already obtained overwrite consent,
+    // and a complete durable copy of the displaced pack now exists at the exclusive backup path.
+    std::fs::rename(&staged.path, path).map_err(|error| {
+        FttsError::Input(format!(
+            "cannot replace enrolled voice {}; backup is preserved at {}: {error}",
+            path.display(),
+            backup.display()
+        ))
+    })?;
     Ok(backup)
 }
 
@@ -7115,18 +7225,107 @@ mod tests {
             .expect("parse")
     }
 
+    fn voice_writer_test_dir(label: &str) -> PathBuf {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "enroll-writer-{label}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).expect("unique writer test directory");
+        dir
+    }
+
     #[test]
     fn pack_writers_stage_and_back_up_without_replacing_the_extension() {
-        let dir = std::env::temp_dir().join(format!("enroll-writer-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = voice_writer_test_dir("backups");
         let path = dir.join("w.ftvoice");
         write_voice_pack_new(&path, b"first").expect("first write");
         let backup = replace_voice_pack(&path, b"second").expect("replace");
         assert_eq!(backup, dir.join("w.ftvoice.bak"));
         assert_eq!(std::fs::read(&backup).unwrap(), b"first");
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
-        // No partial staging files left behind.
-        assert!(!dir.join("w.ftvoice.partial").exists());
+        let next_backup = replace_voice_pack(&path, b"third").expect("replace again");
+        assert_eq!(next_backup, dir.join("w.ftvoice.bak.1"));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"first");
+        assert_eq!(std::fs::read(&next_backup).unwrap(), b"second");
+        assert_eq!(std::fs::read(&path).unwrap(), b"third");
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".partial.")
+        }));
+    }
+
+    #[test]
+    fn new_voice_never_clobbers_an_existing_pack_or_unowned_partial() {
+        let dir = voice_writer_test_dir("exclusive");
+        let path = dir.join("w.ftvoice");
+        let old_stage = dir.join("w.ftvoice.partial");
+        std::fs::write(&old_stage, b"another enrollment's unfinished pack").unwrap();
+        write_voice_pack_new(&path, b"original").unwrap();
+        let error = write_voice_pack_new(&path, b"replacement").unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(
+            std::fs::read(&old_stage).unwrap(),
+            b"another enrollment's unfinished pack"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn concurrent_voice_creators_publish_exactly_one_complete_pack() {
+        let dir = voice_writer_test_dir("race");
+        let path = dir.join("w.ftvoice");
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                write_voice_pack_new(&path, b"first")
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                write_voice_pack_new(&path, b"second")
+            });
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let expected: &[u8] = if results[0].is_ok() {
+            b"first"
+        } else {
+            b"second"
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_voice_rejects_symlink_destinations_and_keeps_identity_private() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = voice_writer_test_dir("symlink");
+        let original = dir.join("reference.wav");
+        std::fs::write(&original, b"owned source recording").unwrap();
+        let destination = dir.join("voice.ftvoice");
+        symlink(&original, &destination).unwrap();
+        assert!(write_voice_pack_new(&destination, b"pack").is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), b"owned source recording");
+        assert!(std::fs::symlink_metadata(&destination).unwrap().is_symlink());
+
+        let private = dir.join("private.ftvoice");
+        write_voice_pack_new(&private, b"derived voice identity").unwrap();
+        assert_eq!(
+            std::fs::metadata(&private).unwrap().permissions().mode() & 0o077,
+            0,
+            "voice payloads must not become group/world readable through staging"
+        );
     }
 
     #[test]
