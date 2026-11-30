@@ -57,7 +57,13 @@ pub(crate) struct AuditionArgs {
     #[arg(long)]
     export_references: bool,
 
-    /// Compare each generated WAV with its conditioning voice using the speaker encoder.
+    /// Include a QUICK voice enrolled from each complete recording as a listening control.
+    /// When discovery already uses the whole source, the same candidate serves both roles.
+    #[arg(long)]
+    whole_recording_baseline: bool,
+
+    /// Score each generated WAV against its conditioning voice, or against the common
+    /// whole-recording embedding from the same source with --whole-recording-baseline.
     /// Adds a cosine-similarity ranking to auditions.json. Listen to judge naturalness.
     #[arg(long)]
     score_identity: bool,
@@ -136,7 +142,7 @@ struct PreparedCandidate {
     exported_reference: Option<Vec<u8>>,
 }
 
-/// Compile and synthesize at most three independent candidates, using one loaded
+/// Compile and synthesize the selected excerpts and any requested controls, using one loaded
 /// synthesis model and one prepared probe. The fixed English/verbatim probe is
 /// intentionally separate from any reference-language or target-language option.
 pub(crate) fn run(
@@ -162,12 +168,22 @@ pub(crate) fn run(
     let mut sources = Vec::with_capacity(args.reference_audio.len());
     let mut prepared = Vec::with_capacity(ReferenceSegment::MAX_CANDIDATES);
     let mut enrollment = synth::ReferenceEnrollment::new(&bundle);
-    let compare_recordings = args.reference_audio.len() > 1;
+    let mut baselines = Vec::new();
     for (index, path) in args.reference_audio.iter().enumerate() {
         check_cancelled(&cancellation)?;
         let (source, pcm) = read_source(path, index + 1)?;
         check_cancelled(&cancellation)?;
-        let candidates = candidates_for_source(&pcm, source.source_id, compare_recordings)?;
+        let mut candidates =
+            candidates_for_source(&pcm, source.source_id, args.reference_audio.len() > 1)?;
+        if args.whole_recording_baseline {
+            let id = include_whole_recording(
+                &mut candidates,
+                pcm.len(),
+                source.source_id,
+                args.reference_audio.len(),
+            );
+            baselines.push((source.source_id, id));
+        }
         if index == 0 {
             // Create exclusively after checking the first source, before loading any encoder.
             // A failed run never publishes a completion report.
@@ -232,6 +248,20 @@ pub(crate) fn run(
 
     // Only the opt-in measurement needs the already hydrated speaker encoder during synthesis.
     let mut scorer = args.score_identity.then_some(enrollment);
+    // Each excerpt from a source must be compared to the same target to measure the
+    // effect of selection. Keep only the small whole-source embeddings for scoring.
+    let mut baseline_embeddings = std::collections::BTreeMap::new();
+    if args.score_identity {
+        for &(source_id, baseline_id) in &baselines {
+            let control = prepared
+                .iter()
+                .find(|item| item.candidate.rank == baseline_id)
+                .ok_or_else(|| {
+                    FttsError::Generic("missing prepared whole-recording control".into())
+                })?;
+            baseline_embeddings.insert(source_id, control.pack.embedding.clone());
+        }
+    }
     let mut identity_scores = Vec::new();
     let loaded = synth::LoadedModel::load(&bundle)?;
     check_cancelled(&cancellation)?;
@@ -259,8 +289,11 @@ pub(crate) fn run(
         let audio = complete_probe(audio)?;
         if let Some(encoder) = scorer.as_mut() {
             let id = candidate.candidate.rank;
+            let reference = baseline_embeddings
+                .get(&candidate.source_id)
+                .unwrap_or(&candidate.pack.embedding);
             let cosine = audio
-                .speaker_cosine(encoder, &candidate.pack.embedding)
+                .speaker_cosine(encoder, reference)
                 .map_err(|error| {
                     FttsError::Input(format!("cannot score audition candidate {id}: {error}"))
                 })?;
@@ -273,6 +306,9 @@ pub(crate) fn run(
     let mut report = completion_report(&sources, profile, seed, args.export_references, entries);
     if args.score_identity {
         add_identity_comparison(&mut report, identity_scores);
+    }
+    if args.whole_recording_baseline {
+        add_baseline_comparison(&mut report, &baselines);
     }
     let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
         FttsError::Generic(format!("cannot serialize audition report: {error}"))
@@ -341,6 +377,34 @@ fn candidates_for_source(
         candidates[0].rank = source_id;
     }
     Ok(candidates)
+}
+
+/// Preserve existing IDs for every excerpt. In multi-source mode they occupy
+/// 1..=source_count, so explicit controls use the following block of IDs.
+fn include_whole_recording(
+    candidates: &mut Vec<Candidate>,
+    samples: usize,
+    source_id: usize,
+    source_count: usize,
+) -> usize {
+    if let Some(whole) = candidates
+        .iter()
+        .find(|c| c.start_sample == 0 && c.end_sample == samples)
+    {
+        return whole.rank;
+    }
+    let rank = if source_count == 1 {
+        candidates.len() + 1
+    } else {
+        source_count + source_id
+    };
+    candidates.push(Candidate {
+        rank,
+        start_sample: 0,
+        end_sample: samples,
+        signal_score_bps: None,
+    });
+    rank
 }
 
 fn discover_candidates(pcm: &[f32]) -> Result<Vec<Candidate>, FttsError> {
@@ -538,6 +602,17 @@ fn add_identity_comparison(report: &mut Value, mut scores: Vec<(usize, f64)>) {
             json!({ "candidate": candidate, "cosine": cosine })
         }).collect::<Vec<_>>(),
     });
+}
+
+fn add_baseline_comparison(report: &mut Value, baselines: &[(usize, usize)]) {
+    report["schema_version"] = json!(4);
+    report["whole_recording_baselines"] = json!(baselines.iter().map(|&(source_id, candidate)| {
+        json!({ "source_id": source_id, "candidate": candidate })
+    }).collect::<Vec<_>>());
+    report["candidate_order"] = json!("by_source_signal_rank_then_whole_recording");
+    if let Some(comparison) = report.get_mut("identity_comparison") {
+        comparison["reference"] = json!("same_source_whole_recording_embedding");
+    }
 }
 
 fn completion_report(
@@ -742,6 +817,54 @@ mod tests {
     }
 
     #[test]
+    fn whole_recording_control_covers_the_source_once_and_keeps_excerpt_ids() {
+        let excerpt = Candidate {
+            rank: 1,
+            start_sample: 5,
+            end_sample: 15,
+            signal_score_bps: Some(8_500),
+        };
+        let mut one = vec![excerpt, Candidate { rank: 2, ..excerpt }];
+        assert_eq!(include_whole_recording(&mut one, 25, 1, 1), 3);
+        assert_eq!(one[0], excerpt);
+        let whole = one[2];
+        assert_eq!(whole.slice(&[0.5; 25]).unwrap().len(), 25);
+        assert!(whole.reference_segment().is_none());
+        assert_eq!(include_whole_recording(&mut one, 25, 1, 1), 3);
+        assert_eq!(one.len(), 3);
+        let mut fallback = vec![Candidate { rank: 1, ..whole }];
+        assert_eq!(include_whole_recording(&mut fallback, 25, 1, 3), 1);
+        assert_eq!(fallback.len(), 1);
+        let mut second = vec![Candidate { rank: 2, ..excerpt }];
+        assert_eq!(include_whole_recording(&mut second, 25, 2, 3), 5);
+        assert_eq!(second[0].rank, 2);
+    }
+
+    #[test]
+    fn baseline_manifest_links_controls_and_names_the_shared_scoring_target() {
+        for scored in [false, true] {
+            let mut report = completion_report(&[], VoiceProfile::Private, 19, false, vec![]);
+            if scored {
+                add_identity_comparison(&mut report, vec![(1, 0.75), (2, 0.5), (5, 0.6)]);
+            }
+            add_baseline_comparison(&mut report, &[(1, 1), (2, 5)]);
+            assert_eq!(report["schema_version"], 4);
+            assert_eq!(report["whole_recording_baselines"], json!([
+                {"source_id": 1, "candidate": 1}, {"source_id": 2, "candidate": 5}
+            ]));
+            assert_eq!(report["probe"]["seed"], 19);
+            if scored {
+                assert_eq!(
+                    report["identity_comparison"]["reference"],
+                    "same_source_whole_recording_embedding"
+                );
+            } else {
+                assert!(report.get("identity_comparison").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn independent_packs_keep_selection_consent_and_profile_boundaries() {
         for profile in [
             VoiceProfile::Private,
@@ -785,6 +908,7 @@ mod tests {
             consent_attest: false,
             export_references: false,
             score_identity: false,
+            whole_recording_baseline: false,
             denoise: false,
             no_denoise: false,
             dereverb: false,

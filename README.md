@@ -338,6 +338,13 @@ candidate IDs and cosine values in descending order under `identity_comparison.r
 A larger value means the two embeddings are closer. Listen for resemblance, intelligibility
 and naturalness when choosing your pack. Scoring adds one speaker-encoder pass per probe.
 
+Add `--whole-recording-baseline` to hear the same probe from a QUICK pack enrolled
+from each complete recording. If discovery already chose the entire recording, its
+candidate doubles as the control. The schema v4 report maps each `source_id` to its
+control candidate under `whole_recording_baselines`. With `--score-identity`, every
+probe from that source is scored against the same whole-recording embedding. The
+control uses the same cleanup, seed and synthesis settings as the excerpts.
+
 The command requires `--consent-attest` and a **new output directory whose parent already
 exists**. It never overwrites a destination. The default private profile writes no source
 recording; minimal packs retain only the embedding and consent/provenance, while
