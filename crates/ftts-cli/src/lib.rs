@@ -261,9 +261,7 @@ pub fn cli_main() -> ExitCode {
     // run_start used to report "strict" while every kernel still took the fast route.
     match EffectiveSettings::resolve(&cli, environment()) {
         Ok(settings) => {
-            ftts_kernels::f32ref::set_canonical_norm_enabled(
-                settings.math_mode == MathMode::Strict,
-            );
+            ftts_kernels::f32ref::set_canonical_norm_enabled(settings.math_mode == MathMode::Strict);
         }
         // These commands own a structured run-error contract. Let their existing
         // dispatch wrappers report invalid settings without polluting NDJSON stderr.
@@ -1211,6 +1209,7 @@ impl EffectiveSettings {
             normalize,
         })
     }
+
 }
 
 /// Validate after clap has propagated global options to the parsed command. A
@@ -2085,7 +2084,10 @@ fn run_say(
 ) -> Result<(), FttsError> {
     let run = robot::RunContext::generate();
     let cancel = std::sync::Arc::new(CancelState::new());
-    install_cancel_handler(cancel.clone());
+    // A raw run can already be stuck emitting its initial event, before model lookup.
+    if args.stream == Some(StreamMode::Raw) {
+        install_cancel_handler(cancel.clone());
+    }
     // `--stream raw` puts PCM on stdout, so events move to stderr. One contract, chosen once here
     // so no later emission can pick the other stream and interleave NDJSON with audio bytes. The
     // two branches also settle the borrows: in raw mode audio owns `stdout` and events own
@@ -2462,7 +2464,7 @@ fn emit_frame_progress(
 /// Split out so the caller owns stream selection and the single `run_error` emission point: a
 /// pipeline that emitted its own errors would have to know which stream it was on at every `?`.
 struct SayEventOutput<'a> {
-    cancel: &'a CancelState,
+    cancel: &'a std::sync::Arc<CancelState>,
     raw_audio: &'a mut dyn Write,
     human_progress: bool,
 }
@@ -2642,6 +2644,9 @@ fn run_say_events(
         && generation_trace.is_none()
         && bundle.uses_directory_default();
     let load_inline = || {
+        if output.cancel.was_tripped() {
+            return Err(FttsError::Cancelled("cancelled before model hydration".into()));
+        }
         if output.human_progress && !args.robot && !raw_stream {
             synth::LoadedModel::load_with_human_progress(&bundle)
         } else {
@@ -2661,6 +2666,12 @@ fn run_say_events(
     let seed = cli.seed.unwrap_or(0);
 
     let cancel = output.cancel;
+    if !raw_stream {
+        install_cancel_handler(std::sync::Arc::clone(cancel));
+    }
+    if cancel.was_tripped() {
+        return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
+    }
 
     emit_stage(run, emit, "synthesis", "begin", &mut seq)?;
     let resident_audio = if use_resident {
