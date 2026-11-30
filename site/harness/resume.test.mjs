@@ -138,13 +138,10 @@ function installFetch(content, log) {
     const end = Math.min(Number(match[2]), content.length - 1);
     log.push([start, end]);
     const body = content.subarray(start, end + 1);
-    return {
+    return new Response(body, {
       status: 206,
-      headers: { get: () => String(body.length) },
-      async arrayBuffer() {
-        return body.slice().buffer;
-      },
-    };
+      headers: { "Content-Range": `bytes ${start}-${end}/${content.length}` },
+    });
   };
 }
 
@@ -220,4 +217,45 @@ const quiet = () => {};
   console.log("PASS  D: digest gate clears a corrupted download and reports it");
 }
 
-console.log("\nall 4 resume scenarios passed");
+// A mirror error cannot append a wrong or incomplete range, exhaust the heap,
+// or leave the caller repeatedly requesting an empty range.
+for (const [offset, status, contentRange, size, expected] of [
+  [0, 200, null, 1000, /expected bytes 0-63/],
+  [300, 200, null, 1000, /expected bytes 300-363/],
+  [300, 206, "bytes 0-63/1000", 64, /expected bytes 300-363/],
+  [300, 206, "bytes 300-363/1000", 0, /expected 64 bytes, received 0/],
+  [300, 206, "bytes 300-363/1000", 11, /expected 64 bytes, received 11/],
+  [300, 206, "bytes 300-363/1000", 65, /response exceeds 64 bytes/],
+]) {
+  store = makeStore();
+  store.files.set("test.bin", CONTENT.slice(0, offset));
+  let calls = 0;
+  globalThis.fetch = async () => {
+    assert.equal(++calls, 1);
+    return new Response(new Uint8Array(size), {
+      status,
+      headers: contentRange ? { "Content-Range": contentRange } : {},
+    });
+  };
+  await assert.rejects(() => ensureModel(quiet), expected);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT.slice(0, offset));
+  const ranges = [];
+  installFetch(CONTENT, ranges);
+  await ensureModel(quiet);
+  assert.equal(ranges[0][0], offset);
+}
+console.log("PASS  E: rejected range responses preserve a resumable prefix");
+
+// The strict verification switch must override a previous verification marker.
+{
+  store = makeStore();
+  installFetch(CONTENT, []);
+  await ensureModel(quiet);
+  store.files.get("test.bin")[500] ^= 0xff;
+  globalThis.location = { search: "?fullverify" };
+  const strict = await import("../loader.js?v=strict-resume-test");
+  await strict.ensureModel(quiet);
+  assert.deepEqual(store.removed, ["test.bin"]);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  console.log("PASS  F: fullverify detects interior damage with a matching marker");
+}

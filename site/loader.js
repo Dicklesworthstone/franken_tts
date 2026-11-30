@@ -78,31 +78,50 @@ async function opfsRoot() {
 // contiguous buffer: hashing a 1.3 GB asset that way allocates 1.3 GB in the JS heap and is what
 // killed the tab on iOS before the download could finish. Peak memory here is one slice.
 
-async function fetchRange(asset, start, endInclusive) {
-  const response = await fetch(`model/${asset}`, {
-    headers: { Range: `bytes=${start}-${endInclusive}` },
+async function fetchRange(file, start, end) {
+  const response = await fetch(`model/${file.asset}`, {
+    headers: { Range: `bytes=${start}-${end}` },
   });
-  if (!(response.status === 206 || (response.status === 200 && start === 0))) {
-    throw new Error(`range fetch for ${asset} failed: HTTP ${response.status}`);
-  }
-  const window = endInclusive - start + 1;
-  if (response.status === 200) {
-    // The server ignored the Range header. Buffering the reply would materialize the
-    // ENTIRE asset in one JS ArrayBuffer — the exact iOS OOM this chunked loader exists
-    // to avoid — so a range-blind server is only acceptable when the window IS the file.
-    const total = Number(response.headers.get("Content-Length") ?? NaN);
-    if (Number.isFinite(total) && total > window) {
-      throw new Error(
-        `range fetch for ${asset}: server ignored Range and offered ${total} bytes ` +
-          `for a ${window}-byte window`,
-      );
-    }
-  }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength > window) {
+  const length = end - start + 1;
+  const rangeHeader = response.headers.get("Content-Range");
+  const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(rangeHeader ?? "");
+  // The codec is a prefix of a larger mirror object, so its total can
+  // exceed file.bytes. The requested window must match exactly.
+  const validPartial = response.status === 206 && range &&
+    Number(range[1]) === start && Number(range[2]) === end &&
+    (range[3] === "*" || Number(range[3]) >= file.bytes);
+  const validWhole = response.status === 200 && start === 0 && length === file.bytes;
+  if (!validPartial && !validWhole) {
+    await response.body?.cancel();
     throw new Error(
-      `range fetch for ${asset}: got ${bytes.byteLength} bytes for a ${window}-byte window`,
+      `range fetch for ${file.asset}: expected bytes ${start}-${end}, ` +
+      `got HTTP ${response.status} (${rangeHeader ?? "no Content-Range"})`,
     );
+  }
+
+  // Content-Length can be absent or describe compressed bytes. Bound the
+  // decoded stream itself: arrayBuffer() could materialize an entire model
+  // before we discover that a mirror ignored the requested window.
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error(`range fetch for ${file.asset}: missing body`);
+  const bytes = new Uint8Array(length);
+  let filled = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value.byteLength > length - filled) {
+        await reader.cancel();
+        throw new Error(`range fetch for ${file.asset}: response exceeds ${length} bytes`);
+      }
+      bytes.set(value, filled);
+      filled += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (filled !== length) {
+    throw new Error(`range fetch for ${file.asset}: expected ${length} bytes, received ${filled}`);
   }
   return bytes;
 }
@@ -147,7 +166,7 @@ export async function ensureModel(onProgress) {
         // endpoints existed, that fallback was a full 1.3 GB rehash on the main thread, which is
         // exactly the "incredibly slow even on desktop" case.
         const noted = verified[file.asset];
-        const trusted = noted && noted.bytes === file.bytes && noted.sha256 === file.sha256;
+        const trusted = !FULL_VERIFY && noted && noted.bytes === file.bytes && noted.sha256 === file.sha256;
         if (!trusted) report("verifying", file.asset);
         if (trusted || (await endpointsMatch(blob, file))) {
           if (!trusted) {
@@ -207,9 +226,11 @@ export async function ensureModel(onProgress) {
         while (offset < file.bytes) {
           const end = Math.min(offset + CHUNK_BYTES, file.bytes) - 1;
           report("downloading", file.asset, offset);
-          const chunk = await fetchRange(file.asset, offset, end);
+          const chunk = await fetchRange(file, offset, end);
           if (sync) {
-            sync.write(chunk, { at: offset });
+            if (sync.write(chunk, { at: offset }) !== chunk.byteLength) {
+              throw new Error(`short OPFS write for ${file.asset} at byte ${offset}`);
+            }
           } else {
             await writable.write({ type: "write", position: offset, data: chunk });
           }
