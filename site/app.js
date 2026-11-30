@@ -37,6 +37,7 @@ const ui = Object.fromEntries(
     "language-note",
     "seed",
     "speak",
+    "stop-synthesis",
     "synth-status",
     "synth-bar",
     "player",
@@ -81,7 +82,8 @@ function updateEngineControls() {
 }
 updateEngineControls();
 
-const worker = new Worker("./engine-worker.js?v=@SITEV@", { type: "module" });
+let worker = null;
+let workerInitialization = null;
 const pending = new Map();
 let requestCounter = 0;
 
@@ -89,7 +91,7 @@ let requestCounter = 0;
 // engine Worker inside `memory.atomic.wait`, where it can run no JS ever again — no reply,
 // no error, nothing (`panic = "abort"` on the wasm build makes in-wasm recovery impossible).
 // Only THIS thread can still speak, so a call that outlives its generous ceiling is failed
-// here with a reload suggestion instead of spinning forever. Ceilings are deliberately far
+// here and its worker is retired so the page can load a fresh engine. Ceilings are deliberately far
 // past slow-phone reality (browser synthesis measured 0.31-0.43x realtime; hydration runs
 // minutes on a cold phone): the watchdog exists to catch "never", not "slow".
 const CALL_CEILINGS_MS = { init: 120_000, load: 20 * 60_000, synthesize: 15 * 60_000, enroll: 5 * 60_000 };
@@ -102,16 +104,8 @@ function call(type, payload = {}, transfer = [], onProgress) {
     const timer = ceiling
       ? setTimeout(() => {
           if (!pending.has(key)) return;
-          pending.delete(key);
-          engineReady = false;
-          updateEngineControls();
           recordStage(`watchdog:${type}`);
-          reject(
-            new Error(
-              `the engine did not answer "${type}" within ${Math.round(ceiling / 60_000)} minutes — ` +
-                "it is likely wedged (a crashed worker thread); reload the page",
-            ),
-          );
+          retireWorker(new Error(`The engine stopped responding to "${type}". Load the model to retry.`));
         }, ceiling)
       : null;
     pending.set(key, {
@@ -125,7 +119,13 @@ function call(type, payload = {}, transfer = [], onProgress) {
         reject(error);
       },
     });
-    worker.postMessage({ type, requestId, ...payload }, transfer);
+    try {
+      worker.postMessage({ type, requestId, ...payload }, transfer);
+    } catch (error) {
+      const entry = pending.get(key);
+      pending.delete(key);
+      entry.reject(error);
+    }
   });
 }
 
@@ -199,7 +199,7 @@ export function reportPreviousCrash() {
   return noted?.stage ? noted : null;
 }
 
-worker.onmessage = ({ data }) => {
+function handleWorkerMessage({ data }) {
   // Stage pings are telemetry, not request replies: they carry no requestId and must not be
   // matched against the pending map or they would resolve someone else's promise.
   if (data.type === "downloadProgress") {
@@ -262,25 +262,62 @@ worker.onmessage = ({ data }) => {
     clearStage();
     entry.resolve(data);
   } else entry.reject(new Error(data.error));
-};
+}
 
 // A worker that dies before (or instead of) replying must fail the calls, not strand them:
 // a top-level import error in the worker script previously left `call("init")` pending
 // forever and the page stuck on "Model not loaded." with zero error surface.
-function failAllPending(reason) {
+function retireWorker(reason) {
+  const previous = worker;
+  worker = null;
+  workerInitialization = null;
+  previous?.terminate();
   engineReady = false;
+  ui.loadModel.classList.remove("hidden");
+  ui.dlBar.style.width = "0%";
+  ui.dlStatus.textContent = "Model unloaded.";
   updateEngineControls();
-  const error = reason instanceof Error ? reason : new Error(String(reason));
-  for (const [, entry] of pending) entry.reject(error);
+  for (const entry of pending.values()) entry.reject(reason);
   pending.clear();
-  showError(error);
 }
-worker.onerror = (event) => {
-  failAllPending(event.message ? `engine worker error: ${event.message}` : "engine worker crashed");
-};
-worker.onmessageerror = () => {
-  failAllPending("engine worker message could not be deserialized");
-};
+
+// A synchronous Wasm call cannot service a cancel message. Retiring its owning
+// worker also retires its nested kernel workers. A retry creates fresh Wasm
+// memory and initializes the selected serial/threaded build before hydration.
+function initializeWorker() {
+  if (workerInitialization) return workerInitialization;
+  const current = new Worker("./engine-worker.js?v=@SITEV@", { type: "module" });
+  worker = current;
+  current.onmessage = (event) => {
+    if (worker === current) handleWorkerMessage(event);
+  };
+  const failed = (message) => {
+    if (worker !== current) return;
+    const error = new Error(message);
+    retireWorker(error);
+    showError(error);
+  };
+  current.onerror = (event) => failed(event.message || "Engine worker crashed.");
+  current.onmessageerror = () => failed("Engine worker reply could not be read.");
+  workerInitialization = call("init").then((initialized) => {
+    engineRoute = initialized?.route ?? "";
+    updateLanguageChoices(initialized?.languages);
+  }).catch((error) => {
+    if (worker === current) retireWorker(error);
+    throw error;
+  });
+  return workerInitialization;
+}
+
+function stopSynthesis() {
+  if (![...pending.keys()].some((key) => key.startsWith("synthesize:"))) return;
+  retireWorker(new DOMException("Synthesis stopped.", "AbortError"));
+  clearStage();
+  ui.synthBar.style.width = "0%";
+  ui.synthStatus.textContent = "Synthesis stopped.";
+  ui.dlStatus.textContent = "Model unloaded. Load it from the cache to speak again.";
+}
+ui.stopSynthesis.addEventListener("click", stopSynthesis);
 
 function showError(error) {
   ui.error.textContent = String(error);
@@ -396,6 +433,7 @@ function stopPreview() {
 async function playPreview(button, source) {
   // Pressing the control that is already playing (or synthesizing) stops it.
   if (activePreview?.button === button) {
+    if (!activePreview.playing && typeof source === "function") stopSynthesis();
     stopPreview();
     return;
   }
@@ -559,9 +597,8 @@ async function boot() {
   const crash = reportPreviousCrash();
   clearStage();
 
-  const initialized = await call("init");
-  engineRoute = initialized?.route ?? "";
-  updateLanguageChoices(initialized?.languages);
+  await initializeWorker();
+  const bootWorker = worker;
 
   // Persistence contract: the model downloads ONCE and stays in this browser's storage until
   // "Clear model cache". When a complete cache exists the page normally hydrates on open —
@@ -578,6 +615,7 @@ async function boot() {
   const crashedHydrating =
     crash?.stage && !["compile-module", "create-memory", "instantiate"].includes(crash.stage);
   const cached = await cachedBytes();
+  if (worker !== bootWorker) return;
 
   if (crashedHydrating) {
     // The detail is the whole point on a device that was killed by the OS. It carries how far
@@ -704,6 +742,7 @@ async function downloadModel(onProgress) {
   // The worker owns the OPFS sync handle. It can flush each completed range
   // without copying the whole file into a replacement writable on every chunk.
   const fullVerify = new URLSearchParams(location.search).has("fullverify");
+  await initializeWorker();
   const { files } = await call("download", { fullVerify }, [], onProgress);
   return files;
 }
@@ -967,6 +1006,7 @@ ui.speak.addEventListener("click", async () => {
   clearError();
   engineBusy = true;
   updateEngineControls();
+  ui.stopSynthesis.classList.remove("hidden");
   ui.synthBar.style.width = "10%";
   const startedAt = performance.now();
   const ticker = setInterval(() => {
@@ -1025,8 +1065,9 @@ ui.speak.addEventListener("click", async () => {
     ui.synthBar.style.width = "100%";
     ui.player.play().catch(() => {});
   } catch (error) {
-    showError(error);
+    if (error.name !== "AbortError") showError(error);
   } finally {
+    ui.stopSynthesis.classList.add("hidden");
     clearInterval(ticker);
     engineBusy = false;
     updateEngineControls();
@@ -1265,8 +1306,7 @@ ui.clearCache.addEventListener("click", async () => {
   clearError();
   cacheClearing = true;
   // Even a partially failed deletion may have removed cold embedding rows.
-  engineReady = false;
-  updateEngineControls();
+  retireWorker(new DOMException("Model cache is being cleared.", "AbortError"));
   try {
     await clearCache();
     ui.dlStatus.textContent = "Model cache cleared.";
@@ -1305,4 +1345,6 @@ function pcmToWavBlob(samples, sampleRate) {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
-boot().catch(showError);
+boot().catch((error) => {
+  if (error.name !== "AbortError") showError(error);
+});
