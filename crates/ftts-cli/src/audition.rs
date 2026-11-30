@@ -4,6 +4,8 @@
 //! Each completed candidate is a usable QUICK pack; there is no embedding averaging.
 //! The caller explicitly chooses a directory, and nothing is overwritten or deleted.
 
+mod identity;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,6 +56,11 @@ pub(crate) struct AuditionArgs {
     /// embed the cleaned reference inside the pack itself.
     #[arg(long)]
     export_references: bool,
+
+    /// Compare each generated WAV with its conditioning voice using the speaker encoder.
+    /// Adds a cosine-similarity ranking to auditions.json. Listen to judge naturalness.
+    #[arg(long)]
+    score_identity: bool,
 
     /// Explicitly denoise candidates, using spectral cleanup if neural weights are absent.
     /// With neural weights present, denoising is on by default, as in enroll.
@@ -223,7 +230,9 @@ pub(crate) fn run(
     }
     check_cancelled(&cancellation)?;
 
-    drop(enrollment);
+    // Only the opt-in measurement needs the already hydrated speaker encoder during synthesis.
+    let mut scorer = args.score_identity.then_some(enrollment);
+    let mut identity_scores = Vec::new();
     let loaded = synth::LoadedModel::load(&bundle)?;
     check_cancelled(&cancellation)?;
     let engine = TtsEngine::from_process_environment()
@@ -246,10 +255,24 @@ pub(crate) fn run(
             None,
         )?;
         check_cancelled(&cancellation)?;
+        let audio = complete_probe(audio)?;
+        if let Some(encoder) = scorer.as_mut() {
+            let id = candidate.candidate.rank;
+            let cosine = audio
+                .speaker_cosine(encoder, &candidate.pack.embedding)
+                .map_err(|error| {
+                    FttsError::Input(format!("cannot score audition candidate {id}: {error}"))
+                })?;
+            identity_scores.push((id, cosine));
+            check_cancelled(&cancellation)?;
+        }
         entries.push(publish_candidate(&args.output_dir, candidate, audio)?);
     }
     check_cancelled(&cancellation)?;
-    let report = completion_report(&sources, profile, seed, args.export_references, entries);
+    let mut report = completion_report(&sources, profile, seed, args.export_references, entries);
+    if args.score_identity {
+        add_identity_comparison(&mut report, identity_scores);
+    }
     let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
         FttsError::Generic(format!("cannot serialize audition report: {error}"))
     })?;
@@ -405,11 +428,34 @@ fn package_candidate(
     }))
 }
 
-fn publish_candidate(
-    directory: &Path,
-    candidate: PreparedCandidate,
-    audio: synth::SynthesizedAudio,
-) -> Result<Value, FttsError> {
+// Make validation a prerequisite for both scoring and publishing; a partial utterance
+// can otherwise look like a very good match to its reference.
+struct CompleteProbe(synth::SynthesizedAudio);
+
+impl CompleteProbe {
+    /// Reconstruct the normalized PCM16 samples in the audition WAV. Symphonia decodes
+    /// signed 16-bit samples with a 2^-15 scale, including asymmetric full scale.
+    fn playback_pcm(&self) -> Vec<f32> {
+        self.0
+            .pcm
+            .iter()
+            .map(|&sample| f32::from(ftts_core::audio::sample_to_i16(sample)) / 32_768.0)
+            .collect()
+    }
+
+    fn speaker_cosine(
+        &self,
+        encoder: &mut synth::ReferenceEnrollment<'_>,
+        conditioning: &[f32],
+    ) -> Result<f64, FttsError> {
+        let (embedding, _) =
+            encoder.encode(self.playback_pcm(), synth::ReferenceCleanup::default())?;
+        identity::speaker_cosine(&embedding, conditioning)
+            .map_err(|reason| FttsError::Input(reason.to_string()))
+    }
+}
+
+fn complete_probe(audio: synth::SynthesizedAudio) -> Result<CompleteProbe, FttsError> {
     // Do this before any pack/reference/audio write: a generated prefix is not a
     // completed audition, even if it contains many plausible-sounding samples.
     let audio = audio.into_complete()?;
@@ -425,6 +471,14 @@ fn publish_candidate(
             "audition synthesis produced no finite, nonzero PCM16 audio".to_owned(),
         ));
     }
+    Ok(CompleteProbe(audio))
+}
+
+fn publish_candidate(
+    directory: &Path,
+    candidate: PreparedCandidate,
+    CompleteProbe(audio): CompleteProbe,
+) -> Result<Value, FttsError> {
     let stem = format!("candidate-{}", candidate.candidate.rank);
     let pack_name = format!("{stem}.ftvoice");
     let audio_name = format!("{stem}.audition.wav");
@@ -468,6 +522,21 @@ fn publish_candidate(
         "reference": reference,
         "warnings": candidate.warnings,
     }))
+}
+
+fn add_identity_comparison(report: &mut Value, mut scores: Vec<(usize, f64)>) {
+    identity::rank_scores(&mut scores);
+    report["schema_version"] = json!(3);
+    report["ranking"] = json!("source_signal_and_rendered_speaker_cosine");
+    report["identity_comparison"] = json!({
+        "metric": "qwen_speaker_encoder_cosine",
+        "reference": "candidate_conditioning_embedding",
+        "probe": "complete_pcm16_audition_wav_no_cleanup",
+        "interpretation": "Higher cosine means the model's speaker embeddings are closer. Listen to judge identity and naturalness.",
+        "ranked_candidates": scores.into_iter().map(|(candidate, cosine)| {
+            json!({ "candidate": candidate, "cosine": cosine })
+        }).collect::<Vec<_>>(),
+    });
 }
 
 fn completion_report(
@@ -714,6 +783,7 @@ mod tests {
             output_dir: directory.clone(),
             consent_attest: false,
             export_references: false,
+            score_identity: false,
             denoise: false,
             no_denoise: false,
             dereverb: false,
@@ -745,33 +815,19 @@ mod tests {
             StopReason::DurationLimitReached,
             StopReason::Cancelled,
         ] {
-            let directory = scratch_directory(reason.as_str());
-            assert!(
-                publish_candidate(
-                    &directory,
-                    prepared(VoiceProfile::Private, true),
-                    rendered(reason),
-                )
-                .is_err()
-            );
-            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+            assert!(complete_probe(rendered(reason)).is_err());
         }
         for sample in [0.0, 0.000_001, f32::NAN] {
-            let directory = scratch_directory("invalid-audio");
             let mut audio = rendered(StopReason::EndOfSpeech);
             audio.pcm.fill(sample);
-            assert!(
-                publish_candidate(&directory, prepared(VoiceProfile::Private, false), audio)
-                    .is_err()
-            );
-            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+            assert!(complete_probe(audio).is_err());
         }
         for export in [false, true] {
             let directory = scratch_directory(if export { "export" } else { "private" });
             let entry = publish_candidate(
                 &directory,
                 prepared(VoiceProfile::Private, export),
-                rendered(StopReason::EndOfSpeech),
+                complete_probe(rendered(StopReason::EndOfSpeech)).unwrap(),
             )
             .unwrap();
             assert_eq!(entry["candidate"], 2);
@@ -835,7 +891,7 @@ mod tests {
                         warnings: Vec::new(),
                         exported_reference: None,
                     },
-                    rendered(StopReason::EndOfSpeech),
+                    complete_probe(rendered(StopReason::EndOfSpeech)).unwrap(),
                 )
                 .unwrap(),
             );
@@ -868,6 +924,44 @@ mod tests {
             argv.extend(["--output-dir", "auditions", "--consent-attest"]);
             assert_eq!(crate::Cli::try_parse_from(argv).is_ok(), count <= 3);
         }
+    }
+
+    #[test]
+    fn scored_samples_equal_decoding_the_published_pcm16_probe() {
+        let directory = scratch_directory("scored-pcm");
+        let mut audio = rendered(StopReason::EndOfSpeech);
+        audio.pcm = vec![-3.0, -1.0, -0.5001, 0.0, 0.01, 1.0, 2.0];
+        let probe = complete_probe(audio).unwrap();
+        let playback = probe.playback_pcm();
+        let path = directory.join("audition.wav");
+        write_new(&path, &ftts_core::audio::encode_wav(&probe.0.pcm, RATE)).unwrap();
+        assert_eq!(playback, synth::decode_reference_audio(&path).unwrap());
+    }
+
+    #[test]
+    fn scored_report_preserves_candidate_ids_and_ranks_descending_with_stable_ties() {
+        let mut report = completion_report(
+            &[],
+            VoiceProfile::Private,
+            17,
+            false,
+            vec![
+                json!({"candidate": 1}),
+                json!({"candidate": 2}),
+                json!({"candidate": 3}),
+            ],
+        );
+        add_identity_comparison(&mut report, vec![(3, 0.75), (1, -0.4), (2, 0.75)]);
+        assert_eq!(report["schema_version"], 3);
+        assert!(report["selected_candidate"].is_null());
+        assert_eq!(report["candidates"][0]["candidate"], 1);
+        assert_eq!(
+            report["identity_comparison"]["ranked_candidates"],
+            json!([
+                {"candidate": 2, "cosine": 0.75}, {"candidate": 3, "cosine": 0.75},
+                {"candidate": 1, "cosine": -0.4}
+            ])
+        );
     }
 
     #[test]

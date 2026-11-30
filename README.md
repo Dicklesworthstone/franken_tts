@@ -330,6 +330,13 @@ QUICK `.ftvoice` pack and `candidate-N.audition.wav`; `auditions.json` records s
 intervals, signal scores and artifact hashes. Listen to choose: signal scores are not a
 calibrated identity or naturalness ranking, and speaker separation is not performed.
 
+Add `--score-identity` to compare each generated WAV with the voice that conditioned it.
+The speaker encoder measures the cosine similarity between the complete PCM16 probe's
+embedding and that candidate's reference embedding. The scored report (schema v3) lists
+candidate IDs and cosine values in descending order under `identity_comparison.ranked_candidates`.
+A larger value means the two embeddings are closer. Listen for resemblance, intelligibility
+and naturalness when choosing your pack. Scoring adds one speaker-encoder pass per probe.
+
 The command requires `--consent-attest` and a **new output directory whose parent already
 exists**. It never overwrites a destination. The default private profile writes no source
 recording; minimal packs retain only the embedding and consent/provenance, while
