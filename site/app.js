@@ -1,6 +1,6 @@
 // Playground orchestration: loader → worker-hosted engine → WebAudio playback.
 
-import { ensureModel, clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
+import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { PRESETS, PREVIEW_SENTENCE, previewClipUrl } from "./voices.js?v=@SITEV@";
 import {
@@ -65,7 +65,7 @@ let requestCounter = 0;
 // minutes on a cold phone): the watchdog exists to catch "never", not "slow".
 const CALL_CEILINGS_MS = { init: 120_000, load: 20 * 60_000, synthesize: 15 * 60_000, enroll: 5 * 60_000 };
 
-function call(type, payload = {}, transfer = []) {
+function call(type, payload = {}, transfer = [], onProgress) {
   return new Promise((resolve, reject) => {
     const requestId = ++requestCounter;
     const key = `${type}:${requestId}`;
@@ -84,6 +84,7 @@ function call(type, payload = {}, transfer = []) {
         }, ceiling)
       : null;
     pending.set(key, {
+      onProgress,
       resolve: (value) => {
         if (timer) clearTimeout(timer);
         resolve(value);
@@ -170,6 +171,10 @@ export function reportPreviousCrash() {
 worker.onmessage = ({ data }) => {
   // Stage pings are telemetry, not request replies: they carry no requestId and must not be
   // matched against the pending map or they would resolve someone else's promise.
+  if (data.type === "downloadProgress") {
+    pending.get(`download:${data.requestId}`)?.onProgress?.(data);
+    return;
+  }
   if (data.type === "stage") {
     recordStage(data.stage, data.detail);
     return;
@@ -656,12 +661,20 @@ function releasePageMemoryForEngine() {
   }
 }
 
+async function downloadModel(onProgress) {
+  // The worker owns the OPFS sync handle. It can flush each completed range
+  // without copying the whole file into a replacement writable on every chunk.
+  const fullVerify = new URLSearchParams(location.search).has("fullverify");
+  const { files } = await call("download", { fullVerify }, [], onProgress);
+  return files;
+}
+
 async function loadFromStore() {
   releasePageMemoryForEngine();
   ui.loadModel.disabled = true;
   ui.loadModel.classList.add("hidden");
   try {
-    const files = await ensureModel(({ bytesDone, bytesTotal, phase, asset }) => {
+    const files = await downloadModel(({ bytesDone, bytesTotal, phase, asset }) => {
       ui.dlBar.style.width = `${((bytesDone / bytesTotal) * 100).toFixed(1)}%`;
       ui.dlStatus.textContent = `${phase} ${asset ?? ""}: ${gigabytes(bytesDone)} / ${gigabytes(bytesTotal)} GB`;
     });
@@ -865,7 +878,7 @@ ui.consentYes.addEventListener("click", async () => {
     return ` · ${speed} · ~${minutes ? `${minutes}m ` : ""}${seconds}s left`;
   };
   try {
-    const files = await ensureModel(({ bytesDone, bytesTotal, phase, asset }) => {
+    const files = await downloadModel(({ bytesDone, bytesTotal, phase, asset }) => {
       ui.dlBar.style.width = `${((bytesDone / bytesTotal) * 100).toFixed(1)}%`;
       const tail = phase === "downloading" ? eta(bytesDone, bytesTotal) : "";
       ui.dlStatus.textContent = `${phase} ${asset ?? ""}: ${gigabytes(bytesDone)} / ${gigabytes(bytesTotal)} GB${tail}`;

@@ -78,7 +78,7 @@ function makeBlob(bytes) {
   };
 }
 
-function makeStore() {
+function makeStore({ syncWrites = false } = {}) {
   const files = new Map(); // name -> Uint8Array
   const removed = [];
   const root = {
@@ -88,6 +88,20 @@ function makeStore() {
         files.set(name, new Uint8Array(0));
       }
       return {
+        createSyncAccessHandle: !syncWrites ? undefined : async () => {
+          let contents = files.get(name).slice();
+          return {
+            write(bytes, { at }) {
+              const next = new Uint8Array(Math.max(contents.length, at + bytes.length));
+              next.set(contents);
+              next.set(bytes, at);
+              contents = next;
+              return bytes.length;
+            },
+            flush() { files.set(name, contents.slice()); },
+            close() {},
+          };
+        },
         async getFile() {
           return makeBlob(files.get(name));
         },
@@ -258,4 +272,43 @@ console.log("PASS  E: rejected range responses preserve a resumable prefix");
   assert.deepEqual(store.removed, ["test.bin"]);
   assert.deepEqual(store.files.get("test.bin"), CONTENT);
   console.log("PASS  F: fullverify detects interior damage with a matching marker");
+}
+
+// A worker that flushed the final range but died before comparing the full
+// hash cannot accidentally promote a damaged interior on the next visit.
+{
+  store = makeStore();
+  const corrupt = CONTENT.slice();
+  corrupt[500] ^= 0xff;
+  store.files.set("test.bin", corrupt);
+  store.files.set("verified.json", new TextEncoder().encode(
+    JSON.stringify({ "test.bin": { downloading: true } }),
+  ));
+  installFetch(CONTENT, []);
+  await ensureModel(quiet);
+  assert.deepEqual(store.removed, ["test.bin"]);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  console.log("PASS  G: crash after final write forces verification before use");
+}
+
+// The next network request may never return. Earlier ranges must already be
+// durable while the worker and its open file handle are still alive.
+{
+  store = makeStore({ syncWrites: true });
+  installFetch(CONTENT, []);
+  const rangedFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (options.headers.Range === "bytes=64-127") {
+      assert.deepEqual(store.files.get("test.bin"), CONTENT.slice(0, 64));
+      throw new Error("network interrupted");
+    }
+    return rangedFetch(url, options);
+  };
+  await assert.rejects(() => ensureModel(quiet), /network interrupted/);
+  const ranges = [];
+  installFetch(CONTENT, ranges);
+  await ensureModel(quiet);
+  assert.equal(ranges[0][0], 64);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  console.log("PASS  H: worker flushes each range before requesting the next");
 }

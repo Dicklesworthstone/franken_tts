@@ -487,6 +487,15 @@ async function handleMessage({ data }) {
         });
         break;
       }
+      case "download": {
+        const { ensureModel } = await import("./loader.js?v=@SITEV@");
+        const files = await ensureModel(
+          (progress) => reply("downloadProgress", { ...progress, requestId: data.requestId }),
+          { fullVerify: data.fullVerify === true },
+        );
+        reply("download", { ok: true, files, requestId: data.requestId });
+        break;
+      }
       case "load": {
         // A superseded engine's wasm-side buffers (~2 GB) must not wait for the
         // FinalizationRegistry: a second load alongside the orphan doubles peak memory,

@@ -54,9 +54,9 @@ function yieldToEventLoop() {
  * Falls back to the full digest for any file too small to have two disjoint endpoint windows, and
  * for any manifest entry that carries no endpoint hashes.
  */
-async function endpointsMatch(blob, file) {
+async function endpointsMatch(blob, file, fullVerify) {
   if (blob.size !== file.bytes) return false;
-  if (FULL_VERIFY || !file.head || !file.tail || file.bytes < 2 * ENDPOINT_BYTES) {
+  if (fullVerify || !file.head || !file.tail || file.bytes < 2 * ENDPOINT_BYTES) {
     return (await digestBlob(blob, 8 * 1024 * 1024, yieldToEventLoop)) === file.sha256;
   }
   if ((await digestRange(blob, 0, ENDPOINT_BYTES)) !== file.head) return false;
@@ -126,6 +126,15 @@ async function fetchRange(file, start, end) {
   return bytes;
 }
 
+// All tabs share one origin-wide cache and verification ledger. Hold the same
+// lock for repair, download and removal so one writer cannot bless (or erase)
+// another worker's partial file. The browser releases it when a worker dies.
+function withCacheLock(operation) {
+  return navigator.locks
+    ? navigator.locks.request("ftts-model-cache", operation)
+    : operation();
+}
+
 /**
  * Ensure every model file is present and digest-verified in OPFS.
  * `onProgress({assetsDone, assetsTotal, bytesDone, bytesTotal, phase, asset})`.
@@ -136,7 +145,11 @@ async function fetchRange(file, start, end) {
  * reclaims the tab on iOS. They stay in OPFS and the worker streams them into wasm linear memory
  * a slice at a time; only the small tokenizer files decode to strings.
  */
-export async function ensureModel(onProgress) {
+export function ensureModel(onProgress, { fullVerify = FULL_VERIFY } = {}) {
+  return withCacheLock(() => downloadAndVerify(onProgress, fullVerify));
+}
+
+async function downloadAndVerify(onProgress, fullVerify) {
   const root = await opfsRoot();
   const verified = await readVerified(root);
   const out = {};
@@ -166,9 +179,9 @@ export async function ensureModel(onProgress) {
         // endpoints existed, that fallback was a full 1.3 GB rehash on the main thread, which is
         // exactly the "incredibly slow even on desktop" case.
         const noted = verified[file.asset];
-        const trusted = !FULL_VERIFY && noted && noted.bytes === file.bytes && noted.sha256 === file.sha256;
+        const trusted = !fullVerify && noted && noted.bytes === file.bytes && noted.sha256 === file.sha256;
         if (!trusted) report("verifying", file.asset);
-        if (trusted || (await endpointsMatch(blob, file))) {
+        if (trusted || (await endpointsMatch(blob, file, fullVerify || noted?.downloading))) {
           if (!trusted) {
             verified[file.asset] = { bytes: file.bytes, sha256: file.sha256 };
             await writeVerified(root, verified);
@@ -205,16 +218,20 @@ export async function ensureModel(onProgress) {
     // Resuming stays safe because completeness is decided by size AND digest, never by the file
     // merely existing: a short file resumes from its own length, and a full-length file with the
     // wrong bytes fails verification below and is deleted.
+    // A worker can disappear immediately after flushing the final range and
+    // before comparing the digest. On restart, this state requires a full hash
+    // even when the file has its expected length and both endpoints match.
+    verified[file.asset] = { downloading: true };
+    await writeVerified(root, verified);
     const handle = await root.getFileHandle(file.asset, { create: true });
     let freshDigest = null;
     let offset = (await handle.getFile()).size;
     if (offset > file.bytes) offset = 0; // manifest changed under a stale file
     if (offset < file.bytes) {
-      // A sync access handle (Workers only) writes without any swap file at all; the writable is
-      // the main-thread fallback. Preferring the former keeps this correct if the loader ever
-      // moves into the engine Worker.
+      // The engine worker writes each complete range in place. Older browsers
+      // without sync access handles retain the transactional writable fallback.
       const sync = handle.createSyncAccessHandle
-        ? await handle.createSyncAccessHandle().catch(() => null)
+        ? await handle.createSyncAccessHandle()
         : null;
       const writable = sync ? null : await handle.createWritable({ keepExistingData: true });
       // Hash as the bytes arrive. A fresh download therefore needs NO verification pass at all —
@@ -231,6 +248,7 @@ export async function ensureModel(onProgress) {
             if (sync.write(chunk, { at: offset }) !== chunk.byteLength) {
               throw new Error(`short OPFS write for ${file.asset} at byte ${offset}`);
             }
+            sync.flush();
           } else {
             await writable.write({ type: "write", position: offset, data: chunk });
           }
@@ -239,7 +257,6 @@ export async function ensureModel(onProgress) {
         }
       } finally {
         if (sync) {
-          sync.flush();
           sync.close();
         } else {
           await writable.close();
@@ -290,7 +307,11 @@ export async function cachedBytes() {
 }
 
 /** Remove every cached model file (user-facing "free up storage"). */
-export async function clearCache() {
+export function clearCache() {
+  return withCacheLock(removeCachedFiles);
+}
+
+async function removeCachedFiles() {
   const root = await opfsRoot();
   // The trust ledger goes too: a cleared cache must not leave behind a memo claiming files
   // were verified, or a future file planted at the same name and size would inherit trust
