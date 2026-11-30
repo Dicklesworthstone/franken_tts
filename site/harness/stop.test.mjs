@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { serve } from "./serve.mjs";
+import { PREVIEW_SENTENCE } from "../voices.js";
 
 const siteDir = fileURLToPath(new URL("../", import.meta.url));
 const { server, port } = await serve({ siteDir, modelFiles: {} });
@@ -29,8 +30,9 @@ try {
           reply({files: {codec: {bytes: 4}, fttsq: {bytes: 4}}});
         } else if (type === "load") {
           reply({threads: 1});
-        } else if (data.text === "park") {
-          postMessage({type: "stage", stage: "parked-fixture"});
+        } else if (data.text === "park" || data.text === ${JSON.stringify(PREVIEW_SENTENCE)}) {
+          const stage = data.text === "park" ? "parked-fixture" : "parked-clone-preview";
+          postMessage({type: "stage", stage});
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
         } else if (data.text === "crash") {
           throw Error("intentional engine crash");
@@ -39,7 +41,8 @@ try {
         }
       };` });
   });
-  await page.goto(`http://127.0.0.1:${port}/`);
+  const vector = Buffer.alloc(1024 * 4).toString("base64url");
+  await page.goto(`http://127.0.0.1:${port}/#v=1&vec=${vector}`);
   async function load() {
     await page.locator("#load-model").click();
     await page.locator("#consent-yes").click();
@@ -55,18 +58,29 @@ try {
   const playback = await page.locator("#player").getAttribute("src");
   await speak("park");
   await page.waitForFunction(() => window.__fttsStages?.includes("parked-fixture"));
+  // Dismissing a preview while the ordinary utterance owns the worker must
+  // not interrupt that utterance.
+  await page.locator("#player").dispatchEvent("play");
+  assert.equal(await page.locator("#stop-synthesis").isVisible(), true);
   await page.locator("#stop-synthesis").click();
   await page.waitForFunction(() => document.getElementById("speak").disabled &&
     document.getElementById("stop-synthesis").classList.contains("hidden"));
   assert.equal(await page.locator("#player").getAttribute("src"), playback);
   assert.equal(await page.locator("#synth-status").textContent(), "Synthesis stopped.");
   await load();
+  await page.locator("#voice-preview").click();
+  await page.waitForFunction(() => window.__fttsStages?.includes("parked-clone-preview"));
+  await page.locator("#voice").selectOption("matt");
+  await page.waitForFunction(() => document.getElementById("synth-status").textContent === "Synthesis stopped." &&
+    !document.getElementById("load-model").disabled);
+  assert.equal(await page.locator("#player").getAttribute("src"), playback);
+  await load();
   await speak("crash");
   await page.waitForFunction(() => document.getElementById("error").textContent.includes("intentional engine crash"));
   await load();
   await speak("recovered");
   await page.waitForFunction((previous) => document.getElementById("player").src !== previous, playback);
-  assert.equal(workers, 3);
+  assert.equal(workers, 4);
   console.log("ok: cancelled a parked worker, preserved playback, recovered from a crash and synthesized again");
 } finally {
   await browser.close();

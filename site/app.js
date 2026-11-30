@@ -420,8 +420,11 @@ function stopPreview() {
   previewToken += 1;
   previewAudio.pause();
   if (activePreview) {
-    const { button } = activePreview;
+    const { button, synthesizing } = activePreview;
     activePreview = null;
+    // A pending cloned preview owns the engine until its PCM arrives. Every
+    // dismissal (picker change, preset preview, replay or Stop) releases it.
+    if (synthesizing) stopSynthesis();
     setPreviewButtonState(button, "idle");
     // The picker's control froze its availability while live; recompute it now.
     if (button === ui.voicePreview) updatePreviewControl();
@@ -433,19 +436,18 @@ function stopPreview() {
 async function playPreview(button, source) {
   // Pressing the control that is already playing (or synthesizing) stops it.
   if (activePreview?.button === button) {
-    if (!activePreview.playing && typeof source === "function") stopSynthesis();
     stopPreview();
     return;
   }
   stopPreview();
   ui.player.pause();
   const token = previewToken;
-  activePreview = { button, token };
+  activePreview = { button, token, synthesizing: false };
   let url = source;
   if (typeof source === "function") {
     setPreviewButtonState(button, "busy");
     try {
-      url = await source();
+      url = await source(activePreview);
     } catch (error) {
       // Cancelled or superseded while the source was being made: that press already reported.
       if (token !== previewToken) return;
@@ -491,11 +493,12 @@ ui.player.addEventListener("play", stopPreview);
 /// The cloned voice's preview URL, synthesizing it on first use and caching it per clone. The
 /// engine is busy for those seconds, so the main Synthesize control waits too rather than
 /// queueing a second job behind this one.
-async function clonedPreviewUrl() {
+async function clonedPreviewUrl(owner) {
   const voiceVector = clonedVector;
   if (!voiceVector) return null;
   if (clonedPreview?.vector === voiceVector) return clonedPreview.url;
   if (!engineReady || engineOccupied()) return null;
+  owner.synthesizing = true;
   engineBusy = true;
   updateEngineControls();
   ui.synthStatus.textContent = `synthesizing a preview of “${clonedName}”… (a few seconds)`;
@@ -516,7 +519,8 @@ async function clonedPreviewUrl() {
     };
     return clonedPreview.url;
   } finally {
-    ui.synthStatus.textContent = "";
+    owner.synthesizing = false;
+    if (activePreview === owner) ui.synthStatus.textContent = "";
     engineBusy = false;
     updateEngineControls();
   }
