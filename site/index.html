@@ -357,6 +357,11 @@
           <div class="pg-status" id="char-count" style="text-align: right; margin-top: -0.5rem"></div>
           <div id="samples" class="flex flex-wrap gap-2" aria-label="Sample texts"></div>
           <div class="flex flex-wrap items-center gap-3">
+            <label class="pg-status" for="language">Speech language</label>
+            <select id="language" class="pg-input" style="max-width: 220px" aria-describedby="language-note"></select>
+          </div>
+          <p id="language-note" class="pg-note">Sets the language to speak; Auto infers it from your text. Voice previews stay in English.</p>
+          <div class="flex flex-wrap items-center gap-3">
             <label class="pg-status" for="seed">seed</label>
             <input id="seed" type="text" value="0" size="6" class="pg-input" style="max-width: 90px" />
             <button id="dice" class="pg-btn" title="Random seed" aria-label="Randomize seed">🎲</button>
@@ -370,10 +375,10 @@
             <button id="play-again" class="pg-btn hidden">▶ Play again</button>
             <button id="download" class="pg-btn hidden">Download WAV</button>
             <button id="download-mp3" class="pg-btn hidden" title="Encoded in your browser with the LAME MP3 encoder">Download MP3</button>
-            <button id="share" class="pg-btn" title="Copies a link that carries the text, seed, and voice (including a cloned voice's vector and name). Nothing is sent to a server; it all rides in the URL fragment.">🔗 Copy share link</button>
+            <button id="share" class="pg-btn" title="Copies a link that carries the text, seed, language, and voice (including a cloned voice's vector and name). Nothing is sent to a server; it all rides in the URL fragment.">🔗 Copy share link</button>
           </div>
           <p class="pg-note">
-            The share link is stateless: the text, seed, and voice travel inside the URL itself.
+            The share link is stateless: the text, seed, language, and voice travel inside the URL itself.
             A preset rides as its name; a cloned voice rides as its full 1,024-float vector plus
             the name you gave it, in the fragment, so it never touches a server.
           </p>

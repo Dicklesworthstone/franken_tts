@@ -2,6 +2,8 @@
 // at wasm speed, and none of that may block the UI thread. Protocol: postMessage
 // {type, ...}; replies mirror the request type with `ok` or `error`.
 
+import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";
+
 /// Whether this engine may use the THREADED build, whose memory is shared and imported.
 ///
 /// Threads are opt-IN rather than opt-out, and the default is the safe one, because getting this
@@ -73,6 +75,7 @@ const {
   arm_worker_team,
   worker_team_width,
   int8_route,
+  synthesis_languages,
 } = await import(PKG);
 
 // Slice size for streaming OPFS into wasm. Big enough that per-call overhead is noise, small
@@ -80,6 +83,7 @@ const {
 const INGEST_SLICE = 8 * 1024 * 1024;
 
 let engine = null;
+let supportedLanguages = ["english"];
 // The in-flight load's staging handle, held here so the error path can free its wasm-side
 // buffers (~2 GB) immediately instead of waiting on the FinalizationRegistry.
 let loadStaging = null;
@@ -445,6 +449,7 @@ async function handleMessage({ data }) {
         );
         const exports = await init({ module_or_path: module, memory: memory ?? undefined });
         wasmMemory = exports?.memory ?? memory;
+        supportedLanguages = engineSynthesisLanguages(synthesis_languages);
         stage(
           "instantiated",
           `exports=${typeof exports} exportsMemory=${exports?.memory ? "yes" : "no"} bytes=${
@@ -477,6 +482,7 @@ async function handleMessage({ data }) {
           presets: JSON.parse(presets()),
           threads: 1,
           route: int8_route(),
+          languages: supportedLanguages,
           requestId: data.requestId,
         });
         break;
@@ -705,6 +711,9 @@ async function handleMessage({ data }) {
         if (teamDead) {
           throw new Error(`${teamDead}; reload the page to rebuild the worker team`);
         }
+        // Validate before tokenization and OPFS reads, and capture the choice once
+        // before any await. It belongs to this utterance, never the shared engine.
+        const language = requireSynthesisLanguage(data.language, supportedLanguages);
         const voice =
           data.voiceVector ?? Float32Array.from(preset_vector(data.voiceName ?? "matt"));
         // The cold embedding rows this utterance needs, read on demand from OPFS. The ids come
@@ -741,6 +750,7 @@ async function handleMessage({ data }) {
           0,
           rows,
           data.packetFrames ?? 0,
+          language,
         );
         const elapsedMs = performance.now() - started;
         stage(
@@ -749,7 +759,7 @@ async function handleMessage({ data }) {
         );
         reply(
           "synthesize",
-          { ok: true, pcm: pcm.buffer, sampleRate: 24000, elapsedMs, requestId: data.requestId },
+          { ok: true, pcm: pcm.buffer, sampleRate: 24000, elapsedMs, language, requestId: data.requestId },
           [pcm.buffer],
         );
         break;

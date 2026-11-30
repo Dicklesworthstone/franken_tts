@@ -3,6 +3,12 @@
 import { ensureModel, clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { PRESETS, PREVIEW_SENTENCE, previewClipUrl } from "./voices.js?v=@SITEV@";
+import {
+  SYNTHESIS_LANGUAGES,
+  DEFAULT_SYNTHESIS_LANGUAGE,
+  normalizeSynthesisLanguage,
+  requireSynthesisLanguage,
+} from "./languages.js?v=@SITEV@";
 
 // The deploy stamp (deploy.sh rewrites the token), so static clips ride the same cache-busting
 // as the scripts that reference them.
@@ -26,6 +32,8 @@ const ui = Object.fromEntries(
     "script-wrap",
     "clone-name",
     "text",
+    "language",
+    "language-note",
     "seed",
     "speak",
     "synth-status",
@@ -257,6 +265,27 @@ let lastWavUrl = null;
 let lastSamples = null; // Float32Array of the latest synthesis, for MP3 encoding
 let lastSampleRate = 24000;
 let lastMp3Blob = null; // encoded lazily, once per synthesis
+let supportedLanguages = [DEFAULT_SYNTHESIS_LANGUAGE];
+
+for (const language of SYNTHESIS_LANGUAGES) {
+  const option = document.createElement("option");
+  option.value = language.name;
+  option.textContent = language.label;
+  ui.language.appendChild(option);
+}
+ui.language.value = DEFAULT_SYNTHESIS_LANGUAGE;
+
+function updateLanguageChoices(languages) {
+  supportedLanguages = languages ?? [DEFAULT_SYNTHESIS_LANGUAGE];
+  for (const option of ui.language.options) {
+    option.disabled = !supportedLanguages.includes(option.value);
+  }
+  // Keep a restored choice visible even when this engine cannot honor it. Silently
+  // resetting it would run a shared Japanese utterance with an English prompt.
+  ui.languageNote.textContent = supportedLanguages.length === 1
+    ? "This version of the speech engine supports English only."
+    : "Sets the language to speak; Auto infers it from your text. Voice previews stay in English.";
+}
 
 // One object URL per synthesis, shared by the player and the download link; the
 // previous one is revoked so repeated syntheses don't leak blobs.
@@ -396,6 +425,7 @@ async function clonedPreviewUrl() {
       text: PREVIEW_SENTENCE,
       seed: 0,
       voiceVector: clonedVector,
+      language: DEFAULT_SYNTHESIS_LANGUAGE,
     });
     if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
     clonedPreview = {
@@ -485,7 +515,9 @@ async function boot() {
   const crash = reportPreviousCrash();
   clearStage();
 
-  engineRoute = (await call("init"))?.route ?? "";
+  const initialized = await call("init");
+  engineRoute = initialized?.route ?? "";
+  updateLanguageChoices(initialized?.languages);
 
   // Persistence contract: the model downloads ONCE and stays in this browser's storage until
   // "Clear model cache". When a complete cache exists the page normally hydrates on open —
@@ -885,6 +917,7 @@ ui.speak.addEventListener("click", async () => {
     const payload = {
       text: ui.text.value,
       seed: Number.parseInt(ui.seed.value, 10) || 0,
+      language: requireSynthesisLanguage(ui.language.value, supportedLanguages),
     };
     if (ui.voice.value === "__cloned__" && clonedVector) {
       payload.voiceVector = clonedVector;
@@ -913,6 +946,7 @@ ui.speak.addEventListener("click", async () => {
     // the WAV encoder and the browser's decoder rather than the engine.
     globalThis.__fttsLastPcm = samples;
     globalThis.__fttsLastSampleRate = sampleRate;
+    globalThis.__fttsLastLanguage = payload.language;
     lastMp3Blob = null;
     drawWaveform(samples);
     ui.player.src = wavObjectUrl();
@@ -1100,7 +1134,7 @@ ui.downloadMp3.addEventListener("click", async () => {
 });
 
 // Share = a stateless URL. Everything needed to reproduce the utterance rides in the
-// FRAGMENT (never sent to any server): the text, the seed, and the voice — a preset by
+// FRAGMENT (never sent to any server): text, seed, target language, and voice — a preset by
 // name, or a custom clone as its full 1,024-float vector plus the name its owner gave it.
 function base64UrlEncode(bytes) {
   let binary = "";
@@ -1118,6 +1152,7 @@ function buildShareUrl() {
   params.set("v", "1");
   params.set("t", base64UrlEncode(new TextEncoder().encode(ui.text.value)));
   params.set("s", String(Number.parseInt(ui.seed.value, 10) || 0));
+  params.set("lang", normalizeSynthesisLanguage(ui.language.value));
   if (ui.voice.value === "__cloned__" && clonedVector) {
     params.set("vec", base64UrlEncode(new Uint8Array(clonedVector.buffer)));
     params.set("name", encodeURIComponent(clonedName));
@@ -1128,10 +1163,10 @@ function buildShareUrl() {
 }
 
 ui.share.addEventListener("click", async () => {
-  const url = buildShareUrl();
   try {
+    const url = buildShareUrl();
     await navigator.clipboard.writeText(url);
-    ui.synthStatus.textContent = "share link copied; it carries the text, seed, and voice.";
+    ui.synthStatus.textContent = "share link copied; it carries the text, seed, language, and voice.";
   } catch (error) {
     showError(error);
   }
@@ -1141,9 +1176,13 @@ function applySharedFragment() {
   if (!location.hash.startsWith("#v=")) return;
   try {
     const params = new URLSearchParams(location.hash.slice(1));
+    // Old links retain English. Reject invalid language values before applying any
+    // part of a shared utterance, rather than silently speaking it in English.
+    const language = normalizeSynthesisLanguage(params.get("lang"));
     const text = params.get("t");
     if (text) ui.text.value = new TextDecoder().decode(base64UrlDecode(text));
     if (params.get("s")) ui.seed.value = params.get("s");
+    ui.language.value = language;
     const vec = params.get("vec");
     if (vec) {
       const bytes = base64UrlDecode(vec);
@@ -1160,8 +1199,8 @@ function applySharedFragment() {
     }
     updateVoiceCharacter();
     ui.synthStatus.textContent = "loaded a shared utterance. Load the model, then Synthesize.";
-  } catch {
-    /* a malformed fragment is ignored, never fatal */
+  } catch (error) {
+    showError(`Cannot load the shared utterance: ${error.message}`);
   }
 }
 
