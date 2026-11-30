@@ -17,11 +17,13 @@
 //!
 //! Failure philosophy: the resident path may only ever make `say` faster, never break
 //! it. Every transport-level problem (no daemon, stale state file, version or artifact
-//! mismatch, malformed reply) falls back to the classic in-process load. Only a genuine
-//! synthesis error crosses the wire as an error, carrying its exit-code class.
+//! mismatch, malformed reply) can fall back to an in-process load until audio reaches the
+//! caller. A broken stream after delivery reports an error to avoid replaying speech.
 
 mod peer;
 mod reply;
+mod streaming;
+pub(crate) use streaming::StreamOutput;
 
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -73,8 +75,8 @@ fn spawn_wait() -> Duration {
         .map_or(DEFAULT_SPAWN_WAIT, Duration::from_secs)
 }
 
-// A v5 daemon would silently ignore pronunciation overrides and render different text.
-const PROTOCOL: u64 = 6;
+// The client negotiates packet delivery before sending any audio to stdout.
+const PROTOCOL: u64 = 7;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 fn termination_from_reply(reply: &Value) -> Option<(ftts_core::admission::StopReason, u64)> {
@@ -271,7 +273,7 @@ pub fn try_synthesize_interruptible(
     request: &WireRequest<'_>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
-    try_synthesize_with_reference(bundle, request, &[], None, tripped)
+    try_synthesize_with_reference(bundle, request, &[], None, None, tripped)
 }
 
 /// Sends the optional transcript and reference frames alongside their enrolled embedding.
@@ -280,6 +282,7 @@ pub(crate) fn try_synthesize_with_reference(
     request: &WireRequest<'_>,
     rules: &[PronunciationOverride],
     reference: Option<(&str, &[u16])>,
+    output: Option<StreamOutput<'_>>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
     // JSON cannot carry NaN or infinity (serde_json writes null), so a speaker vector
@@ -298,7 +301,7 @@ pub(crate) fn try_synthesize_with_reference(
     if stream.set_read_timeout(Some(REPLY_POLL)).is_err() {
         return Ok(None);
     }
-    roundtrip(stream, bundle, request, rules, reference, tripped)
+    roundtrip(stream, bundle, request, rules, reference, output, tripped)
 }
 
 /// Why one connect attempt did not produce a stream — the removal decision needs the kind.
@@ -422,6 +425,7 @@ fn request_line(
     request: &WireRequest<'_>,
     rules: &[PronunciationOverride],
     reference: Option<(&str, &[u16])>,
+    packet_frames: Option<u8>,
     token: &str,
 ) -> Option<Vec<u8>> {
     let (transcript, codes) = reference.unwrap_or_default();
@@ -452,6 +456,9 @@ fn request_line(
         "speaker": request.speaker,
         "seed": request.seed,
     });
+    if let Some(frames) = packet_frames {
+        header["stream_frames"] = json!(frames);
+    }
     if !rules.is_empty() {
         header["pronounce"] = Value::Array(
             rules
@@ -486,13 +493,22 @@ fn roundtrip(
     request: &WireRequest<'_>,
     rules: &[PronunciationOverride],
     reference: Option<(&str, &[u16])>,
+    output: Option<StreamOutput<'_>>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
     let state = match read_state(&bundle.root) {
         Some(state) => state,
         None => return Ok(None),
     };
-    let Some(line) = request_line(bundle, request, rules, reference, &state.token) else {
+    let start = Instant::now();
+    let Some(line) = request_line(
+        bundle,
+        request,
+        rules,
+        reference,
+        output.as_ref().map(|o| o.packet_frames),
+        &state.token,
+    ) else {
         return Ok(None);
     };
     if stream
@@ -521,6 +537,14 @@ fn roundtrip(
     let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
         return Ok(None);
     };
+    if let Some(output) = output {
+        if reply["stream"].as_bool() == Some(true)
+            && language_from_wire(&reply) == Some(request.language)
+        {
+            return streaming::receive(&mut reader, request, output, tripped, start);
+        }
+        return synthesis_error(&reply).map_or(Ok(None), Err);
+    }
     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
         if language_from_wire(&reply) != Some(request.language) {
             return Ok(None);
@@ -565,22 +589,19 @@ fn roundtrip(
             ttfa_audible: None,
         }));
     }
-    // A synthesis error is real and final; anything transport-shaped means fallback.
-    match reply.get("kind").and_then(Value::as_str) {
-        Some("synthesis") => {
-            let code = reply
-                .get("exit_code")
-                .and_then(Value::as_u64)
-                .unwrap_or(FttsExitCode::Generic.as_u8().into());
-            let message = reply
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("resident synthesis failed")
-                .to_owned();
-            Err(wire_error(code, message))
-        }
-        _ => Ok(None),
-    }
+    synthesis_error(&reply).map_or(Ok(None), Err)
+}
+
+fn synthesis_error(reply: &Value) -> Option<FttsError> {
+    (reply["kind"].as_str() == Some("synthesis")).then(|| {
+        let code = reply["exit_code"]
+            .as_u64()
+            .unwrap_or(FttsExitCode::Generic.as_u8().into());
+        let message = reply["message"]
+            .as_str()
+            .unwrap_or("resident synthesis failed");
+        wire_error(code, message.to_owned())
+    })
 }
 
 fn wire_error(exit_code: u64, message: String) -> FttsError {
@@ -588,6 +609,7 @@ fn wire_error(exit_code: u64, message: String) -> FttsError {
         3 => FttsError::ModelNotFound(message),
         4 => FttsError::Input(message),
         5 => FttsError::BudgetTimeout(message),
+        6 => FttsError::Cancelled(message),
         7 => FttsError::ArtifactFormat(message),
         8 => FttsError::EnrollmentQualityRefusal(message),
         _ => FttsError::Generic(message),
@@ -975,6 +997,17 @@ fn handle_connection(
         }
     };
 
+    let stream_frames = match request.get("stream_frames") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(n @ (1 | 2 | 4)) => Some(n as u8),
+            _ => {
+                refuse(&mut stream, "request", "stream_frames must be 1, 2, or 4");
+                return;
+            }
+        },
+    };
+
     // Lazy hydration: the expensive part, done once and kept.
     if resident.is_none() {
         let loaded = match LoadedModel::load(bundle) {
@@ -1011,7 +1044,19 @@ fn handle_connection(
         .with_normalization_trace(trace);
     let cancellation = ftts_core::CancellationToken::new();
     let observer = |_event: ftts_core::SynthesisEvent| {};
-    let render = || {
+    if stream_frames.is_some() {
+        let ack = json!({"stream":true,"language":language.as_str()});
+        if writeln!(stream, "{ack}").is_err() {
+            return;
+        }
+    }
+    let mut sink = stream_frames.map(|packet_frames| streaming::PacketWriter {
+        writer: &stream,
+        packet_frames,
+        sent_samples: 0,
+        write_failed: false,
+    });
+    let mut render = || {
         crate::synth::synthesize(
             loaded,
             engine,
@@ -1020,12 +1065,10 @@ fn handle_connection(
             seed,
             &cancellation,
             &observer,
-            // The wire protocol has no per-request profile and replies with one whole
-            // buffer, so packet size is invisible to clients; 4 preserves the daemon's
-            // historical decode cadence.
-            4,
+            usize::from(stream_frames.unwrap_or(4)),
             None,
-            None,
+            sink.as_mut()
+                .map(|writer| writer as &mut dyn crate::synth::PcmPacketSink),
         )
     };
     // Older clients may half-close the request and still expect the full reply.
@@ -1038,12 +1081,17 @@ fn handle_connection(
     } else {
         render()
     };
+    let sent_samples = match sink {
+        Some(writer) if writer.write_failed => return,
+        Some(writer) => Some(writer.sent_samples),
+        None => None,
+    };
     match result {
         Ok(audio) => {
             let header = json!({
                 "ok": true,
                 "language": audio.language.as_str(),
-                "samples": audio.pcm.len(),
+                "samples": sent_samples.unwrap_or(audio.pcm.len()),
                 "frames": audio.frames,
                 "stop_reason": audio.stop_reason.as_str(),
                 "frame_limit": audio.frame_limit,
@@ -1053,7 +1101,9 @@ fn handle_connection(
             if stream.write_all(format!("{header}\n").as_bytes()).is_err() {
                 return;
             }
-            let _ = reply::write_pcm(&mut stream, &audio.pcm);
+            if sent_samples.is_none() {
+                let _ = reply::write_pcm(&mut stream, &audio.pcm);
+            }
         }
         Err(error) => {
             let reply = json!({
@@ -1093,8 +1143,15 @@ mod tests {
             .iter()
             .map(|rule| rule.parse().unwrap())
             .collect();
-        let line =
-            request_line(&bundle, &request, &rules, Some(("A é", &[0; 16])), "token").unwrap();
+        let line = request_line(
+            &bundle,
+            &request,
+            &rules,
+            Some(("A é", &[0; 16])),
+            None,
+            "token",
+        )
+        .unwrap();
         let wire: Value = serde_json::from_slice(&line).unwrap();
         let options = normalization_from_wire(&wire, request.text).unwrap();
         assert_eq!(
@@ -1240,8 +1297,15 @@ mod tests {
         let mut codes = [0_u16; 32];
         codes[15] = 2047;
         codes[16] = 317;
-        let line =
-            request_line(&bundle, &request, &[], Some((transcript, &codes)), "token").unwrap();
+        let line = request_line(
+            &bundle,
+            &request,
+            &[],
+            Some((transcript, &codes)),
+            None,
+            "token",
+        )
+        .unwrap();
         let wire: Value = serde_json::from_slice(&line).unwrap();
         assert_eq!(wire["protocol"], PROTOCOL);
         assert_eq!(language_from_wire(&wire), Some(SynthesisLanguage::French));
@@ -1256,7 +1320,7 @@ mod tests {
         assert_eq!(actual, transcript);
         assert_eq!(codec_codes, codes);
         assert_eq!(embedding, speaker);
-        let plain = request_line(&bundle, &request, &[], None, "token").unwrap();
+        let plain = request_line(&bundle, &request, &[], None, None, "token").unwrap();
         let plain: Value = serde_json::from_slice(&plain).unwrap();
         assert!(decode_voice(&plain, speaker.to_vec()).unwrap().is_xvector());
 
@@ -1283,7 +1347,15 @@ mod tests {
         assert!(decode_voice(&different_cache, speaker.to_vec()).is_err());
         let oversized = "\u{0001}".repeat(MAX_REQUEST_BYTES / 5);
         assert!(
-            request_line(&bundle, &request, &[], Some((&oversized, &codes)), "token").is_none()
+            request_line(
+                &bundle,
+                &request,
+                &[],
+                Some((&oversized, &codes)),
+                None,
+                "token"
+            )
+            .is_none()
         );
     }
 
@@ -1379,6 +1451,7 @@ mod tests {
             (3u64, FttsExitCode::ModelNotFound),
             (4, FttsExitCode::Input),
             (5, FttsExitCode::BudgetTimeout),
+            (6, FttsExitCode::Cancelled),
             (7, FttsExitCode::ArtifactFormat),
             (8, FttsExitCode::EnrollmentQualityRefusal),
             (1, FttsExitCode::Generic),

@@ -433,8 +433,7 @@ struct SayArgs {
     output: Option<PathBuf>,
 
     /// Stream raw PCM on stdout; robot events then use stderr. Packets are written live,
-    /// during synthesis. Raw streaming bypasses the resident engine (whose reply is one
-    /// whole buffer after synthesis) and pays the in-process model load instead.
+    /// during synthesis. The resident engine serves packets from the loaded model.
     #[arg(long, value_enum)]
     stream: Option<StreamMode>,
 
@@ -2340,6 +2339,24 @@ fn emit_stage(
     emit(&Value::Object(event))
 }
 
+fn emit_frame_progress(
+    run: &robot::RunContext,
+    emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
+    frame: u64,
+    total: Option<u64>,
+    last: &mut Option<std::time::Instant>,
+) -> Result<(), FttsError> {
+    if last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1)) {
+        *last = Some(std::time::Instant::now());
+        let mut event = run.event(robot::EventType::Frame);
+        event.insert("index".to_owned(), json!(frame));
+        event.insert("total_estimate".to_owned(), json!(total));
+        event.insert("elapsed_ms".to_owned(), json!(run.elapsed_ms()));
+        emit(&Value::Object(event))?;
+    }
+    Ok(())
+}
+
 /// The `say` pipeline proper, emitting its lifecycle through `emit`.
 ///
 /// Split out so the caller owns stream selection and the single `run_error` emission point: a
@@ -2518,20 +2535,9 @@ fn run_say_events(
             )
         })
         .transpose()?;
-    // With the resident engine (the default), the model stays loaded in a background
-    // process and this invocation skips its own hydration; the daemon's load happens
-    // inside the synthesis stage on its first request. Any resident-path unavailability
-    // falls back to the classic in-process load below, never to a failure.
-    //
-    // `--stream raw` BYPASSES the resident: the daemon wire protocol delivers
-    // one whole PCM blob after complete synthesis (resident.rs), so a resident-served run
-    // can never stream live — and a warm run silently regressing to buffered delivery
-    // while the cold run streams would be worse than either behavior alone. Raw streaming
-    // therefore pays the in-process load; the warm+streaming surface is the talk session.
-    // A trace describes artifacts loaded here, not older in-memory resident weights.
-    // Opt-in trace therefore pays the inline load and never starts a daemon.
-    let use_resident =
-        resident::enabled(args.no_resident) && !raw_stream && generation_trace.is_none();
+    // Trace files describe locally loaded weights. Ordinary requests can reuse the
+    // resident model, including raw streams that deliver each codec packet immediately.
+    let use_resident = resident::enabled(args.no_resident) && generation_trace.is_none();
     let load_inline = || {
         if output.human_progress && !args.robot && !raw_stream {
             synth::LoadedModel::load_with_human_progress(&bundle)
@@ -2559,7 +2565,14 @@ fn run_say_events(
 
     emit_stage(run, emit, "synthesis", "begin", &mut seq)?;
     let resident_audio = if use_resident {
-        let audio = resident::try_synthesize_with_reference(
+        let mut delivered_frames = 0;
+        let mut last_progress = None;
+        let mut deliver = |samples: &[f32], frames: u8| {
+            audio.deliver_live(samples, frames, output.raw_audio, run, emit, &mut seq)?;
+            delivered_frames += u64::from(frames);
+            emit_frame_progress(run, emit, delivered_frames, None, &mut last_progress)
+        };
+        let result = resident::try_synthesize_with_reference(
             &bundle,
             &resident::WireRequest {
                 language: request.language,
@@ -2578,20 +2591,24 @@ fn run_say_events(
                 } => Some((transcript.as_str(), codec_codes.as_slice())),
                 synth::VoiceConditioning::XVector(_) => None,
             },
+            raw_stream.then_some(resident::StreamOutput {
+                packet_frames: settings.packet_frames.frames_per_packet(),
+                deliver: &mut deliver,
+            }),
             // Strike-one must land while the daemon still renders: the poll slice
             // turns the consumed SIGINT into Cancelled within ~100 ms instead of
             // whenever the whole utterance happens to finish (g4zq).
             &|| cancel.was_tripped(),
-        )?;
-        // A signal racing a completed reply still discards it, as on the inline path.
-        if audio.is_some() && cancel.was_tripped() {
-            return Err(FttsError::Cancelled(
-                "cancelled while the resident engine was serving the request; its \
-                 completed audio was discarded"
-                    .to_owned(),
-            ));
+        );
+        if cancel.was_tripped() {
+            if !raw_stream {
+                return Err(FttsError::Cancelled(
+                    "cancelled while the resident engine was serving the request; its buffered audio was discarded".to_owned(),
+                ));
+            }
+            return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
         }
-        audio
+        result?
     } else {
         None
     };
@@ -2611,12 +2628,8 @@ fn run_say_events(
         emit_stage(run, emit, &format!("resident-{state}"), "begin", &mut seq)?;
         emit_stage(run, emit, &format!("resident-{state}"), "end", &mut seq)?;
     }
-    // Whether the in-process live path already wrote PCM and emitted `audio_chunk` events
-    // during synthesis. The resident path cannot (its wire reply is one whole blob), so
-    // it keeps the post-synthesis packetization below.
-    let mut live_output_began = false;
     let audio_result = match resident_audio {
-        Some(audio) => (audio, false),
+        Some(audio) => (audio, raw_stream),
         None => {
             let loaded = match loaded {
                 Some(loaded) => loaded,
@@ -2709,47 +2722,17 @@ fn run_say_events(
                 let mut last_frame_event: Option<std::time::Instant> = None;
                 while let Ok(message) = live_rx.recv() {
                     let step = match message {
-                        Live::Packet(pcm, frames) => (|| -> Result<(), FttsError> {
-                            if !live_output_began {
-                                emit_stage(run, emit, "output", "begin", &mut seq)?;
-                                live_output_began = true;
-                            }
-                            let event = audio.write_packet(
-                                &pcm,
-                                output.raw_audio,
-                                run.run_id(),
-                                u8::try_from(frames).unwrap_or(u8::MAX),
-                            )?;
-                            emit(&event)?;
-                            if raw_stream {
-                                // Latency depends on flush discipline, not on the writer's
-                                // incidental buffering: one packet, one flush.
-                                output.raw_audio.flush().map_err(|error| {
-                                    FttsError::Generic(format!("cannot flush raw PCM: {error}"))
-                                })?;
-                            }
-                            Ok(())
-                        })(),
-                        Live::Progress(frame, total) => (|| -> Result<(), FttsError> {
-                            // The frozen catalogue pins `frame` as "throttled, never one
-                            // per frame": at most one per second. A frame event MAY
-                            // precede stage{output,begin} — frames 1..packet exist before
-                            // the first packet decodes, and early progress is the point.
-                            let due = last_frame_event
-                                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
-                            if due {
-                                last_frame_event = Some(std::time::Instant::now());
-                                let mut event = run.event(robot::EventType::Frame);
-                                event.insert("index".to_owned(), json!(frame));
-                                event.insert(
-                                    "total_estimate".to_owned(),
-                                    total.map_or(Value::Null, |estimate| json!(estimate)),
-                                );
-                                event.insert("elapsed_ms".to_owned(), json!(run.elapsed_ms()));
-                                emit(&Value::Object(event))?;
-                            }
-                            Ok(())
-                        })(),
+                        Live::Packet(pcm, frames) => audio.deliver_live(
+                            &pcm,
+                            u8::try_from(frames).unwrap_or(u8::MAX),
+                            output.raw_audio,
+                            run,
+                            emit,
+                            &mut seq,
+                        ),
+                        Live::Progress(frame, total) => {
+                            emit_frame_progress(run, emit, frame, total, &mut last_frame_event)
+                        }
                     };
                     if let Err(error) = step {
                         // Remember the true cause, then hang up: the producer's next sink
@@ -2794,7 +2777,7 @@ fn run_say_events(
     // The live path already wrote every packet and opened the `output` stage at the first
     // one; only the buffered (resident) path packetizes here, post hoc.
     if live_streamed {
-        if !live_output_began {
+        if audio.byte_offset() == 0 {
             // Zero-packet live runs are refused before this point today, but stage events
             // come in pairs regardless of how the run evolves.
             emit_stage(run, emit, "output", "begin", &mut seq)?;
@@ -3153,6 +3136,27 @@ impl AudioOutput {
     #[must_use]
     pub const fn byte_offset(&self) -> u64 {
         self.byte_offset
+    }
+
+    fn deliver_live(
+        &mut self,
+        pcm: &[f32],
+        frames: u8,
+        raw: &mut dyn Write,
+        run: &robot::RunContext,
+        emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
+        seq: &mut u64,
+    ) -> Result<(), FttsError> {
+        if self.byte_offset() == 0 {
+            emit_stage(run, emit, "output", "begin", seq)?;
+        }
+        let event = self.write_packet(pcm, raw, run.run_id(), frames)?;
+        emit(&event)?;
+        if matches!(self.sink, AudioSink::RawPcm) {
+            raw.flush()
+                .map_err(|error| FttsError::Generic(format!("cannot flush raw PCM: {error}")))?;
+        }
+        Ok(())
     }
 
     /// Write one packet and return its `audio_chunk` event.

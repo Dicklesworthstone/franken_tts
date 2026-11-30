@@ -10,7 +10,7 @@
 //!    `run_complete.audio_bytes`;
 //! 3. every emitted line survives the strict-closed schema validator, and exactly one
 //!    terminal event closes the run — the skill's fail-closed consumer contract;
-//! 4. `--stream raw` bypasses the resident (no daemon state file appears) and its stdout
+//! 4. `--stream raw` streams through the resident engine and its stdout
 //!    byte stream is byte-identical to the file-mode WAV data section at the same seed;
 //! 5. the raw-mode event stream on stderr shows the same during-synthesis ordering.
 //!
@@ -260,7 +260,7 @@ fn robot_file_mode_emits_audio_chunks_during_synthesis() {
 }
 
 #[test]
-fn raw_mode_streams_live_bypasses_resident_and_matches_file_output() {
+fn raw_mode_streams_live_from_resident_and_matches_inline_file_output() {
     let Some(_root) = model_dir() else {
         eprintln!(
             "receipt: {{\"test\":\"live_raw_mode\",\"outcome\":\"skipped\",\"reason\":\"model directory unavailable\"}}"
@@ -271,12 +271,14 @@ fn raw_mode_streams_live_bypasses_resident_and_matches_file_output() {
     let resident_dir = scratch.join("resident");
     std::fs::create_dir_all(&resident_dir).expect("resident dir");
 
-    // Raw run WITHOUT --no-resident: the bypass rule itself is under test.
+    // An isolated daemon must serve the raw stream at the requested packet size.
     let raw = run_ftts(
         &["say", "--robot", "--seed", "7", "--stream", "raw", TEXT],
         &[
             ("FTTS_RESIDENT_DIR", resident_dir.to_str().expect("utf-8")),
             ("FTTS_TRIM_TAIL", "0"),
+            ("FTTS_NO_RESIDENT", "0"),
+            ("FTTS_RESIDENT_IDLE_SECS", "1"),
         ],
     );
     assert!(
@@ -290,19 +292,14 @@ fn raw_mode_streams_live_bypasses_resident_and_matches_file_output() {
         "raw stream is whole s16le samples"
     );
 
-    // The bypass proof: a raw-streaming run must not have spawned or consulted a resident
-    // daemon, so its state directory stays empty.
-    let leftovers: Vec<_> = std::fs::read_dir(&resident_dir)
-        .expect("resident dir readable")
-        .collect();
-    assert!(
-        leftovers.is_empty(),
-        "raw streaming must bypass the resident; found state files: {leftovers:?}"
-    );
-
     // Events live on stderr in raw mode; same during-synthesis ordering proof.
     let events = parse_and_validate(&raw.stderr, "raw-mode stderr");
     assert_single_terminal(&events, "raw mode");
+    assert!(
+        events
+            .iter()
+            .any(|event| is_stage(event, "resident-hit", "end"))
+    );
     let first_chunk = events
         .iter()
         .position(|event| event_name(event) == "audio_chunk")

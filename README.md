@@ -278,7 +278,7 @@ expand numbers, currencies, mathematics, or arbitrary locale conventions.
 The CLI rejects duplicate surface keys, accepts at most 64 rules with 1,024 UTF-8 bytes
 per surface/replacement, and bounds both input and rewritten text to 1 MiB before
 synthesis. `--check` estimates admission using the same rewritten text.
-Buffered requests can use the warm resident engine with the same pronunciation rules.
+Both file output and `ftts say --stream raw` use the warm resident engine with the same pronunciation rules. Raw mode flushes each decoded packet to stdout during synthesis. If the connection breaks after audio has reached stdout, the command reports an error so the opening words are never replayed.
 The rules apply to synthesized speech. `make-video --audio` uses existing audio.
 Events report counts and rule names without logging the replacement text.
 
@@ -313,7 +313,7 @@ QUICK. The verifier receives bounded, versioned JSON and has a 30-second deadlin
 for the interface and an adapter for independent ASR sidecars. No recognizer is bundled, and
 `--force` cannot override a transcript mismatch.
 
-A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). Buffered `ftts say` requests can reuse the resident model with quality packs. Raw streams and requests larger than the resident protocol’s 1 MiB limit synthesize in-process. A listening-based comparison of ICL against x-vector cloning is still open.
+A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). Both buffered and raw `ftts say` requests can reuse the resident model with quality packs. Requests larger than the resident protocol’s 1 MiB limit synthesize in-process. A listening-based comparison of ICL against x-vector cloning is still open.
 
 ### Compare reference excerpts by listening
 
