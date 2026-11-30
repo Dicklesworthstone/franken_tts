@@ -62,7 +62,7 @@ const INTERMEDIATE: usize = 2_048;
 const TRANSFORMER_LAYERS: usize = 8;
 const NORM_EPS: f32 = 1e-5;
 const VQ_DIM: usize = 256;
-const CODEBOOK_SIZE: usize = 2_048;
+pub(crate) const CODEBOOK_SIZE: usize = 2_048;
 const ACOUSTIC_GROUPS: usize = CODE_GROUPS - 1;
 /// `1 / sqrt(head_dim)`, formed exactly as the reference's `1 / math.sqrt(64)`.
 const ATTENTION_SCALING: f32 = 0.125;
@@ -92,6 +92,12 @@ impl core::fmt::Display for SpeechEncodeError {
 }
 
 impl std::error::Error for SpeechEncodeError {}
+
+impl From<SpeechEncodeError> for ftts_core::EngineError {
+    fn from(error: SpeechEncodeError) -> Self {
+        Self::Enrollment(error.to_string())
+    }
+}
 
 /// How a conv pads, per the reference's `pad_mode` argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,14 +248,16 @@ impl RvqBranch {
     /// Distance is the reference's mm form — `torch.cdist` at this size routes through
     /// `‖x‖² − 2x·e + ‖e‖²` (clamped at zero; the final sqrt is monotone and skipped). Ties take
     /// the LOWEST index, as `argmin` does.
-    fn encode(
+    fn encode<E>(
         &self,
         embeddings: &[f32],
         frames: usize,
         codes: &mut [u32],
         group_stride: usize,
         first_group: usize,
-    ) {
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
+        checkpoint()?;
         let mut projected = vec![0.0f32; frames * VQ_DIM];
         f32ref::linear_with_accumulation(
             embeddings,
@@ -264,6 +272,7 @@ impl RvqBranch {
         let mut residual = projected;
         let mut dots = vec![0.0f32; frames * CODEBOOK_SIZE];
         for (level, codebook) in self.codebooks.iter().enumerate() {
+            checkpoint()?;
             let entries = codebook.entries();
             let norms = &self.codebook_norms[level];
             f32ref::linear_with_accumulation(
@@ -297,6 +306,8 @@ impl RvqBranch {
                 }
             }
         }
+        checkpoint()?;
+        Ok(())
     }
 }
 
@@ -513,11 +524,26 @@ impl SpeechEncoder {
     ///
     /// When the audio is shorter than one frame or carries a non-finite sample.
     pub fn encode_24khz_pcm(&self, pcm: &[f32]) -> Result<Vec<u32>, SpeechEncodeError> {
+        self.encode_24khz_pcm_with_checkpoint(pcm, &|| Ok(()))
+    }
+
+    /// The same codec encoder with cancellation/budget checks between convolution
+    /// stages, transformer layers and residual quantizers. No codes are returned
+    /// after interruption. An individual in-flight kernel remains cooperative.
+    pub fn encode_24khz_pcm_with_checkpoint<E>(
+        &self,
+        pcm: &[f32],
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Vec<u32>, E>
+    where
+        E: From<SpeechEncodeError>,
+    {
+        checkpoint()?;
         if pcm.len() < ENCODE_DOWNSAMPLE_RATE {
-            return Err(SpeechEncodeError::AudioTooShort { samples: pcm.len() });
+            return Err(SpeechEncodeError::AudioTooShort { samples: pcm.len() }.into());
         }
         if let Some(index) = pcm.iter().position(|value| !value.is_finite()) {
-            return Err(SpeechEncodeError::NonFiniteAudio { index });
+            return Err(SpeechEncodeError::NonFiniteAudio { index }.into());
         }
 
         // SEANet stack: stem, then per stage resblock → ELU → strided downsample, then the
@@ -525,29 +551,46 @@ impl SpeechEncoder {
         let mut frames = pcm.len();
         let mut hidden = self.stem.forward(pcm, frames);
         for (unit, down) in &self.stages {
+            checkpoint()?;
             hidden = unit.forward(&hidden, frames);
             elu_in_place(&mut hidden);
+            checkpoint()?;
             let next_frames = down.output_frames(frames);
             hidden = down.forward(&hidden, frames);
             frames = next_frames;
         }
+        checkpoint()?;
         elu_in_place(&mut hidden);
         hidden = self.final_conv.forward(&hidden, frames);
 
         for layer in &self.transformer {
+            checkpoint()?;
             transformer_layer_in_place(layer, &mut hidden, frames);
         }
 
+        checkpoint()?;
         let out_frames = self.downsample.output_frames(frames);
         let embeddings = self.downsample.forward(&hidden, frames);
         let mut codes = vec![0u32; out_frames * CODE_GROUPS];
         // Split RVQ: BOTH branches encode the same embeddings — the acoustic branch does NOT
         // see the semantic residual (`MimiSplitResidualVectorQuantizer.encode` passes
         // `embeddings` to each), only its own chain of 15.
-        self.semantic
-            .encode(&embeddings, out_frames, &mut codes, CODE_GROUPS, 0);
-        self.acoustic
-            .encode(&embeddings, out_frames, &mut codes, CODE_GROUPS, 1);
+        self.semantic.encode(
+            &embeddings,
+            out_frames,
+            &mut codes,
+            CODE_GROUPS,
+            0,
+            checkpoint,
+        )?;
+        self.acoustic.encode(
+            &embeddings,
+            out_frames,
+            &mut codes,
+            CODE_GROUPS,
+            1,
+            checkpoint,
+        )?;
 
         // The wrapper trims to `ceil(mask_sum / 1920)`; with a full mask that is the natural
         // frame count, so a mismatch means the padding arithmetic above drifted — fail loudly.
@@ -556,6 +599,7 @@ impl SpeechEncoder {
             out_frames, expected,
             "conv-chain frame count diverged from ceil(samples/1920)"
         );
+        checkpoint()?;
         Ok(codes)
     }
 }
@@ -863,8 +907,29 @@ mod tests {
         };
         let embeddings = vec![1.0f32; HIDDEN];
         let mut codes = vec![u32::MAX; CODE_GROUPS];
-        branch.encode(&embeddings, 1, &mut codes, CODE_GROUPS, 0);
+        branch
+            .encode(&embeddings, 1, &mut codes, CODE_GROUPS, 0, &|| {
+                Ok::<(), ()>(())
+            })
+            .unwrap();
         assert_eq!(codes[0], 0, "tie must resolve to the lowest index");
+    }
+
+    #[test]
+    fn interrupted_quantizer_never_enters_projection_or_publishes_codes() {
+        // Empty weights are deliberate: entering projection would fail its shape
+        // contract. Cancellation must happen before any allocation/model work.
+        let branch = RvqBranch {
+            input_proj: Vec::new(),
+            codebooks: Vec::new(),
+            codebook_norms: Vec::new(),
+        };
+        let mut codes = vec![u32::MAX; CODE_GROUPS];
+        assert_eq!(
+            branch.encode(&[], 1, &mut codes, CODE_GROUPS, 0, &|| Err("cancelled")),
+            Err("cancelled")
+        );
+        assert_eq!(codes, vec![u32::MAX; CODE_GROUPS]);
     }
 
     /// `[256, 512]` projection taking the first 256 channels, for quantizer tests.

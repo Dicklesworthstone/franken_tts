@@ -709,15 +709,9 @@ impl<'a> ReferenceEnrollment<'a> {
                 slot.insert(loaded)
             }
         };
-        let vector = encoder.encode(&mel.values, mel.frames);
-        if vector.iter().all(|value| value.is_finite()) {
-            Ok((vector, pcm))
-        } else {
-            Err(FttsError::Input(
-                "speaker encoder produced a non-finite x-vector; refusing to condition synthesis"
-                    .to_owned(),
-            ))
-        }
+        let vector = ftts_model_qwen::enrollment::speaker_embedding(encoder, &mel, &|| Ok(()))
+            .map_err(engine_error)?;
+        Ok((vector, pcm))
     }
 }
 
@@ -3068,7 +3062,9 @@ fn engine_error(error: EngineError) -> FttsError {
         EngineError::Cancelled => FttsError::Cancelled("synthesis cancelled".to_owned()),
         EngineError::BudgetExceeded(_) => FttsError::BudgetTimeout(error.to_string()),
         EngineError::ResourceAdmission(_) => FttsError::BudgetTimeout(error.to_string()),
-        EngineError::TextPreparation(_) => FttsError::Input(error.to_string()),
+        EngineError::TextPreparation(_) | EngineError::Enrollment(_) => {
+            FttsError::Input(error.to_string())
+        }
         other => FttsError::Generic(other.to_string()),
     }
 }

@@ -90,7 +90,7 @@ pub const SPEAKER_SAMPLE_RATE_HZ: u32 = 24_000;
 const SPEAKER_FFT_SIZE: usize = 1_024;
 const SPEAKER_HOP_SAMPLES: usize = 256;
 const SPEAKER_REFLECT_PAD_SAMPLES: usize = (SPEAKER_FFT_SIZE - SPEAKER_HOP_SAMPLES) / 2;
-const SPEAKER_MIN_AUDIO_SAMPLES: usize = SPEAKER_REFLECT_PAD_SAMPLES + 1;
+pub(crate) const SPEAKER_MIN_AUDIO_SAMPLES: usize = SPEAKER_REFLECT_PAD_SAMPLES + 1;
 const SPEAKER_MAGNITUDE_EPSILON: f32 = 1e-9;
 const SPEAKER_LOG_FLOOR: f32 = 1e-5;
 
@@ -680,12 +680,32 @@ impl Encoder {
     /// If `mel` is not `frames * MEL_DIM` long, or `frames` is zero.
     #[must_use]
     pub fn encode(&self, mel: &[f32], frames: usize) -> Vec<f32> {
+        self.encode_with_checkpoint(mel, frames, &|| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// Runs the speaker encoder with cooperative cancellation between blocks.
+    /// A checkpoint failure discards the partial result. The input shape contract
+    /// matches [`Self::encode`].
+    pub fn encode_with_checkpoint<E>(
+        &self,
+        mel: &[f32],
+        frames: usize,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Vec<f32>, E> {
+        checkpoint()?;
         let h0 = self.initial_block(mel, frames);
+        checkpoint()?;
         let h1 = self.se_res2net_block(1, &h0, frames);
         drop(h0);
+        checkpoint()?;
         let h2 = self.se_res2net_block(2, &h1, frames);
+        checkpoint()?;
         let h3 = self.se_res2net_block(3, &h2, frames);
-        self.aggregate(&h1, &h2, &h3, frames)
+        checkpoint()?;
+        let embedding = self.aggregate(&h1, &h2, &h3, frames);
+        checkpoint()?;
+        Ok(embedding)
     }
 
     /// `AttentiveStatisticsPooling::forward` for the unmasked (single-utterance) case.

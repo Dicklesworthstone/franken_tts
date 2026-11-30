@@ -444,6 +444,45 @@ text ──► 28-layer talker (runs once per 80 ms frame)
 
 Workspace crates: `ftts-core` (engine), `ftts-model-qwen` (model graph), `ftts-kernels` (compute kernels), `ftts-artifacts` (weight/artifact handling), `ftts-conformance` (oracle parity suites), `ftts-cli` (the `ftts` binary).
 
+### Voice enrollment from Rust
+
+With the default `ftts-core` runtime feature, `TtsEngine::enroll` returns a speaker
+embedding and can also return frame-major ICL reference codes from the same mono
+24 kHz PCM. Load the encoders and engine once, then reuse them across references.
+
+```rust
+use std::sync::Arc;
+use ftts_core::{CancellationToken, EnrollmentRequest, EnrollmentResult, TtsEngine};
+use ftts_model_qwen::enrollment::QwenEnrollmentEncoder;
+
+fn enroll_reference(
+    engine: &TtsEngine,
+    encoder: Arc<QwenEnrollmentEncoder>,
+    pcm: Vec<f32>,
+) -> Result<EnrollmentResult, ftts_core::EngineError> {
+    engine.enroll(
+        EnrollmentRequest { pcm, sample_rate: 24_000, include_codec_codes: true },
+        encoder,
+        &CancellationToken::new(),
+        &|_event| {},
+    )
+}
+```
+
+Create the encoder with `QwenEnrollmentEncoder::load_fttsq` for a canonical
+speaker artifact or `QwenEnrollmentEncoder::load` for a raw checkpoint. Pass the
+speech-tokenizer checkpoint as the second argument to enable codec codes.
+For embedding-only enrollment, pass `None` and set `include_codec_codes` to
+`false`. The caller handles decoding, resampling, cleanup, consent, transcript
+verification and voice-pack storage.
+
+The Qwen library adapter accepts up to 30 seconds per reference. The engine
+checks the input and result payload against its memory budget before encoding.
+Encoder weights and temporary activations require additional memory. Cancellation
+and deadlines are checked between encoder stages. If either occurs during a
+kernel, the worker keeps the engine's inference slot until it exits, and the
+caller receives no partial features.
+
 ## Documentation
 
 - [`docs/VOICE_COMPILER_DESIGN.md`](docs/VOICE_COMPILER_DESIGN.md) — how enrollment becomes a
