@@ -20,6 +20,7 @@ mod transcript_verifier;
 
 pub use error::{FttsError, FttsExitCode};
 pub use robot::{EventType, validate_event, validate_ndjson};
+pub use segments::ranked as rank_reference_segments;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

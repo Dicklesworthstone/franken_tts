@@ -11,7 +11,7 @@ const HOP: usize = WINDOW / 2;
 
 /// Scan overlapping six-second windows and score windows containing speech.
 /// Empty means use the complete recording. Scores rank signal properties only.
-pub(crate) fn ranked(pcm: &[f32]) -> Vec<ReferenceSegment> {
+pub fn ranked(pcm: &[f32]) -> Vec<ReferenceSegment> {
     if pcm.len() <= WINDOW {
         return Vec::new();
     }

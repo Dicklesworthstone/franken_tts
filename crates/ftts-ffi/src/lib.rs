@@ -1273,6 +1273,46 @@ pub unsafe extern "C" fn ftts_denoise(
     })
 }
 
+/// Selects the CLI's highest-ranked six-second reference excerpt before enrollment.
+/// Short takes and takes without a suitable candidate retain the full sample range.
+///
+/// # Safety
+/// `pcm` must be readable for `len` mono 24 kHz f32 samples; the two output slots
+/// must be writable, distinct, and disjoint from the input.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_select_reference_segment(
+    pcm: *const f32,
+    len: usize,
+    out_start: *mut usize,
+    out_end: *mut usize,
+) -> i32 {
+    guarded(1, || {
+        if pcm.is_null() || out_start.is_null() || out_end.is_null() {
+            set_error("null pointer to ftts_select_reference_segment");
+            return 1;
+        }
+        if len == 0 || len > isize::MAX as usize / size_of::<f32>() {
+            set_error("invalid reference recording length");
+            return 1;
+        }
+        // SAFETY: pcm is non-null, the byte length fits isize, and the caller
+        // guarantees that the complete input remains readable for this call.
+        let samples = unsafe { std::slice::from_raw_parts(pcm, len) };
+        let candidates = ftts_cli::rank_reference_segments(samples);
+        let (start, end) = candidates.first().map_or((0, len), |segment| {
+            // Both coordinates were derived from indices into this exact slice.
+            (segment.start_sample as usize, segment.end_sample as usize)
+        });
+        // SAFETY: the checked output slots are writable and disjoint by contract.
+        unsafe {
+            *out_start = start;
+            *out_end = end;
+        }
+        0
+    })
+}
+
 /// Enrolls a voice from mono 24 kHz f32 PCM, writing the x-vector into `out`. 0 on success.
 #[allow(unsafe_code)] // audited export, part of the C ABI surface
 #[unsafe(no_mangle)]
@@ -1498,6 +1538,41 @@ pub unsafe extern "C" fn ftts_video_close(renderer: *mut FttsVideoRenderer) {
 #[allow(unsafe_code)] // tests exercise the C ABI exactly as a caller would
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_selection_returns_original_sample_coordinates_and_whole_take_fallback() {
+        let window = 6 * 24_000;
+        let mut pcm = vec![1.0; window * 2];
+        for (i, sample) in pcm[window..].iter_mut().enumerate() {
+            *sample = if i % 24_000 < 16_000 {
+                (i as f32 * 0.04).sin() * 0.3
+            } else {
+                0.0
+            };
+        }
+        let mut start = usize::MAX;
+        let mut end = usize::MAX;
+        // SAFETY: valid slices and two disjoint output slots.
+        unsafe {
+            assert_eq!(
+                ftts_select_reference_segment(pcm.as_ptr(), pcm.len(), &mut start, &mut end),
+                0
+            );
+            assert_eq!((start, end), (window, pcm.len()));
+            for len in [1, window, pcm.len()] {
+                pcm.fill(0.0);
+                assert_eq!(
+                    ftts_select_reference_segment(pcm.as_ptr(), len, &mut start, &mut end),
+                    0
+                );
+                assert_eq!((start, end), (0, len));
+            }
+            assert_ne!(
+                ftts_select_reference_segment(pcm.as_ptr(), 0, &mut start, &mut end),
+                0
+            );
+        }
+    }
 
     #[test]
     fn language_selection_accepts_all_model_choices_and_iso_aliases() {

@@ -164,6 +164,15 @@ int32_t ftts_synthesize_streaming(FttsEngine *engine, const char *text,
                                   uint64_t seed, size_t packet_frames,
                                   FttsPacketFn on_packet, void *ctx);
 
+/* Selects a reference for transcript-free enrollment using the same signal ranking
+ * as ftts enroll --select-segment. Pass raw mono 24 kHz PCM before any cleanup.
+ * On success, [out_start, out_end) is a six-second excerpt in sample coordinates,
+ * or [0, len) if the take is short or no suitable excerpt exists. No model is
+ * required. Both output slots must be writable, distinct and disjoint from pcm.
+ * Returns 0 on success. On error, discard the outputs and read the last error. */
+int32_t ftts_select_reference_segment(const float *pcm, size_t len,
+                                      size_t *out_start, size_t *out_end);
+
 /* Enrolls a voice from mono 24 kHz f32 PCM into out[FTTS_SPEAKER_WIDTH]. 0 on success. */
 int32_t ftts_enroll(FttsEngine *engine, const float *pcm, size_t len, float *out);
 

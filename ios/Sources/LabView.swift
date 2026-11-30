@@ -1171,7 +1171,7 @@ final class LabModel {
 
     var isEnrolling = false
 
-    func finishEnrollment(named name: String) {
+    func finishEnrollment(named name: String, selectExcerpt: Bool) {
         let raw = recorder.stop()
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
@@ -1188,7 +1188,18 @@ final class LabModel {
             }
             do {
                 let pcm = try await Task.detached(priority: .userInitiated) {
-                    try Self.conditioned(raw)
+                    if selectExcerpt {
+                        let excerpt = try Engine.selectReferenceSegment(in: raw)
+                        // The ranker accepts two seconds of active speech. Trimming
+                        // can leave a ranked window below this app's enrollment minimum.
+                        if excerpt.count < raw.count,
+                           let conditioned = try? Self.conditioned(excerpt),
+                           conditioned.count >= 3 * Int(AudioRecorder.targetRate)
+                        {
+                            return conditioned
+                        }
+                    }
+                    return try Self.conditioned(raw)
                 }.value
                 guard pcm.count >= 3 * Int(AudioRecorder.targetRate) else {
                     throw EngineError.native(
@@ -3623,6 +3634,7 @@ struct EnrollmentSheet: View {
     @Bindable var model: LabModel
     @Environment(\.dismiss) private var dismiss
     @State private var cloneName: String
+    @State private var selectExcerpt = false
 
     init(model: LabModel) {
         self.model = model
@@ -3672,6 +3684,13 @@ struct EnrollmentSheet: View {
                     // clearing it mid-read would cost the whole take at auto-stop.
                     .disabled(model.isEnrolling || model.recorder.isRecording)
                     .accessibilityIdentifier("enrollment-name")
+                Toggle(isOn: $selectExcerpt) {
+                    Text("Select a six-second reference excerpt")
+                    Text("Ranks speech coverage, noise and clipping. Uses the full recording if no suitable excerpt is found.")
+                        .font(.caption)
+                }
+                .disabled(model.isEnrolling || model.recorder.isRecording)
+                .accessibilityIdentifier("enrollment-select-excerpt")
                 if model.recorder.isRecording {
                     // The live meter is the tell that the microphone is actually hearing
                     // you; a silent bar during the script means stop and fix it now, not
@@ -3711,7 +3730,7 @@ struct EnrollmentSheet: View {
                 HStack {
                     if model.recorder.isRecording {
                         Button("⏹ Stop & clone") {
-                            model.finishEnrollment(named: cloneName)
+                            model.finishEnrollment(named: cloneName, selectExcerpt: selectExcerpt)
                         }
                         .buttonStyle(PrimaryButtonStyle())
                     } else if !model.isEnrolling {
@@ -3759,7 +3778,7 @@ struct EnrollmentSheet: View {
         .onChange(of: model.recorder.seconds) { _, seconds in
             // Backstop: the script reads in about half a minute.
             if seconds >= 60, model.recorder.isRecording {
-                model.finishEnrollment(named: cloneName)
+                model.finishEnrollment(named: cloneName, selectExcerpt: selectExcerpt)
             }
         }
         .onChange(of: model.isEnrolling) { was, now in

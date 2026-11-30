@@ -714,6 +714,23 @@ actor Engine {
         return Array(UnsafeBufferPointer(start: cleaned, count: samples.count))
     }
 
+    /// Rank the raw microphone signal before trimming, mastering, or denoising.
+    /// This operation needs no engine handle and can run off the main actor.
+    static func selectReferenceSegment(in samples: [Float]) throws -> [Float] {
+        guard !samples.isEmpty else { throw EngineError.native("recording is empty") }
+        var start = 0
+        var end = 0
+        let status = samples.withUnsafeBufferPointer { input in
+            ftts_select_reference_segment(input.baseAddress, input.count, &start, &end)
+        }
+        guard status == 0 else { throw EngineError.lastFromNative() }
+        guard start >= 0, start < end, end <= samples.count else {
+            throw EngineError.native("invalid reference excerpt coordinates")
+        }
+        if start == 0, end == samples.count { return samples }
+        return Array(samples[start..<end])
+    }
+
     func enroll(pcm samples: [Float]) throws -> [Float] {
         guard let handle else { throw EngineError.native("engine not loaded") }
         var out = [Float](repeating: 0, count: Self.speakerWidth)
