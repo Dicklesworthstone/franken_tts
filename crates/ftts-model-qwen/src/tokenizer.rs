@@ -7,6 +7,9 @@
 
 use std::{collections::HashMap, env, fmt, ops::Range, str::FromStr};
 
+mod bpe;
+use bpe::BytePairEncoder;
+
 use fancy_regex::Regex;
 pub use ftts_core::{
     LanguageSpan, NormalizationChange, NormalizationMode, NormalizationOptions, NormalizationTrace,
@@ -18,7 +21,6 @@ use unicode_normalization::UnicodeNormalization;
 const OFFICIAL_PRETOKENIZER: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const NATIVE_PRETOKENIZER: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-type BpeRanks = HashMap<(String, String), usize>;
 type AddedTokensById = HashMap<u32, String>;
 type AddedTokensByText = Vec<(String, u32)>;
 
@@ -89,12 +91,11 @@ pub struct TokenizerFiles<'a> {
 /// Pure-Rust byte-level BPE with Qwen's added-token table.
 #[derive(Debug)]
 pub struct QwenTokenizer {
-    vocab: HashMap<String, u32>,
+    vocabulary_len: usize,
     decoder: HashMap<u32, String>,
-    bpe_ranks: BpeRanks,
+    bpe: BytePairEncoder,
     added_by_id: AddedTokensById,
     added_by_text: AddedTokensByText,
-    byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
     regex_mode: TokenizerRegex,
     pretokenizer: Regex,
@@ -139,7 +140,7 @@ impl fmt::Display for TokenizerError {
             Self::InvalidMerge(line) => write!(formatter, "invalid BPE merge line: {line:?}"),
             Self::InvalidAddedTokenId(id) => write!(formatter, "invalid added-token id: {id:?}"),
             Self::MissingAddedTokenContent(id) => {
-                write!(formatter, "added token {id:?} has no string content")
+                write!(formatter, "added token {id:?} has no nonempty string content")
             }
             Self::MissingVocabPiece(piece) => {
                 write!(formatter, "vocabulary lacks BPE piece {piece:?}")
@@ -249,7 +250,9 @@ impl QwenTokenizer {
             .iter()
             .map(|(piece, id)| (*id, piece.clone()))
             .collect();
-        let bpe_ranks = parse_merges(files.merges_txt)?;
+        let (byte_encoder, byte_decoder) = byte_maps();
+        let bpe = BytePairEncoder::new(&vocab, files.merges_txt, byte_encoder)
+            .map_err(TokenizerError::InvalidMerge)?;
         let (added_by_id, mut added_by_text) = parse_added_tokens(files.tokenizer_config_json)?;
         added_by_text.sort_unstable_by(|left, right| {
             right
@@ -258,17 +261,15 @@ impl QwenTokenizer {
                 .cmp(&left.0.len())
                 .then_with(|| left.0.cmp(&right.0))
         });
-        let (byte_encoder, byte_decoder) = byte_maps();
         let pretokenizer = Regex::new(regex_mode.expression())
             .map_err(|error| TokenizerError::Regex(error.to_string()))?;
 
         Ok(Self {
-            vocab,
+            vocabulary_len: vocab.len(),
             decoder,
-            bpe_ranks,
+            bpe,
             added_by_id,
             added_by_text,
-            byte_encoder,
             byte_decoder,
             regex_mode,
             pretokenizer,
@@ -285,11 +286,11 @@ impl QwenTokenizer {
     }
 
     pub fn vocabulary_len(&self) -> usize {
-        self.vocab.len()
+        self.vocabulary_len
     }
 
     pub fn tokenizer_len(&self) -> usize {
-        self.vocab.len() + self.added_by_id.len()
+        self.vocabulary_len + self.added_by_id.len()
     }
 
     /// Normalizes with the upstream NFC baseline and applies explicit opt-in additions.
@@ -377,34 +378,11 @@ impl QwenTokenizer {
     fn encode_ordinary(&self, text: &str, output: &mut Vec<u32>) -> Result<(), TokenizerError> {
         for matched in self.pretokenizer.find_iter(text) {
             let matched = matched.map_err(|error| TokenizerError::Regex(error.to_string()))?;
-            let pieces = self.bpe(matched.as_str())?;
-            for piece in pieces {
-                output.push(
-                    *self
-                        .vocab
-                        .get(&piece)
-                        .ok_or(TokenizerError::MissingVocabPiece(piece))?,
-                );
-            }
+            self.bpe
+                .encode(matched.as_str(), output)
+                .map_err(TokenizerError::MissingVocabPiece)?;
         }
         Ok(())
-    }
-
-    fn bpe(&self, token: &str) -> Result<Vec<String>, TokenizerError> {
-        let mut pieces: Vec<String> = token
-            .as_bytes()
-            .iter()
-            .map(|byte| self.byte_encoder[usize::from(*byte)].to_string())
-            .collect();
-
-        while pieces.len() > 1 {
-            let Some(merge_index) = lowest_ranked_pair(&pieces, &self.bpe_ranks) else {
-                break;
-            };
-            let merged = format!("{}{}", pieces[merge_index], pieces[merge_index + 1]);
-            pieces.splice(merge_index..=merge_index + 1, [merged]);
-        }
-        Ok(pieces)
     }
 }
 
@@ -419,21 +397,6 @@ impl TextPreparer for QwenTokenizer {
             .map_err(|error| TextPreparationError::new(error.to_string()))?;
         Ok(PreparedText::new(token_ids, normalization_trace))
     }
-}
-
-fn parse_merges(merges: &str) -> Result<BpeRanks, TokenizerError> {
-    let mut ranks = HashMap::new();
-    for (rank, line) in merges.lines().filter(|line| !line.is_empty()).enumerate() {
-        if line.starts_with('#') {
-            continue;
-        }
-        let (left, right) = line
-            .split_once(' ')
-            .filter(|(_, right)| !right.is_empty())
-            .ok_or_else(|| TokenizerError::InvalidMerge(line.to_owned()))?;
-        ranks.insert((left.to_owned(), right.to_owned()), rank);
-    }
-    Ok(ranks)
 }
 
 fn parse_added_tokens(
@@ -455,6 +418,8 @@ fn parse_added_tokens(
         let content = token
             .get("content")
             .and_then(serde_json::Value::as_str)
+            // An empty prefix matches every offset without consuming a byte.
+            .filter(|content| !content.is_empty())
             .ok_or_else(|| TokenizerError::MissingAddedTokenContent(id.to_string()))?
             .to_owned();
         by_id.insert(id, content.clone());
@@ -486,22 +451,6 @@ fn byte_maps() -> ([char; 256], HashMap<char, u8>) {
         decoder.insert(symbol, byte);
     }
     (encoder, decoder)
-}
-
-fn lowest_ranked_pair(
-    pieces: &[String],
-    ranks: &HashMap<(String, String), usize>,
-) -> Option<usize> {
-    pieces
-        .windows(2)
-        .enumerate()
-        .filter_map(|(index, pair)| {
-            ranks
-                .get(&(pair[0].clone(), pair[1].clone()))
-                .map(|rank| (index, *rank))
-        })
-        .min_by_key(|(_, rank)| *rank)
-        .map(|(index, _)| index)
 }
 
 fn flush_bytes(output: &mut String, bytes: &mut Vec<u8>) {
@@ -667,6 +616,18 @@ mod tests {
         assert_eq!(tokenizer.encode("ab<s>ab").expect("encode"), vec![2, 4, 2]);
         assert_eq!(tokenizer.decode(&[2, 4, 2]).expect("decode"), "ab<s>ab");
         assert_eq!(tokenizer.tokenizer_len(), 5);
+    }
+
+    #[test]
+    fn empty_added_token_is_rejected_before_encoding() {
+        let files = TokenizerFiles {
+            tokenizer_config_json: r#"{"added_tokens_decoder":{"4":{"content":""}}}"#,
+            ..fixture_files()
+        };
+        assert!(matches!(
+            QwenTokenizer::from_files(files, TokenizerRegex::Official),
+            Err(TokenizerError::MissingAddedTokenContent(id)) if id == "4"
+        ));
     }
 
     #[test]
