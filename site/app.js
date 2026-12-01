@@ -203,7 +203,8 @@ function handleWorkerMessage({ data }) {
   // Stage pings are telemetry, not request replies: they carry no requestId and must not be
   // matched against the pending map or they would resolve someone else's promise.
   if (data.type === "downloadProgress") {
-    pending.get(`download:${data.requestId}`)?.onProgress?.(data);
+    const entry = pending.get(`download:${data.requestId}`) ?? pending.get(`cachedModel:${data.requestId}`);
+    entry?.onProgress?.(data);
     return;
   }
   if (data.type === "stage") {
@@ -742,12 +743,12 @@ function releasePageMemoryForEngine() {
   }
 }
 
-async function downloadModel(onProgress) {
+async function getModelFiles(requestType, onProgress) {
   // The worker owns the OPFS sync handle. It can flush each completed range
   // without copying the whole file into a replacement writable on every chunk.
   const fullVerify = new URLSearchParams(location.search).has("fullverify");
   await initializeWorker();
-  const { files } = await call("download", { fullVerify }, [], onProgress);
+  const { files } = await call(requestType, { fullVerify }, [], onProgress);
   return files;
 }
 
@@ -759,7 +760,7 @@ async function loadFromStore() {
   releasePageMemoryForEngine();
   ui.loadModel.classList.add("hidden");
   try {
-    const files = await downloadModel(({ bytesDone, bytesTotal, phase, asset }) => {
+    const files = await getModelFiles("cachedModel", ({ bytesDone, bytesTotal, phase, asset }) => {
       ui.dlBar.style.width = `${((bytesDone / bytesTotal) * 100).toFixed(1)}%`;
       ui.dlStatus.textContent = `${phase} ${asset ?? ""}: ${gigabytes(bytesDone)} / ${gigabytes(bytesTotal)} GB`;
     });
@@ -970,7 +971,7 @@ ui.consentYes.addEventListener("click", async () => {
     return ` · ${speed} · ~${minutes ? `${minutes}m ` : ""}${seconds}s left`;
   };
   try {
-    const files = await downloadModel(({ bytesDone, bytesTotal, phase, asset }) => {
+    const files = await getModelFiles("download", ({ bytesDone, bytesTotal, phase, asset }) => {
       ui.dlBar.style.width = `${((bytesDone / bytesTotal) * 100).toFixed(1)}%`;
       const tail = phase === "downloading" ? eta(bytesDone, bytesTotal) : "";
       ui.dlStatus.textContent = `${phase} ${asset ?? ""}: ${gigabytes(bytesDone)} / ${gigabytes(bytesTotal)} GB${tail}`;

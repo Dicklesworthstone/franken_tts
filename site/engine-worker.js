@@ -613,13 +613,14 @@ async function handleMessage({ data }) {
         });
         break;
       }
+      case "cachedModel":
       case "download": {
         const { ensureModel } = await import("./loader.js?v=@SITEV@");
         const files = await ensureModel(
           (progress) => reply("downloadProgress", { ...progress, requestId: data.requestId }),
-          { fullVerify: data.fullVerify === true },
+          { fullVerify: data.fullVerify === true, cacheOnly: data.type === "cachedModel" },
         );
-        reply("download", { ok: true, files, requestId: data.requestId });
+        reply(data.type, { ok: true, files, requestId: data.requestId });
         break;
       }
       case "load": {

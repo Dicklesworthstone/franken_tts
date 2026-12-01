@@ -824,3 +824,28 @@ console.log("PASS  U: removal failures are reported, release the cache lock and 
   assert.deepEqual([...store.files.keys()], ["notes.txt"]);
 }
 console.log("PASS  V: a marker-removal failure stops before modifying model assets");
+
+// The page probes cache sizes before the worker owns the origin lock. Its
+// automatic load may verify a complete cache, but repair requires consent.
+for (const cached of [null, CONTENT.slice(0, 300), new Uint8Array(1200), new Uint8Array(1000)]) {
+  store = makeStore();
+  if (cached) store.files.set("test.bin", cached);
+  const ranges = [];
+  installFetch(CONTENT, ranges);
+  await assert.rejects(() => ensureModel(quiet, { cacheOnly: true }), /needs repair.*test.bin/);
+  assert.deepEqual(ranges, []);
+  assert.deepEqual(store.removed, []);
+  assert.deepEqual(store.modelWrites, []);
+  assert.equal(store.files.get("test.bin"), cached ?? undefined);
+  await ensureModel(quiet);
+  assert.equal(ranges[0][0], cached?.length === 300 ? 300 : 0);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+}
+{
+  store = makeStore();
+  store.files.set("test.bin", CONTENT.slice());
+  globalThis.fetch = () => assert.fail("a complete cache must work offline");
+  const files = await ensureModel(quiet, { cacheOnly: true });
+  assert.equal(files.fttsq.bytes, CONTENT.length);
+}
+console.log("PASS  W: automatic cache reads stay offline and explicit repair resumes");

@@ -543,9 +543,11 @@ async function exerciseModelLayoutContract(workerSource) {
     // Download already acquires the cache lock inside ensureModel. The worker
     // must not wrap this handler in a second acquisition of the same lock.
     const ownCache = makeLocks();
+    const cacheModes = [];
     const downloader = await makeWorker({}, {
       locks: ownCache.locks,
-      ensureModel: async () => {
+      ensureModel: async (_, options) => {
+        cacheModes.push(options.cacheOnly);
         check(ownCache.state.active === 0, "download enters ensureModel without holding its lock");
         return ownCache.locks.request("ftts-model-cache", () => ({ ready: true }));
       },
@@ -553,6 +555,11 @@ async function exerciseModelLayoutContract(workerSource) {
     await downloader.api.handleMessage({ data: { type: "download", requestId: 20 } });
     check(response(downloader, 20)?.ok === true && ownCache.state.requests === 1,
       "download keeps its single loader-owned cache lock");
+    await downloader.api.handleMessage({ data: { type: "cachedModel", requestId: 21 } });
+    check(response(downloader, 21)?.type === "cachedModel" && response(downloader, 21)?.ok,
+      "automatic cache read responds to its own request");
+    check(cacheModes.length === 2 && cacheModes[0] === false && cacheModes[1] === true,
+      "only an explicit download request enables network repair");
   }
 
   return checks;

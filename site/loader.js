@@ -279,11 +279,11 @@ function withCacheLock(operation) {
  * reclaims the tab on iOS. They stay in OPFS and the worker streams them into wasm linear memory
  * a slice at a time; only the small tokenizer files decode to strings.
  */
-export function ensureModel(onProgress, { fullVerify = FULL_VERIFY } = {}) {
-  return withCacheLock(() => downloadAndVerify(onProgress, fullVerify));
+export function ensureModel(onProgress, { fullVerify = FULL_VERIFY, cacheOnly = false } = {}) {
+  return withCacheLock(() => downloadAndVerify(onProgress, fullVerify, cacheOnly));
 }
 
-async function downloadAndVerify(onProgress, fullVerify) {
+async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
   const root = await opfsRoot();
   const verified = await readVerified(root);
   const out = {};
@@ -329,16 +329,21 @@ async function downloadAndVerify(onProgress, fullVerify) {
           continue;
         }
         // Full-length but the bytes are wrong: corrupt — clear it for a clean redownload.
-        await root.removeEntry(file.asset);
+        if (!cacheOnly) await root.removeEntry(file.asset);
       } else if (blob.size > file.bytes) {
         // Longer than the manifest says: a stale file from an older manifest — clear it.
-        await root.removeEntry(file.asset);
+        if (!cacheOnly) await root.removeEntry(file.asset);
       }
       // A SHORTER file is an interrupted download and must survive to the resume path
       // below (`offset = size`). Deleting it here was the bug that made "the download
       // resumes if interrupted" false: every partial restarted from zero.
-    } catch {
-      /* not cached yet */
+    } catch (error) {
+      if (error?.name !== "NotFoundError") throw error;
+    }
+    // The page's byte count is only a hint. Another tab can clear files before
+    // we acquire this lock, and stale files can have the expected total size.
+    if (cacheOnly) {
+      throw new Error(`Cached model needs repair (${file.asset}). Choose “Download & load model” to resume.`);
     }
 
     // Download straight into the final name, through ONE writable held open for the whole file.
