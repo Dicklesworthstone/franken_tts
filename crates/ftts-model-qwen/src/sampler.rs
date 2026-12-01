@@ -111,6 +111,11 @@ impl std::error::Error for SamplerError {}
 #[derive(Clone, Debug)]
 pub struct QwenSampler {
     rng: SplitMix64,
+    // Per-generator storage, shared by the talker draw and all fifteen residual draws.
+    // An all-tied cutoff can admit the entire vocabulary, so retain that high-water mark.
+    scores: Vec<f32>,
+    candidates: Vec<f32>,
+    probabilities: Vec<(usize, f64)>,
 }
 
 impl QwenSampler {
@@ -118,6 +123,9 @@ impl QwenSampler {
     pub const fn seeded(seed: u64) -> Self {
         Self {
             rng: SplitMix64::seeded(seed),
+            scores: Vec::new(),
+            candidates: Vec::new(),
+            probabilities: Vec::new(),
         }
     }
 
@@ -133,15 +141,13 @@ impl QwenSampler {
         mode: SamplingMode,
     ) -> Result<u32, SamplerError> {
         ensure_logits("talker", logits, TALKER_VOCAB_SIZE)?;
-        let mut scores = logits.to_vec();
-        apply_talker_processors(&mut scores, group_zero_history)?;
+        self.scores.clear();
+        self.scores.extend_from_slice(logits);
+        apply_talker_processors(&mut self.scores, group_zero_history)?;
 
         match mode {
-            SamplingMode::CanonicalGreedy => Ok(argmax(&scores)? as u32),
-            SamplingMode::Production => {
-                apply_sampling_warpers(&mut scores);
-                self.sample(&scores)
-            }
+            SamplingMode::CanonicalGreedy => Ok(argmax(&self.scores)? as u32),
+            SamplingMode::Production => self.sample_production(),
         }
     }
 
@@ -156,35 +162,20 @@ impl QwenSampler {
         mode: SamplingMode,
     ) -> Result<u32, SamplerError> {
         ensure_logits("microdecoder", logits, MICRODECODER_VOCAB_SIZE)?;
-        let mut scores = logits.to_vec();
-
         match mode {
-            SamplingMode::CanonicalGreedy => Ok(argmax(&scores)? as u32),
+            SamplingMode::CanonicalGreedy => Ok(argmax(logits)? as u32),
             SamplingMode::Production => {
-                apply_sampling_warpers(&mut scores);
-                self.sample(&scores)
+                self.scores.clear();
+                self.scores.extend_from_slice(logits);
+                self.sample_production()
             }
         }
     }
 
-    fn sample(&mut self, scores: &[f32]) -> Result<u32, SamplerError> {
-        let probabilities = softmax_finite(scores)?;
-        let draw = self.rng.next_unit_interval();
-        let mut cumulative = 0.0_f64;
-        let mut last = None;
-
-        for (token, probability) in probabilities {
-            cumulative += probability;
-            last = Some(token);
-            if draw < cumulative {
-                return Ok(token as u32);
-            }
-        }
-
-        // Rounding can leave a sub-ULP interval at the top of [0, 1).  It still belongs to the
-        // final nonzero-probability candidate.
-        last.map(|token| token as u32)
-            .ok_or(SamplerError::NoCandidate)
+    fn sample_production(&mut self) -> Result<u32, SamplerError> {
+        apply_sampling_warpers(&mut self.scores, &mut self.candidates);
+        softmax_finite_into(&self.scores, &mut self.probabilities)?;
+        Self::sample_from_dist(&mut self.rng, &self.probabilities)
     }
 
     /// Executes Truncated Speculative Rejection Sampling (T-SRS) for one microdecoder step.
@@ -205,11 +196,11 @@ impl QwenSampler {
         ensure_logits("microdecoder draft", draft_logits, MICRODECODER_VOCAB_SIZE)?;
 
         let mut v_scores = verifier_logits.to_vec();
-        apply_sampling_warpers(&mut v_scores);
+        apply_sampling_warpers(&mut v_scores, &mut self.candidates);
         let p_dist = softmax_finite(&v_scores)?;
 
         let mut d_scores = draft_logits.to_vec();
-        apply_sampling_warpers(&mut d_scores);
+        apply_sampling_warpers(&mut d_scores, &mut self.candidates);
         let q_dist = softmax_finite(&d_scores)?;
 
         self.speculative_sample_core(&p_dist, &q_dist, draft_token)
@@ -230,12 +221,12 @@ impl QwenSampler {
 
         let mut v_scores = verifier_logits.to_vec();
         apply_talker_processors(&mut v_scores, group_zero_history)?;
-        apply_sampling_warpers(&mut v_scores);
+        apply_sampling_warpers(&mut v_scores, &mut self.candidates);
         let p_dist = softmax_finite(&v_scores)?;
 
         let mut d_scores = draft_logits.to_vec();
         apply_talker_processors(&mut d_scores, group_zero_history)?;
-        apply_sampling_warpers(&mut d_scores);
+        apply_sampling_warpers(&mut d_scores, &mut self.candidates);
         let q_dist = softmax_finite(&d_scores)?;
 
         self.speculative_sample_core(&p_dist, &q_dist, draft_token)
@@ -296,7 +287,7 @@ impl QwenSampler {
         }
 
         if residual_sum <= 0.0 || residual.is_empty() {
-            let resampled = self.sample_from_dist(p_dist)?;
+            let resampled = Self::sample_from_dist(&mut self.rng, p_dist)?;
             return Ok(SpeculativeDecision::Rejected {
                 resampled_token: resampled,
             });
@@ -322,8 +313,8 @@ impl QwenSampler {
         })
     }
 
-    fn sample_from_dist(&mut self, dist: &[(usize, f64)]) -> Result<u32, SamplerError> {
-        let draw = self.rng.next_unit_interval();
+    fn sample_from_dist(rng: &mut SplitMix64, dist: &[(usize, f64)]) -> Result<u32, SamplerError> {
+        let draw = rng.next_unit_interval();
         let mut cumulative = 0.0_f64;
         let mut last = None;
         for &(tok, prob) in dist {
@@ -370,19 +361,19 @@ fn apply_talker_processors(
     // repetition. Observed against the ft7 oracle: code 1657 held for four frames fell 28.425 →
     // 23.385 under compounding and lost to EOS at 24.146, stopping us at frame 20 where the
     // reference ran on to 255.
-    let mut penalized = vec![false; scores.len()];
+    let mut penalized = [0u64; TALKER_VOCAB_SIZE.div_ceil(64)];
     for &token in group_zero_history {
         let index =
             usize::try_from(token).map_err(|_| SamplerError::InvalidTalkerHistoryToken(token))?;
-        let Some(already) = penalized.get_mut(index) else {
-            return Err(SamplerError::InvalidTalkerHistoryToken(token));
-        };
-        if std::mem::replace(already, true) {
-            continue;
-        }
         let Some(score) = scores.get_mut(index) else {
             return Err(SamplerError::InvalidTalkerHistoryToken(token));
         };
+        let word = &mut penalized[index / 64];
+        let mask = 1u64 << (index % 64);
+        if *word & mask != 0 {
+            continue;
+        }
+        *word |= mask;
         *score = if *score > 0.0 {
             *score / REPETITION_PENALTY
         } else {
@@ -402,13 +393,12 @@ fn apply_talker_processors(
     Ok(())
 }
 
-/// Applies the sampling-only transformers warpers in their pinned order.
-/// The production sampling probability of one token: exactly the mass [`QwenSampler::sample`]
+/// The production sampling probability of one token: exactly the mass [`QwenSampler::select_microdecoder`]
 /// would assign it after the T/top-k warpers. Diagnostic support for the speculative-sampling
 /// probe (bead w4q); consumes no RNG.
 pub(crate) fn production_probability(logits: &[f32], token: usize) -> f64 {
     let mut scores = logits.to_vec();
-    apply_sampling_warpers(&mut scores);
+    apply_sampling_warpers(&mut scores, &mut Vec::new());
     match softmax_finite(&scores) {
         Ok(probabilities) => probabilities
             .iter()
@@ -418,33 +408,27 @@ pub(crate) fn production_probability(logits: &[f32], token: usize) -> f64 {
     }
 }
 
-fn apply_sampling_warpers(scores: &mut [f32]) {
+/// Applies the sampling-only transformers warpers in their pinned order.
+fn apply_sampling_warpers(scores: &mut [f32], candidates: &mut Vec<f32>) {
     for score in scores.iter_mut().filter(|score| score.is_finite()) {
         *score /= TEMPERATURE;
     }
-    apply_top_k(scores, TOP_K);
+    apply_top_k(scores, TOP_K, candidates);
     apply_top_p(scores, 1.0);
 }
 
 /// Implements `TopKLogitsWarper` without sorting the full vocabulary.
-fn apply_top_k(scores: &mut [f32], top_k: usize) {
-    let finite_count = scores.iter().filter(|score| score.is_finite()).count();
-    if finite_count <= top_k {
+fn apply_top_k(scores: &mut [f32], top_k: usize, candidates: &mut Vec<f32>) {
+    candidates.clear();
+    candidates.extend(scores.iter().copied().filter(|score| score.is_finite()));
+    if candidates.len() <= top_k {
         return;
     }
 
-    let mut candidates: Vec<(usize, f32)> = scores
-        .iter()
-        .enumerate()
-        .filter_map(|(token, score)| score.is_finite().then_some((token, *score)))
-        .collect();
-    let (_, cutoff, _) = candidates.select_nth_unstable_by(top_k - 1, |left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    let cutoff = cutoff.1;
+    // Only the cutoff value matters. As in transformers, every token tied there survives.
+    let (_, cutoff, _) =
+        candidates.select_nth_unstable_by(top_k - 1, |left, right| right.total_cmp(left));
+    let cutoff = *cutoff;
     for score in scores {
         if *score < cutoff {
             *score = f32::NEG_INFINITY;
@@ -516,13 +500,22 @@ fn argmax(scores: &[f32]) -> Result<usize, SamplerError> {
 }
 
 fn softmax_finite(scores: &[f32]) -> Result<Vec<(usize, f64)>, SamplerError> {
+    let mut probabilities = Vec::new();
+    softmax_finite_into(scores, &mut probabilities)?;
+    Ok(probabilities)
+}
+
+fn softmax_finite_into(
+    scores: &[f32],
+    probabilities: &mut Vec<(usize, f64)>,
+) -> Result<(), SamplerError> {
+    probabilities.clear();
     let max_score = scores
         .iter()
         .copied()
         .filter(|score| score.is_finite())
         .max_by(f32::total_cmp)
         .ok_or(SamplerError::NoCandidate)?;
-    let mut unnormalized = Vec::new();
     let mut denominator = 0.0_f64;
     for (token, score) in scores.iter().enumerate() {
         if score.is_finite() {
@@ -533,16 +526,16 @@ fn softmax_finite(scores: &[f32]) -> Result<Vec<(usize, f64)>, SamplerError> {
                 shifted.exp()
             };
             denominator += value;
-            unnormalized.push((token, value));
+            probabilities.push((token, value));
         }
     }
     if !denominator.is_finite() || denominator == 0.0 {
         return Err(SamplerError::NoCandidate);
     }
-    Ok(unnormalized
-        .into_iter()
-        .map(|(token, value)| (token, value / denominator))
-        .collect())
+    for (_, value) in probabilities {
+        *value /= denominator;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -780,6 +773,46 @@ mod tests {
     }
 
     #[test]
+    fn sequential_draws_keep_cutoff_ties_and_rng_order_across_levels() {
+        let mut sampler = QwenSampler::seeded(73);
+        let mut reference = SplitMix64::seeded(73);
+        let talker = talker_logits();
+        let mut sparse = vec![f32::NEG_INFINITY; MICRODECODER_VOCAB_SIZE];
+        sparse[97] = -0.0;
+        let mut plateau = vec![-100.0; MICRODECODER_VOCAB_SIZE];
+        for index in (1..=145).step_by(2) {
+            plateau[index] = 1.0;
+        }
+        for _ in 0..16 {
+            // Top-k keeps all 73 codes tied at the threshold.
+            let pick = (reference.next_unit_interval() * 73.0) as u32;
+            assert_eq!(
+                sampler.select_microdecoder(&plateau, SamplingMode::Production),
+                Ok(1 + 2 * pick)
+            );
+            assert_eq!(
+                sampler.select_microdecoder(&sparse, SamplingMode::CanonicalGreedy),
+                Ok(97)
+            );
+            assert_eq!(
+                sampler.select_microdecoder(&sparse, SamplingMode::Production),
+                Ok(97)
+            );
+            reference.next_unit_interval();
+            // All 2,048 ordinary codes plus EOS survive the talker processors.
+            let pick = (reference.next_unit_interval() * 2049.0) as u32;
+            assert_eq!(
+                sampler.select_talker(&talker, &[64, 64], SamplingMode::Production),
+                Ok(if pick == 2048 {
+                    CODEC_EOS_TOKEN_ID
+                } else {
+                    pick
+                })
+            );
+        }
+    }
+
+    #[test]
     fn test_speculative_rejection_sampling_matches_verifier_distribution_many_seeds() {
         let mut v_logits = microdecoder_logits();
         let mut d_logits = microdecoder_logits();
@@ -792,7 +825,7 @@ mod tests {
 
         // Compute true target distribution P(x)
         let mut v_scores = v_logits.clone();
-        apply_sampling_warpers(&mut v_scores);
+        apply_sampling_warpers(&mut v_scores, &mut Vec::new());
         let p_dist = softmax_finite(&v_scores).expect("valid p_dist");
 
         let mut p_true_map = vec![0.0_f64; MICRODECODER_VOCAB_SIZE];
