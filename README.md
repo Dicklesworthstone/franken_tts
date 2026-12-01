@@ -134,6 +134,12 @@ Since v0.1.3 the quantized stack is the library-wide default (`ftts_kernels::rou
 
 What the default route does not promise yet: sampled outputs are *different valid renditions*, not the f32 waveform — with sixteen sampled draws per frame, any lossy weight change alters the token stream within a frame or two (measured). Objective spectral checks pass for the codec and SnakeBeta pieces; a listening-based evaluation of the full sampled path against the reference is still open (`docs/DISCREPANCIES.md`, DISC-003), which is why the reference route stays one environment variable away.
 
+### Prepare a native microdecoder pack
+
+Run `ftts pack /path/to/model.fttsq` once on the machine that will synthesize speech. It writes a `.fttspack` in the user cache and prints its path, source-model SHA-256 and weight counts. This prepares the fused Q8 projections for all five residual-code layers and the fifteen coarse-scoring heads. The checkpoint still supplies its original embedding tables and high-precision weights used for score refinement.
+
+On its next model load, native `ftts say` or `ftts talk` checks the installed pack against the mapped model bytes, CPU, available kernel tiers, quantization mode and selected kernel plan. Missing or invalid caches fall back to ordinary hydration. Set `FTTS_MICRO_PACK=0` before starting the process to compare the ordinary route. To try it with a fresh `say` process, pass `--no-resident`. Hardware cache residency and end-to-end speed still require measurement on each target CPU.
+
 ## Verification
 
 Every seam of the pipeline is checked against captured ground truth, not judged by ear:

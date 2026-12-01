@@ -290,7 +290,7 @@ mod tests {
         writer.section(section, AccessClass::HotRecurrentMicrodecoder, bytes)
     }
 
-    fn artifact() -> MappedFttsq {
+    fn artifact(depths: usize, vocab: usize) -> MappedFttsq {
         let config = geometry();
         let mut writer = FttsqWriter::new("test", "a".repeat(64)).license_notice("Apache-2.0");
         for index in 0..config.num_layers {
@@ -318,12 +318,14 @@ mod tests {
         }
         for (depth, dtype) in [StoredDtype::Bf16, StoredDtype::Q8, StoredDtype::F32]
             .into_iter()
+            .cycle()
+            .take(depths)
             .enumerate()
         {
             writer = add_matrix(
                 writer,
                 head_name(depth),
-                VOCAB,
+                vocab,
                 config.hidden_size,
                 dtype,
                 depth,
@@ -366,7 +368,7 @@ mod tests {
 
     #[test]
     fn fused_body_and_mixed_precision_heads_bind_without_copying_and_match_the_uncached_route() {
-        let artifact = artifact();
+        let artifact = artifact(DEPTHS, VOCAB);
         let config = geometry();
         let pack = build(&artifact, &config, DEPTHS, VOCAB).unwrap();
         let qkv_bytes = pack.body_layers[0].data.as_ptr();
@@ -397,8 +399,110 @@ mod tests {
     }
 
     #[test]
+    fn cached_and_uncached_tables_produce_identical_logits_through_all_fifteen_depths() {
+        use crate::microdecoder::{
+            LayerWeights, MicroQuantRoute, MicrodecoderWeights, ResidualCodeScratch,
+            ResidualEmbeddings, RopeTable, TALKER_CODEC_VOCAB, argmax,
+        };
+        let artifact = artifact(RESIDUAL_DEPTHS, RESIDUAL_VOCAB);
+        let config = geometry();
+        let pack = build(&artifact, &config, RESIDUAL_DEPTHS, RESIDUAL_VOCAB).unwrap();
+        let cached = bind(pack, &config, RESIDUAL_DEPTHS, RESIDUAL_VOCAB).unwrap();
+
+        let canonical = micro_layers_from_artifact(&artifact, &config, config.num_layers).unwrap();
+        let widened: Vec<_> = (0..RESIDUAL_DEPTHS)
+            .map(|d| widen_fttsq(&artifact, Path::new("test"), &head_name(d)).unwrap())
+            .collect();
+        let expected_heads: Vec<_> = widened
+            .iter()
+            .enumerate()
+            .map(|(depth, head)| {
+                q8_from_artifact(
+                    &artifact,
+                    &head_name(depth),
+                    RESIDUAL_VOCAB,
+                    config.hidden_size,
+                )
+                .unwrap_or_else(|| {
+                    QuantizedMatrix::quantize(head, RESIDUAL_VOCAB, config.hidden_size)
+                })
+            })
+            .collect();
+        // A real Q8 body elides all widened projections; the remaining checkpoint norms,
+        // embedding tables, and widened head refinements are shared between runs.
+        let norms = vec![1.0; config.hidden_size];
+        let layers = vec![
+            LayerWeights {
+                input_norm: &norms,
+                q_norm: &norms[..config.head_dim],
+                k_norm: &norms[..config.head_dim],
+                post_attention_norm: &norms,
+                q_proj: &[],
+                k_proj: &[],
+                v_proj: &[],
+                o_proj: &[],
+                gate_proj: &[],
+                up_proj: &[],
+                down_proj: &[],
+            };
+            config.num_layers
+        ];
+        let embeddings: Vec<_> = (0..TALKER_CODEC_VOCAB * config.hidden_size)
+            .map(|i| (i % 17) as f32 / 7.0 - 1.0)
+            .collect();
+        let residual_table = &embeddings[..RESIDUAL_VOCAB * config.hidden_size];
+        let head_views: Vec<_> = widened.iter().map(Vec::as_slice).collect();
+        let weights = MicrodecoderWeights {
+            layers: &layers,
+            talker_codec_embedding: &embeddings,
+            residual_embeddings: ResidualEmbeddings::Widened(vec![
+                residual_table;
+                RESIDUAL_DEPTHS - 1
+            ]),
+            heads: &head_views,
+            final_norm: &norms,
+        };
+        let rope = RopeTable::new(&config);
+        let run = |layers: &[MicroLayerQuant], heads: &[QuantizedMatrix], mode| {
+            let mut scratch = ResidualCodeScratch::new(&config);
+            let route = MicroQuantRoute {
+                layers,
+                heads: Some(heads),
+                mode,
+            };
+            let mut logits = Vec::new();
+            let mut codes = Vec::new();
+            scratch.decode_frame_into(
+                &config,
+                &rope,
+                &weights,
+                Some(&route),
+                &[0.25, -0.5, 0.125, 1.0],
+                17,
+                |row| {
+                    logits.extend(row.iter().map(|x| x.to_bits()));
+                    argmax(row)
+                },
+                &mut codes,
+            );
+            (logits, codes)
+        };
+        for mode in [
+            QuantLinearMode::W8A8(KernelPlanV0::pinned(Int8Tier::Scalar)),
+            QuantLinearMode::W8A16,
+        ] {
+            let (expected_logits, expected_codes) = run(&canonical, &expected_heads, mode);
+            let (logits, codes) = run(&cached.layers, &cached.heads, mode);
+            assert_eq!(logits.len(), RESIDUAL_DEPTHS * RESIDUAL_VOCAB);
+            assert_eq!(codes.len(), RESIDUAL_DEPTHS);
+            assert_eq!(codes, expected_codes);
+            assert_eq!(logits, expected_logits);
+        }
+    }
+
+    #[test]
     fn incompatible_cache_cannot_replace_the_canonical_tables() {
-        let artifact = artifact();
+        let artifact = artifact(DEPTHS, VOCAB);
         let config = geometry();
         let valid = build(&artifact, &config, DEPTHS, VOCAB).unwrap();
         // A cache from a different model geometry also cannot enter the public,

@@ -36,7 +36,7 @@ use ftts_model_qwen::checkpoint::{
 };
 use ftts_model_qwen::generate::{
     Int8Route, QwenGenerator, QwenGeneratorConfig, ReferencePrompt, TalkerPromptPrefix,
-    prepare_int8_route,
+    prepare_int8_route_with_micro_pack,
 };
 use ftts_model_qwen::microdecoder::MicrodecoderConfig;
 use ftts_model_qwen::prompt::{CloneMode, HiddenState, PromptMode};
@@ -2539,12 +2539,15 @@ fn synthesize_inner(
         seed,
     };
     let int8 = model.int8_route.get_or_init(|| {
-        prepare_int8_route(
+        let artifact = model.artifact.as_deref();
+        let micro_pack = artifact.and_then(crate::micro_pack::load);
+        prepare_int8_route_with_micro_pack(
             &generator_config.talker_config,
             &generator_config.talker_weights,
             &generator_config.microdecoder_config,
             &generator_config.microdecoder_weights,
-            model.artifact.as_deref(),
+            artifact,
+            micro_pack,
         )
         .map(std::sync::Arc::new)
     });

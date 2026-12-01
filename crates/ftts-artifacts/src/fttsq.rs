@@ -876,6 +876,14 @@ impl MappedFttsq {
         self.reader.tensor_bytes(name, self.mapping.as_slice())
     }
 
+    /// Hash the bytes held by this mapping without re-opening its original path.
+    /// On a deliberate prefix load this is the digest of the prefix alone.
+    /// Native execution caches call this only for whole-file mappings.
+    #[must_use]
+    pub fn mapped_sha256(&self) -> String {
+        hex_digest(self.mapping.as_slice())
+    }
+
     /// The artifact's mapped (or fallback-owned) byte length.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -3144,6 +3152,7 @@ mod tests {
 
         let mapped = MappedFttsq::open(&path).expect("mapped artifact validates");
         assert_eq!(mapped.len(), bytes.len());
+        assert_eq!(mapped.mapped_sha256(), hex_digest(&bytes));
         assert_eq!(
             mapped
                 .tensor_bytes("embedding.one_row")

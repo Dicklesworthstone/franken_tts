@@ -6,6 +6,7 @@ mod audition;
 pub(crate) mod card;
 pub mod diagnostics;
 mod error;
+mod micro_pack;
 mod pronunciation;
 mod reference_source;
 mod provenance;
@@ -428,6 +429,12 @@ enum Command {
     Card(CardArgs),
     /// Convert pinned source weights into a portable .fttsq artifact.
     Convert(ConvertArgs),
+    /// Install the native microdecoder execution pack for a canonical .fttsq model.
+    Pack {
+        /// Path to the portable model artifact produced by pull or convert.
+        #[arg(value_name = "MODEL.fttsq")]
+        model: PathBuf,
+    },
     /// Download and verify the pinned model files into the model directory.
     Pull(PullArgs),
     /// Hold a live conversation session: NDJSON ops on stdin, schema-v2 events on
@@ -1406,6 +1413,7 @@ fn dispatch(
         }
         Command::Card(args) => run_card(args, stdout),
         Command::Convert(args) => run_convert(&cli, args, environment, stdout, stderr),
+        Command::Pack { model } => write_json_line(stdout, &micro_pack::install(model)?),
         Command::Pull(args) => run_pull(args, environment, stdout),
         // Talk is dispatched in `cli_main` BEFORE the stdio locks exist (see there); by
         // this point it has already run and returned.
