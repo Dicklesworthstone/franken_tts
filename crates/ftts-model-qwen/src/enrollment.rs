@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use ftts_artifacts::fttsq::MappedFttsq;
 use ftts_core::{
     EngineError, EnrollmentCodecLimits, EnrollmentEncoder, EnrollmentLimits, EnrollmentRequest,
     EnrollmentResult,
@@ -79,29 +80,62 @@ impl QwenEnrollmentEncoder {
         Self { speaker, codec }
     }
 
-    /// Load speaker weights from an explicit raw checkpoint, optionally with the
-    /// separate `speech_tokenizer/model.safetensors` encoder for ICL references.
+    /// Load speaker weights from an explicit raw checkpoint, optionally with a
+    /// separate speech-tokenizer checkpoint or `.fttsq` artifact for ICL references.
     pub fn load(
         speaker_checkpoint: &Path,
         codec_checkpoint: Option<&Path>,
     ) -> Result<Self, CheckpointError> {
         Ok(Self::new(
             SpeakerEncoder::load(speaker_checkpoint)?,
-            codec_checkpoint.map(SpeechEncoder::load).transpose()?,
+            codec_checkpoint.map(load_codec_encoder).transpose()?,
         ))
     }
 
-    /// Load speaker weights from a canonical artifact. ICL still needs the
-    /// explicit speech-tokenizer encoder checkpoint; a missing encoder never
-    /// silently downgrades a requested ICL reference to an x-vector.
+    /// Load speaker weights from a canonical artifact. The optional ICL source
+    /// accepts either a raw speech-tokenizer checkpoint or a `.fttsq` artifact.
+    /// Pass the speaker artifact again to use codec tensors embedded in it;
+    /// its verified mapping is reused. `None` remains embedding-only enrollment.
+    /// A missing requested codec never silently downgrades ICL to an x-vector.
     pub fn load_fttsq(
         speaker_artifact: &Path,
         codec_checkpoint: Option<&Path>,
     ) -> Result<Self, CheckpointError> {
+        let artifact = crate::checkpoint::open_fttsq(speaker_artifact)?;
+        if codec_checkpoint == Some(speaker_artifact) {
+            return Self::load_fttsq_mapped(&artifact, speaker_artifact, true);
+        }
         Ok(Self::new(
-            SpeakerEncoder::load_fttsq(speaker_artifact)?,
-            codec_checkpoint.map(SpeechEncoder::load).transpose()?,
+            SpeakerEncoder::load_fttsq_mapped(&artifact, speaker_artifact)?,
+            codec_checkpoint.map(load_codec_encoder).transpose()?,
         ))
+    }
+
+    /// Load both enrollment encoders from a single, already-verified artifact.
+    /// Requesting codec support requires the original `encoder.*` F32 tensors;
+    /// omitting it does not hydrate that enrollment-only section.
+    pub fn load_fttsq_mapped(
+        artifact: &MappedFttsq,
+        label: &Path,
+        include_codec: bool,
+    ) -> Result<Self, CheckpointError> {
+        Ok(Self::new(
+            SpeakerEncoder::load_fttsq_mapped(artifact, label)?,
+            include_codec
+                .then(|| SpeechEncoder::load_fttsq_mapped(artifact, label))
+                .transpose()?,
+        ))
+    }
+}
+
+fn load_codec_encoder(path: &Path) -> Result<SpeechEncoder, CheckpointError> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "fttsq")
+    {
+        SpeechEncoder::load_fttsq(path)
+    } else {
+        SpeechEncoder::load(path)
     }
 }
 

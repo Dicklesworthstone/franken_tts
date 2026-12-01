@@ -2083,6 +2083,33 @@ impl TensorStore for FileStore<'_> {
     }
 }
 
+/// Codec tensors in a digest-verified canonical artifact, under their original
+/// `encoder.*` / `decoder.*` names. The pinned speech tokenizer is entirely F32;
+/// lowering its precision needs a separate codec parity gate, so loading must
+/// not silently accept a quantized replacement.
+pub(crate) struct CodecArtifactStore<'a>(pub(crate) &'a MappedFttsq);
+
+impl TensorStore for CodecArtifactStore<'_> {
+    fn take_widened(&self, path: &Path, name: &str) -> Result<Vec<f32>, CheckpointError> {
+        let entry = self
+            .0
+            .reader()
+            .tensor(name)
+            .ok_or_else(|| CheckpointError::MissingTensor {
+                path: path.to_path_buf(),
+                tensor: name.to_owned(),
+            })?;
+        if entry.dtype != StoredDtype::F32 {
+            return Err(artifact_tensor_error(
+                path,
+                name,
+                "the pinned codec requires verbatim F32 tensors; codec quantization is not supported",
+            ));
+        }
+        widen_fttsq(self.0, path, name)
+    }
+}
+
 /// Tensors the caller widened already, handed over one at a time.
 ///
 /// The browser fills this as it streams the codec: each tensor is widened on arrival and its
@@ -2449,6 +2476,34 @@ impl CodecCheckpoint {
     pub fn load(path: &Path) -> Result<Self, CheckpointError> {
         let store = open(path)?;
         Self::load_from_file(&store, path)
+    }
+
+    /// Hydrate the decoder from a canonical codec artifact or an artifact that
+    /// also contains the talker and enrollment encoders. Codec tensor names and
+    /// F32 values are the original speech-tokenizer checkpoint's, unchanged.
+    ///
+    /// # Errors
+    ///
+    /// If the artifact fails integrity checks, a required tensor is missing,
+    /// or a codec tensor is not finite F32.
+    pub fn load_fttsq(path: &Path) -> Result<Self, CheckpointError> {
+        let artifact = open_fttsq(path)?;
+        Self::load_fttsq_mapped(&artifact, path)
+    }
+
+    /// [`CodecCheckpoint::load_fttsq`] from a mapping the caller already verified.
+    /// Reuses the same mapping as the talker without reopening or rehashing it.
+    /// Only decoder tensors are hydrated; enrollment weights stay untouched.
+    ///
+    /// # Errors
+    ///
+    /// As [`CodecCheckpoint::load_fttsq`], excluding file-integrity checks already
+    /// performed when the mapping was opened.
+    pub fn load_fttsq_mapped(
+        artifact: &MappedFttsq,
+        label: &Path,
+    ) -> Result<Self, CheckpointError> {
+        Self::load_from_store(&CodecArtifactStore(artifact), label)
     }
 
     /// [`CodecCheckpoint::load`] over an already-parsed checkpoint, for callers with no
@@ -2865,6 +2920,218 @@ mod tests {
     use super::*;
     use ftts_artifacts::fttsq::{AccessClass, FttsqWriter, TensorEntry};
     use std::io::Write as _;
+
+    fn codec_fixture(
+        name: &str,
+        dtype: StoredDtype,
+        shape: Vec<u64>,
+        payload: Vec<u8>,
+    ) -> (PathBuf, MappedFttsq) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ftts-codec-canonical-{}-{nonce}.fttsq",
+            std::process::id()
+        ));
+        let class = if name.starts_with("encoder.") {
+            AccessClass::EnrollmentCodecEncoder
+        } else {
+            AccessClass::HotCodecDecoder
+        };
+        let length = payload.len() as u64;
+        FttsqWriter::new("qwen3-tts-codec-fixture", "c".repeat(64))
+            .license_notice("Apache-2.0; synthetic test weights")
+            .section("codec", class, payload)
+            .tensor(TensorEntry {
+                name: name.to_owned(),
+                section: "codec".to_owned(),
+                dtype,
+                shape,
+                offset: 0,
+                length,
+                scales: None,
+            })
+            // The codec loader must work in mixed artifacts without touching
+            // unrelated talker sections, even when those use another precision.
+            .section("talker", AccessClass::HotRecurrentTalker, vec![0, 0])
+            .tensor(TensorEntry {
+                name: "talker.fixture.weight".to_owned(),
+                section: "talker".to_owned(),
+                dtype: StoredDtype::Bf16,
+                shape: vec![1],
+                offset: 0,
+                length: 2,
+                scales: None,
+            })
+            .write_to_path(&path)
+            .unwrap();
+        let artifact = MappedFttsq::open(&path).unwrap();
+        (path, artifact)
+    }
+
+    #[test]
+    fn canonical_codec_store_preserves_all_f32_bits_from_raw_checkpoint() {
+        // Include negative zero, subnormal and non-BF16-representable values so
+        // an accidental BF16 intermediate or numerical conversion is visible.
+        let values = [
+            -0.0_f32,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            f32::from_bits(1.0_f32.to_bits() + 1),
+            -3.25,
+            8193.125,
+        ];
+        let payload: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        for name in ["encoder.fixture.weight", "decoder.fixture.weight"] {
+            let (path, artifact) =
+                codec_fixture(name, StoredDtype::F32, vec![2, 3], payload.clone());
+            let header = serde_json::to_vec(&serde_json::json!({
+                name: {"dtype": "F32", "shape": [2, 3], "data_offsets": [0, payload.len()]}
+            }))
+            .unwrap();
+            let mut raw = (header.len() as u64).to_le_bytes().to_vec();
+            raw.extend_from_slice(&header);
+            raw.extend_from_slice(&payload);
+            let raw_path = path.with_extension("safetensors");
+            let mut raw_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&raw_path)
+                .unwrap();
+            raw_file.write_all(&raw).unwrap();
+            drop(raw_file);
+            let file = SafetensorsFile::open(&raw_path).unwrap();
+            let raw_values = FileStore(&file).take_widened(&path, name).unwrap();
+            let canonical_values = CodecArtifactStore(&artifact)
+                .take_widened(&path, name)
+                .unwrap();
+            let bits = |values: &[f32]| {
+                values
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&raw_values), bits(&values));
+            assert_eq!(bits(&canonical_values), bits(&raw_values));
+            assert!(matches!(
+                CodecArtifactStore(&artifact).take_widened(&path, "decoder.absent"),
+                Err(CheckpointError::MissingTensor { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn canonical_codec_refuses_precision_changes_and_nonfinite_values() {
+        let name = "encoder.encoder.layers.0.conv.weight";
+        let (path, artifact) = codec_fixture(
+            name,
+            StoredDtype::Bf16,
+            vec![1],
+            0x3f80_u16.to_le_bytes().to_vec(),
+        );
+        let error = CodecArtifactStore(&artifact)
+            .take_widened(&path, name)
+            .unwrap_err();
+        assert!(error.to_string().contains("verbatim F32"));
+        assert!(matches!(
+            crate::speech_encoder::SpeechEncoder::load_fttsq_mapped(&artifact, &path),
+            Err(CheckpointError::ArtifactTensor { .. })
+        ));
+
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (path, artifact) = codec_fixture(
+                name,
+                StoredDtype::F32,
+                vec![1],
+                value.to_le_bytes().to_vec(),
+            );
+            let error = CodecArtifactStore(&artifact)
+                .take_widened(&path, name)
+                .unwrap_err();
+            assert!(error.to_string().contains("non-finite value"));
+        }
+    }
+
+    #[test]
+    fn canonical_speech_encoder_checks_shapes_after_loading_the_original_names() {
+        let name = "encoder.encoder.layers.0.conv.weight";
+        let (path, artifact) = codec_fixture(
+            name,
+            StoredDtype::F32,
+            vec![1],
+            1.0_f32.to_le_bytes().to_vec(),
+        );
+        for error in [
+            crate::speech_encoder::SpeechEncoder::load_fttsq_mapped(&artifact, &path)
+                .err()
+                .expect("wrong stem shape"),
+            crate::speech_encoder::SpeechEncoder::load_fttsq(&path)
+                .err()
+                .expect("wrong stem shape through file loader"),
+        ] {
+            assert!(matches!(error, CheckpointError::TensorShape {
+                tensor, expected: 448, actual: 1,
+            } if tensor == name));
+        }
+        assert!(matches!(
+            CodecCheckpoint::load_fttsq_mapped(&artifact, &path),
+            Err(CheckpointError::MissingTensor { tensor, .. }) if tensor.starts_with("decoder.")
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires FTTS_CODEC_RAW and FTTS_CODEC_ARTIFACT with the pinned learned weights"]
+    fn canonical_codec_matches_raw_learned_reference_codes_and_pcm() {
+        let raw = PathBuf::from(std::env::var_os("FTTS_CODEC_RAW").expect("FTTS_CODEC_RAW"));
+        let canonical =
+            PathBuf::from(std::env::var_os("FTTS_CODEC_ARTIFACT").expect("FTTS_CODEC_ARTIFACT"));
+        // Cross a frame boundary to exercise ceil-to-frame padding and more than
+        // one decoder step. No external reference recording or consent is needed.
+        let pcm: Vec<_> = (0..1_921)
+            .map(|index| ((index * 71 % 997) as f32 / 997.0 - 0.5) * 0.2)
+            .collect();
+        eprintln!("codec parity: loading raw speech encoder");
+        let raw_codes = {
+            let encoder = crate::speech_encoder::SpeechEncoder::load(&raw).unwrap();
+            encoder.encode_24khz_pcm(&pcm).unwrap()
+        };
+        assert_eq!(raw_codes.len(), 2 * CODE_GROUP_COUNT);
+        eprintln!("codec parity: loading canonical speech encoder");
+        let canonical_codes = {
+            let encoder = crate::speech_encoder::SpeechEncoder::load_fttsq(&canonical).unwrap();
+            encoder.encode_24khz_pcm(&pcm).unwrap()
+        };
+        assert_eq!(canonical_codes, raw_codes, "all learned reference code ids");
+        let codes: Vec<_> = raw_codes.into_iter().map(|code| code as i32).collect();
+        eprintln!("codec parity: loading raw decoder");
+        let raw_pcm = {
+            let decoder = CodecCheckpoint::load(&raw).unwrap();
+            decoder.decode(&codes, 2).unwrap()
+        };
+        assert_eq!(raw_pcm.len(), 2 * 1_920);
+        assert!(raw_pcm.iter().all(|sample| sample.is_finite()));
+        eprintln!("codec parity: loading canonical decoder");
+        let canonical_pcm = {
+            let decoder = CodecCheckpoint::load_fttsq(&canonical).unwrap();
+            decoder.decode(&codes, 2).unwrap()
+        };
+        let bits = |pcm: &[f32]| {
+            pcm.iter()
+                .map(|sample| sample.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&canonical_pcm), bits(&raw_pcm), "all decoded PCM bits");
+        eprintln!(
+            "codec parity: {} learned ids and {} PCM samples are bit-identical",
+            codes.len(),
+            raw_pcm.len()
+        );
+    }
 
     #[test]
     fn gathered_icl_reference_matches_whole_table_widening_for_repeated_codes_and_roundoff() {

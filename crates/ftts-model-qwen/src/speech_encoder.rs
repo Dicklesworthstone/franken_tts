@@ -44,8 +44,9 @@ use std::path::Path;
 
 use ftts_kernels::f32ref;
 
-use crate::checkpoint::{CheckpointError, FileStore, TensorStore};
+use crate::checkpoint::{CheckpointError, CodecArtifactStore, FileStore, TensorStore};
 use crate::codec::{MaterializedCodebook, codec_rope_rows, gelu};
+use ftts_artifacts::fttsq::MappedFttsq;
 use ftts_artifacts::safetensors::SafetensorsFile;
 
 /// Input/output sample rate the encoder is defined at.
@@ -340,7 +341,45 @@ impl SpeechEncoder {
     ///
     /// As [`SpeechEncoder::load`].
     pub fn load_from_file(file: &SafetensorsFile, label: &Path) -> Result<Self, CheckpointError> {
-        let store = FileStore(file);
+        Self::load_from_store(&FileStore(file), label)
+    }
+
+    /// Hydrate from a digest-verified canonical artifact containing the original
+    /// `encoder.*` F32 tensors. A codec-only sidecar and a combined model artifact
+    /// use the same names and arithmetic; decoder and talker tensors are not hydrated.
+    ///
+    /// # Errors
+    ///
+    /// If artifact integrity fails or an encoder tensor is missing, mis-shaped,
+    /// non-finite, or stored at a precision other than the pinned codec's F32.
+    pub fn load_fttsq(path: &Path) -> Result<Self, CheckpointError> {
+        let artifact = crate::checkpoint::open_fttsq(path)?;
+        Self::load_fttsq_mapped(&artifact, path)
+    }
+
+    /// [`SpeechEncoder::load_fttsq`] over an already-verified mapping, so callers
+    /// can reuse the speaker/talker mapping without reopening or rehashing it.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpeechEncoder::load_fttsq`], excluding integrity checks already
+    /// performed when the mapping was opened.
+    pub fn load_fttsq_mapped(
+        artifact: &MappedFttsq,
+        label: &Path,
+    ) -> Result<Self, CheckpointError> {
+        Self::load_from_store(&CodecArtifactStore(artifact), label)
+    }
+
+    /// Hydrate from individually supplied tensors, including a streaming store
+    /// whose values move directly into the encoder. The encoder consumes only
+    /// the first 16 code groups used by Qwen reference conditioning.
+    ///
+    /// # Errors
+    ///
+    /// If a required tensor is unavailable, has the wrong element count, or a
+    /// codebook cannot be materialized.
+    pub fn load_from_store(store: &dyn TensorStore, label: &Path) -> Result<Self, CheckpointError> {
         let take = |name: &str| store.take_widened(label, name);
         let conv = |prefix: &str,
                     out_channels: usize,
