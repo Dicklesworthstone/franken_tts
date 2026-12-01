@@ -7,6 +7,7 @@ pub(crate) mod card;
 pub mod diagnostics;
 mod error;
 mod pronunciation;
+mod reference_source;
 mod provenance;
 #[cfg(unix)]
 mod raw_output;
@@ -3573,7 +3574,8 @@ fn run_enroll(
     // Decode once. Diagnostics state what was measured BEFORE the user hears any defect in
     // their clone; the usability gate refuses structurally unusable input (no speech at all)
     // with exit 8 unless --force says otherwise.
-    let raw_pcm = synth::decode_reference_audio_any(Path::new(&args.reference_audio))?;
+    let source = reference_source::ReferenceSource::capture(&args.reference_audio)?;
+    let raw_pcm = synth::decode_reference_audio_any(&args.reference_audio)?;
     let candidates = if args.select_segment {
         segments::ranked(&raw_pcm)
     } else {
@@ -3628,6 +3630,7 @@ fn run_enroll(
     let assessment = transcript.as_deref().map(|text| {
         assess_enrollment_transcript(args, text, raw_pcm.len(), speech_samples as f64 / 24_000.0)
     });
+    let source_hash = source.verified_digest()?;
     let resolved = resolve_enroll_pack_mode(args.mode, assessment.as_ref(), privacy)?;
     if matches!(resolved, ResolvedEnrollMode::Quality) {
         bundle.require_enrollment_codec()?;
@@ -3656,12 +3659,6 @@ fn run_enroll(
     }
     .map_err(|error| FttsError::Generic(format!("cannot write transcript assessment: {error}")))?;
 
-    let source_bytes = std::fs::read(&args.reference_audio).map_err(|error| {
-        FttsError::Input(format!(
-            "cannot read reference {}: {error}",
-            args.reference_audio.display()
-        ))
-    })?;
     let (speaker, cleaned_pcm) = synth::enroll_outputs_from_reference_pcm(
         &bundle,
         raw_pcm,
@@ -3773,7 +3770,7 @@ fn run_enroll(
         },
         provenance: ftts_artifacts::voice::Provenance {
             engine: format!("ftts {}", env!("CARGO_PKG_VERSION")),
-            source_audio_sha256: Some(ftts_artifacts::sha256::hex_digest(&source_bytes)),
+            source_audio_sha256: Some(source_hash),
             source_frames: None,
         },
         embedding: speaker,

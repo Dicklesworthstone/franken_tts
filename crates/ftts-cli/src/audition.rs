@@ -329,29 +329,10 @@ fn check_cancelled(state: &CancelState) -> Result<(), FttsError> {
     }
 }
 
-fn source_digest(path: &Path) -> Result<String, FttsError> {
-    sha256::hex_digest_file(path)
-        .map_err(|error| FttsError::Input(format!("cannot hash reference recording: {error}")))
-}
-
 fn read_source(path: &Path, source_id: usize) -> Result<(AuditionSource, Vec<f32>), FttsError> {
-    let source_metadata = fs::metadata(path).map_err(|error| {
-        FttsError::Input(format!("cannot inspect reference recording: {error}"))
-    })?;
-    if !source_metadata.is_file() {
-        return Err(FttsError::Input(
-            "audition reference must be a local regular file".to_owned(),
-        ));
-    }
-    let source_hash = source_digest(path)?;
+    let source = crate::reference_source::ReferenceSource::capture(path)?;
     let pcm = synth::decode_reference_audio(path)?;
-    // The decoder opens the container separately. Refuse a source changed while
-    // decoding rather than recording a hash for audio that was not enrolled.
-    if source_digest(path)? != source_hash {
-        return Err(FttsError::Input(
-            "reference recording changed while decoding; retry with an unchanged file".to_owned(),
-        ));
-    }
+    let source_hash = source.verified_digest()?;
     Ok((
         AuditionSource {
             source_id,
@@ -932,7 +913,6 @@ mod tests {
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_eq!(source_digest(&path).unwrap(), digest);
         assert!(write_new(&path, b"replacement").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"abc");
         assert!(require_new_destination(&directory).is_err());
