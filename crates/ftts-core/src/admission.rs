@@ -220,6 +220,16 @@ pub enum AdmissionRejection {
         /// The ceiling.
         ceiling: u64,
     },
+    /// A continuation's enlarged prefill would leave no context for another frame.
+    /// Already-generated frames remain part of the utterance even after output is drained.
+    ContinuationExceedsContext {
+        /// Prefill positions after the proposed append.
+        prompt_tokens: u64,
+        /// Frames already generated before the proposed append.
+        generated_frames: u64,
+        /// The context ceiling.
+        ceiling: u64,
+    },
     /// The caller asked for zero frames; there is nothing to synthesize.
     NoFramesRequested,
     /// Predicted peak memory exceeds the budget.
@@ -257,6 +267,16 @@ impl fmt::Display for AdmissionRejection {
                 f,
                 "target text is {text_tokens} tokens but the utterance ceiling is {ceiling}; \
                  split the text into shorter utterances"
+            ),
+            Self::ContinuationExceedsContext {
+                prompt_tokens,
+                generated_frames,
+                ceiling,
+            } => write!(
+                f,
+                "continuation requires {prompt_tokens} prefill positions after {generated_frames} \
+                 generated frames, leaving no generation room under the {ceiling} token context \
+                 ceiling; start a new utterance"
             ),
             Self::NoFramesRequested => {
                 f.write_str("max_new_tokens is 0; there is nothing to synthesize")

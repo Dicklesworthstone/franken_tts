@@ -32,7 +32,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::{
     CodeFrame, EngineError, FrameGenerator, GenerationError, PreparedText, UtteranceStart,
-    batching::{BatchSchedulerConfig, BatchTextUpdate, StreamId, StreamStatus},
+    admission::{AdmissionPlan, AdmissionPolicy},
+    batching::{BatchAdmission, BatchSchedulerConfig, BatchTextUpdate, StreamId, StreamStatus},
 };
 
 /// Outcome of a speculative draft-and-verify step for one stream.
@@ -93,6 +94,8 @@ pub struct RaggedStream<G: SpeculativeFrameGenerator> {
     generator: G,
     status: StreamStatus,
     failure: Option<GenerationError>,
+    admission: Option<BatchAdmission>,
+    generated_frames: usize,
     lane: StreamLane,
     code_frames: Vec<CodeFrame>,
     speculation_enabled: bool,
@@ -109,6 +112,8 @@ impl<G: SpeculativeFrameGenerator> RaggedStream<G> {
             generator,
             status: StreamStatus::Queued,
             failure: None,
+            admission: None,
+            generated_frames: 0,
             lane: StreamLane::BlockVerify,
             code_frames: Vec::new(),
             speculation_enabled,
@@ -145,7 +150,23 @@ impl<G: SpeculativeFrameGenerator> RaggedStream<G> {
     /// Number of code frames emitted.
     #[must_use]
     pub fn frames_emitted(&self) -> usize {
-        self.code_frames.len()
+        self.generated_frames
+    }
+
+    /// The current accepted resource plan, including any continuation extensions.
+    #[must_use]
+    pub fn admission_plan(&self) -> Option<AdmissionPlan> {
+        self.admission.map(|admission| admission.plan)
+    }
+
+    fn record_frame(&mut self, frame: CodeFrame) {
+        self.code_frames.push(frame);
+        self.generated_frames += 1;
+        self.lane = StreamLane::BlockVerify;
+        let plan = self.admission.expect("scheduled stream is admitted").plan;
+        if self.generated_frames as u64 == plan.predicted_max_frames {
+            self.status = StreamStatus::FrameCapReached;
+        }
     }
 
     /// Reference to completed code frames.
@@ -205,6 +226,7 @@ impl RaggedSchedulerMetrics {
 /// Ragged FrankenMTP x Continuous Batching joint scheduler (Dual-Lane).
 pub struct RaggedBatchScheduler<G: SpeculativeFrameGenerator> {
     config: BatchSchedulerConfig,
+    admission_policy: AdmissionPolicy,
     streams: BTreeMap<StreamId, RaggedStream<G>>,
     ready_queue: VecDeque<StreamId>,
     next_stream_id: u64,
@@ -212,11 +234,22 @@ pub struct RaggedBatchScheduler<G: SpeculativeFrameGenerator> {
 }
 
 impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
-    /// Creates a new dual-lane ragged scheduler.
+    /// Creates a dual-lane scheduler with the default per-stream resource limits.
     #[must_use]
     pub fn new(config: BatchSchedulerConfig) -> Self {
+        Self::with_admission_policy(config, AdmissionPolicy::default())
+    }
+
+    /// Creates a scheduler with explicit per-stream memory, context, and frame limits.
+    /// Both speculative verification and sequential repair obey the same admitted cap.
+    #[must_use]
+    pub fn with_admission_policy(
+        config: BatchSchedulerConfig,
+        admission_policy: AdmissionPolicy,
+    ) -> Self {
         Self {
             config,
+            admission_policy,
             streams: BTreeMap::new(),
             ready_queue: VecDeque::new(),
             next_stream_id: 1,
@@ -240,17 +273,52 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
     }
 
     /// Admits a new stream with optional speculative decoding.
+    /// Resource checks use the generator's actual prompt geometry before prefill.
     pub fn admit(
+        &mut self,
+        generator: G,
+        prepared: &PreparedText,
+        start_mode: UtteranceStart,
+        speculation_enabled: bool,
+    ) -> Result<StreamId, EngineError> {
+        self.admit_with_policy(
+            generator,
+            prepared,
+            start_mode,
+            speculation_enabled,
+            self.admission_policy,
+        )
+    }
+
+    /// Admits within a caller's existing resource reservation, such as a server ticket.
+    /// Actual prompt geometry is checked before prefill. Verification, repair, and subsequent
+    /// text appends remain within both the reservation and the scheduler's own resource limits.
+    /// The caller owns the server ticket and releases it after retiring the stream.
+    pub fn admit_reserved(
+        &mut self,
+        generator: G,
+        prepared: &PreparedText,
+        start_mode: UtteranceStart,
+        speculation_enabled: bool,
+        reservation: AdmissionPlan,
+    ) -> Result<StreamId, EngineError> {
+        let policy = BatchAdmission::reserved_policy(self.admission_policy, reservation)?;
+        self.admit_with_policy(generator, prepared, start_mode, speculation_enabled, policy)
+    }
+
+    fn admit_with_policy(
         &mut self,
         mut generator: G,
         prepared: &PreparedText,
         start_mode: UtteranceStart,
         speculation_enabled: bool,
+        policy: AdmissionPolicy,
     ) -> Result<StreamId, EngineError> {
         if self.streams.len() >= self.config.max_admitted_streams {
             return Err(EngineError::Busy);
         }
 
+        let admission = BatchAdmission::new(policy, &generator, prepared, start_mode)?;
         generator
             .begin_utterance(prepared, start_mode)
             .map_err(EngineError::Generation)?;
@@ -259,6 +327,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         self.next_stream_id += 1;
 
         let mut stream = RaggedStream::new(id, generator, speculation_enabled);
+        stream.admission = Some(admission);
         stream.status = StreamStatus::Active;
         self.streams.insert(id, stream);
         self.ready_queue.push_back(id);
@@ -267,6 +336,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
     }
 
     /// Appends prepared continuation text. New speech input resumes a stalled stream.
+    /// Resource refusal leaves its accepted text, cap, and queue position unchanged.
     pub fn append_text(
         &mut self,
         id: StreamId,
@@ -293,6 +363,8 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
             &mut stream.generator,
             &mut stream.status,
             stream.failure.as_ref(),
+            &mut stream.admission,
+            stream.generated_frames,
             id,
             &mut self.ready_queue,
         )
@@ -322,13 +394,19 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         self.streams.get(&id).and_then(RaggedStream::error)
     }
 
+    /// Returns the accepted plan for a managed stream, including continuation extensions.
+    #[must_use]
+    pub fn stream_admission(&self, id: StreamId) -> Option<AdmissionPlan> {
+        self.streams.get(&id).and_then(RaggedStream::admission_plan)
+    }
+
     /// Takes completed frames for a stream, including frames emitted before failure.
     pub fn take_frames(&mut self, id: StreamId) -> Option<Vec<CodeFrame>> {
         self.streams.get_mut(&id).map(|s| s.take_code_frames())
     }
 
-    /// Removes a finished, cancelled, or failed stream and releases its admission slot.
-    /// The returned stream retains any undrained frames and its original failure.
+    /// Removes a terminal stream and releases its admission slot.
+    /// The returned stream retains its frames, admission plan, and outcome.
     pub fn retire(&mut self, id: StreamId) -> Option<RaggedStream<G>> {
         if let Some(stream) = self.streams.get(&id)
             && stream.status.is_terminal()
@@ -387,7 +465,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
 
             match stream.generator.step_speculative_block() {
                 Ok(SpeculativeStepOutcome::FullAccept(frame)) => {
-                    stream.code_frames.push(frame);
+                    stream.record_frame(frame);
                     stream.full_accept_count += 1;
                     self.metrics.lane1_full_accepts += 1;
                     self.metrics.total_frames_completed += 1;
@@ -466,10 +544,11 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
                                 .step_repair_depth(*next_depth, partial_codes)
                             {
                                 Ok(Some(completed_frame)) => {
-                                    stream.code_frames.push(completed_frame);
-                                    stream.lane = StreamLane::BlockVerify;
+                                    stream.record_frame(completed_frame);
                                     self.metrics.total_frames_completed += 1;
-                                    self.ready_queue.push_back(id);
+                                    if stream.status == StreamStatus::Active {
+                                        self.ready_queue.push_back(id);
+                                    }
                                 }
                                 Ok(None) if *next_depth == 15 => {
                                     let error = GenerationError::new(
@@ -526,6 +605,9 @@ mod tests {
         speculative_accept_depths: Vec<usize>,
         /// When present, wait for more speech input at this frame.
         text_limit: Option<usize>,
+        geometry: Option<crate::PromptGeometry>,
+        forbid_begin: bool,
+        append_calls: usize,
     }
 
     impl ConfigurableSpecGenerator {
@@ -536,16 +618,33 @@ mod tests {
                 current_frame: 0,
                 speculative_accept_depths: spec_depths,
                 text_limit: None,
+                geometry: None,
+                forbid_begin: false,
+                append_calls: 0,
             }
         }
     }
 
     impl FrameGenerator for ConfigurableSpecGenerator {
+        fn prompt_geometry(
+            &self,
+            prepared: &PreparedText,
+            _mode: UtteranceStart,
+        ) -> Result<crate::PromptGeometry, GenerationError> {
+            Ok(self.geometry.unwrap_or_else(|| {
+                crate::PromptGeometry::for_text_tokens(prepared.token_ids.len() as u64)
+            }))
+        }
+
         fn begin_utterance(
             &mut self,
             _prepared: &PreparedText,
             _mode: UtteranceStart,
         ) -> Result<(), GenerationError> {
+            assert!(
+                !self.forbid_begin,
+                "rejected input must never reach prefill"
+            );
             self.current_frame = 0;
             Ok(())
         }
@@ -558,6 +657,7 @@ mod tests {
         fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
             let added = self.appended_text_tokens(prepared)? as usize;
             assert!(added > 0, "a wrapper alone must never reach the generator");
+            self.append_calls += 1;
             if let Some(limit) = &mut self.text_limit {
                 *limit += added;
             }
@@ -662,6 +762,271 @@ mod tests {
     }
 
     #[test]
+    fn ragged_resource_refusal_precedes_prefill_and_leaves_capacity_available() {
+        let mut policy = AdmissionPolicy {
+            max_new_tokens: 4,
+            kv_dtype: crate::admission::KvDtype::Bf16,
+            ..Default::default()
+        };
+        policy.budget_bytes = policy.admit(10).unwrap().predicted_peak_bytes;
+        let mut scheduler =
+            RaggedBatchScheduler::with_admission_policy(fault_test_config(2, 1), policy);
+        for speculation_enabled in [true, false] {
+            let mut generator = ConfigurableSpecGenerator::new(1, 1, vec![16]);
+            generator.forbid_begin = true;
+            generator.geometry = Some(crate::PromptGeometry {
+                prefill_positions: 10,
+                kv_dtype: Some(crate::admission::KvDtype::F32),
+                continuation_prefills_text: false,
+            });
+            assert!(matches!(
+                scheduler.admit(
+                    generator,
+                    &sample_prep(),
+                    UtteranceStart::Fresh,
+                    speculation_enabled
+                ),
+                Err(EngineError::ResourceAdmission(_))
+            ));
+            assert_eq!(scheduler.step_quantum().unwrap(), 0);
+        }
+        let id = scheduler
+            .admit(
+                ConfigurableSpecGenerator::new(2, 1, vec![16]),
+                &sample_prep(),
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+        assert_eq!(id, StreamId(1));
+        assert_eq!(
+            scheduler.stream_admission(id),
+            Some(policy.admit(3).unwrap())
+        );
+
+        let mut zero = RaggedBatchScheduler::with_admission_policy(
+            fault_test_config(1, 1),
+            AdmissionPolicy {
+                max_new_tokens: 0,
+                ..policy
+            },
+        );
+        let mut generator = ConfigurableSpecGenerator::new(3, 1, vec![16]);
+        generator.forbid_begin = true;
+        assert_eq!(
+            zero.admit(generator, &sample_prep(), UtteranceStart::Fresh, true),
+            Err(EngineError::ResourceAdmission(
+                crate::admission::AdmissionRejection::NoFramesRequested
+            ))
+        );
+    }
+
+    #[test]
+    fn ragged_caps_all_execution_lanes_after_output_is_drained() {
+        let mut scheduler = RaggedBatchScheduler::with_admission_policy(
+            fault_test_config(4, 4),
+            AdmissionPolicy {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        );
+        let ids: Vec<_> = [(16, true), (8, true), (0, false)]
+            .into_iter()
+            .enumerate()
+            .map(|(n, (depth, enabled))| {
+                scheduler
+                    .admit(
+                        ConfigurableSpecGenerator::new(n, 99, vec![depth; 2]),
+                        &sample_prep(),
+                        UtteranceStart::Fresh,
+                        enabled,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let short = scheduler
+            .admit(
+                ConfigurableSpecGenerator::new(4, 1, vec![16]),
+                &sample_prep(),
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+        let mut output = vec![Vec::new(); ids.len()];
+        for _ in 0..2 {
+            scheduler.step_quantum().unwrap();
+            for (n, id) in ids.iter().enumerate() {
+                output[n].extend(scheduler.take_frames(*id).unwrap());
+            }
+        }
+        assert_eq!(scheduler.stream_status(short), Some(StreamStatus::Finished));
+        for (n, id) in ids.into_iter().enumerate() {
+            assert_eq!(output[n], sequential_frames(n, 2));
+            assert_eq!(
+                scheduler.stream_status(id),
+                Some(StreamStatus::FrameCapReached)
+            );
+            assert!(scheduler.finish_text(id).is_err());
+            let retired = scheduler.retire(id).unwrap();
+            assert_eq!(retired.frames_emitted(), 2);
+            assert!(retired.code_frames().is_empty());
+            assert_eq!(retired.admission_plan().unwrap().predicted_max_frames, 2);
+        }
+        assert_eq!(scheduler.step_quantum().unwrap(), 0);
+        assert_eq!(scheduler.metrics().total_frames_completed, 7);
+        assert_eq!(scheduler.metrics().total_repair_steps, 48);
+    }
+
+    #[test]
+    fn ragged_reservation_and_scheduler_caps_both_constrain_each_lane() {
+        for (reserved_cap, scheduler_cap) in [(1, 5), (5, 2)] {
+            for enabled in [true, false] {
+                let reservation = AdmissionPolicy {
+                    max_new_tokens: reserved_cap,
+                    ..Default::default()
+                }
+                .admit(3)
+                .unwrap();
+                let mut scheduler = RaggedBatchScheduler::with_admission_policy(
+                    fault_test_config(1, 1),
+                    AdmissionPolicy {
+                        max_new_tokens: scheduler_cap,
+                        ..Default::default()
+                    },
+                );
+                let id = scheduler
+                    .admit_reserved(
+                        ConfigurableSpecGenerator::new(1, 99, vec![16; 5]),
+                        &sample_prep(),
+                        UtteranceStart::Fresh,
+                        enabled,
+                        reservation,
+                    )
+                    .unwrap();
+                let cap = reserved_cap.min(scheduler_cap);
+                for _ in 0..cap {
+                    scheduler.step_quantum().unwrap();
+                }
+                assert_eq!(scheduler.step_quantum().unwrap(), 0);
+                assert_eq!(
+                    scheduler.stream_status(id),
+                    Some(StreamStatus::FrameCapReached)
+                );
+                let stream = scheduler.retire(id).unwrap();
+                assert_eq!(stream.code_frames(), sequential_frames(1, cap as usize));
+                assert!(
+                    stream.admission_plan().unwrap().predicted_peak_bytes
+                        <= reservation.predicted_peak_bytes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ragged_stalled_continuation_resumes_only_after_successful_readmission() {
+        let mut policy = AdmissionPolicy::default();
+        policy.budget_bytes = policy
+            .admit_with_text_tokens(10, 5)
+            .unwrap()
+            .predicted_peak_bytes;
+        let mut scheduler =
+            RaggedBatchScheduler::with_admission_policy(fault_test_config(2, 2), policy);
+        let mut generator = ConfigurableSpecGenerator::new(1, 5, vec![16, 8]);
+        generator.text_limit = Some(1);
+        generator.geometry = Some(crate::PromptGeometry {
+            prefill_positions: 10,
+            kv_dtype: Some(crate::admission::KvDtype::F32),
+            continuation_prefills_text: false,
+        });
+        let id = scheduler
+            .admit(
+                generator,
+                &sample_prep(),
+                UtteranceStart::Continuation,
+                true,
+            )
+            .unwrap();
+        scheduler.step_quantum().unwrap();
+        scheduler.take_frames(id).unwrap();
+        scheduler.step_quantum().unwrap();
+        let initial = scheduler.stream_admission(id).unwrap();
+        assert_eq!(initial.predicted_max_frames, 76);
+        let mut rejected = sample_prep();
+        rejected.token_ids.push(4);
+        assert!(matches!(
+            scheduler.append_text(id, &rejected),
+            Err(EngineError::ResourceAdmission(_))
+        ));
+        assert_eq!(scheduler.streams[&id].generator.append_calls, 0);
+        assert_eq!(scheduler.stream_admission(id), Some(initial));
+        assert_eq!(
+            scheduler.stream_status(id),
+            Some(StreamStatus::AwaitingText)
+        );
+        assert_eq!(scheduler.step_quantum().unwrap(), 0);
+
+        scheduler.append_text(id, &sample_prep()).unwrap();
+        assert_eq!(
+            scheduler.stream_admission(id).unwrap(),
+            policy.admit_with_text_tokens(10, 5).unwrap()
+        );
+        assert_eq!(scheduler.ready_queue, VecDeque::from([id]));
+        scheduler.step_quantum().unwrap();
+        assert_eq!(
+            scheduler.take_frames(id).unwrap(),
+            sequential_frames(1, 2)[1..]
+        );
+        assert_eq!(scheduler.streams[&id].frames_emitted(), 2);
+    }
+
+    #[test]
+    fn ragged_continuation_preserves_context_for_generated_frames() {
+        let mut scheduler = RaggedBatchScheduler::with_admission_policy(
+            fault_test_config(1, 1),
+            AdmissionPolicy {
+                budget_bytes: u64::MAX,
+                max_new_tokens: 6,
+                ..Default::default()
+            },
+        );
+        let mut generator = ConfigurableSpecGenerator::new(1, 99, vec![8; 5]);
+        generator.geometry = Some(crate::PromptGeometry::for_text_tokens(
+            crate::admission::MAX_CONTEXT_TOKENS - 6,
+        ));
+        let id = scheduler
+            .admit(
+                generator,
+                &sample_prep(),
+                UtteranceStart::Continuation,
+                true,
+            )
+            .unwrap();
+        for _ in 0..4 {
+            scheduler.step_quantum().unwrap();
+            scheduler.take_frames(id).unwrap();
+        }
+        assert!(matches!(
+            scheduler.append_text(id, &sample_prep()),
+            Err(EngineError::ResourceAdmission(
+                crate::admission::AdmissionRejection::ContinuationExceedsContext {
+                    generated_frames: 4,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(scheduler.streams[&id].generator.append_calls, 0);
+        let mut accepted = sample_prep();
+        accepted.token_ids.truncate(2);
+        scheduler.append_text(id, &accepted).unwrap();
+        scheduler.step_quantum().unwrap();
+        assert_eq!(
+            scheduler.stream_status(id),
+            Some(StreamStatus::FrameCapReached)
+        );
+        assert_eq!(scheduler.retire(id).unwrap().frames_emitted(), 5);
+    }
+
+    #[test]
     fn stalled_streams_resume_once_on_speech_or_finish_and_can_cancel_between_frames() {
         let text = sample_prep();
         let mut scheduler = RaggedBatchScheduler::new(fault_test_config(3, 3));
@@ -680,11 +1045,17 @@ mod tests {
         wrappers.token_ids.truncate(1);
         scheduler.append_text(resume, &wrappers).unwrap();
         assert_eq!(scheduler.step_quantum().unwrap(), 0);
-        assert_eq!(scheduler.stream_status(resume), Some(StreamStatus::AwaitingText));
+        assert_eq!(
+            scheduler.stream_status(resume),
+            Some(StreamStatus::AwaitingText)
+        );
         assert!(scheduler.cancel(cancel));
         assert!(!scheduler.cancel(cancel));
         assert!(scheduler.finish_text(cancel).is_err());
-        assert_eq!(scheduler.retire(cancel).unwrap().code_frames(), sequential_frames(2, 1));
+        assert_eq!(
+            scheduler.retire(cancel).unwrap().code_frames(),
+            sequential_frames(2, 1)
+        );
 
         scheduler.finish_text(finish).unwrap();
         scheduler.append_text(resume, &text).unwrap();
@@ -692,15 +1063,33 @@ mod tests {
         scheduler.step_quantum().unwrap();
         scheduler.step_quantum().unwrap();
         scheduler.step_quantum().unwrap();
-        assert_eq!(scheduler.stream_status(resume), Some(StreamStatus::AwaitingText));
-        assert_eq!(scheduler.take_frames(resume).unwrap(), sequential_frames(0, 3));
+        assert_eq!(
+            scheduler.stream_status(resume),
+            Some(StreamStatus::AwaitingText)
+        );
+        assert_eq!(
+            scheduler.take_frames(resume).unwrap(),
+            sequential_frames(0, 3)
+        );
         scheduler.finish_text(resume).unwrap();
         scheduler.step_quantum().unwrap();
         scheduler.step_quantum().unwrap();
-        assert_eq!(scheduler.stream_status(finish), Some(StreamStatus::Finished));
-        assert_eq!(scheduler.take_frames(finish).unwrap(), sequential_frames(1, 4));
-        assert_eq!(scheduler.stream_status(resume), Some(StreamStatus::Finished));
-        assert_eq!(scheduler.take_frames(resume).unwrap(), sequential_frames(0, 4)[3..]);
+        assert_eq!(
+            scheduler.stream_status(finish),
+            Some(StreamStatus::Finished)
+        );
+        assert_eq!(
+            scheduler.take_frames(finish).unwrap(),
+            sequential_frames(1, 4)
+        );
+        assert_eq!(
+            scheduler.stream_status(resume),
+            Some(StreamStatus::Finished)
+        );
+        assert_eq!(
+            scheduler.take_frames(resume).unwrap(),
+            sequential_frames(0, 4)[3..]
+        );
 
         let next = scheduler
             .admit(
@@ -1078,7 +1467,11 @@ mod tests {
             }
             scheduler.step_quantum().unwrap();
         }
-        assert_eq!(scheduler.active_stream_count(), 0, "healthy streams stranded");
+        assert_eq!(
+            scheduler.active_stream_count(),
+            0,
+            "healthy streams stranded"
+        );
     }
 
     #[test]
@@ -1131,8 +1524,14 @@ mod tests {
         assert_eq!(error, GenerationError::new("verify failed"));
         assert_eq!(scheduler.stream_status(failed), Some(StreamStatus::Failed));
         assert_eq!(scheduler.stream_error(failed), Some(&error));
-        assert_eq!(scheduler.streams[&full].code_frames(), sequential_frames(1, 1));
-        assert_eq!(scheduler.streams[&repair].code_frames(), sequential_frames(3, 1));
+        assert_eq!(
+            scheduler.streams[&full].code_frames(),
+            sequential_frames(1, 1)
+        );
+        assert_eq!(
+            scheduler.streams[&repair].code_frames(),
+            sequential_frames(3, 1)
+        );
         assert!(scheduler.streams[&waiting].code_frames().is_empty());
         assert_eq!(
             scheduler.ready_queue,
@@ -1153,9 +1552,18 @@ mod tests {
         );
 
         finish_healthy(&mut scheduler);
-        assert_eq!(scheduler.take_frames(full).unwrap(), sequential_frames(1, 2));
-        assert_eq!(scheduler.take_frames(repair).unwrap(), sequential_frames(3, 2));
-        assert_eq!(scheduler.take_frames(waiting).unwrap(), sequential_frames(4, 1));
+        assert_eq!(
+            scheduler.take_frames(full).unwrap(),
+            sequential_frames(1, 2)
+        );
+        assert_eq!(
+            scheduler.take_frames(repair).unwrap(),
+            sequential_frames(3, 2)
+        );
+        assert_eq!(
+            scheduler.take_frames(waiting).unwrap(),
+            sequential_frames(4, 1)
+        );
         assert!(scheduler.take_frames(failed).unwrap().is_empty());
         assert_eq!(scheduler.streams[&failed].generator.verify_calls, 1);
         assert_eq!(scheduler.metrics().total_frames_completed, 5);
@@ -1215,14 +1623,23 @@ mod tests {
                 assert_eq!(error, GenerationError::new("repair failed"));
                 assert_eq!(scheduler.stream_status(failed), Some(StreamStatus::Failed));
                 assert_eq!(scheduler.stream_error(failed), Some(&error));
-                assert!(matches!(scheduler.streams[&failed].lane, StreamLane::BlockVerify));
+                assert!(matches!(
+                    scheduler.streams[&failed].lane,
+                    StreamLane::BlockVerify
+                ));
                 assert_eq!(
                     scheduler.streams[&failed].code_frames(),
                     sequential_frames(10, 1),
                     "completed frames survive; mutated partial repair output is discarded"
                 );
-                assert_eq!(scheduler.streams[&repair].code_frames(), sequential_frames(11, 2));
-                assert_eq!(scheduler.streams[&full].code_frames(), sequential_frames(12, 2));
+                assert_eq!(
+                    scheduler.streams[&repair].code_frames(),
+                    sequential_frames(11, 2)
+                );
+                assert_eq!(
+                    scheduler.streams[&full].code_frames(),
+                    sequential_frames(12, 2)
+                );
                 assert_eq!(scheduler.ready_queue, VecDeque::from([full, repair]));
                 assert_eq!(scheduler.active_stream_count(), 2);
                 assert_eq!(scheduler.metrics().total_quanta, 2);
@@ -1271,9 +1688,18 @@ mod tests {
                     .unwrap();
                 assert_eq!(scheduler.active_stream_count(), 3);
                 finish_healthy(&mut scheduler);
-                assert_eq!(scheduler.take_frames(repair).unwrap(), sequential_frames(11, 2));
-                assert_eq!(scheduler.take_frames(full).unwrap(), sequential_frames(12, 2));
-                assert_eq!(scheduler.take_frames(replacement).unwrap(), sequential_frames(13, 1));
+                assert_eq!(
+                    scheduler.take_frames(repair).unwrap(),
+                    sequential_frames(11, 2)
+                );
+                assert_eq!(
+                    scheduler.take_frames(full).unwrap(),
+                    sequential_frames(12, 2)
+                );
+                assert_eq!(
+                    scheduler.take_frames(replacement).unwrap(),
+                    sequential_frames(13, 1)
+                );
                 assert_eq!(scheduler.metrics().total_frames_completed, 6);
                 assert_eq!(scheduler.metrics().total_streams_failed, 1);
             }
@@ -1330,7 +1756,10 @@ mod tests {
             (3, "second verify"),
             (4, "early repair"),
         ] {
-            assert_eq!(scheduler.stream_status(ids[index]), Some(StreamStatus::Failed));
+            assert_eq!(
+                scheduler.stream_status(ids[index]),
+                Some(StreamStatus::Failed)
+            );
             assert_eq!(
                 scheduler.stream_error(ids[index]),
                 Some(&GenerationError::new(message))
@@ -1348,8 +1777,14 @@ mod tests {
 
         // Surviving generators must produce exactly one next frame, with no retries.
         assert_eq!(scheduler.step_quantum().unwrap(), 2);
-        assert_eq!(scheduler.streams[&ids[1]].code_frames(), sequential_frames(21, 2));
-        assert_eq!(scheduler.streams[&ids[5]].code_frames(), sequential_frames(25, 2));
+        assert_eq!(
+            scheduler.streams[&ids[1]].code_frames(),
+            sequential_frames(21, 2)
+        );
+        assert_eq!(
+            scheduler.streams[&ids[5]].code_frames(),
+            sequential_frames(25, 2)
+        );
         finish_healthy(&mut scheduler);
         assert_eq!(scheduler.metrics().total_frames_completed, 4);
         assert_eq!(scheduler.metrics().total_streams_failed, 4);
@@ -1463,29 +1898,47 @@ mod tests {
                 FailurePoint::InvalidPartialDepth(depth) => GenerationError::new(format!(
                     "partial acceptance depth {depth} is outside repair depths 0..16"
                 )),
-                FailurePoint::IncompleteRepair => GenerationError::new(
-                    "sequential repair did not complete its frame at depth 15",
-                ),
+                FailurePoint::IncompleteRepair => {
+                    GenerationError::new("sequential repair did not complete its frame at depth 15")
+                }
                 _ => unreachable!(),
             };
             assert_eq!(error, expected);
             assert_eq!(scheduler.stream_error(failed), Some(&expected));
             assert_eq!(scheduler.stream_status(failed), Some(StreamStatus::Failed));
             assert!(scheduler.streams[&failed].code_frames().is_empty());
-            assert!(matches!(scheduler.streams[&failed].lane, StreamLane::BlockVerify));
+            assert!(matches!(
+                scheduler.streams[&failed].lane,
+                StreamLane::BlockVerify
+            ));
             assert_eq!(scheduler.ready_queue, VecDeque::from([full, repair]));
-            assert_eq!(scheduler.streams[&full].code_frames(), sequential_frames(40, 1));
-            assert_eq!(scheduler.streams[&repair].code_frames(), sequential_frames(42, 1));
+            assert_eq!(
+                scheduler.streams[&full].code_frames(),
+                sequential_frames(40, 1)
+            );
+            assert_eq!(
+                scheduler.streams[&repair].code_frames(),
+                sequential_frames(42, 1)
+            );
             assert_eq!(scheduler.metrics().total_frames_completed, 2);
             assert_eq!(scheduler.metrics().total_streams_failed, 1);
-            assert_eq!(scheduler.metrics().total_repair_steps, 1 + failed_repair_steps);
+            assert_eq!(
+                scheduler.metrics().total_repair_steps,
+                1 + failed_repair_steps
+            );
             assert_eq!(
                 scheduler.metrics().lane2_repair_frames,
                 if failed_repair_steps == 0 { 1 } else { 2 }
             );
             finish_healthy(&mut scheduler);
-            assert_eq!(scheduler.take_frames(full).unwrap(), sequential_frames(40, 2));
-            assert_eq!(scheduler.take_frames(repair).unwrap(), sequential_frames(42, 2));
+            assert_eq!(
+                scheduler.take_frames(full).unwrap(),
+                sequential_frames(40, 2)
+            );
+            assert_eq!(
+                scheduler.take_frames(repair).unwrap(),
+                sequential_frames(42, 2)
+            );
             assert_eq!(scheduler.streams[&failed].generator.verify_calls, 1);
             assert_eq!(
                 scheduler.streams[&failed].generator.repair_calls.len() as u64,

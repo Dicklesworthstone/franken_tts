@@ -10,13 +10,15 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use ftts_core::{
-    CodeFrame, FrameGenerator, FrameStep, GenerationError, NormalizationMode, NormalizationTrace,
-    PreparedText, UtteranceStart,
+    CodeFrame, EngineError, FrameGenerator, FrameStep, GenerationError, NormalizationMode,
+    NormalizationTrace, PreparedText, UtteranceStart,
     admission::{
         AdmissionPolicy, CapacityCertificate, ServerAdmissionController, ServerAdmissionRejection,
         ServerAdmissionRequest, ServerCapacityModel, ServerQueueingConfig, SocketTopology,
     },
-    batching::{BatchSchedulerConfig, BatchingPolicy, ContinuousBatchScheduler, StreamId},
+    batching::{
+        BatchSchedulerConfig, BatchingPolicy, ContinuousBatchScheduler, StreamId, StreamStatus,
+    },
 };
 
 /// Deterministic mock frame generator for load testing.
@@ -24,6 +26,7 @@ struct MockLoadGenerator {
     id: usize,
     total_frames: usize,
     current_frame: usize,
+    forbid_begin: bool,
 }
 
 impl MockLoadGenerator {
@@ -32,6 +35,7 @@ impl MockLoadGenerator {
             id,
             total_frames,
             current_frame: 0,
+            forbid_begin: false,
         }
     }
 }
@@ -42,6 +46,10 @@ impl FrameGenerator for MockLoadGenerator {
         _prepared: &PreparedText,
         _mode: UtteranceStart,
     ) -> Result<(), GenerationError> {
+        assert!(
+            !self.forbid_begin,
+            "unreserved model state must not reach prefill"
+        );
         self.current_frame = 0;
         Ok(())
     }
@@ -77,6 +85,92 @@ fn sample_prepared() -> PreparedText {
             changes: Vec::new(),
         },
     )
+}
+
+#[test]
+fn server_reservations_bound_each_stream_and_its_continuations() {
+    let policy = AdmissionPolicy {
+        max_new_tokens: 10,
+        ring_buffer_bytes: 4 * 1024 * 1024,
+        weights_resident_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    let mut controller = ServerAdmissionController::new(
+        ServerQueueingConfig::default(),
+        policy,
+        ServerCapacityModel::new(SocketTopology::apple_m3_max()),
+    );
+    let mut scheduler = ContinuousBatchScheduler::new(BatchSchedulerConfig::default());
+    let text = sample_prepared();
+    let mut streams = Vec::new();
+    for cap in [2, 4] {
+        let ticket = controller
+            .submit(ServerAdmissionRequest {
+                prompt_tokens: text.token_ids.len() as u64,
+                max_new_tokens: cap,
+                per_stream_budget_bytes: policy.budget_bytes,
+            })
+            .unwrap()
+            .unwrap();
+
+        let mut too_large = text.clone();
+        too_large.token_ids.push(5);
+        let mut rejected = MockLoadGenerator::new(0, 99);
+        rejected.forbid_begin = true;
+        assert!(matches!(
+            scheduler.admit_reserved(rejected, &too_large, UtteranceStart::Fresh, ticket.plan),
+            Err(EngineError::ResourceAdmission(_))
+        ));
+        let id = scheduler
+            .admit_reserved(
+                MockLoadGenerator::new(cap as usize, 99),
+                &text,
+                UtteranceStart::Continuation,
+                ticket.plan,
+            )
+            .unwrap();
+        assert_eq!(
+            scheduler.stream_admission(id).unwrap().predicted_max_frames,
+            cap
+        );
+        assert_eq!(
+            scheduler
+                .stream_admission(id)
+                .unwrap()
+                .weights_resident_bytes,
+            policy.weights_resident_bytes
+        );
+        // Default scheduler costs are lower than the ticket's weights/rings. Those
+        // reserved fixed bytes must stay unavailable to an expanded prompt.
+        assert!(matches!(
+            scheduler.append_text(id, &text),
+            Err(EngineError::ResourceAdmission(_))
+        ));
+        assert_eq!(
+            scheduler.stream_admission(id).unwrap().predicted_peak_bytes,
+            ticket.plan.predicted_peak_bytes
+        );
+        streams.push((id, ticket, 0_usize));
+    }
+    for _ in 0..4 {
+        scheduler.step_quantum().unwrap();
+        for (id, _, delivered) in &mut streams {
+            *delivered += scheduler.take_frames(*id).unwrap().len();
+        }
+    }
+    assert_eq!(scheduler.active_stream_count(), 0);
+    for (id, ticket, delivered) in streams {
+        assert_eq!(
+            scheduler.stream_status(id),
+            Some(StreamStatus::FrameCapReached)
+        );
+        let stream = scheduler.retire(id).unwrap();
+        assert_eq!(delivered as u64, ticket.plan.predicted_max_frames);
+        assert_eq!(stream.frames_emitted(), delivered);
+        assert!(controller.release(ticket.stream_id));
+    }
+    assert!(scheduler.is_empty());
+    assert_eq!(controller.active_count(), 0);
 }
 
 #[test]
@@ -157,7 +251,7 @@ fn server_admission_burst_overload_gauntlet_and_certificate() {
     for ticket in admitted_tickets {
         let load_gen = generators.remove(&ticket.stream_id).unwrap();
         scheduler
-            .admit(load_gen, &prep, UtteranceStart::Fresh)
+            .admit_reserved(load_gen, &prep, UtteranceStart::Fresh, ticket.plan)
             .expect("scheduler admits active ticket");
     }
 
@@ -180,7 +274,7 @@ fn server_admission_burst_overload_gauntlet_and_certificate() {
     for ticket in next_cohort {
         let load_gen = MockLoadGenerator::new(ticket.stream_id.0 as usize, 5);
         scheduler
-            .admit(load_gen, &prep, UtteranceStart::Fresh)
+            .admit_reserved(load_gen, &prep, UtteranceStart::Fresh, ticket.plan)
             .expect("scheduler admits second wave");
     }
 
