@@ -68,6 +68,7 @@ self.onmessage = (event) => deliver(event);
 const {
   default: init,
   WasmEngine,
+  WasmVoice,
   ModelStaging,
   presets,
   preset_vector,
@@ -608,6 +609,17 @@ async function handleMessage({ data }) {
   // Announced before anything is dispatched, so the page can see WHICH messages the worker
   // actually received and in what order — the fact that no amount of reasoning could supply.
   stage(`msg:${data.type}`);
+  let importedVoice = null;
+  const importVoice = (bytes) => {
+    if (typeof WasmVoice !== "function") {
+      throw new Error("This engine does not support .ftvoice packs. Reload the page to update it.");
+    }
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > 64 * 1024 * 1024) {
+      throw new Error("Choose a .ftvoice pack no larger than 64 MiB.");
+    }
+    importedVoice = new WasmVoice(bytes);
+    return importedVoice;
+  };
   try {
     switch (data.type) {
       case "init": {
@@ -663,6 +675,8 @@ async function handleMessage({ data }) {
           route: int8_route(),
           languages: supportedLanguages,
           streaming: typeof WasmEngine?.prototype?.synthesize_stream === "function",
+          voicePacks: typeof WasmVoice === "function" &&
+            typeof WasmEngine?.prototype?.synthesize_voice_stream === "function",
           requestId: data.requestId,
         });
         break;
@@ -906,6 +920,14 @@ async function handleMessage({ data }) {
         reply("load", { ok: true, threads, requestId: data.requestId });
         break;
       }
+      case "inspectVoice": {
+        const voice = importVoice(data.voicePack);
+        const vector = voice.speaker_vector();
+        reply("inspectVoice", {
+          ok: true, vector: vector.buffer, usesReference: voice.uses_reference(), requestId: data.requestId,
+        }, [vector.buffer]);
+        break;
+      }
       case "synthesize": {
         if (!engine) throw new Error("engine not loaded");
         if (teamDead) {
@@ -922,12 +944,20 @@ async function handleMessage({ data }) {
           cacheWait: data.stream ? new AbortController() : null,
         };
         activeSynthesis = current;
-        const voice =
+        const hasPack = data.voicePack !== undefined && data.voicePack !== null;
+        const voice = hasPack ? importVoice(data.voicePack) :
           data.voiceVector ?? Float32Array.from(preset_vector(data.voiceName ?? "matt"));
+        if (hasPack && (typeof engine.text_row_ids_for_voice !== "function" ||
+            typeof engine.synthesize_voice_with_text_rows !== "function" ||
+            (data.stream && typeof engine.synthesize_voice_stream !== "function"))) {
+          throw new Error("This engine cannot synthesize .ftvoice packs. Reload the page to update it.");
+        }
         // The cold embedding rows this utterance needs, read on demand from OPFS. The ids come
         // from the engine's own tokenizer rather than from anything here: the two sides must agree
         // exactly, and asking the tokenizer that will actually run is the only way to be sure.
-        const rowIds = engine.text_row_ids(data.text);
+        const maxFrames = 0; // The same default admission policy applies to row lookup and synthesis.
+        const rowIds = hasPack ? engine.text_row_ids_for_voice(data.text, voice, language, maxFrames) :
+          engine.text_row_ids(data.text);
         // Release the cache lock as soon as the selected rows are copied.
         // CPU synthesis owns no OPFS handles and must not block another tab's
         // download, hydration, or explicit cache removal.
@@ -959,7 +989,7 @@ async function handleMessage({ data }) {
           data.text,
           voice,
           BigInt(data.seed ?? 0),
-          0,
+          maxFrames,
           rows,
           data.packetFrames ?? 0,
           language,
@@ -967,13 +997,15 @@ async function handleMessage({ data }) {
         let pcm;
         let consumerMs = 0;
         if (data.stream) {
-          await engine.synthesize_stream(...args, async (packet) => {
+          const synthesize = hasPack ? engine.synthesize_voice_stream : engine.synthesize_stream;
+          await synthesize.call(engine, ...args, async (packet) => {
             const waiting = performance.now();
             try { await emitSynthesisFrame(current, packet); }
             finally { consumerMs += performance.now() - waiting; }
           });
         } else {
-          pcm = engine.synthesize_with_text_rows(...args);
+          pcm = hasPack ? engine.synthesize_voice_with_text_rows(...args) :
+            engine.synthesize_with_text_rows(...args);
         }
         // Playback backpressure is user pacing, so exclude it from the same
         // generation-time metric reported by the buffered path.
@@ -1017,5 +1049,7 @@ async function handleMessage({ data }) {
       activeSynthesis.cancelled;
     if (data.type === "synthesize") activeSynthesis = null;
     reply(data.type, { ok: false, error: String(error), cancelled, requestId: data.requestId });
+  } finally {
+    importedVoice?.free();
   }
 }

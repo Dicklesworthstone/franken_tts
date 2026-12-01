@@ -7,7 +7,7 @@ import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
 import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
 import {
-  PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readSpeakerFile,
+  PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readVoiceFile,
 } from "./voices.js?v=@SITEV@";
 import {
   SYNTHESIS_LANGUAGES,
@@ -121,7 +121,7 @@ let readingController = null;
 // here and its worker is retired so the page can load a fresh engine. Ceilings are deliberately far
 // past slow-phone reality (browser synthesis measured 0.31-0.43x realtime; hydration runs
 // minutes on a cold phone): the watchdog exists to catch "never", not "slow".
-const CALL_CEILINGS_MS = { init: 120_000, load: 20 * 60_000, synthesize: 15 * 60_000, enroll: 5 * 60_000 };
+const CALL_CEILINGS_MS = { init: 120_000, load: 20 * 60_000, synthesize: 15 * 60_000, enroll: 5 * 60_000, inspectVoice: 120_000 };
 
 function call(type, payload = {}, transfer = [], onProgress) {
   return new Promise((resolve, reject) => {
@@ -445,6 +445,8 @@ const gigabytes = (bytes) => (bytes / 1024 ** 3).toFixed(2);
 // hold it against the wasm module's table without a DOM.
 
 let clonedVector = null;
+let clonedPack = null;
+let clonedUsesReference = false;
 let clonedName = "my voice";
 let voiceSelectionRevision = 0;
 let lastWavBlob = null;
@@ -611,8 +613,9 @@ ui.player.addEventListener("play", () => {
 /// queueing a second job behind this one.
 async function clonedPreviewUrl(owner) {
   const voiceVector = clonedVector;
+  const voicePack = clonedPack;
   if (!voiceVector) return null;
-  if (clonedPreview?.vector === voiceVector) return clonedPreview.url;
+  if (clonedPreview?.vector === voiceVector && clonedPreview.pack === voicePack) return clonedPreview.url;
   if (!engineReady || engineOccupied()) return null;
   owner.synthesizing = true;
   engineBusy = true;
@@ -623,14 +626,16 @@ async function clonedPreviewUrl(owner) {
       text: PREVIEW_SENTENCE,
       seed: 0,
       voiceVector,
+      voicePack,
       language: DEFAULT_SYNTHESIS_LANGUAGE,
     });
     // A reply belongs to the voice captured at submission, even if a later
     // enrollment or restored shared voice changed the selection while it ran.
-    if (clonedVector !== voiceVector) return null;
+    if (clonedVector !== voiceVector || clonedPack !== voicePack) return null;
     if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
     clonedPreview = {
       vector: voiceVector,
+      pack: voicePack,
       url: URL.createObjectURL(pcmToWavBlob(new Float32Array(pcm), sampleRate)),
     };
     return clonedPreview.url;
@@ -913,9 +918,10 @@ async function loadFromStore() {
 function updateVoiceCharacter() {
   voiceSelectionRevision++;
   ui.exportVoice.disabled = ui.voice.value !== "__cloned__" || !clonedVector;
+  ui.exportVoice.textContent = clonedPack ? "Export .ftvoice pack" : "Export .spk voice";
   const preset = PRESETS.find((p) => p.name === ui.voice.value);
   ui.voiceCharacter.textContent =
-    ui.voice.value === "__cloned__" ? clonedName : (preset?.character ?? "");
+    ui.voice.value === "__cloned__" ? clonedName + (clonedUsesReference ? " · transcript-backed cloning" : "") : (preset?.character ?? "");
   // A different voice means a different preview: stop the picker's control if it is live
   // (which also refreshes it), otherwise just refresh it.
   if (activePreview?.button === ui.voicePreview) stopPreview();
@@ -927,10 +933,12 @@ ui.voice.addEventListener("change", () => {
   rememberSavedSelection(ui.voice.value === "__cloned__" ? activeSavedVoiceId : null);
 });
 
-function selectClonedVoice(vector, name, { savedId = null, remember = true } = {}) {
+function selectClonedVoice(vector, name, { savedId = null, remember = true, pack = null, usesReference = false } = {}) {
   if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
   clonedPreview = null;
   clonedVector = vector;
+  clonedPack = pack;
+  clonedUsesReference = usesReference;
   clonedName = [...name.trim()].slice(0, 40).join("") || "my voice";
   activeSavedVoiceId = savedId;
   ui.cloneName.value = clonedName;
@@ -954,7 +962,7 @@ function updateSavedVoiceControls() {
 }
 
 function showVoiceLibraryError(error) {
-  ui.savedVoiceStatus.textContent = `${error.message ?? error} Your current voice can still be exported as .spk.`;
+  ui.savedVoiceStatus.textContent = `${error.message ?? error} Your current voice can still be exported.`;
 }
 
 function renderSavedVoices(snapshot) {
@@ -988,7 +996,9 @@ async function loadSavedVoices({ restore = false } = {}) {
     const selected = snapshot.voices.find((voice) => voice.id === snapshot.selectedId);
     // A late database open must never replace a voice the user or a shared URL selected.
     if (restore && revision === voiceSelectionRevision && selected) {
-      selectClonedVoice(selected.vector, selected.name, { savedId: selected.id, remember: false });
+      selectClonedVoice(selected.vector, selected.name, {
+        savedId: selected.id, remember: false, pack: selected.pack, usesReference: selected.usesReference,
+      });
       ui.savedVoiceStatus.textContent = `Restored “${selected.name}” from this browser.`;
     } else if (restore && revision !== voiceSelectionRevision) {
       rememberSavedSelection(ui.voice.value === "__cloned__" ? activeSavedVoiceId : null);
@@ -1019,14 +1029,17 @@ async function changeSavedVoice(operation, apply, message) {
 }
 
 const useSavedVoice = ({ voice }) => {
-  selectClonedVoice(voice.vector, voice.name, { savedId: voice.id, remember: false });
+  selectClonedVoice(voice.vector, voice.name, {
+    savedId: voice.id, remember: false, pack: voice.pack, usesReference: voice.usesReference,
+  });
 };
 ui.saveVoice.addEventListener("click", () => {
   if (ui.voice.value !== "__cloned__" || !clonedVector) return;
   const vector = new Float32Array(clonedVector);
+  const recipe = { pack: clonedPack, usesReference: clonedUsesReference };
   const name = ui.cloneName.value.trim() || clonedName;
   void changeSavedVoice(
-    () => voiceLibrary.save(name, vector), useSavedVoice,
+    () => voiceLibrary.save(name, vector, recipe), useSavedVoice,
     ({ voice, created }) => created ? `Saved “${voice.name}” in this browser.` : `This voice was already saved as “${voice.name}”.`,
   );
 });
@@ -1049,13 +1062,15 @@ ui.renameSavedVoice.addEventListener("click", () => {
 });
 ui.deleteSavedVoice.addEventListener("click", () => {
   const id = activeSavedVoiceId;
-  if (!id || !confirm(`Delete “${clonedName}” from this browser's saved voices? Export a .spk file first if you want a backup.`)) return;
+  if (!id || !confirm(`Delete “${clonedName}” from this browser's saved voices? Export the voice first if you want a backup.`)) return;
   void changeSavedVoice(
     () => voiceLibrary.remove(id),
     () => {
       if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
       clonedPreview = null;
       clonedVector = null;
+      clonedPack = null;
+      clonedUsesReference = false;
       activeSavedVoiceId = null;
       ui.cloneName.value = "";
       const option = [...ui.voice.options].find((entry) => entry.value === "__cloned__");
@@ -1079,10 +1094,16 @@ ui.voiceFile.addEventListener("change", async () => {
   clearError();
   const request = ++voiceSelectionRevision;
   try {
-    const vector = await readSpeakerFile(file);
+    const { vector, pack, usesReference } = await readVoiceFile(file, async (voicePack) => {
+      await initializeWorker();
+      const inspected = await call("inspectVoice", { voicePack });
+      return { vector: new Float32Array(inspected.vector), usesReference: inspected.usesReference };
+    });
     if (request !== voiceSelectionRevision || engineOccupied()) return;
-    selectClonedVoice(vector, file.name.replace(/\.spk$/i, ""));
-    ui.recordStatus.textContent = `Imported “${clonedName}”.`;
+    selectClonedVoice(vector, file.name.replace(/\.(?:spk|ftvoice)$/i, ""), { pack, usesReference });
+    ui.recordStatus.textContent = usesReference
+      ? `Imported “${clonedName}” with its reference transcript and speech codes.`
+      : `Imported “${clonedName}”.`;
   } catch (error) {
     if (request === voiceSelectionRevision) showError(error);
   }
@@ -1091,11 +1112,11 @@ ui.voiceFile.addEventListener("change", async () => {
 ui.exportVoice.addEventListener("click", () => {
   if (ui.voice.value !== "__cloned__" || !clonedVector) return;
   try {
-    const blob = new Blob([encodeSpeakerVector(clonedVector)], { type: "application/octet-stream" });
+    const blob = new Blob([clonedPack ?? encodeSpeakerVector(clonedVector)], { type: "application/octet-stream" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = (clonedName.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "voice") + ".spk";
+    link.download = (clonedName.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "voice") + (clonedPack ? ".ftvoice" : ".spk");
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   } catch (error) {
@@ -1347,6 +1368,7 @@ ui.speak.addEventListener("click", async () => {
     };
     if (ui.voice.value === "__cloned__" && clonedVector) {
       payload.voiceVector = clonedVector;
+      payload.voicePack = clonedPack;
     } else {
       payload.voiceName = ui.voice.value;
     }
@@ -1417,7 +1439,8 @@ ui.speak.addEventListener("click", async () => {
 // paragraph (the phonetically densest part) plus the Rainbow Passage's opening for flowing
 // prosody. The encoder pools over everything recorded with no truncation, but its voice
 // information saturates well before a minute, so ~30 s of reading is the sweet spot; the
-// known transcript also stays future-proof for ICL cloning.
+// Browser recording uses embedding-only cloning. Import a transcript-backed .ftvoice
+// from native enrollment to use ICL conditioning without downloading codec-encoder weights.
 const ENROLLMENT_SCRIPT =
   "Please call Stella. Ask her to bring these things with her from the store: six spoons " +
   "of fresh snow peas, five thick slabs of blue cheese, and maybe a snack for her brother " +
@@ -1591,6 +1614,9 @@ function base64UrlDecode(text) {
 }
 
 function buildShareUrl() {
+  if (ui.voice.value === "__cloned__" && clonedUsesReference) {
+    throw new Error("This voice uses a reference transcript and speech codes. Export its .ftvoice pack to share the complete voice, or download the generated audio.");
+  }
   const params = new URLSearchParams();
   params.set("v", "1");
   params.set("t", base64UrlEncode(new TextEncoder().encode(ui.text.value)));

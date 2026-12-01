@@ -104,7 +104,13 @@ fn explicit_math_mode_overrides_an_invalid_inherited_mode() {
 fn invalid_math_keeps_raw_synthesis_errors_on_the_ndjson_contract() {
     let output = Command::new(env!("CARGO_BIN_EXE_ftts"))
         .args([
-            "say", "--robot", "--stream", "raw", "--model", "must-not-read", "Hello.",
+            "say",
+            "--robot",
+            "--stream",
+            "raw",
+            "--model",
+            "must-not-read",
+            "Hello.",
         ])
         .env_remove("FTTS_PROFILE")
         .env_remove("FTTS_PACKET_FRAMES")
@@ -120,7 +126,9 @@ fn invalid_math_keeps_raw_synthesis_errors_on_the_ndjson_contract() {
         .map(|line| serde_json::from_str(line).expect("stderr must remain NDJSON"))
         .collect();
     assert!(!events.is_empty());
-    assert!(events.iter().any(|event| {
-        event["event"] == "run_error" && event["exit_code"] == 2
-    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| { event["event"] == "run_error" && event["exit_code"] == 2 })
+    );
 }

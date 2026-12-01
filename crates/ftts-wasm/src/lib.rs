@@ -23,22 +23,22 @@ use ftts_core::admission::{
 #[cfg(any(not(unix), test))]
 use ftts_core::audio::MAX_CODEC_PACKET_FRAMES;
 #[cfg(any(not(unix), test))]
+use ftts_core::{NormalizationOptions, PreparedText, TextPreparer};
+#[cfg(any(not(unix), test))]
 use ftts_model_qwen::checkpoint::TalkerCheckpoint;
 
 // The hydration-from-bytes and synthesis surface exists only where there is no filesystem
 // (everything `#[cfg(not(unix))]` below); these imports are gated with it so the workspace's
 // native `--all-targets` pass stays warning-free.
 #[cfg(not(unix))]
-use ftts_core::{
-    FrameGenerator, FrameStep, NormalizationOptions, PreparedText, TextPreparer, UtteranceStart,
-};
+use ftts_core::{FrameGenerator, FrameStep, UtteranceStart};
 #[cfg(not(unix))]
-use ftts_model_qwen::checkpoint::{TALKER_HIDDEN, TextEmbeddingTable};
+use ftts_model_qwen::checkpoint::TextEmbeddingTable;
 #[cfg(not(unix))]
-use ftts_model_qwen::generate::{QwenGenerator, QwenGeneratorConfig};
+use ftts_model_qwen::generate::{QwenGenerator, QwenGeneratorConfig, ReferencePrompt};
 #[cfg(not(unix))]
 use ftts_model_qwen::microdecoder::MicrodecoderConfig;
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 use ftts_model_qwen::prompt::{CloneMode, PromptMode};
 #[cfg(not(unix))]
 use ftts_model_qwen::sampler::SamplingMode;
@@ -46,12 +46,314 @@ use ftts_model_qwen::sampler::SamplingMode;
 use ftts_model_qwen::speaker::{Encoder as SpeakerEncoder, log_mel_from_24khz_pcm};
 #[cfg(not(unix))]
 use ftts_model_qwen::talker::TalkerConfig;
+#[cfg(any(not(unix), test))]
+use ftts_model_qwen::tokenizer::QwenTokenizer;
 #[cfg(not(unix))]
-use ftts_model_qwen::tokenizer::{QwenTokenizer, TokenizerFiles};
+use ftts_model_qwen::tokenizer::TokenizerFiles;
 #[cfg(not(unix))]
 use std::path::Path;
 #[cfg(not(unix))]
 use std::sync::Arc;
+
+/// Largest browser voice import, including an optional portable reference recording.
+pub const MAX_VOICE_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bound transcript bytes before BPE can allocate its per-byte intermediate state.
+/// This is a browser import limit, independent of the portable artifact's native format.
+pub const MAX_VOICE_TRANSCRIPT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug)]
+struct VoiceReference {
+    transcript: String,
+    codec_codes: Vec<u16>,
+}
+
+/// Validated, immutable synthesis conditioning from a portable `.ftvoice` or raw `.spk`.
+///
+/// The original file remains owned by JavaScript for lossless save/export. Rust keeps only
+/// the conditioning it needs: a QUALITY pack retains its transcript and reference codes;
+/// embedding-only packs and legacy vectors remain quick voices. No model is loaded by import.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct WasmVoice {
+    embedding: Vec<f32>,
+    reference: Option<VoiceReference>,
+}
+
+impl WasmVoice {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_VOICE_FILE_BYTES {
+            return Err(format!(
+                "voice file exceeds the {MAX_VOICE_FILE_BYTES}-byte import limit"
+            ));
+        }
+        let voice = if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
+            let pack = ftts_artifacts::voice::parse_voice_pack(bytes)
+                .map_err(|error| error.to_string())?;
+            let reference = match (pack.transcript, pack.codec_codes) {
+                (_, None) => None,
+                (Some(transcript), Some(codes)) => Some(VoiceReference {
+                    transcript,
+                    codec_codes: codes
+                        .into_iter()
+                        .map(u16::try_from)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| {
+                            format!("reference codec code is out of range: {error}")
+                        })?,
+                }),
+                (None, Some(_)) => {
+                    return Err(
+                        "a reference voice must contain both its transcript and codec codes"
+                            .to_owned(),
+                    );
+                }
+            };
+            Self {
+                embedding: pack.embedding,
+                reference,
+            }
+        } else {
+            if bytes.len() != ftts_artifacts::voice::EMBEDDING_BYTES {
+                return Err(format!(
+                    "voice must be a .ftvoice pack or exactly {} bytes of .spk data",
+                    ftts_artifacts::voice::EMBEDDING_BYTES
+                ));
+            }
+            Self {
+                embedding: bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| f32::from_le_bytes(*chunk))
+                    .collect(),
+                reference: None,
+            }
+        };
+        validate_speaker(&voice.embedding)?;
+        if let Some(reference) = &voice.reference {
+            if reference.transcript.len() > MAX_VOICE_TRANSCRIPT_BYTES {
+                return Err(format!(
+                    "reference transcript exceeds the {MAX_VOICE_TRANSCRIPT_BYTES}-byte browser limit"
+                ));
+            }
+            if reference.transcript.trim().is_empty() {
+                return Err("a reference voice must contain a nonempty transcript".to_owned());
+            }
+            let frames = reference.codec_codes.len() / ftts_model_qwen::codec::CODEC_GROUPS;
+            if frames == 0
+                || !reference
+                    .codec_codes
+                    .len()
+                    .is_multiple_of(ftts_model_qwen::codec::CODEC_GROUPS)
+            {
+                return Err(
+                    "reference codec codes must contain complete, nonempty 16-code frames"
+                        .to_owned(),
+                );
+            }
+            if frames >= ftts_core::admission::MAX_CONTEXT_TOKENS as usize {
+                return Err("reference codec frames exceed the model context limit".to_owned());
+            }
+        }
+        Ok(voice)
+    }
+}
+
+#[wasm_bindgen]
+impl WasmVoice {
+    /// Import a digest-verified voice pack or a finite 1,024-float little-endian vector.
+    ///
+    /// QUICK packs may retain transcript metadata without codec codes; like native
+    /// synthesis, these use only the speaker embedding. Codes require a nonempty
+    /// transcript and always select ICL, never an embedding-only fallback.
+    ///
+    /// # Errors
+    ///
+    /// Throws for oversized, corrupt, incompatible, or incomplete voice conditioning.
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: &[u8]) -> Result<Self, JsValue> {
+        Self::parse(bytes).map_err(|error| js_error("voice import rejected", error))
+    }
+
+    /// An owned copy for visualization; using this alone intentionally omits ICL conditioning.
+    #[must_use]
+    pub fn speaker_vector(&self) -> Vec<f32> {
+        self.embedding.clone()
+    }
+
+    /// Whether synthesis must use this voice's transcript-backed reference continuation.
+    #[must_use]
+    pub fn uses_reference(&self) -> bool {
+        self.reference.is_some()
+    }
+}
+
+fn validate_speaker(speaker: &[f32]) -> Result<(), String> {
+    if speaker.len() != ftts_artifacts::voice::SPEAKER_EMBEDDING_LEN {
+        return Err(format!(
+            "speaker vector must be exactly 1,024 floats, found {}",
+            speaker.len()
+        ));
+    }
+    if let Some(index) = speaker.iter().position(|value| !value.is_finite()) {
+        return Err(format!(
+            "speaker vector contains a non-finite value at index {index}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+#[derive(Clone, Copy)]
+struct SynthesisVoice<'a> {
+    speaker: &'a [f32],
+    reference: Option<&'a VoiceReference>,
+}
+
+#[cfg(any(not(unix), test))]
+impl<'a> SynthesisVoice<'a> {
+    fn xvector(speaker: &'a [f32]) -> Self {
+        Self {
+            speaker,
+            reference: None,
+        }
+    }
+
+    fn imported(voice: &'a WasmVoice) -> Self {
+        Self {
+            speaker: &voice.embedding,
+            reference: voice.reference.as_ref(),
+        }
+    }
+}
+
+/// Shared text preparation for row discovery and actual synthesis. No checkpoint rows,
+/// projected reference embeddings, or KV state are allocated before this geometry check.
+#[cfg(any(not(unix), test))]
+struct VoiceText {
+    prepared: PreparedText,
+    wrapped_reference: Option<Vec<u32>>,
+    row_ids: Vec<u32>,
+    prompt_mode: PromptMode,
+    prompt_positions: usize,
+}
+
+#[cfg(any(not(unix), test))]
+impl VoiceText {
+    fn prepare(
+        tokenizer: &QwenTokenizer,
+        text: &str,
+        voice: SynthesisVoice<'_>,
+        language: SynthesisLanguage,
+    ) -> Result<Self, String> {
+        validate_speaker(voice.speaker)?;
+        let raw = tokenizer
+            .prepare(text, &NormalizationOptions::default())
+            .map_err(|error| format!("text preparation failed: {error}"))?;
+        let wrapped = checked_target_ids(&raw.token_ids).map_err(|error| error.to_string())?;
+        let wrapped_reference = voice
+            .reference
+            .map(|reference| {
+                let transcript =
+                    ftts_model_qwen::prompt::wrap_reference_transcript(&reference.transcript);
+                let ids = tokenizer.encode(&transcript).map_err(|_| {
+                    "cannot tokenize voice transcript with this tokenizer".to_owned()
+                })?;
+                validate_text_tokens(ids.len() as u64).map_err(|error| error.to_string())?;
+                Ok::<_, String>(ids)
+            })
+            .transpose()?;
+        let reference_inner = wrapped_reference
+            .as_deref()
+            .map(ftts_model_qwen::prompt::reference_text_ids)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let prompt_mode = PromptMode {
+            clone_mode: if voice.reference.is_some() {
+                CloneMode::Icl
+            } else {
+                CloneMode::XVector
+            },
+            non_streaming_mode: false,
+        };
+        let prompt_positions = ftts_model_qwen::prompt::prefill_positions_for_header(
+            prompt_mode,
+            ftts_model_qwen::checkpoint::clone_header_positions(language),
+            raw.token_ids.len(),
+            reference_inner.map(<[u32]>::len),
+            voice.reference.map(|reference| {
+                reference.codec_codes.len() / ftts_model_qwen::codec::CODEC_GROUPS
+            }),
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        if prompt_positions as u64 >= MAX_CONTEXT_TOKENS {
+            return Err("voice reference leaves no model context for generated speech".to_owned());
+        }
+        let mut row_ids = TalkerCheckpoint::utterance_text_ids_with_reference(
+            &wrapped,
+            reference_inner.unwrap_or_default(),
+        );
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        Ok(Self {
+            prepared: PreparedText::new(wrapped, raw.normalization_trace),
+            wrapped_reference,
+            row_ids,
+            prompt_mode,
+            prompt_positions,
+        })
+    }
+
+    fn prepare_admitted(
+        tokenizer: &QwenTokenizer,
+        text: &str,
+        voice: SynthesisVoice<'_>,
+        options: &SynthesisOptions,
+    ) -> Result<(Self, AdmissionPlan), String> {
+        let prepared = Self::prepare(tokenizer, text, voice, options.language)?;
+        let admission = options
+            .admit(
+                prepared.prompt_positions as u64,
+                prepared.prepared.token_ids.len() as u64,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok((prepared, admission))
+    }
+}
+
+/// The ICL waveform is a continuation of the reference, so its codec must observe the
+/// reference frames too. Keep discarded PCM to one frame and yield at every boundary:
+/// a serial browser can process cancellation only while JavaScript owns the event loop.
+#[cfg(any(not(unix), test))]
+async fn prime_reference_frames<D, F, R, E>(
+    reference: &VoiceReference,
+    mut decode: D,
+    checkpoint: &mut F,
+) -> Result<(), E>
+where
+    D: FnMut(&[i32], usize, &mut Vec<f32>) -> Result<(), E>,
+    F: FnMut(&[f32]) -> R,
+    R: std::future::Future<Output = Result<(), E>>,
+{
+    let mut discarded = Vec::new();
+    checkpoint(&[]).await?;
+    let frames = reference
+        .codec_codes
+        .chunks_exact(ftts_model_qwen::codec::CODEC_GROUPS);
+    let frame_count = frames.len();
+    for (index, frame) in frames.enumerate() {
+        let mut codes = [0_i32; ftts_model_qwen::codec::CODEC_GROUPS];
+        for (output, &input) in codes.iter_mut().zip(frame) {
+            *output = i32::from(input);
+        }
+        decode(&codes, frame_count - index, &mut discarded)?;
+        discarded.clear();
+        checkpoint(&[]).await?;
+    }
+    Ok(())
+}
 
 /// Controls belong to one synthesis call, never to the shared model. The browser worker
 /// awaits cold-row reads before entering Rust, so an engine-wide language setter could let
@@ -1144,7 +1446,7 @@ impl WasmEngine {
     ) -> Result<Vec<f32>, JsValue> {
         let options = SynthesisOptions::new(seed, max_frames, 0, language.as_deref())
             .map_err(|error| js_error("synthesis request rejected", error))?;
-        self.synthesize_inner(text, speaker, None, options)
+        self.synthesize_inner(text, SynthesisVoice::xvector(speaker), None, options)
     }
 
     /// Enables the DISC-006 cross-target seam taps (frankentts-p16p): one `console.error` line
@@ -1187,6 +1489,37 @@ impl WasmEngine {
         Ok(ids)
     }
 
+    /// Cold rows for the target and an imported voice's exact reference transcript.
+    ///
+    /// The same wrapper/tokenizer and context geometry are used by voice synthesis.
+    /// Rows are sorted and distinct, matching [`Self::text_row_ids`]. The optional
+    /// language selects the exact prompt-header size; omitted language is English.
+    /// Pass the same `max_frames` cap to synthesis so memory admission is identical;
+    /// omitting it or passing zero uses the shared default and text heuristic.
+    ///
+    /// # Errors
+    ///
+    /// Throws for invalid language, text, or an ICL prompt exceeding the model context.
+    pub fn text_row_ids_for_voice(
+        &self,
+        text: &str,
+        voice: &WasmVoice,
+        language: Option<String>,
+        max_frames: Option<u32>,
+    ) -> Result<Vec<u32>, JsValue> {
+        let options =
+            SynthesisOptions::new(0, max_frames.unwrap_or_default(), 0, language.as_deref())
+                .map_err(|error| js_error("synthesis request rejected", error))?;
+        let (text, _) = VoiceText::prepare_admitted(
+            &self.tokenizer,
+            text,
+            SynthesisVoice::imported(voice),
+            &options,
+        )
+        .map_err(|error| js_error("voice text rejected", error))?;
+        Ok(text.row_ids)
+    }
+
     /// [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
     ///
     /// `rows_bf16` is one bf16 row per id from [`WasmEngine::text_row_ids`], in that order,
@@ -1212,7 +1545,42 @@ impl WasmEngine {
     ) -> Result<Vec<f32>, JsValue> {
         let options = SynthesisOptions::new(seed, max_frames, packet_frames, language.as_deref())
             .map_err(|error| js_error("synthesis request rejected", error))?;
-        self.synthesize_inner(text, speaker, Some(rows_bf16), options)
+        self.synthesize_inner(
+            text,
+            SynthesisVoice::xvector(speaker),
+            Some(rows_bf16),
+            options,
+        )
+    }
+
+    /// Buffered synthesis with all conditioning from an imported `.ftvoice` or `.spk`.
+    ///
+    /// A transcript-backed voice uses the native streaming ICL prompt and primes the codec
+    /// with its reference codes. Reference audio is discarded, never included in the result.
+    /// `rows_bf16` must match [`Self::text_row_ids_for_voice`] for this text and voice.
+    ///
+    /// # Errors
+    ///
+    /// Uses the same request, admission, and completion checks as vector synthesis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_voice_with_text_rows(
+        &self,
+        text: &str,
+        voice: &WasmVoice,
+        seed: u64,
+        max_frames: u32,
+        rows_bf16: &[u8],
+        packet_frames: u32,
+        language: Option<String>,
+    ) -> Result<Vec<f32>, JsValue> {
+        let options = SynthesisOptions::new(seed, max_frames, packet_frames, language.as_deref())
+            .map_err(|error| js_error("synthesis request rejected", error))?;
+        self.synthesize_inner(
+            text,
+            SynthesisVoice::imported(voice),
+            Some(rows_bf16),
+            options,
+        )
     }
 
     /// Stream mono 24 kHz PCM while retaining the loaded engine for later calls.
@@ -1246,21 +1614,70 @@ impl WasmEngine {
     ) -> Result<(), JsValue> {
         let options = SynthesisOptions::new(seed, max_frames, packet_frames, language.as_deref())
             .map_err(|error| js_error("synthesis request rejected", error))?;
-        self.synthesize_into(&text, &speaker, Some(&rows_bf16), options, |samples| {
-            let result = on_frame.call1(&JsValue::UNDEFINED, &js_sys::Float32Array::from(samples));
-            async move {
-                let result = result?;
-                wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result)).await?;
-                Ok(())
-            }
-        })
+        self.synthesize_into(
+            &text,
+            SynthesisVoice::xvector(&speaker),
+            Some(&rows_bf16),
+            options,
+            |samples| {
+                let result =
+                    on_frame.call1(&JsValue::UNDEFINED, &js_sys::Float32Array::from(samples));
+                async move {
+                    let result = result?;
+                    wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result)).await?;
+                    Ok(())
+                }
+            },
+        )
+        .await
+    }
+
+    /// Stream speech with an imported voice while retaining its full ICL conditioning.
+    ///
+    /// The callback contract is identical to [`Self::synthesize_stream`]. An empty callback
+    /// before and after each reference frame keeps priming cancellable on serial browsers;
+    /// only newly generated PCM is delivered. Keep `voice` alive until the Promise settles.
+    ///
+    /// # Errors
+    ///
+    /// Uses the same checks as [`Self::synthesize_voice_with_text_rows`]. Callback rejection
+    /// drops the utterance's private generator and codec state, leaving the engine reusable.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn synthesize_voice_stream(
+        &mut self,
+        text: String,
+        voice: &WasmVoice,
+        seed: u64,
+        max_frames: u32,
+        rows_bf16: Vec<u8>,
+        packet_frames: u32,
+        language: Option<String>,
+        on_frame: js_sys::Function,
+    ) -> Result<(), JsValue> {
+        let options = SynthesisOptions::new(seed, max_frames, packet_frames, language.as_deref())
+            .map_err(|error| js_error("synthesis request rejected", error))?;
+        self.synthesize_into(
+            &text,
+            SynthesisVoice::imported(voice),
+            Some(&rows_bf16),
+            options,
+            |samples| {
+                let result =
+                    on_frame.call1(&JsValue::UNDEFINED, &js_sys::Float32Array::from(samples));
+                async move {
+                    let result = result?;
+                    wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result)).await?;
+                    Ok(())
+                }
+            },
+        )
         .await
     }
 
     fn synthesize_inner(
         &self,
         text: &str,
-        speaker: &[f32],
+        voice: SynthesisVoice<'_>,
         provided_rows: Option<&[u8]>,
         options: SynthesisOptions,
     ) -> Result<Vec<f32>, JsValue> {
@@ -1269,7 +1686,7 @@ impl WasmEngine {
             // This sink is always ready, so the shared generator finishes in one
             // poll. The existing buffered API remains synchronous and never
             // needs an executor or an event loop.
-            let synthesis = self.synthesize_into(text, speaker, provided_rows, options, |packet| {
+            let synthesis = self.synthesize_into(text, voice, provided_rows, options, |packet| {
                 pcm.extend_from_slice(packet);
                 std::future::ready(Ok(()))
             });
@@ -1291,7 +1708,7 @@ impl WasmEngine {
     async fn synthesize_into<F, R>(
         &self,
         text: &str,
-        speaker: &[f32],
+        voice: SynthesisVoice<'_>,
         provided_rows: Option<&[u8]>,
         options: SynthesisOptions,
         mut on_frame: F,
@@ -1304,70 +1721,66 @@ impl WasmEngine {
         let packet_target = options
             .packet_target()
             .map_err(|error| js_error("synthesis request rejected", error))?;
-        if speaker.len() != TALKER_HIDDEN {
-            return Err(js_error(
-                "speaker vector must be exactly 1,024 floats",
-                speaker.len(),
-            ));
-        }
         let mem_at_entry = linear_memory_bytes();
-        let prepared_raw = self
-            .tokenizer
-            .prepare(text, &NormalizationOptions::default())
-            .map_err(|error| js_error("text preparation failed", error))?;
-        let wrapped = checked_target_ids(&prepared_raw.token_ids)
-            .map_err(|error| js_error("synthesis request rejected", error))?;
-        let prepared = PreparedText::new(wrapped.clone(), prepared_raw.normalization_trace);
-
-        let ids = TalkerCheckpoint::utterance_text_ids(&wrapped);
-        // Directly comparable to the CLI's `prepared_token_count`. If these disagree the two are
-        // conditioning on different text, and every audio comparison downstream is meaningless.
-        console_error(&format!(
-            "ftts-wasm tokens: prepared {} wrapped {} distinct_rows {}",
-            prepared_raw.token_ids.len(),
-            wrapped.len(),
-            {
-                let mut d = ids.clone();
-                d.sort_unstable();
-                d.dedup();
-                d.len()
-            }
-        ));
-        let table = match provided_rows {
-            Some(rows) => TextEmbeddingTable::from_provided_rows(&ids, rows)
-                .map_err(|error| js_error("provided text rows rejected", error))?,
-            None => self
-                .talker
-                .gather_text_rows(&ids)
-                .map_err(|error| js_error("text embedding gather failed", error))?,
-        };
-        let header = self
-            .talker
-            .xvector_header(&table, speaker, options.language)
-            .map_err(|error| js_error("prompt header derivation failed", error))?;
-        let prompt_mode = PromptMode {
-            clone_mode: CloneMode::XVector,
-            non_streaming_mode: false,
-        };
-        let prompt_positions = ftts_model_qwen::prompt::prefill_positions(
+        // Include the reference's true prompt positions before materializing its projected
+        // codec/text embeddings, cold rows, or KV. Target text still controls the EOS backstop.
+        let (voice_text, admission) =
+            VoiceText::prepare_admitted(&self.tokenizer, text, voice, &options)
+                .map_err(|error| js_error("voice text rejected", error))?;
+        let VoiceText {
+            prepared,
+            wrapped_reference,
+            row_ids,
             prompt_mode,
-            &header,
-            prepared_raw.token_ids.len(),
-            None,
-            None,
-            false,
-        )
-        .map_err(|error| js_error("prompt geometry rejected", error))?;
-        // Use the native admission model before constructing the generator or allocating KV.
-        // Streaming text is not part of prefill; its wrapped count controls the EOS backstop.
-        let admission = options
-            .admit(prompt_positions as u64, wrapped.len() as u64)
-            .map_err(|error| js_error("synthesis request rejected", error))?;
+            ..
+        } = voice_text;
         let cap = usize::try_from(admission.predicted_max_frames)
             .map_err(|error| js_error("admitted frame limit is too large", error))?;
         let packet_code_capacity = options
             .packet_code_capacity(cap)
             .map_err(|error| js_error("synthesis request rejected", error))?;
+        // Directly comparable to the CLI's `prepared_token_count`. If these disagree the two are
+        // conditioning on different text, and every audio comparison downstream is meaningless.
+        console_error(&format!(
+            "ftts-wasm tokens: prepared {} wrapped {} distinct_rows {}",
+            prepared.token_ids.len() - TalkerCheckpoint::wrap_target_ids(&[]).len(),
+            prepared.token_ids.len(),
+            row_ids.len(),
+        ));
+        let table = match provided_rows {
+            Some(rows) => TextEmbeddingTable::from_provided_rows(&row_ids, rows)
+                .map_err(|error| js_error("provided text rows rejected", error))?,
+            None => self
+                .talker
+                .gather_text_rows(&row_ids)
+                .map_err(|error| js_error("text embedding gather failed", error))?,
+        };
+        // The native and browser paths share the exact header and reference builders.
+        // ICL keeps the full wrapped transcript; the model slices its asymmetric wrapper.
+        let (header, reference) = if let Some(reference) = voice.reference {
+            let header = self
+                .talker
+                .icl_header(&table, voice.speaker, options.language)
+                .map_err(|error| js_error("ICL header derivation failed", error))?;
+            let codec = self
+                .talker
+                .icl_reference_codec_frames(&reference.codec_codes)
+                .map_err(|error| js_error("ICL reference embedding failed", error))?;
+            (
+                header,
+                Some(ReferencePrompt {
+                    wrapped_ids: wrapped_reference.expect("ICL transcript was prepared above"),
+                    codec,
+                }),
+            )
+        } else {
+            (
+                self.talker
+                    .xvector_header(&table, voice.speaker, options.language)
+                    .map_err(|error| js_error("prompt header derivation failed", error))?,
+                None,
+            )
+        };
         let tts_eos = self.talker.tts_eos(&table);
 
         let talker_layers = self.talker.talker_layer_weights();
@@ -1391,7 +1804,7 @@ impl WasmEngine {
                 prompt_mode,
                 header,
                 tts_eos,
-                reference: None,
+                reference,
                 sampling_mode: SamplingMode::Production,
                 seed: options.seed,
             },
@@ -1415,6 +1828,22 @@ impl WasmEngine {
         // gate holds under every packet schedule — so this is purely a speed/memory dial, and
         // `0` keeps the long-standing default rather than silently moving it.
         let mut state = self.codec.stream_state();
+        if let Some(reference) = voice.reference {
+            prime_reference_frames(
+                reference,
+                |codes, frames_remaining, pcm| {
+                    let started = clock();
+                    let result = self
+                        .codec
+                        .stream_prime_reference_frame(&mut state, codes, frames_remaining, pcm)
+                        .map_err(|error| js_error("ICL codec priming failed", error));
+                    codec_ms += clock() - started;
+                    result
+                },
+                &mut on_frame,
+            )
+            .await?;
+        }
         let mut packet_pcm: Vec<f32> = Vec::new();
         let mut packet: Vec<i32> = Vec::with_capacity(packet_code_capacity);
         let mut emitted_in_packet = 0usize;
@@ -1654,6 +2083,371 @@ pub fn bench_frame_kernels(rounds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn imported_pack(quality: bool) -> ftts_artifacts::voice::VoicePack {
+        use ftts_artifacts::voice::{ConsentAttestation, ConsentMethod, VoicePack, VoiceProfile};
+        VoicePack {
+            profile: VoiceProfile::Private,
+            consent: ConsentAttestation {
+                attested: true,
+                method: ConsentMethod::Flag,
+            },
+            language: Some("en".to_owned()),
+            transcript: quality.then(|| "b\nab".to_owned()),
+            speech_regions: Vec::new(),
+            diagnostics: None,
+            preprocessing: None,
+            provenance: Default::default(),
+            embedding: vec![0.25; ftts_artifacts::voice::SPEAKER_EMBEDDING_LEN],
+            codec_codes: quality.then(|| (0..32).collect()),
+            reference_audio: None,
+            section_digests: Default::default(),
+        }
+    }
+
+    fn voice_tokenizer() -> QwenTokenizer {
+        use ftts_model_qwen::tokenizer::{TokenizerFiles, TokenizerRegex};
+        // Synthetic payload vocabulary with the exact pinned assistant-wrapper IDs.
+        // This runs the real BPE/added-token/normalization implementation without model files.
+        QwenTokenizer::from_files(
+            TokenizerFiles {
+                vocab_json: r#"{"a":1,"b":2,"c":3,"Ġ":220,"Ċ":198,"assistant":77091}"#,
+                merges_txt: "#version: 0.2\n",
+                tokenizer_config_json: r#"{"added_tokens_decoder":{"151644":{"content":"<|im_start|>"},"151645":{"content":"<|im_end|>"},"77091":{"content":"assistant"}}}"#,
+            },
+            TokenizerRegex::Official,
+        )
+        .expect("synthetic tokenizer with pinned wrapper IDs")
+    }
+
+    fn ready_result<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(future.as_mut(), &mut context) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => panic!("fixture callbacks are synchronous"),
+        }
+    }
+
+    #[test]
+    fn browser_voice_import_owns_complete_icl_conditioning_and_copies_visualization() {
+        let pack = imported_pack(true);
+        let mut bytes = ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap();
+        let voice = WasmVoice::parse(&bytes).unwrap();
+        bytes.fill(0);
+        assert!(voice.uses_reference());
+        assert_eq!(voice.embedding, pack.embedding);
+        let reference = voice.reference.as_ref().unwrap();
+        assert_eq!(reference.transcript, "b\nab");
+        assert_eq!(reference.codec_codes, (0..32).collect::<Vec<u16>>());
+        let mut copy = voice.speaker_vector();
+        copy[0] = -1.0;
+        assert_eq!(voice.speaker_vector()[0], 0.25);
+
+        for quality in [false, true] {
+            let pack = imported_pack(quality);
+            let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap();
+            assert_eq!(WasmVoice::parse(&bytes).unwrap().uses_reference(), quality);
+        }
+        let raw = pack
+            .embedding
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let quick = WasmVoice::parse(&raw).unwrap();
+        assert!(!quick.uses_reference());
+        assert_eq!(quick.embedding, pack.embedding);
+    }
+
+    #[test]
+    fn browser_voice_import_preserves_quick_conditioning_with_transcript_metadata() {
+        let mut pack = imported_pack(false);
+        for transcript in [
+            "A QUICK enrollment may keep its transcript as metadata.".to_owned(),
+            "é".repeat(MAX_VOICE_TRANSCRIPT_BYTES / 2 + 1),
+        ] {
+            pack.transcript = Some(transcript);
+            let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap();
+            let voice = WasmVoice::parse(&bytes).unwrap();
+            assert!(!voice.uses_reference());
+            assert_eq!(voice.speaker_vector(), pack.embedding);
+        }
+    }
+
+    #[test]
+    fn browser_voice_import_refuses_incomplete_identity_instead_of_downgrading_it() {
+        let mut invalid = Vec::new();
+        let mut no_transcript = imported_pack(true);
+        no_transcript.transcript = None;
+        invalid.push((no_transcript, "both its transcript and codec codes"));
+        let mut blank = imported_pack(true);
+        blank.transcript = Some(" \n\t".to_owned());
+        invalid.push((blank, "nonempty transcript"));
+        for code_count in [0, 1, 15, 17, 31] {
+            let mut partial = imported_pack(true);
+            partial.codec_codes = Some(vec![0; code_count]);
+            invalid.push((partial, "complete, nonempty 16-code frames"));
+        }
+        for (pack, expected) in invalid {
+            let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap();
+            assert!(
+                WasmVoice::parse(&bytes).unwrap_err().contains(expected),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_voice_import_bounds_utf8_transcript_bytes_before_tokenization() {
+        let mut pack = imported_pack(true);
+        pack.transcript = Some("é".repeat(MAX_VOICE_TRANSCRIPT_BYTES / 2));
+        let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap();
+        let voice = WasmVoice::parse(&bytes).unwrap();
+        assert_eq!(
+            voice.reference.as_ref().unwrap().transcript.len(),
+            MAX_VOICE_TRANSCRIPT_BYTES
+        );
+        pack.transcript.as_mut().unwrap().push('é');
+        let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap();
+        assert!(
+            WasmVoice::parse(&bytes)
+                .unwrap_err()
+                .contains("transcript exceeds the 1048576-byte browser limit")
+        );
+    }
+
+    #[test]
+    fn browser_voice_import_rejects_bad_digests_versions_vectors_and_contexts() {
+        let bytes = ftts_artifacts::voice::serialize_voice_pack(&imported_pack(true)).unwrap();
+        let mut corrupt = bytes.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(WasmVoice::parse(&corrupt).unwrap_err().contains("corrupt"));
+        let mut future = bytes;
+        future[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(WasmVoice::parse(&future).unwrap_err().contains("version"));
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut raw = vec![0_u8; ftts_artifacts::voice::EMBEDDING_BYTES];
+            raw[28..32].copy_from_slice(&value.to_le_bytes());
+            assert!(WasmVoice::parse(&raw).unwrap_err().contains("index 7"));
+        }
+        for len in [0, 1, 4095, 4097] {
+            assert!(WasmVoice::parse(&vec![0; len]).is_err());
+        }
+        let mut excessive = imported_pack(true);
+        excessive.codec_codes = Some(vec![0; MAX_CONTEXT_TOKENS as usize * 16]);
+        let excessive = ftts_artifacts::voice::serialize_voice_pack(&excessive).unwrap();
+        assert!(
+            WasmVoice::parse(&excessive)
+                .unwrap_err()
+                .contains("context limit")
+        );
+    }
+
+    #[test]
+    fn browser_icl_rows_and_prompt_geometry_match_native_reference_wrappers() {
+        let tokenizer = voice_tokenizer();
+        let pack = imported_pack(true);
+        let voice =
+            WasmVoice::parse(&ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap()).unwrap();
+        for language in SynthesisLanguage::ALL {
+            let text =
+                VoiceText::prepare(&tokenizer, "ac", SynthesisVoice::imported(&voice), language)
+                    .unwrap();
+            let expected_reference = [151_644, 77_091, 198, 2, 198, 1, 2, 151_645, 198];
+            assert_eq!(
+                text.wrapped_reference.as_deref(),
+                Some(expected_reference.as_slice())
+            );
+            let target = TalkerCheckpoint::wrap_target_ids(&[1, 3]);
+            assert_eq!(text.prepared.token_ids, target);
+            assert_eq!(text.prompt_mode.clone_mode, CloneMode::Icl);
+            assert!(!text.prompt_mode.non_streaming_mode);
+            assert_eq!(
+                text.prompt_positions,
+                ftts_model_qwen::checkpoint::clone_header_positions(language) + 2 + 1,
+            );
+            // This is the native synth.rs gather contract, including reference-only `b`.
+            let inner = ftts_model_qwen::prompt::reference_text_ids(&expected_reference).unwrap();
+            let mut expected_rows =
+                TalkerCheckpoint::utterance_text_ids_with_reference(&target, inner);
+            expected_rows.sort_unstable();
+            expected_rows.dedup();
+            assert_eq!(text.row_ids, expected_rows);
+            assert!(text.row_ids.contains(&2));
+
+            let quick = VoiceText::prepare(
+                &tokenizer,
+                "ac",
+                SynthesisVoice::xvector(&voice.embedding),
+                language,
+            )
+            .unwrap();
+            assert_eq!(quick.prompt_mode.clone_mode, CloneMode::XVector);
+            assert!(quick.wrapped_reference.is_none());
+            assert!(!quick.row_ids.contains(&2));
+            assert_eq!(
+                quick.prompt_positions,
+                ftts_model_qwen::checkpoint::clone_header_positions(language) + 1,
+            );
+        }
+    }
+
+    #[test]
+    fn browser_icl_rejects_combined_text_and_reference_kv_budgets_before_model_work() {
+        let tokenizer = voice_tokenizer();
+        let mut pack = imported_pack(true);
+        pack.transcript = Some("a".repeat(MAX_CONTEXT_TOKENS as usize - 16));
+        let voice =
+            WasmVoice::parse(&ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap()).unwrap();
+        let error = VoiceText::prepare(
+            &tokenizer,
+            "bbbbbbbbbbbbbbbb",
+            SynthesisVoice::imported(&voice),
+            SynthesisLanguage::English,
+        )
+        .err()
+        .expect("combined reference and target must exceed context");
+        assert!(error.contains("ICL transcript and target text"));
+
+        let mut pack = imported_pack(true);
+        pack.codec_codes = Some(vec![0; (MAX_CONTEXT_TOKENS as usize - 32) * 16]);
+        let voice =
+            WasmVoice::parse(&ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap()).unwrap();
+        let text = VoiceText::prepare(
+            &tokenizer,
+            "a",
+            SynthesisVoice::imported(&voice),
+            SynthesisLanguage::English,
+        )
+        .unwrap();
+        let options = SynthesisOptions::new(0, 0, 0, None).unwrap();
+        assert!(matches!(
+            options.admit(
+                text.prompt_positions as u64,
+                text.prepared.token_ids.len() as u64
+            ),
+            Err(AdmissionRejection::BudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn browser_icl_row_admission_uses_the_requested_generation_cap() {
+        let tokenizer = voice_tokenizer();
+        let request = |voice: &WasmVoice, max_frames| {
+            let options = SynthesisOptions::new(0, max_frames, 0, None).unwrap();
+            VoiceText::prepare_admitted(&tokenizer, "ac", SynthesisVoice::imported(voice), &options)
+        };
+
+        // This valid reference leaves enough memory for one new frame, but not
+        // the default EOS backstop. Row discovery must honor the smaller cap.
+        let mut long = imported_pack(true);
+        long.codec_codes = Some(vec![0; 9_300 * 16]);
+        let long =
+            WasmVoice::parse(&ftts_artifacts::voice::serialize_voice_pack(&long).unwrap()).unwrap();
+        let (limited, plan) = request(&long, 1).expect("explicit one-frame request fits");
+        assert_eq!(plan.predicted_max_frames, 1);
+        assert!(request(&long, 0).is_err());
+
+        // Conversely, a short reference fits the default request, but an
+        // explicit large cap must be refused before its cold rows are fetched.
+        let short = WasmVoice::parse(
+            &ftts_artifacts::voice::serialize_voice_pack(&imported_pack(true)).unwrap(),
+        )
+        .unwrap();
+        let (default, _) = request(&short, 0).expect("default short request fits");
+        assert_eq!(limited.row_ids, default.row_ids);
+        assert!(request(&short, 10_000).is_err());
+    }
+
+    #[test]
+    fn browser_icl_tokenization_errors_do_not_disclose_the_reference_transcript() {
+        let tokenizer = voice_tokenizer();
+        let mut pack = imported_pack(true);
+        pack.transcript = Some("PRIVATE_REFERENCE_SECRET".to_owned());
+        let voice =
+            WasmVoice::parse(&ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap()).unwrap();
+        let error = VoiceText::prepare(
+            &tokenizer,
+            "ac",
+            SynthesisVoice::imported(&voice),
+            SynthesisLanguage::English,
+        )
+        .err()
+        .expect("the fixture tokenizer cannot encode this private transcript");
+        assert_eq!(
+            error,
+            "cannot tokenize voice transcript with this tokenizer"
+        );
+    }
+
+    #[test]
+    fn browser_icl_prime_discards_audio_and_checks_cancellation_at_each_boundary() {
+        let reference = VoiceReference {
+            transcript: "test".to_owned(),
+            codec_codes: (0..64).collect(),
+        };
+        for cancel_at in 0..=5 {
+            let checkpoints = std::cell::Cell::new(0);
+            let decoded = std::cell::Cell::new(0);
+            let result = ready_result(prime_reference_frames(
+                &reference,
+                |codes, frames_remaining, discarded| {
+                    assert_eq!(codes.len(), 16);
+                    assert_eq!(codes[0], decoded.get() * 16);
+                    assert_eq!(frames_remaining, 4 - decoded.get() as usize);
+                    assert!(discarded.is_empty());
+                    discarded.resize(1_920, 0.75);
+                    decoded.set(decoded.get() + 1);
+                    Ok::<_, &str>(())
+                },
+                &mut |samples: &[f32]| {
+                    assert!(samples.is_empty(), "reference PCM must not reach playback");
+                    let index = checkpoints.get();
+                    checkpoints.set(index + 1);
+                    std::future::ready(if index == cancel_at {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    })
+                },
+            ));
+            assert_eq!(decoded.get() as usize, cancel_at.min(4));
+            assert_eq!(checkpoints.get(), (cancel_at + 1).min(5));
+            if cancel_at < 5 {
+                assert_eq!(result, Err("cancelled"));
+            } else {
+                assert_eq!(result, Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn browser_icl_prime_propagates_decode_failure_without_a_later_callback() {
+        let reference = VoiceReference {
+            transcript: "test".to_owned(),
+            codec_codes: vec![0; 64],
+        };
+        let mut decoded = 0;
+        let mut checkpoints = 0;
+        let result = ready_result(prime_reference_frames(
+            &reference,
+            |_, _, _| {
+                decoded += 1;
+                if decoded == 2 {
+                    Err("codec error")
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_: &[f32]| {
+                checkpoints += 1;
+                std::future::ready(Ok(()))
+            },
+        ));
+        assert_eq!(result, Err("codec error"));
+        assert_eq!(decoded, 2);
+        assert_eq!(checkpoints, 2);
+    }
 
     struct FiniteGenerator {
         remaining: usize,

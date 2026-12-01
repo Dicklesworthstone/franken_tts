@@ -283,6 +283,31 @@ export class WasmEngine {
      */
     synthesize_stream(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language: string | null | undefined, on_frame: Function): Promise<void>;
     /**
+     * Stream speech with an imported voice while retaining its full ICL conditioning.
+     *
+     * The callback contract is identical to [`Self::synthesize_stream`]. An empty callback
+     * before and after each reference frame keeps priming cancellable on serial browsers;
+     * only newly generated PCM is delivered. Keep `voice` alive until the Promise settles.
+     *
+     * # Errors
+     *
+     * Uses the same checks as [`Self::synthesize_voice_with_text_rows`]. Callback rejection
+     * drops the utterance's private generator and codec state, leaving the engine reusable.
+     */
+    synthesize_voice_stream(text: string, voice: WasmVoice, seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language: string | null | undefined, on_frame: Function): Promise<void>;
+    /**
+     * Buffered synthesis with all conditioning from an imported `.ftvoice` or `.spk`.
+     *
+     * A transcript-backed voice uses the native streaming ICL prompt and primes the codec
+     * with its reference codes. Reference audio is discarded, never included in the result.
+     * `rows_bf16` must match [`Self::text_row_ids_for_voice`] for this text and voice.
+     *
+     * # Errors
+     *
+     * Uses the same request, admission, and completion checks as vector synthesis.
+     */
+    synthesize_voice_with_text_rows(text: string, voice: WasmVoice, seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language?: string | null): Float32Array;
+    /**
      * [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
      *
      * `rows_bf16` is one bf16 row per id from [`WasmEngine::text_row_ids`], in that order,
@@ -308,6 +333,52 @@ export class WasmEngine {
      * Throws when text preparation fails or the prepared text exceeds the utterance limit.
      */
     text_row_ids(text: string): Uint32Array;
+    /**
+     * Cold rows for the target and an imported voice's exact reference transcript.
+     *
+     * The same wrapper/tokenizer and context geometry are used by voice synthesis.
+     * Rows are sorted and distinct, matching [`Self::text_row_ids`]. The optional
+     * language selects the exact prompt-header size; omitted language is English.
+     * Pass the same `max_frames` cap to synthesis so memory admission is identical;
+     * omitting it or passing zero uses the shared default and text heuristic.
+     *
+     * # Errors
+     *
+     * Throws for invalid language, text, or an ICL prompt exceeding the model context.
+     */
+    text_row_ids_for_voice(text: string, voice: WasmVoice, language?: string | null, max_frames?: number | null): Uint32Array;
+}
+
+/**
+ * Validated, immutable synthesis conditioning from a portable `.ftvoice` or raw `.spk`.
+ *
+ * The original file remains owned by JavaScript for lossless save/export. Rust keeps only
+ * the conditioning it needs: a QUALITY pack retains its transcript and reference codes;
+ * embedding-only packs and legacy vectors remain quick voices. No model is loaded by import.
+ */
+export class WasmVoice {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Import a digest-verified voice pack or a finite 1,024-float little-endian vector.
+     *
+     * QUICK packs may retain transcript metadata without codec codes; like native
+     * synthesis, these use only the speaker embedding. Codes require a nonempty
+     * transcript and always select ICL, never an embedding-only fallback.
+     *
+     * # Errors
+     *
+     * Throws for oversized, corrupt, incompatible, or incomplete voice conditioning.
+     */
+    constructor(bytes: Uint8Array | number[]);
+    /**
+     * An owned copy for visualization; using this alone intentionally omits ICL conditioning.
+     */
+    speaker_vector(): Float32Array;
+    /**
+     * Whether synthesis must use this voice's transcript-backed reference continuation.
+     */
+    uses_reference(): boolean;
 }
 
 /**
@@ -434,6 +505,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly __wbg_modelstaging_free: (a: number, b: number) => void;
     readonly __wbg_wasmengine_free: (a: number, b: number) => void;
+    readonly __wbg_wasmvoice_free: (a: number, b: number) => void;
     readonly arm_worker_team: (a: number) => void;
     readonly bench_frame_kernels: (a: number) => [number, number];
     readonly bench_int4_gemv: (a: number, b: number, c: number) => [number, number, number];
@@ -462,8 +534,14 @@ export interface InitOutput {
     readonly wasmengine_set_debug_taps: (a: number, b: number) => void;
     readonly wasmengine_synthesize: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_synthesize_stream: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number, k: number, l: number, m: any) => any;
+    readonly wasmengine_synthesize_voice_stream: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number, i: number, j: number, k: number, l: any) => any;
+    readonly wasmengine_synthesize_voice_with_text_rows: (a: number, b: number, c: number, d: number, e: bigint, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly wasmengine_synthesize_with_text_rows: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly wasmengine_text_row_ids: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_text_row_ids_for_voice: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly wasmvoice_new: (a: number, b: number) => [number, number, number];
+    readonly wasmvoice_speaker_vector: (a: number) => [number, number];
+    readonly wasmvoice_uses_reference: (a: number) => number;
     readonly worker_loop_entry: (a: number) => [number, number];
     readonly worker_team_width: () => number;
     readonly wasm_bindgen_92e00c1c3928e405___convert__closures_____invoke___js_sys_6c1975a4848afead___Function_fn_wasm_bindgen_92e00c1c3928e405___JsValue_____wasm_bindgen_92e00c1c3928e405___sys__Undefined___js_sys_6c1975a4848afead___Function_fn_wasm_bindgen_92e00c1c3928e405___JsValue_____wasm_bindgen_92e00c1c3928e405___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;

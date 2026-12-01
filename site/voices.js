@@ -29,6 +29,7 @@ export const PRESETS = [
 
 // Native `ftts say --voice file.spk` reads exactly 1,024 little-endian f32s.
 export const SPEAKER_VECTOR_BYTES = 1024 * Float32Array.BYTES_PER_ELEMENT;
+export const MAX_VOICE_FILE_BYTES = 64 * 1024 * 1024;
 
 export function decodeSpeakerVector(bytes) {
   if (bytes.byteLength !== SPEAKER_VECTOR_BYTES) {
@@ -62,6 +63,24 @@ export async function readSpeakerFile(file) {
     throw new Error("Choose a 4,096-byte .spk speaker vector exported by ftts.");
   }
   return decodeSpeakerVector(new Uint8Array(await file.arrayBuffer()));
+}
+
+// Parse .ftvoice in the engine's native reader, which verifies the recipe's hashes,
+// codec geometry and transcript. Retain the exact bytes for synthesis and export;
+// reducing a quality pack to its speaker vector would silently change the voice.
+export async function readVoiceFile(file, inspectPack) {
+  if (!/\.ftvoice$/i.test(file.name ?? "")) {
+    return { vector: await readSpeakerFile(file), pack: null, usesReference: false };
+  }
+  if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_VOICE_FILE_BYTES) {
+    throw new Error("Choose a .ftvoice pack no larger than 64 MiB.");
+  }
+  const pack = new Uint8Array(await file.arrayBuffer());
+  if (pack.byteLength !== file.size) throw new Error("The voice file changed while it was being read.");
+  const { vector, usesReference } = await inspectPack(pack);
+  encodeSpeakerVector(vector);
+  if (typeof usesReference !== "boolean") throw new Error("The engine returned an invalid voice description.");
+  return { vector, pack, usesReference };
 }
 
 // The one sentence every voice preview speaks: the pre-rendered preset clips, a cloned

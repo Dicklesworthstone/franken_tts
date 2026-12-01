@@ -1,6 +1,7 @@
-import { encodeSpeakerVector } from "./voices.js?v=@SITEV@";
+import { encodeSpeakerVector, MAX_VOICE_FILE_BYTES } from "./voices.js?v=@SITEV@";
 
 export const MAX_SAVED_VOICES = 64;
+export const MAX_SAVED_VOICE_BYTES = 64 * 1024 * 1024;
 const DATABASE_NAME = "franken-tts-saved-voices";
 const STATE_KEY = "library";
 
@@ -14,16 +15,31 @@ function voiceName(value) {
 }
 
 const nameKey = (name) => name.normalize("NFKC").toLowerCase();
-const copyVoice = (voice) => ({ ...voice, vector: new Float32Array(voice.vector) });
+const copyVoice = (voice) => ({
+  ...voice, vector: new Float32Array(voice.vector), pack: voice.pack?.slice() ?? null,
+});
+
+function checkedRecipe(pack = null, usesReference = false) {
+  if (typeof usesReference !== "boolean" || (usesReference && pack === null)
+      || (pack !== null && (!(pack instanceof Uint8Array) || pack.byteLength === 0
+        || pack.byteLength > MAX_VOICE_FILE_BYTES))) {
+    throw new Error("Invalid saved voice recipe.");
+  }
+  return { pack, usesReference };
+}
+
+const equalBytes = (a, b) => a === b || (a !== null && b !== null &&
+  a.byteLength === b.byteLength && a.every((value, index) => value === b[index]));
 
 function checkedState(raw) {
-  if (raw === undefined) return { version: 1, voices: [], selectedId: null };
+  if (raw === undefined) return { version: 2, voices: [], selectedId: null };
   try {
-    if (raw.version !== 1 || !Array.isArray(raw.voices) || raw.voices.length > MAX_SAVED_VOICES) {
+    if (![1, 2].includes(raw.version) || !Array.isArray(raw.voices) || raw.voices.length > MAX_SAVED_VOICES) {
       throw new Error("invalid library schema");
     }
     const ids = new Set();
     const names = new Set();
+    let recipeBytes = 0;
     const voices = raw.voices.map((voice) => {
       if (!voice || typeof voice.id !== "string" || !/^[\w-]{1,80}$/u.test(voice.id)
           || ids.has(voice.id) || !Number.isSafeInteger(voice.createdAt) || voice.createdAt < 0) {
@@ -32,15 +48,22 @@ function checkedState(raw) {
       const name = voiceName(voice.name);
       if (names.has(nameKey(name))) throw new Error("duplicate saved voice name");
       encodeSpeakerVector(voice.vector); // Validate dimensions and finite values on every read.
+      if (raw.version === 2 && (typeof voice.usesReference !== "boolean" || voice.pack === undefined)) {
+        throw new Error("missing saved voice recipe metadata");
+      }
+      const { pack, usesReference } = checkedRecipe(voice.pack, voice.usesReference);
+      recipeBytes += pack?.byteLength ?? 0;
+      if (recipeBytes > MAX_SAVED_VOICE_BYTES) throw new Error("saved recipes exceed the library limit");
       ids.add(voice.id);
       names.add(nameKey(name));
-      return { id: voice.id, name, vector: new Float32Array(voice.vector), createdAt: voice.createdAt };
+      return { id: voice.id, name, vector: new Float32Array(voice.vector), pack, usesReference, createdAt: voice.createdAt };
     });
     if (raw.selectedId !== null && !ids.has(raw.selectedId)) throw new Error("invalid selection");
-    return { version: 1, voices, selectedId: raw.selectedId };
+    // Older pages refuse version 2 rather than erasing recipe fields on their next save.
+    return { version: 2, voices, selectedId: raw.selectedId };
   } catch {
     // Never overwrite a damaged library just because a new voice was enrolled.
-    throw new Error("The saved voice library is damaged or uses an unsupported version. Export your current voice as .spk to keep it.");
+    throw new Error("The saved voice library is damaged or uses an unsupported version. Export your current voice to keep it.");
   }
 }
 
@@ -56,7 +79,7 @@ function snapshot(state) {
 export function indexedVoiceStorage(indexedDB = globalThis.indexedDB) {
   let opening;
   function open() {
-    if (!indexedDB) return Promise.reject(new Error("This browser cannot save voices locally. Export a .spk file instead."));
+    if (!indexedDB) return Promise.reject(new Error("This browser cannot save voices locally. Export your voice instead."));
     opening ??= new Promise((resolve, reject) => {
       let abandoned = false;
       const request = indexedDB.open(DATABASE_NAME, 1);
@@ -118,12 +141,16 @@ export function createVoiceLibrary({
   });
   return {
     list: async () => snapshot(checkedState(await storage.transact())),
-    save(name, vector) {
+    save(name, vector, { pack = null, usesReference = false } = {}) {
       const cleanName = voiceName(name);
       encodeSpeakerVector(vector);
+      checkedRecipe(pack, usesReference);
       const copied = new Float32Array(vector);
+      const copiedPack = pack?.slice() ?? null;
       return update((state) => {
-        const existing = state.voices.find((voice) => voice.vector.every((value, index) => value === copied[index]));
+        const existing = state.voices.find((voice) =>
+          equalBytes(voice.pack, copiedPack) && voice.usesReference === usesReference &&
+          voice.vector.every((value, index) => value === copied[index]));
         if (existing) {
           state.selectedId = existing.id;
           return { ...snapshot(state), voice: copyVoice(existing), created: false };
@@ -134,7 +161,11 @@ export function createVoiceLibrary({
         if (state.voices.length >= MAX_SAVED_VOICES) {
           throw new Error(`This browser already has ${MAX_SAVED_VOICES} saved voices. Export and delete one before saving another.`);
         }
-        const voice = { id: makeId(), name: cleanName, vector: copied, createdAt: now() };
+        const recipeBytes = state.voices.reduce((total, voice) => total + (voice.pack?.byteLength ?? 0), 0);
+        if (recipeBytes + (copiedPack?.byteLength ?? 0) > MAX_SAVED_VOICE_BYTES) {
+          throw new Error("Saved voice packs exceed 64 MiB. Export and delete a saved pack before adding another.");
+        }
+        const voice = { id: makeId(), name: cleanName, vector: copied, pack: copiedPack, usesReference, createdAt: now() };
         if (state.voices.some((entry) => entry.id === voice.id)) throw new Error("Cannot allocate a new voice identity. Try again.");
         state.voices.push(voice);
         state.selectedId = voice.id;

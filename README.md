@@ -110,6 +110,26 @@ on A18-class hardware.
 
 **[frankentts.com](https://frankentts.com)** (also [frankentts.pages.dev](https://frankentts.pages.dev)) runs the whole pipeline as WebAssembly — type, pick a voice, clone your own by reading a half-minute script into the mic, listen, download. Nothing you type or record leaves the tab: the model downloads once (~1.77 GB — the artifact plus only the decoder half of the codec checkpoint; the encoder side is enrollment weight the browser never reads), resumable and SHA-256-verified into browser storage, and inference is local. Honest speed note: the single-threaded wasm build ran ~0.2–0.3× real time; with codec decode fanned across a worker team the spike receipt measured ~0.4× (`frankentts-kkuq`), and this repo's own Chromium gate currently measures ≈0.5× on the threaded build — a five-second line takes about ten seconds with a progress bar. Browser threads everywhere + relaxed-SIMD int8 dot are the tracked path to real time. Desktop browsers only (~3.5 GB peak memory). The site lives in `site/`; the bindings in `cra…
 
+The playground also imports portable **`.ftvoice` packs**, including transcript-backed
+QUALITY voices created with native enrollment:
+
+```bash
+ftts enroll reference.wav --mode quality --transcript-file passage.txt -o me.ftvoice
+```
+
+Choose the pack in **Import voice**, then synthesize or preview it with the loaded model.
+The browser uses its speaker embedding, verbatim reference transcript and speech codes
+together. It primes the decoder from the reference for each utterance and returns only
+the newly generated speech. Priming remains cancellable, including in the serial browser
+engine. This needs no speech-encoder download in the browser.
+
+**Save voice** retains the complete pack in this browser; **Export .ftvoice pack** returns
+the original bytes, including an embedded recording if the pack contains one. Imports
+are limited to 64 MiB, reference transcripts to 1 MiB, and saved packs to 64 MiB total;
+the model's context and memory limits still apply. Existing `.spk` files and microphone
+clones remain supported. Share a QUALITY voice by exporting its pack: a vector-only
+share link cannot carry its reference conditioning.
+
 ## Status: faster than real time, realtime-capable end to end
 
 The release log: v0.1.0 shipped the f32 reference engine, v0.1.1 made the model a one-command download, v0.1.2 moved that download to a pre-quantized artifact, v0.1.3 made the optimized int8 route the library-wide default, v0.1.4 crossed real time and shipped seven built-in voices; Releases v0.1.5–v0.1.8 sharpened the ship: browser download resilience, grouped-Q8 experiments, and voice cards — see the releases page for the running list. And v0.1.9 (2026-08-25) landed the realtime conversation layer — `ftts talk` streaming sessions with continuation, live PCM emission during synthesis, and a proven cancellation contract (SIGINT yields the cancelled exit code 6 with the partial audio already delivered: `say` emits a `run_error{kind:"cancelled"}` terminal event; `talk` settles the in-flight utterance with its `speak_cancelled` receipt; a second signal force-exits) — plus the post-v0.1.8 backlog: ICL QUALITY voice-pack say-side consumption groundwork, metamorphic/prosody conformance harnesses, HF-mirror download-resilience refinements — cut from green main after CI-runner starvation was root-caused and remedied. What works now:

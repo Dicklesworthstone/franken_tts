@@ -76,9 +76,7 @@ pub fn extract_prompt_text_ids(
     Ok(PromptTextIds {
         target: target_text_ids(target_wrapped)?.to_vec(),
         reference: reference_wrapped
-            .map(|ids| {
-                reference_text_ids(ids).map(<[u32]>::to_vec)
-            })
+            .map(|ids| reference_text_ids(ids).map(<[u32]>::to_vec))
             .transpose()?,
     })
 }
@@ -142,7 +140,8 @@ pub struct PromptAssembly {
 
 /// Prompt-building failures are explicit rather than silently truncating or broadcasting vectors.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PromptError {    InvalidWrapper {
+pub enum PromptError {
+    InvalidWrapper {
         kind: &'static str,
     },
     InvalidHeader,
@@ -180,12 +179,15 @@ impl fmt::Display for PromptError {
             Self::MissingIclReferenceCodec => {
                 formatter.write_str("ICL prompt lacks reference codec states")
             }
-            Self::UnsupportedContinuation => write!(
+            Self::UnsupportedContinuation => {
+                write!(formatter, "continuations require streaming prompt assembly")
+            }
+            Self::IncompleteIclContinuation {
+                available,
+                required,
+            } => write!(
                 formatter,
-                "continuations require streaming prompt assembly"
-            ),
-            Self::IncompleteIclContinuation { available, required } => write!(
-                formatter, "streaming ICL needs {required} initial target tokens to fill its codec prefix; received {available}"
+                "streaming ICL needs {required} initial target tokens to fill its codec prefix; received {available}"
             ),
             Self::PositionOverflow => formatter.write_str("prompt position count overflowed"),
             Self::IclTextExceedsContext { positions } => write!(
@@ -312,10 +314,14 @@ pub fn prefill_positions_for_header(
                 // most of them in trailing text rather than the initial KV cache.
                 icl_text_positions(header_positions, reference_text_tokens, target_text_tokens)?;
                 if hold_tts_eos {
-                    let required = icl_continuation_min_target_tokens(reference_text_tokens, reference_codec_frames)?;
+                    let required = icl_continuation_min_target_tokens(
+                        reference_text_tokens,
+                        reference_codec_frames,
+                    )?;
                     if target_text_tokens < required {
                         return Err(PromptError::IncompleteIclContinuation {
-                            available: target_text_tokens, required,
+                            available: target_text_tokens,
+                            required,
                         });
                     }
                 }

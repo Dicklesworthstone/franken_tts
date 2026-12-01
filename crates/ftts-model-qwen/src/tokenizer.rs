@@ -298,9 +298,12 @@ impl QwenTokenizer {
 
     /// Whether an added token can straddle a cut immediately before this separator.
     pub fn added_token_spans_separator(&self, separator: char) -> bool {
-        self.added_by_text
-            .iter()
-            .any(|(token, _)| token.chars().skip(1).any(|character| character == separator))
+        self.added_by_text.iter().any(|(token, _)| {
+            token
+                .chars()
+                .skip(1)
+                .any(|character| character == separator)
+        })
     }
 
     /// Normalizes with the upstream NFC baseline and applies explicit opt-in additions.

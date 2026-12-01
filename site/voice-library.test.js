@@ -113,11 +113,16 @@ test("damaged records and future schemas are refused without overwriting storage
   await f.library.save("Saved", vector());
   const good = f.raw();
   const corruptions = [
-    (s) => { s.version = 2; },
+    (s) => { s.version = 3; },
     (s) => { s.voices[0].vector = vector().subarray(1); },
     (s) => { s.voices[0].vector[4] = NaN; },
     (s) => { s.voices[0].name = ""; },
     (s) => { s.voices[0].createdAt = Infinity; },
+    (s) => { s.voices[0].pack = new ArrayBuffer(8); },
+    (s) => { s.voices[0].pack = new Uint8Array(); },
+    (s) => { s.voices[0].usesReference = true; },
+    (s) => { delete s.voices[0].usesReference; },
+    (s) => { delete s.voices[0].pack; },
     (s) => { s.selectedId = "missing"; },
     (s) => { s.voices.push(s.voices[0]); },
   ];
@@ -145,5 +150,58 @@ test("invalid vectors never reach persistence and unavailable browser storage is
     assert.throws(() => f.library.save("Invalid", invalid));
   }
   assert.equal((await f.library.list()).voices.length, 0);
-  await assert.rejects(indexedVoiceStorage(null).transact(), /Export a .spk/);
+  await assert.rejects(indexedVoiceStorage(null).transact(), /Export your voice/);
+});
+
+test("quality voice recipes survive save, restore, rename and export without sharing mutable buffers", async () => {
+  const f = fixture();
+  const pack = Uint8Array.of(1, 2, 3, 4);
+  const original = pack.slice();
+  const saved = await f.library.save("Quality", vector(), { pack, usesReference: true });
+  pack.fill(0);
+  saved.voice.pack.fill(9);
+  saved.voices[0].pack.fill(8);
+  const reopened = await f.reopen().list();
+  assert.equal(reopened.selectedId, saved.voice.id);
+  assert.equal(reopened.voices[0].usesReference, true);
+  assert.deepEqual(reopened.voices[0].pack, original);
+  const renamed = await f.library.rename(saved.voice.id, "Quality renamed");
+  assert.deepEqual(renamed.voice.pack, original);
+  assert.equal(renamed.voice.usesReference, true);
+  assert.equal(f.raw().version, 2, "old pages must refuse the recipe-bearing schema");
+});
+
+test("the same embedding with different reference conditioning remains a distinct voice", async () => {
+  const f = fixture();
+  await f.library.save("Quick", vector());
+  const first = await f.library.save("First reference", vector(), { pack: Uint8Array.of(1), usesReference: true });
+  const second = await f.library.save("Second reference", vector(), { pack: Uint8Array.of(2), usesReference: true });
+  assert.notEqual(first.voice.id, second.voice.id);
+  const repeated = await f.library.save("Same file", vector(), { pack: Uint8Array.of(1), usesReference: true });
+  assert.equal(repeated.created, false);
+  assert.equal(repeated.voice.id, first.voice.id);
+  assert.equal(repeated.voices.length, 3);
+});
+
+test("version-one vector libraries migrate on a successful transaction and preserve selection", async () => {
+  const f = fixture();
+  f.set({ version: 1, voices: [{ id: "old", name: "Old voice", vector: vector(), createdAt: 1 }], selectedId: "old" });
+  const loaded = await f.library.list();
+  assert.equal(loaded.selectedId, "old");
+  assert.equal(loaded.voices[0].pack, null);
+  assert.equal(loaded.voices[0].usesReference, false);
+  assert.equal(f.raw().version, 1, "reading alone does not mutate storage");
+  await f.library.rename("old", "Renamed");
+  assert.equal(f.raw().version, 2);
+  assert.equal((await f.reopen().list()).selectedId, "old");
+});
+
+test("failed recipe publication leaves the previous complete library untouched", async () => {
+  const f = fixture();
+  await f.library.save("First", vector(), { pack: Uint8Array.of(1), usesReference: true });
+  const before = f.raw();
+  f.fail();
+  await assert.rejects(f.library.save("Second", vector(), { pack: Uint8Array.of(2), usesReference: true }), { name: "QuotaExceededError" });
+  assert.deepEqual(f.raw(), before);
+  assert.throws(() => f.library.save("Incomplete", vector(), { usesReference: true }), /Invalid/);
 });

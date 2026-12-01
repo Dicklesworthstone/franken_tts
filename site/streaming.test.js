@@ -18,8 +18,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function workerFixture(generate, locks) {
+async function workerFixture(generate, locks, { voicePacks = true } = {}) {
   const replies = [], waiting = [], timers = [];
+  const voices = [];
   let calls = 0;
   const self = {
     crossOriginIsolated: false,
@@ -31,13 +32,48 @@ async function workerFixture(generate, locks) {
       }
     },
   };
+  class Voice {
+    constructor(bytes) {
+      if (bytes[0] === 0) throw new Error("invalid reference digest");
+      this.bytes = bytes.slice();
+      this.freed = false;
+      voices.push(this);
+    }
+    speaker_vector() { return new Float32Array(1024).fill(0.25); }
+    uses_reference() { return this.bytes[0] === 1; }
+    free() { assert.equal(this.freed, false); this.freed = true; }
+  }
   class Engine {
     text_row_ids() { return [7]; }
+    text_row_ids_for_voice(text, voice, language, maxFrames) {
+      assert.ok(voice instanceof Voice);
+      assert.equal(voice.freed, false);
+      assert.equal(language, "english");
+      assert.equal(maxFrames, 0);
+      if (text === "oversized reference") throw new Error("ICL prompt exceeds memory budget");
+      return [3, 7];
+    }
     async synthesize_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
       calls++;
       assert.equal(rows.length, 4);
       assert.equal(language, "english");
       return generate(text, emit);
+    }
+    async synthesize_voice_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
+      calls++;
+      assert.ok(voice instanceof Voice);
+      assert.equal(rows.length, 8, "reference and target cold rows must both be fetched");
+      assert.equal(language, "english");
+      assert.equal(voice.freed, false);
+      try { await generate(text, emit); }
+      finally { assert.equal(voice.freed, false, "the voice must outlive the pending synthesis"); }
+    }
+    synthesize_voice_with_text_rows(text, voice, seed, cap, rows) {
+      calls++;
+      assert.ok(voice instanceof Voice);
+      assert.equal(voice.freed, false);
+      assert.equal(rows.length, 8);
+      return Float32Array.of(0.125, -0.25);
     }
   }
   const navigator = {
@@ -64,6 +100,7 @@ async function workerFixture(generate, locks) {
   );
   const worker = await evaluate({
     WasmEngine: Engine,
+    WasmVoice: voicePacks ? Voice : undefined,
     default: async () => ({ memory: { buffer: new ArrayBuffer(8) } }),
     presets: () => "[]", preset_vector: () => new Float32Array(1024),
     int8_route: () => "test", synthesis_languages: () => '["english"]',
@@ -81,7 +118,7 @@ async function workerFixture(generate, locks) {
   await worker.request({ type: "init", requestId: 0 });
   assert.equal(replies.find((reply) => reply.type === "init").streaming, true);
   return {
-    ...worker, replies, timers, get calls() { return calls; },
+    ...worker, replies, timers, voices, get calls() { return calls; },
     waitFor(matches) {
       const received = replies.find(matches);
       if (received) return Promise.resolve(received);
@@ -211,6 +248,72 @@ test("consumer refusal and abandoned-consumer timeout fail the utterance and rel
   worker.send(ack(3, 0));
   await recovered;
   assert.equal(resultFor(worker, 3).ok, true);
+});
+
+test("voice inspection validates without model inference and frees only its own handle", async () => {
+  const worker = await workerFixture(() => assert.fail("inspection is not synthesis"));
+  await worker.request({ type: "inspectVoice", requestId: 1, voicePack: Uint8Array.of(1, 2) });
+  const inspected = worker.replies.find((reply) => reply.type === "inspectVoice");
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.usesReference, true);
+  assert.deepEqual(new Float32Array(inspected.vector), new Float32Array(1024).fill(0.25));
+  assert.equal(worker.voices[0].freed, true);
+  assert.equal(worker.calls, 0);
+});
+
+test("quality synthesis fetches transcript rows, retains the complete voice through backpressure and frees it", async () => {
+  const worker = await workerFixture(async (text, emit) => emit(Float32Array.of(0.25)));
+  const done = worker.request({ ...request(1), voicePack: Uint8Array.of(1, 2), voiceVector: new Float32Array(1024) });
+  await worker.waitFor(packetFor(1, 0));
+  assert.equal(worker.voices[0].freed, false);
+  worker.send(ack(1, 0));
+  await done;
+  assert.equal(worker.voices[0].freed, true);
+  assert.equal(resultFor(worker, 1).ok, true);
+  assert.equal(worker.calls, 1);
+});
+
+test("cancel during reference priming frees the quality voice and preserves the warm worker", async () => {
+  const worker = await workerFixture(async (text, emit) => {
+    if (text === "prime") {
+      await emit(new Float32Array());
+      assert.fail("reference priming should stop before generated speech");
+    }
+    await emit(Float32Array.of(0.25));
+  });
+  const done = worker.request({ ...request(1, "prime"), voicePack: Uint8Array.of(1) });
+  setTimeout(() => worker.send({ type: "cancelSynthesis", requestId: 1 }), 0);
+  await done;
+  assert.equal(resultFor(worker, 1).cancelled, true);
+  assert.equal(worker.voices[0].freed, true);
+  assert.equal(worker.replies.some((reply) => reply.type === "synthesisChunk"), false);
+  const next = worker.request(request(2));
+  await worker.waitFor(packetFor(2, 0));
+  worker.send(ack(2, 0));
+  await next;
+  assert.equal(resultFor(worker, 2).ok, true);
+});
+
+test("invalid or unsupported packs fail instead of silently switching to the supplied vector", async () => {
+  for (const voicePacks of [true, false]) {
+    const worker = await workerFixture(() => assert.fail("must not synthesize"), undefined, { voicePacks });
+    await worker.request({ ...request(1), voicePack: Uint8Array.of(0), voiceVector: new Float32Array(1024) });
+    assert.equal(resultFor(worker, 1).ok, false);
+    assert.match(resultFor(worker, 1).error, voicePacks ? /digest/ : /does not support/);
+    assert.equal(worker.calls, 0);
+  }
+});
+
+test("voice handles are released on early admission refusal and buffered completion", async () => {
+  const worker = await workerFixture(() => assert.fail("must use buffered synthesis"));
+  await worker.request({ ...request(1, "oversized reference"), voicePack: Uint8Array.of(1) });
+  assert.match(resultFor(worker, 1).error, /memory budget/);
+  assert.equal(worker.voices[0].freed, true);
+  assert.equal(worker.calls, 0);
+  await worker.request({ ...request(2), stream: false, voicePack: Uint8Array.of(1) });
+  assert.equal(resultFor(worker, 2).ok, true);
+  assert.deepEqual([...new Float32Array(resultFor(worker, 2).pcm)], [0.125, -0.25]);
+  assert.equal(worker.voices[1].freed, true);
 });
 
 const appSource = readFileSync(new URL("./app.js", import.meta.url), "utf8");

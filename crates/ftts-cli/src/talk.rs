@@ -1472,10 +1472,16 @@ fn route(
                             .and_then(Value::as_u64)
                             .unwrap_or(default_context_seed);
                         let resolved = voices(&voice).and_then(|conditioning| {
-                            let reference = ReferenceGeometry::from_voice(&conditioning, tokenizer)?;
+                            let reference =
+                                ReferenceGeometry::from_voice(&conditioning, tokenizer)?;
                             if let Some(reference) = reference {
-                                engine.admit_prompt(reference.prompt_geometry(language, 0)?, 0)
-                                    .map_err(|error| FttsError::Input(format!("ICL reference was not accepted: {error}")))?;
+                                engine
+                                    .admit_prompt(reference.prompt_geometry(language, 0)?, 0)
+                                    .map_err(|error| {
+                                        FttsError::Input(format!(
+                                            "ICL reference was not accepted: {error}"
+                                        ))
+                                    })?;
                             }
                             Ok((Arc::new(conditioning), reference))
                         });
@@ -1499,7 +1505,14 @@ fn route(
                                 object.insert("context".to_owned(), json!(context_name));
                                 object.insert("voice".to_owned(), json!(voice));
                                 if report_conditioning {
-                                    object.insert("conditioning".to_owned(), json!(if reference.is_some() { "icl" } else { "xvector" }));
+                                    object.insert(
+                                        "conditioning".to_owned(),
+                                        json!(if reference.is_some() {
+                                            "icl"
+                                        } else {
+                                            "xvector"
+                                        }),
+                                    );
                                 }
                                 object.insert("seed".to_owned(), json!(seed));
                                 emit(events, object, false)?;
@@ -1616,11 +1629,19 @@ fn route(
                                     emit(events, ack, false)?;
                                 }
                             }
-                            (Some(other), Some(state)) if state.reference.is_some() && !state.tail.is_empty() => {
-                                emit(events, error_event(
-                                    "busy", format!("context {} is speaking", other.context),
-                                    "retry the flush after the active utterance's receipt", next_seq(),
-                                ), false)?;
+                            (Some(other), Some(state))
+                                if state.reference.is_some() && !state.tail.is_empty() =>
+                            {
+                                emit(
+                                    events,
+                                    error_event(
+                                        "busy",
+                                        format!("context {} is speaking", other.context),
+                                        "retry the flush after the active utterance's receipt",
+                                        next_seq(),
+                                    ),
+                                    false,
+                                )?;
                             }
                             _ => emit(
                                 events,
@@ -1701,7 +1722,11 @@ fn route(
                                     }
                                 };
                                 let (head, tail) = if keep_open {
-                                    match split_pronunciation_tail(&combined, tokenizer, normalization) {
+                                    match split_pronunciation_tail(
+                                        &combined,
+                                        tokenizer,
+                                        normalization,
+                                    ) {
                                         Ok(parts) => parts,
                                         Err(error) => {
                                             emit(
@@ -1776,7 +1801,11 @@ fn route(
                                 };
                                 let seed = value.get("seed").and_then(Value::as_u64);
                                 let (head, tail) = if keep_open {
-                                    match split_pronunciation_tail(&combined, tokenizer, normalization) {
+                                    match split_pronunciation_tail(
+                                        &combined,
+                                        tokenizer,
+                                        normalization,
+                                    ) {
                                         Ok(parts) => parts,
                                         Err(error) => {
                                             emit(
@@ -1796,13 +1825,22 @@ fn route(
                                     (combined.as_str(), "")
                                 };
                                 let start = match admit_talk_start(
-                                    engine, tokenizer, normalization, language, state.reference,
-                                    head, keep_open,
+                                    engine,
+                                    tokenizer,
+                                    normalization,
+                                    language,
+                                    state.reference,
+                                    head,
+                                    keep_open,
                                 ) {
                                     Ok(Some(start)) => start,
                                     Ok(None) => {
-                                        if state.reference.is_some() && keep_open && !combined.is_empty() {
-                                            state.pending_icl_seed = state.pending_icl_seed.or(seed);
+                                        if state.reference.is_some()
+                                            && keep_open
+                                            && !combined.is_empty()
+                                        {
+                                            state.pending_icl_seed =
+                                                state.pending_icl_seed.or(seed);
                                         }
                                         state.tail = combined;
                                         if let Some(ack) = maybe_ack(&next_seq) {
@@ -1811,11 +1849,16 @@ fn route(
                                         continue;
                                     }
                                     Err(error) => {
-                                        emit(events, error_event(
-                                            "input", error.to_string(),
-                                            "fix the text; the context and its saved tail are unchanged",
-                                            next_seq(),
-                                        ), false)?;
+                                        emit(
+                                            events,
+                                            error_event(
+                                                "input",
+                                                error.to_string(),
+                                                "fix the text; the context and its saved tail are unchanged",
+                                                next_seq(),
+                                            ),
+                                            false,
+                                        )?;
                                         continue;
                                     }
                                 };
@@ -1825,8 +1868,12 @@ fn route(
                                 let utterance_index = state.utterances_started;
                                 state.utterances_started += 1;
                                 let pending_seed = state.pending_icl_seed.take();
-                                let effective_seed = if keep_open { pending_seed.or(seed) } else { seed.or(pending_seed) }
-                                    .unwrap_or_else(|| utterance_seed(state.seed, utterance_index));
+                                let effective_seed = if keep_open {
+                                    pending_seed.or(seed)
+                                } else {
+                                    seed.or(pending_seed)
+                                }
+                                .unwrap_or_else(|| utterance_seed(state.seed, utterance_index));
                                 let (feed_tx, feed_rx) = text_control_queue(
                                     SESSION_TEXT_FEED_CAPACITY,
                                 )
@@ -2268,10 +2315,10 @@ mod tests {
             ("ab", "c"),
             ("g", "o"),
             ("ã", "Ģ"),
-            ("ãĢ", "Ĥ"),        // 。
+            ("ãĢ", "Ĥ"), // 。
             ("æ", "Ĺ"),
-            ("æĹ", "¥"),         // 日
-            ("ãĢĤ", "æĹ¥"),    // 。日 must stay in one regex piece
+            ("æĹ", "¥"),    // 日
+            ("ãĢĤ", "æĹ¥"), // 。日 must stay in one regex piece
             ("ĠĠ", "Ġ"),
             ("!", "!"),
             ("!!", "Ċ"),
@@ -2429,7 +2476,11 @@ mod tests {
             // changes a real BPE ID even though the decoded text is identical.
             assert_ne!(
                 tokenizer.encode("。日").unwrap(),
-                [tokenizer.encode("。").unwrap(), tokenizer.encode("日").unwrap()].concat(),
+                [
+                    tokenizer.encode("。").unwrap(),
+                    tokenizer.encode("日").unwrap()
+                ]
+                .concat(),
             );
             for options in [&plain, &pronunciation_options(&[("中国。日本", "両国")])] {
                 for text in [
@@ -2439,7 +2490,8 @@ mod tests {
                     "先頭。。日本：説明；完了",
                     "東京  日本。日本",
                 ] {
-                    let chunks: Vec<_> = text.char_indices()
+                    let chunks: Vec<_> = text
+                        .char_indices()
                         .map(|(index, c)| &text[index..index + c.len_utf8()])
                         .collect();
                     let (spoken, ids) = chunked_pronunciation(&tokenizer, options, &chunks);
@@ -2447,7 +2499,9 @@ mod tests {
                     assert_eq!(ids, whole, "{mode}: {text}, {spoken}");
                     for (split, _) in text.char_indices() {
                         let (_, ids) = chunked_pronunciation(
-                            &tokenizer, options, &[&text[..split], &text[split..]],
+                            &tokenizer,
+                            options,
+                            &[&text[..split], &text[split..]],
                         );
                         assert_eq!(ids, whole, "{mode}: {text} at {split}");
                     }
@@ -2474,7 +2528,8 @@ mod tests {
             ("go", " New ")
         );
         assert_eq!(
-            split_pronunciation_tail(" New York now ", &pronunciation_tokenizer(), &options).unwrap(),
+            split_pronunciation_tail(" New York now ", &pronunciation_tokenizer(), &options)
+                .unwrap(),
             (" New York now", " ")
         );
         let options = pronunciation_options(&[(" New York", "NY")]);
@@ -2489,7 +2544,8 @@ mod tests {
     fn pronunciation_split_preserves_raw_unicode_and_noncascading_trace() {
         let options = pronunciation_options(&[("Café au lait", "GPU"), ("GPU", "gee")]);
         let raw = "Cafe\u{301} au lait now ";
-        let (head, tail) = split_pronunciation_tail(raw, &pronunciation_tokenizer(), &options).unwrap();
+        let (head, tail) =
+            split_pronunciation_tail(raw, &pronunciation_tokenizer(), &options).unwrap();
         assert_eq!(head, "Cafe\u{301} au lait now");
         assert_eq!(tail, " ");
         let normalized = ftts_model_qwen::tokenizer::normalize_text(head, &options).unwrap();
@@ -2514,7 +2570,12 @@ mod tests {
             Err(FttsError::Input(message)) if message.contains("65536-byte limit")
         ));
         assert_eq!(
-            split_pronunciation_tail("a b", &tokenizer, &ftts_core::NormalizationOptions::default()).unwrap(),
+            split_pronunciation_tail(
+                "a b",
+                &tokenizer,
+                &ftts_core::NormalizationOptions::default()
+            )
+            .unwrap(),
             split_tail("a b", &tokenizer),
             "sessions without rules retain their existing chunk schedule"
         );
@@ -2926,7 +2987,8 @@ mod tests {
                 voice_calls.set(voice_calls.get() + 1);
                 if _voice == "test-icl" {
                     Ok(synth::VoiceConditioning::Icl {
-                        transcript: "a".into(), codec_codes: vec![0; ftts_model_qwen::codec::CODEC_GROUPS * 2],
+                        transcript: "a".into(),
+                        codec_codes: vec![0; ftts_model_qwen::codec::CODEC_GROUPS * 2],
                         embedding: vec![0.0; 1024],
                     })
                 } else {
@@ -2961,7 +3023,9 @@ mod tests {
             drop(events);
             let (seen, seeds) = synthesis.join().unwrap();
             let emitted = event_rx.into_iter().map(Value::Object).collect();
-            done_tx.send(((emitted, seen, voice_calls.get()), seeds)).unwrap();
+            done_tx
+                .send(((emitted, seen, voice_calls.get()), seeds))
+                .unwrap();
         });
         let result = done_rx
             .recv_timeout(Duration::from_secs(5))

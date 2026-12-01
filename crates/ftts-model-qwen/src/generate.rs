@@ -1418,7 +1418,9 @@ impl FrameGenerator for QwenGenerator<'_> {
                 // header + reference text + target. Geometry reserved one EOS.
                 utterance.icl_append_budget = Some(
                     ftts_core::admission::MAX_CONTEXT_TOKENS as usize
-                        - seq - utterance.trailing_text_hidden.len() - 1,
+                        - seq
+                        - utterance.trailing_text_hidden.len()
+                        - 1,
                 );
             }
         }

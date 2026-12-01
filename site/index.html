@@ -337,8 +337,8 @@
               <button id="record" class="pg-btn" disabled title="Load the model before recording your voice.">🎙 Record &amp; clone my voice</button>
               <button id="clone-recording" type="button" class="pg-btn" disabled>Clone from WAV</button>
               <input id="recording-file" type="file" accept=".wav,audio/wav,audio/x-wav" hidden />
-              <button id="import-voice" type="button" class="pg-btn">Import .spk voice</button>
-              <input id="voice-file" type="file" accept=".spk" hidden />
+              <button id="import-voice" type="button" class="pg-btn">Import voice file</button>
+              <input id="voice-file" type="file" accept=".spk,.ftvoice" hidden />
               <button id="export-voice" type="button" class="pg-btn" disabled>Export .spk voice</button>
               <span id="record-status" class="pg-status"></span>
             </div>
@@ -352,7 +352,7 @@
               <button id="delete-saved-voice" type="button" class="pg-btn danger" disabled>Delete</button>
             </div>
             <p id="saved-voice-status" class="pg-status mb-2" role="status" aria-live="polite"></p>
-            <p class="pg-note mb-3">Keep this voice saves its 4 KB voiceprint on this browser, without the recording. Export .spk for a portable backup. Clearing the model cache keeps your saved voices. To rename, edit the name above and press Rename.</p>
+            <p class="pg-note mb-3">Import a .spk voiceprint or a .ftvoice pack. Transcript-backed packs use their reference speech for quality cloning. Keep this voice saves the complete imported pack locally, including any recording it contains; microphone clones save only their 4 KB voiceprint. Export a voice file for a portable backup. Clearing the model cache keeps your saved voices. To rename, edit the name above and press Rename.</p>
             <div id="script-wrap" class="hidden mb-2 rounded-xl border border-emerald-500/20 bg-black/50 p-4">
               <div class="pg-label mb-2">Read this aloud; the first few sentences are enough</div>
               <p id="script" class="pg-note" style="white-space: pre-wrap; color: #cbd5e1"></p>

@@ -545,7 +545,7 @@ test("a preview reply cannot be cached under a replacement clone or revive readi
   const api = new Function("ui", "call", "URL", "pcmToWavBlob",
     "PREVIEW_SENTENCE", "DEFAULT_SYNTHESIS_LANGUAGE", "createVoiceLibrary",
     controlsSource + "\n" +
-    "let clonedVector = new Float32Array([1]), clonedPreview = null, clonedName = 'one';\n" +
+    "let clonedVector = new Float32Array([1]), clonedPack = Uint8Array.of(1), clonedPreview = null, clonedName = 'one';\n" +
     "const activePreview = { synthesizing: false };\n" + previewSource + "\n" +
     "return {" +
     "preview() { return clonedPreviewUrl(activePreview); }," +
@@ -560,6 +560,7 @@ test("a preview reply cannot be cached under a replacement clone or revive readi
   api.setReady(true);
   const preview = api.preview();
   assert.equal(submitted.voiceVector[0], 1);
+  assert.deepEqual(submitted.voicePack, Uint8Array.of(1));
   assert.equal(api.activePreview.synthesizing, true);
   api.replace();
   api.setReady(false);

@@ -557,7 +557,11 @@ mod tests {
         assert!(!delivered.load(Ordering::Acquire));
         assert!(transport.check().is_err());
         let (queue, receiver) = sync_channel(1);
-        assert!(transport.send(&queue, (), || false, "next utterance").is_err());
+        assert!(
+            transport
+                .send(&queue, (), || false, "next utterance")
+                .is_err()
+        );
         assert!(receiver.try_recv().is_err());
         // A detached OS writer cannot pin process shutdown, and no successful
         // delivery or next utterance was authorized before this fatal exit.

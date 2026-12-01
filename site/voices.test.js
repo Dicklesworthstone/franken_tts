@@ -25,6 +25,8 @@ import {
   decodeSpeakerVector,
   encodeSpeakerVector,
   readSpeakerFile,
+  readVoiceFile,
+  MAX_VOICE_FILE_BYTES,
 } from "./voices.js";
 
 const siteDir = path.dirname(fileURLToPath(import.meta.url));
@@ -39,6 +41,21 @@ assert.equal(vector.length, 1024);
 for (let i = 0; i < vector.length; i++) assert.equal(vector[i], nativeVoice.readFloatLE(4 * i));
 assert.deepEqual(Buffer.from(encodeSpeakerVector(vector)), nativeVoice);
 assert.deepEqual(await readSpeakerFile(new Blob([nativeVoice])), vector);
+const quickVoice = await readVoiceFile(new Blob([nativeVoice]), () => assert.fail("a .spk needs no Wasm reader"));
+assert.deepEqual(quickVoice, { vector, pack: null, usesReference: false });
+const packedBytes = Uint8Array.of(70, 84, 86, 79, 73, 67, 69, 1);
+const packFile = new File([packedBytes], "Narrator.FTVOICE");
+const qualityVoice = await readVoiceFile(packFile, async (bytes) => {
+  assert.deepEqual(bytes, packedBytes);
+  return { vector, usesReference: true };
+});
+assert.deepEqual(qualityVoice, { vector, pack: packedBytes, usesReference: true });
+await assert.rejects(readVoiceFile(packFile, () => { throw new Error("corrupt reference digest"); }), /digest/);
+await assert.rejects(readVoiceFile(packFile, () => ({ vector, usesReference: "yes" })), /invalid voice/);
+for (const size of [0, -1, Infinity, MAX_VOICE_FILE_BYTES + 1]) {
+  await assert.rejects(readVoiceFile({ name: "oversized.ftvoice", size, arrayBuffer: () => assert.fail("unexpected read") }), /64 MiB/);
+}
+await assert.rejects(readVoiceFile({ name: "changed.ftvoice", size: 8, arrayBuffer: () => new ArrayBuffer(4) }), /changed/);
 for (const size of [0, 4095, 4097]) {
   await assert.rejects(readSpeakerFile({ size, arrayBuffer: () => assert.fail("unexpected read") }), /4,096/);
 }

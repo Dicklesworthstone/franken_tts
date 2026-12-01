@@ -228,7 +228,8 @@ test("an engine error after live audio never publishes a successful partial reco
   assert.equal(audio.context.closed, true);
 });
 
-test("the page snapshots voice, language and seed across sections and publishes one complete replay", async () => {
+for (const qualityVoice of [false, true]) {
+test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, language and seed across sections`, async () => {
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
@@ -245,7 +246,7 @@ test("the page snapshots voice, language and seed across sections and publishes 
   ui.text.value = "One. Two.";
   ui.text.maxLength = 6000;
   ui.language.value = "french";
-  ui.voice.value = "matt";
+  ui.voice.value = qualityVoice ? "__cloned__" : "matt";
   ui.seed.value = "17";
   ui.player.pause = noop;
   let replays = 0;
@@ -254,19 +255,21 @@ test("the page snapshots voice, language and seed across sections and publishes 
   const requests = [];
   const samples = [];
   const errors = [];
-  const run = new Function("ui", "readSections", "call", "showError", "setWavBlob", "noop", "globalThis",
+  const vector = new Float32Array(1024).fill(0.25);
+  const pack = Uint8Array.of(1, 2, 3, 4);
+  const run = new Function("ui", "readSections", "call", "showError", "setWavBlob", "noop", "globalThis", "clonedVector", "clonedPack",
     `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = false,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["french"], wavObjectUrl = () => "blob:final",
       pcmToWavBlob = (s) => [...s];
-    let readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob, clonedVector;` + app.slice(start, end));
+    let readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` + app.slice(start, end));
   run(ui, (args) => readSections({ ...args, createContext: () => audio.context }), async (type, payload) => {
     requests.push({ type, ...payload });
     ui.voice.value = "aria";
     ui.language.value = "english";
     ui.seed.value = "31";
     return packet(requests.length / 4);
-  }, (e) => errors.push(e), (s) => samples.push(s), noop, {});
+  }, (e) => errors.push(e), (s) => samples.push(s), noop, {}, vector, pack);
   const click = ui.speak.click();
   await audio.started[0].promise;
   assert.deepEqual(samples, []);
@@ -276,11 +279,17 @@ test("the page snapshots voice, language and seed across sections and publishes 
   await click;
   assert.deepEqual(errors, []);
   assert.deepEqual(requests.map((r) => [r.type,r.text,r.voiceName,r.language,r.seed]), [
-    ["synthesize","One.","matt","french",17], ["synthesize","Two.","matt","french",17],
+    ["synthesize","One.",qualityVoice ? undefined : "matt","french",17],
+    ["synthesize","Two.",qualityVoice ? undefined : "matt","french",17],
   ]);
+  for (const request of requests) {
+    assert.equal(request.voiceVector, qualityVoice ? vector : undefined);
+    assert.equal(request.voicePack, qualityVoice ? pack : undefined);
+  }
   assert.deepEqual(samples, [[0.25, 0.5]]);
   assert.equal(replays, 0);
 });
+}
 
 test("default single-utterance playback waits for complete audio even when the engine can stream", async () => {
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");

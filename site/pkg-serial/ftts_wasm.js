@@ -516,6 +516,95 @@ export class WasmEngine {
         return ret;
     }
     /**
+     * Stream speech with an imported voice while retaining its full ICL conditioning.
+     *
+     * The callback contract is identical to [`Self::synthesize_stream`]. An empty callback
+     * before and after each reference frame keeps priming cancellable on serial browsers;
+     * only newly generated PCM is delivered. Keep `voice` alive until the Promise settles.
+     *
+     * # Errors
+     *
+     * Uses the same checks as [`Self::synthesize_voice_with_text_rows`]. Callback rejection
+     * drops the utterance's private generator and codec state, leaving the engine reusable.
+     * @param {string} text
+     * @param {WasmVoice} voice
+     * @param {bigint} seed
+     * @param {number} max_frames
+     * @param {Uint8Array | number[]} rows_bf16
+     * @param {number} packet_frames
+     * @param {string | null | undefined} language
+     * @param {Function} on_frame
+     * @returns {Promise<void>}
+     */
+    synthesize_voice_stream(text, voice, seed, max_frames, rows_bf16, packet_frames, language, on_frame) {
+        _assertClass(voice, WasmVoice);
+        const val4 = BigInt.asIntN(64, seed);
+        const val5 = +max_frames;
+        const val6 = +packet_frames;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(rows_bf16, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_synthesize_voice_stream(this.__wbg_ptr, ptr0, len0, voice.__wbg_ptr, val4, val5, ptr1, len1, val6, ptr2, len2, on_frame);
+        return ret;
+    }
+    /**
+     * Buffered synthesis with all conditioning from an imported `.ftvoice` or `.spk`.
+     *
+     * A transcript-backed voice uses the native streaming ICL prompt and primes the codec
+     * with its reference codes. Reference audio is discarded, never included in the result.
+     * `rows_bf16` must match [`Self::text_row_ids_for_voice`] for this text and voice.
+     *
+     * # Errors
+     *
+     * Uses the same request, admission, and completion checks as vector synthesis.
+     * @param {string} text
+     * @param {WasmVoice} voice
+     * @param {bigint} seed
+     * @param {number} max_frames
+     * @param {Uint8Array | number[]} rows_bf16
+     * @param {number} packet_frames
+     * @param {string | null} [language]
+     * @returns {Float32Array}
+     */
+    synthesize_voice_with_text_rows(text, voice, seed, max_frames, rows_bf16, packet_frames, language) {
+        _assertClass(voice, WasmVoice);
+        const val4 = BigInt.asIntN(64, seed);
+        const val5 = +max_frames;
+        const val6 = +packet_frames;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(rows_bf16, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_synthesize_voice_with_text_rows(this.__wbg_ptr, ptr0, len0, voice.__wbg_ptr, val4, val5, ptr1, len1, val6, ptr2, len2);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v7 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v7;
+    }
+    /**
      * [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
      *
      * `rows_bf16` is one bf16 row per id from [`WasmEngine::text_row_ids`], in that order,
@@ -589,8 +678,110 @@ export class WasmEngine {
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v2;
     }
+    /**
+     * Cold rows for the target and an imported voice's exact reference transcript.
+     *
+     * The same wrapper/tokenizer and context geometry are used by voice synthesis.
+     * Rows are sorted and distinct, matching [`Self::text_row_ids`]. The optional
+     * language selects the exact prompt-header size; omitted language is English.
+     * Pass the same `max_frames` cap to synthesis so memory admission is identical;
+     * omitting it or passing zero uses the shared default and text heuristic.
+     *
+     * # Errors
+     *
+     * Throws for invalid language, text, or an ICL prompt exceeding the model context.
+     * @param {string} text
+     * @param {WasmVoice} voice
+     * @param {string | null} [language]
+     * @param {number | null} [max_frames]
+     * @returns {Uint32Array}
+     */
+    text_row_ids_for_voice(text, voice, language, max_frames) {
+        _assertClass(voice, WasmVoice);
+        const val3 = +(isLikeNone(max_frames) ? Number.MAX_SAFE_INTEGER : (max_frames) >>> 0);
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_text_row_ids_for_voice(this.__wbg_ptr, ptr0, len0, voice.__wbg_ptr, ptr1, len1, val3);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v4 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v4;
+    }
 }
 if (Symbol.dispose) WasmEngine.prototype[Symbol.dispose] = WasmEngine.prototype.free;
+
+/**
+ * Validated, immutable synthesis conditioning from a portable `.ftvoice` or raw `.spk`.
+ *
+ * The original file remains owned by JavaScript for lossless save/export. Rust keeps only
+ * the conditioning it needs: a QUALITY pack retains its transcript and reference codes;
+ * embedding-only packs and legacy vectors remain quick voices. No model is loaded by import.
+ */
+export class WasmVoice {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmVoiceFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmvoice_free(ptr, 0);
+    }
+    /**
+     * Import a digest-verified voice pack or a finite 1,024-float little-endian vector.
+     *
+     * QUICK packs may retain transcript metadata without codec codes; like native
+     * synthesis, these use only the speaker embedding. Codes require a nonempty
+     * transcript and always select ICL, never an embedding-only fallback.
+     *
+     * # Errors
+     *
+     * Throws for oversized, corrupt, incompatible, or incomplete voice conditioning.
+     * @param {Uint8Array | number[]} bytes
+     */
+    constructor(bytes) {
+        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvoice_new(ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmVoiceFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * An owned copy for visualization; using this alone intentionally omits ICL conditioning.
+     * @returns {Float32Array}
+     */
+    speaker_vector() {
+        const ret = wasm.wasmvoice_speaker_vector(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * Whether synthesis must use this voice's transcript-backed reference continuation.
+     * @returns {boolean}
+     */
+    uses_reference() {
+        const ret = wasm.wasmvoice_uses_reference(this.__wbg_ptr);
+        return ret !== 0;
+    }
+}
+if (Symbol.dispose) WasmVoice.prototype[Symbol.dispose] = WasmVoice.prototype.free;
 
 /**
  * Sizes the team once the Workers that will serve it have confirmed they are parked.
@@ -928,7 +1119,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 57, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 61, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___wasm_bindgen_3af334217bd4bcc6___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_3af334217bd4bcc6___JsError___true_);
             return ret;
         },
@@ -969,6 +1160,9 @@ const ModelStagingFinalization = (typeof FinalizationRegistry === 'undefined')
 const WasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmengine_free(ptr, 1));
+const WasmVoiceFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmvoice_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();
