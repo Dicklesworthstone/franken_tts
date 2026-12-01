@@ -25,10 +25,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod binary;
 
 use crate::sha256::hex_digest;
 
@@ -36,7 +40,7 @@ use crate::sha256::hex_digest;
 pub const PACK_MAGIC: &[u8; 8] = b"FTTSPACK";
 
 /// Format version for `.fttspack`.
-pub const PACK_FORMAT_VERSION: u32 = 1;
+pub const PACK_FORMAT_VERSION: u32 = 2;
 
 /// Errors arising from `.fttspack` encoding, decoding, and validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +93,7 @@ impl fmt::Display for PackError {
 impl std::error::Error for PackError {}
 
 /// The 8-tuple cache key governing cache validation and regeneration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackKey {
     pub model_content_hash: String,
     pub kernel_abi_version: u32,
@@ -107,18 +111,9 @@ impl PackKey {
     pub fn compute_cache_key(&self) -> String {
         let mut sorted_features = self.isa_features.clone();
         sorted_features.sort();
-        let payload = format!(
-            "model={}|abi={}|cpu={}|isa={}|shape={}|packver={}|mode={}|autotune={}",
-            self.model_content_hash,
-            self.kernel_abi_version,
-            self.cpu_vendor_model,
-            sorted_features.join(","),
-            self.op_shape_plan,
-            self.packing_version,
-            self.quant_execution_mode,
-            self.autotune_result_hash,
-        );
-        hex_digest(payload.as_bytes())
+        let mut canonical = self.to_json();
+        canonical["isa_features"] = json!(sorted_features);
+        hex_digest(canonical.to_string().as_bytes())
     }
 
     /// Returns `true` if all 8 components match the other key.
@@ -147,53 +142,24 @@ impl PackKey {
     ///
     /// Returns `PackError::CorruptHeader` if any field is missing or invalid.
     pub fn from_json(val: &Value) -> Result<Self, PackError> {
-        let obj = val
-            .as_object()
-            .ok_or_else(|| PackError::CorruptHeader("expected key object".into()))?;
-        let get_str = |k: &str| {
-            obj.get(k)
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .ok_or_else(|| PackError::CorruptHeader(format!("missing {k}")))
-        };
-        let get_u32 = |k: &str| {
-            obj.get(k)
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| PackError::CorruptHeader(format!("missing {k}")))
-        };
-        let isa_features = obj
-            .get("isa_features")
-            .and_then(Value::as_array)
-            .ok_or_else(|| PackError::CorruptHeader("missing isa_features array".into()))?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(ToString::to_string)
-            .collect();
-
-        Ok(Self {
-            model_content_hash: get_str("model_content_hash")?,
-            kernel_abi_version: get_u32("kernel_abi_version")?,
-            cpu_vendor_model: get_str("cpu_vendor_model")?,
-            isa_features,
-            op_shape_plan: get_str("op_shape_plan")?,
-            packing_version: get_u32("packing_version")?,
-            quant_execution_mode: get_str("quant_execution_mode")?,
-            autotune_result_hash: get_str("autotune_result_hash")?,
-        })
+        Self::deserialize(val).map_err(|e| PackError::CorruptHeader(e.to_string()))
     }
 }
 
 /// Packing mode used for an individual weight matrix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TileLayout {
     /// Standard row-major [N, K].
+    #[serde(rename = "row_major")]
     RowMajor,
     /// Interleaved 4x16 block layout for ARM NEON SDOT (`i8mm` / `sdot` friendly).
+    #[serde(rename = "tile_4x16_sdot")]
     Tile4x16Sdot,
     /// AVX-VNNI 4x32 block layout.
+    #[serde(rename = "tile_4x32_vnni")]
     Tile4x32Vnni,
     /// Packed two-nibbles-per-byte Q4 layout (for mixed per-depth microdecoder packs).
+    #[serde(rename = "tile_q4_packed")]
     TileQ4Packed,
 }
 
@@ -232,7 +198,7 @@ impl std::str::FromStr for TileLayout {
     }
 }
 /// A packed weight tensor ready for zero-copy kernel execution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackedTensor {
     pub name: String,
     pub rows: usize,
@@ -261,61 +227,12 @@ impl PackedTensor {
     ///
     /// Returns `PackError::CorruptHeader` if fields are invalid.
     pub fn from_json(val: &Value) -> Result<Self, PackError> {
-        let obj = val
-            .as_object()
-            .ok_or_else(|| PackError::CorruptHeader("expected tensor object".into()))?;
-        let name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PackError::CorruptHeader("missing name".into()))?
-            .to_string();
-        let rows = obj
-            .get("rows")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| PackError::CorruptHeader("missing rows".into()))?
-            as usize;
-        let cols = obj
-            .get("cols")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| PackError::CorruptHeader("missing cols".into()))?
-            as usize;
-        let layout_str = obj
-            .get("layout")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PackError::CorruptHeader("missing layout".into()))?;
-        let layout = TileLayout::parse_layout(layout_str)?;
-
-        let scales: Vec<f32> = obj
-            .get("scales")
-            .and_then(Value::as_array)
-            .ok_or_else(|| PackError::CorruptHeader("missing scales".into()))?
-            .iter()
-            .filter_map(Value::as_f64)
-            .map(|f| f as f32)
-            .collect();
-
-        let data: Vec<i8> = obj
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| PackError::CorruptHeader("missing data".into()))?
-            .iter()
-            .filter_map(Value::as_i64)
-            .map(|i| i as i8)
-            .collect();
-
-        Ok(Self {
-            name,
-            rows,
-            cols,
-            layout,
-            scales,
-            data,
-        })
+        Self::deserialize(val).map_err(|e| PackError::CorruptHeader(e.to_string()))
     }
 }
 
 /// The physically separated Microdecoder Hot Pack, tuned for cache residency.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MicrodecoderHotPack {
     pub body_layers: Vec<PackedTensor>,
     pub per_depth_heads: Vec<PackedTensor>,
@@ -340,37 +257,12 @@ impl MicrodecoderHotPack {
     ///
     /// Returns `PackError::CorruptHeader` on invalid fields.
     pub fn from_json(val: &Value) -> Result<Self, PackError> {
-        let obj = val
-            .as_object()
-            .ok_or_else(|| PackError::CorruptHeader("expected hot pack object".into()))?;
-        let parse_tensors = |key: &str| -> Result<Vec<PackedTensor>, PackError> {
-            obj.get(key)
-                .and_then(Value::as_array)
-                .ok_or_else(|| PackError::CorruptHeader(format!("missing {key}")))?
-                .iter()
-                .map(PackedTensor::from_json)
-                .collect()
-        };
-        let body_layers = parse_tensors("body_layers")?;
-        let per_depth_heads = parse_tensors("per_depth_heads")?;
-        let per_depth_embeddings = parse_tensors("per_depth_embeddings")?;
-        let footprint_bytes = obj
-            .get("footprint_bytes")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| PackError::CorruptHeader("missing footprint_bytes".into()))?
-            as usize;
-
-        Ok(Self {
-            body_layers,
-            per_depth_heads,
-            per_depth_embeddings,
-            footprint_bytes,
-        })
+        Self::deserialize(val).map_err(|e| PackError::CorruptHeader(e.to_string()))
     }
 }
 
 /// Persisted autotuner winner mapping per op / shape / regime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedKernelPlan {
     pub decode_gemv_winner: String,
     pub batch_gemm_winner: String,
@@ -393,38 +285,12 @@ impl PersistedKernelPlan {
     ///
     /// Returns `PackError::CorruptHeader` on invalid fields.
     pub fn from_json(val: &Value) -> Result<Self, PackError> {
-        let obj = val
-            .as_object()
-            .ok_or_else(|| PackError::CorruptHeader("expected plan object".into()))?;
-        let decode_gemv_winner = obj
-            .get("decode_gemv_winner")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PackError::CorruptHeader("missing decode_gemv_winner".into()))?
-            .to_string();
-        let batch_gemm_winner = obj
-            .get("batch_gemm_winner")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PackError::CorruptHeader("missing batch_gemm_winner".into()))?
-            .to_string();
-
-        let per_op_winners = obj
-            .get("per_op_winners")
-            .and_then(Value::as_object)
-            .ok_or_else(|| PackError::CorruptHeader("missing per_op_winners".into()))?
-            .iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-            .collect();
-
-        Ok(Self {
-            decode_gemv_winner,
-            batch_gemm_winner,
-            per_op_winners,
-        })
+        Self::deserialize(val).map_err(|e| PackError::CorruptHeader(e.to_string()))
     }
 }
 
 /// The full `.fttspack` execution cache container.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FttsPack {
     pub key: PackKey,
     pub plan: PersistedKernelPlan,
@@ -449,35 +315,9 @@ impl FttsPack {
     ///
     /// Returns `PackError::CorruptHeader` on invalid fields.
     pub fn from_json(val: &Value) -> Result<Self, PackError> {
-        let obj = val
-            .as_object()
-            .ok_or_else(|| PackError::CorruptHeader("expected pack object".into()))?;
-        let key = PackKey::from_json(
-            obj.get("key")
-                .ok_or_else(|| PackError::CorruptHeader("missing key".into()))?,
-        )?;
-        let plan = PersistedKernelPlan::from_json(
-            obj.get("plan")
-                .ok_or_else(|| PackError::CorruptHeader("missing plan".into()))?,
-        )?;
-        let microdecoder_hot_pack = MicrodecoderHotPack::from_json(
-            obj.get("microdecoder_hot_pack")
-                .ok_or_else(|| PackError::CorruptHeader("missing hot pack".into()))?,
-        )?;
-        let talker_tensors = obj
-            .get("talker_tensors")
-            .and_then(Value::as_array)
-            .ok_or_else(|| PackError::CorruptHeader("missing talker_tensors".into()))?
-            .iter()
-            .map(PackedTensor::from_json)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(Self {
-            key,
-            plan,
-            microdecoder_hot_pack,
-            talker_tensors,
-        })
+        let pack = Self::deserialize(val).map_err(|e| PackError::CorruptHeader(e.to_string()))?;
+        binary::validate(&pack)?;
+        Ok(pack)
     }
 
     /// Encodes the pack into a binary byte vector with header, JSON metadata, and payload.
@@ -486,19 +326,8 @@ impl FttsPack {
     ///
     /// Returns `PackError::CorruptHeader` if serialization fails.
     pub fn encode(&self) -> Result<Vec<u8>, PackError> {
-        let json_val = self.to_json();
-        let json_bytes =
-            serde_json::to_vec(&json_val).map_err(|e| PackError::CorruptHeader(e.to_string()))?;
-        let json_len = json_bytes.len() as u64;
-        let checksum = hex_digest(&json_bytes);
-
-        let mut output = Vec::with_capacity(8 + 4 + 8 + 64 + json_bytes.len());
-        output.extend_from_slice(PACK_MAGIC);
-        output.extend_from_slice(&PACK_FORMAT_VERSION.to_le_bytes());
-        output.extend_from_slice(&json_len.to_le_bytes());
-        output.extend_from_slice(checksum.as_bytes()); // 64 ASCII hex bytes
-        output.extend_from_slice(&json_bytes);
-
+        let mut output = Vec::new();
+        binary::write(self, &mut output)?;
         Ok(output)
     }
 
@@ -508,63 +337,7 @@ impl FttsPack {
     ///
     /// Returns `PackError` on any corrupt, truncated, or mismatched bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, PackError> {
-        if bytes.len() < 8 + 4 + 8 + 64 {
-            return Err(PackError::TruncatedPayload {
-                expected_bytes: 84,
-                actual_bytes: bytes.len(),
-            });
-        }
-
-        let mut magic = [0u8; 8];
-        magic.copy_from_slice(&bytes[0..8]);
-        if &magic != PACK_MAGIC {
-            return Err(PackError::BadMagic(magic));
-        }
-
-        let version = u32::from_le_bytes(
-            bytes[8..12]
-                .try_into()
-                .map_err(|_| PackError::CorruptHeader("bad version offset".into()))?,
-        );
-        if version != PACK_FORMAT_VERSION {
-            return Err(PackError::UnsupportedVersion(version));
-        }
-
-        let json_len_u64 = u64::from_le_bytes(
-            bytes[12..20]
-                .try_into()
-                .map_err(|_| PackError::CorruptHeader("bad json length offset".into()))?,
-        );
-        let json_len = usize::try_from(json_len_u64).map_err(|_| {
-            PackError::CorruptHeader("json length exceeds platform address space".into())
-        })?;
-
-        let stored_checksum = std::str::from_utf8(&bytes[20..84])
-            .map_err(|_| PackError::CorruptHeader("non-utf8 checksum".into()))?;
-
-        let payload_start: usize = 84;
-        let payload_end = payload_start
-            .checked_add(json_len)
-            .ok_or_else(|| PackError::CorruptHeader("json payload offset overflow".into()))?;
-        if bytes.len() < payload_end {
-            return Err(PackError::TruncatedPayload {
-                expected_bytes: payload_end,
-                actual_bytes: bytes.len(),
-            });
-        }
-
-        let json_slice = &bytes[payload_start..payload_end];
-        let calculated_checksum = hex_digest(json_slice);
-        if calculated_checksum != stored_checksum {
-            return Err(PackError::ChecksumMismatch {
-                expected: stored_checksum.to_string(),
-                actual: calculated_checksum,
-            });
-        }
-
-        let val: Value = serde_json::from_slice(json_slice)
-            .map_err(|e| PackError::CorruptHeader(e.to_string()))?;
-        Self::from_json(&val)
+        binary::read(bytes, bytes.len() as u64, None)
     }
 
     /// Writes the pack atomically to the given file path.
@@ -573,22 +346,41 @@ impl FttsPack {
     ///
     /// Returns `PackError` if file write or encoding fails.
     pub fn write_to_file(&self, path: &Path) -> Result<(), PackError> {
-        let bytes = self.encode()?;
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| PackError::Io("expected a cache filename".into()))?;
+        let (temp, mut file) = loop {
+            let mut candidate = name.to_os_string();
+            candidate.push(format!(
+                ".{}.{}.tmp",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let temp = parent.join(candidate);
+            match File::create_new(&temp) {
+                Ok(file) => break (temp, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let result = (|| {
+            binary::write(self, &mut file)?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
         }
-        let temp_path = path.with_extension("tmp");
-        {
-            let mut file = File::create(&temp_path)
-                .map_err(|e| PackError::Io(format!("create {}: {e}", temp_path.display())))?;
-            file.write_all(&bytes)
-                .map_err(|e| PackError::Io(format!("write {}: {e}", temp_path.display())))?;
-            file.flush()
-                .map_err(|e| PackError::Io(format!("flush {}: {e}", temp_path.display())))?;
-        }
-        std::fs::rename(&temp_path, path)
-            .map_err(|e| PackError::Io(format!("rename to {}: {e}", path.display())))?;
-        Ok(())
+        result
     }
 
     /// Reads and validates a pack from the given file path against an expected key.
@@ -597,19 +389,9 @@ impl FttsPack {
     ///
     /// Returns `PackError` if reading, decoding, or key verification fails.
     pub fn read_from_file_checked(path: &Path, expected_key: &PackKey) -> Result<Self, PackError> {
-        let mut file =
-            File::open(path).map_err(|e| PackError::Io(format!("open {}: {e}", path.display())))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| PackError::Io(format!("read {}: {e}", path.display())))?;
-        let pack = Self::decode(&bytes)?;
-        if !pack.key.matches(expected_key) {
-            return Err(PackError::KeyMismatch {
-                expected: expected_key.compute_cache_key(),
-                actual: pack.key.compute_cache_key(),
-            });
-        }
-        Ok(pack)
+        let file = File::open(path)?;
+        let length = file.metadata()?.len();
+        binary::read(BufReader::new(file), length, Some(expected_key))
     }
 }
 
@@ -726,6 +508,123 @@ mod tests {
             microdecoder_hot_pack: hot_pack,
             talker_tensors: vec![],
         }
+    }
+
+    fn small_pack() -> FttsPack {
+        let tensor = PackedTensor {
+            name: "qkv".into(),
+            rows: 2,
+            cols: 3,
+            layout: TileLayout::RowMajor,
+            scales: vec![f32::from_bits(1), 0.125],
+            data: vec![-128, -6, 0, 2, 64, 127],
+        };
+        FttsPack {
+            key: sample_key(),
+            plan: PersistedKernelPlan {
+                decode_gemv_winner: "scalar".into(),
+                batch_gemm_winner: "scalar".into(),
+                per_op_winners: BTreeMap::new(),
+            },
+            microdecoder_hot_pack: MicrodecoderHotPack {
+                footprint_bytes: 14,
+                body_layers: vec![tensor.clone()],
+                per_depth_heads: vec![PackedTensor {
+                    layout: TileLayout::TileQ4Packed,
+                    data: vec![-1, 8, 3, 7],
+                    name: "head".into(),
+                    ..tensor.clone()
+                }],
+                per_depth_embeddings: vec![],
+            },
+            talker_tensors: vec![tensor],
+        }
+    }
+
+    fn legacy_bytes(value: &Value) -> Vec<u8> {
+        let payload = serde_json::to_vec(value).unwrap();
+        let mut output = PACK_MAGIC.to_vec();
+        output.extend(1u32.to_le_bytes());
+        output.extend((payload.len() as u64).to_le_bytes());
+        output.extend(hex_digest(&payload).as_bytes());
+        output.extend(payload);
+        output
+    }
+
+    #[test]
+    fn v1_json_remains_readable_but_malformed_weights_do_not_silently_wrap() {
+        let pack = small_pack();
+        let mut json = pack.to_json();
+        assert_eq!(FttsPack::decode(&legacy_bytes(&json)).unwrap(), pack);
+        json["talker_tensors"][0]["data"][0] = json!(128);
+        assert!(FttsPack::decode(&legacy_bytes(&json)).is_err());
+    }
+
+    #[test]
+    fn binary_shapes_and_scales_are_checked_even_with_a_valid_digest() {
+        let pack = small_pack();
+        let encoded = pack.encode().unwrap();
+        assert_eq!(FttsPack::decode(&encoded).unwrap(), pack);
+        let len = u64::from_le_bytes(encoded[12..20].try_into().unwrap()) as usize;
+        let mut metadata: Value = serde_json::from_slice(&encoded[20..20 + len]).unwrap();
+        metadata["body"][0]["rows"] = json!(u64::MAX);
+        let json = serde_json::to_vec(&metadata).unwrap();
+        let mut wrong_shape = encoded[..12].to_vec();
+        wrong_shape.extend((json.len() as u64).to_le_bytes());
+        wrong_shape.extend(json);
+        wrong_shape.extend(&encoded[20 + len..encoded.len() - 32]);
+        wrong_shape.extend(crate::sha256::digest(&wrong_shape[20..]));
+        assert!(matches!(
+            FttsPack::decode(&wrong_shape),
+            Err(PackError::CorruptHeader(_))
+        ));
+        let mut wrong_scale = encoded.clone();
+        wrong_scale[20 + len..24 + len].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        let end = wrong_scale.len() - 32;
+        let digest = crate::sha256::digest(&wrong_scale[20..end]);
+        wrong_scale[end..].copy_from_slice(&digest);
+        assert!(matches!(
+            FttsPack::decode(&wrong_scale),
+            Err(PackError::CorruptHeader(_))
+        ));
+        assert!(FttsPack::decode(&encoded[..encoded.len() - 1]).is_err());
+        let mut extra = encoded;
+        extra.push(0);
+        assert!(FttsPack::decode(&extra).is_err());
+    }
+
+    #[test]
+    fn binary_size_tracks_weight_bytes_and_rebuilds_identically() {
+        let pack = sample_pack();
+        let bytes = pack.encode().unwrap();
+        let tensor = &pack.microdecoder_hot_pack.body_layers[0];
+        assert!(bytes.len() < tensor.data.len() + 4 * tensor.scales.len() + 2048);
+        assert_eq!(bytes, pack.encode().unwrap());
+    }
+
+    #[test]
+    fn racing_writers_publish_only_complete_files() {
+        let dir = std::env::temp_dir().join(format!("fttspack_race_{}", std::process::id()));
+        let path = dir.join("cache.fttspack");
+        let a = small_pack();
+        let mut b = a.clone();
+        b.microdecoder_hot_pack.body_layers[0].data.fill(51);
+        a.write_to_file(&path).unwrap();
+        std::thread::scope(|scope| {
+            for pack in [&a, &b] {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..8 {
+                        pack.write_to_file(path).unwrap();
+                    }
+                });
+            }
+            for _ in 0..16 {
+                let actual = FttsPack::read_from_file_checked(&path, &a.key).unwrap();
+                assert!(actual == a || actual == b);
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

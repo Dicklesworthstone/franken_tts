@@ -755,8 +755,10 @@ dependencies = [
 name = "ftts-artifacts"
 version = "0.1.12"
 dependencies = [
+ "bytemuck",
  "ftts-core",
  "ftts-kernels",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
 ]
