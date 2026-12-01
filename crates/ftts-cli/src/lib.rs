@@ -2833,10 +2833,11 @@ fn run_say_events(
                     )
                 });
 
-                let mut consumer_error: Option<FttsError> = None;
                 let mut last_frame_event: Option<std::time::Instant> = None;
-                while let Ok(message) = live_rx.recv() {
-                    let step = match message {
+                let delivered = consume_live_output(
+                    live_rx,
+                    || raw_stream && cancel.was_tripped(),
+                    |message| match message {
                         Live::Packet(pcm, frames) => audio.deliver_live(
                             &pcm,
                             u8::try_from(frames).unwrap_or(u8::MAX),
@@ -2848,37 +2849,25 @@ fn run_say_events(
                         Live::Progress(frame, total) => {
                             emit_frame_progress(run, emit, frame, total, &mut last_frame_event)
                         }
-                    };
-                    if let Err(error) = step {
-                        // Remember the true cause, then hang up: the producer's next sink
-                        // send fails, aborting synthesis promptly.
-                        consumer_error = Some(error);
-                        break;
-                    }
-                }
-                drop(live_rx);
+                    },
+                );
                 let produced = match handle.join() {
                     Ok(result) => result,
                     Err(_) => Err(FttsError::Generic(
                         "the synthesis thread panicked".to_owned(),
                     )),
                 };
-                match consumer_error {
-                    // The consumer's failure is the root cause; the producer's error is
-                    // the induced channel abort and would bury it.
-                    Some(error) => Err(error),
-                    None => produced,
-                }
+                // A broken output is the root cause of any induced producer send error.
+                delivered.and(produced)
             });
             match produced {
+                // The producer may have finished successfully before a signal arrived
+                // during delivery of the final queued packet.
+                _ if cancel.was_tripped() && (raw_stream || produced.is_err()) => {
+                    return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
+                }
                 Ok(produced) => produced,
                 Err(error) => {
-                    // A signal during synthesis outranks whatever refusal the abort
-                    // produced: the run reports cancelled (exit 6) with its partial-
-                    // artifact disposition, never an incidental channel error.
-                    if cancel.was_tripped() {
-                        return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
-                    }
                     return Err(finalize_partial_on_failure(
                         audio,
                         output_plan.as_ref(),
@@ -2958,6 +2947,22 @@ fn run_say_events(
         );
     }
     emit(&Value::Object(complete))?;
+    Ok(())
+}
+
+/// Drop the receiver before joining the model thread on every exit, waking any
+/// producer that is blocked enqueueing output. Only delivered packets count as PCM.
+fn consume_live_output<T>(
+    source: std::sync::mpsc::Receiver<T>,
+    interrupted: impl Fn() -> bool,
+    mut deliver: impl FnMut(T) -> Result<(), FttsError>,
+) -> Result<(), FttsError> {
+    for message in source {
+        if interrupted() {
+            return Err(FttsError::Cancelled("cancelled during live output".into()));
+        }
+        deliver(message)?;
+    }
     Ok(())
 }
 
@@ -5232,6 +5237,66 @@ fn output_error(error: io::Error) -> FttsError {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn raw_cancel_discards_queued_output_and_wakes_the_full_queue_producer() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        let producer = std::thread::spawn(move || {
+            for packet in 3..=5 {
+                tx.send(packet)?;
+            }
+            Ok::<_, std::sync::mpsc::SendError<i32>>(())
+        });
+
+        let interrupted = std::cell::Cell::new(false);
+        let mut delivered = Vec::new();
+        let outcome = consume_live_output(
+            rx,
+            || interrupted.get(),
+            |packet| {
+                delivered.push(packet);
+                interrupted.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(outcome, Err(FttsError::Cancelled(_))));
+        assert_eq!(delivered, [1]);
+        assert!(producer.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn live_delivery_preserves_fifo_and_stops_at_the_first_write_error() {
+        for fail_at in [None, Some(2)] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(3);
+            for packet in 1..=3 {
+                tx.send(packet).unwrap();
+            }
+            drop(tx);
+            let mut delivered = Vec::new();
+            let outcome = consume_live_output(
+                rx,
+                || false,
+                |packet| {
+                    if Some(packet) == fail_at {
+                        return Err(FttsError::Generic("pipe closed".into()));
+                    }
+                    delivered.push(packet);
+                    Ok(())
+                },
+            );
+            if fail_at.is_some() {
+                assert!(
+                    matches!(outcome, Err(FttsError::Generic(message)) if message == "pipe closed")
+                );
+                assert_eq!(delivered, [1]);
+            } else {
+                outcome.unwrap();
+                assert_eq!(delivered, [1, 2, 3]);
+            }
+        }
+    }
 
     #[test]
     fn language_flags_preserve_default_and_reach_synthesis_and_enrollment_inputs() {
