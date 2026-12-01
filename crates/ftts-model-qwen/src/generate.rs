@@ -25,8 +25,8 @@ use crate::prompt::{
 };
 use crate::sampler::{CODEC_EOS_TOKEN_ID, QwenSampler, SamplingMode};
 use crate::talker::{
-    self, CODE_GROUP_COUNT, PRIMARY_CODE_VOCAB_SIZE, RotaryRows, TalkerConfig, TalkerKvCache,
-    TalkerLayerQuant, TalkerWeights,
+    self, CODE_GROUP_COUNT, PRIMARY_CODE_VOCAB_SIZE, RotaryRows, TalkerBatchRow,
+    TalkerBatchScratch, TalkerConfig, TalkerKvCache, TalkerLayerQuant, TalkerWeights,
 };
 use ftts_artifacts::fttsq::{MappedFttsq, StoredDtype};
 use ftts_kernels::f32ref::AttentionMask;
@@ -106,6 +106,8 @@ pub struct GenerationTimings {
     pub frames: u64,
     /// Emitted frames whose residual body shared matrix operations with another stream.
     pub batched_microdecoder_frames: u64,
+    /// Emitted frames whose talker body shared matrix operations with another stream.
+    pub batched_talker_frames: u64,
 }
 
 thread_local! {
@@ -114,6 +116,8 @@ thread_local! {
     // parallel owner. Sampling and KV state never enter this shared scratch.
     static RESIDUAL_BATCH_SCRATCH: std::cell::RefCell<ResidualBatchScratch> =
         const { std::cell::RefCell::new(ResidualBatchScratch::new()) };
+    static TALKER_BATCH_SCRATCH: std::cell::RefCell<TalkerBatchScratch> =
+        std::cell::RefCell::new(TalkerBatchScratch::default());
 }
 
 /// Cross-target seam taps: the machinery lives in [`crate::taps`] so `talker.rs` can tap
@@ -555,6 +559,12 @@ struct SelectedFrame {
     entry_logits_hash: u64,
 }
 
+struct PreparedFrameFeedback {
+    selected: SelectedFrame,
+    codes: Vec<u32>,
+    next_input: Vec<f32>,
+}
+
 enum FrameStart {
     Ready(SelectedFrame),
     Step(FrameStep),
@@ -772,6 +782,11 @@ pub fn prepare_int8_route_with_micro_pack(
 }
 
 /// The Qwen3-TTS Base implementation of [`FrameGenerator`].
+///
+/// Compatible generators can share model matrix operations through
+/// [`FrameGenerator::next_frames`] while retaining independent KV and sampler state.
+/// Construct them with [`Self::new_with_prepared_int8`] and clones of one shared
+/// `Arc<Int8Route>` prepared once by [`prepare_int8_route`].
 #[derive(Debug)]
 pub struct QwenGenerator<'a> {
     talker_config: TalkerConfig,
@@ -812,6 +827,10 @@ pub struct QwenGenerator<'a> {
 impl<'a> QwenGenerator<'a> {
     /// Builds a generator over borrowed weights.
     ///
+    /// When Q8 execution is enabled, each call builds an independent route. Such
+    /// generators retain singleton execution in a scheduling cohort; use
+    /// [`Self::new_with_prepared_int8`] with one shared route to enable shared work.
+    ///
     /// # Panics
     ///
     /// Panics when the feedback tables or text projection disagree with the talker geometry —
@@ -829,6 +848,12 @@ impl<'a> QwenGenerator<'a> {
     /// upward. A caller that prepared the route once with [`prepare_int8_route`] lends the same
     /// tables here for free — and, because the route borrows nothing from the artifact, can have
     /// dropped the artifact entirely by now.
+    ///
+    /// For shared-model batching, wrap the prepared route in one [`std::sync::Arc`]
+    /// and clone that same Arc for every generator, borrowing the same model norm,
+    /// embedding and head views. [`FrameGenerator::next_frames`] then shares the
+    /// compatible Q8 bodies across requests. Separately built routes, incompatible
+    /// model views and f32-only generators keep their ordinary singleton behavior.
     #[must_use]
     pub fn new_with_prepared_int8(
         config: QwenGeneratorConfig<'a>,
@@ -1758,14 +1783,109 @@ impl QwenGenerator<'_> {
                 .collect::<Vec<_>>()
         };
         let elapsed = started.elapsed();
+        let mut healthy = Vec::with_capacity(count);
         for ((index, generator, frame), failure) in selected.into_iter().zip(failures) {
             if let Some(error) = failure {
                 outputs[index] = Err(generation_error(error));
             } else {
                 generator.timings.microdecoder += elapsed;
                 generator.timings.batched_microdecoder_frames += 1;
+                healthy.push((index, generator, frame));
+            }
+        }
+        Self::finish_compatible_frames(healthy, outputs);
+    }
+
+    fn finish_compatible_frames(
+        selected: Vec<(usize, &mut Self, SelectedFrame)>,
+        outputs: &mut [Result<FrameStep, GenerationError>],
+    ) {
+        if selected.len() < 2
+            || selected[0]
+                .1
+                .int8
+                .as_ref()
+                .is_none_or(|route| route.talker.is_empty())
+        {
+            for (index, generator, frame) in selected {
+                // Residual codes have already been selected. A failed neighbour
+                // must never cause this survivor to draw any token a second time.
                 outputs[index] = Ok(generator.finish_generated_frame(frame));
             }
+            return;
+        }
+
+        let mut prepared: Vec<_> = selected
+            .into_iter()
+            .map(|(index, generator, frame)| {
+                let feedback = generator.prepare_frame_feedback(frame);
+                (index, generator, feedback)
+            })
+            .collect();
+        let started = StageTimer::start();
+        let rotary_rows: Vec<_> = prepared
+            .iter()
+            .map(|(_, generator, _)| {
+                let position = generator
+                    .utterance
+                    .as_ref()
+                    .expect("selected frame has an utterance")
+                    .next_position;
+                talker::mrope_rows(
+                    &[position as i64],
+                    generator.talker_config.head_dim,
+                    MROPE_THETA,
+                )
+            })
+            .collect();
+        let mut logits = vec![vec![0.0_f32; PRIMARY_CODE_VOCAB_SIZE]; prepared.len()];
+        {
+            let count = prepared.len();
+            let (first, peers) = prepared.split_first_mut().expect("nonempty talker cohort");
+            let generator = &mut *first.1;
+            let config = &generator.talker_config;
+            let weights = &generator.talker_weights;
+            let route = generator.int8.as_ref().expect("eligible Q8 route");
+            let (first_logits, peer_logits) =
+                logits.split_first_mut().expect("one output per stream");
+            let (first_rotary, peer_rotary) =
+                rotary_rows.split_first().expect("one position per stream");
+            let mut rows = Vec::with_capacity(count);
+            rows.push(TalkerBatchRow {
+                rotary: RotaryRows {
+                    cos: &first_rotary.0,
+                    sin: &first_rotary.1,
+                },
+                hidden: &mut first.2.next_input,
+                cache: &mut generator.kv,
+                logits: first_logits,
+            });
+            for (((_, generator, feedback), logits), (cos, sin)) in
+                peers.iter_mut().zip(peer_logits).zip(peer_rotary)
+            {
+                rows.push(TalkerBatchRow {
+                    rotary: RotaryRows { cos, sin },
+                    hidden: &mut feedback.next_input,
+                    cache: &mut generator.kv,
+                    logits,
+                });
+            }
+            TALKER_BATCH_SCRATCH.with_borrow_mut(|scratch| {
+                talker::forward_talker_batch_q8(
+                    config,
+                    weights,
+                    &route.talker,
+                    &mut rows,
+                    route.mode,
+                    scratch,
+                );
+            });
+        }
+        let elapsed = started.elapsed();
+        for ((index, generator, feedback), logits) in prepared.into_iter().zip(logits) {
+            generator.timings.talker += elapsed;
+            generator.timings.batched_talker_frames += 1;
+            outputs[index] = Ok(generator.publish_generated_frame(feedback, logits));
         }
     }
 
@@ -1892,14 +2012,18 @@ impl QwenGenerator<'_> {
     }
 
     fn finish_generated_frame(&mut self, selected: SelectedFrame) -> FrameStep {
-        let SelectedFrame {
-            primary,
-            frame_index,
-            entry_logits_hash,
-        } = selected;
+        let mut feedback = self.prepare_frame_feedback(selected);
+        let started = StageTimer::start();
+        let logits = self.step_talker_feedback(&mut feedback.next_input);
+        self.timings.talker += started.elapsed();
+        self.publish_generated_frame(feedback, logits)
+    }
+
+    fn prepare_frame_feedback(&mut self, selected: SelectedFrame) -> PreparedFrameFeedback {
+        let primary = selected.primary;
         let utterance = self
             .utterance
-            .as_mut()
+            .as_ref()
             .expect("selected frame has an utterance");
         let feedback_started = StageTimer::start();
         let mut codes = Vec::with_capacity(CODE_GROUP_COUNT);
@@ -1977,13 +2101,21 @@ impl QwenGenerator<'_> {
         }
 
         self.timings.feedback += feedback_started.elapsed();
-        let talker_started = StageTimer::start();
+        PreparedFrameFeedback {
+            selected,
+            codes,
+            next_input,
+        }
+    }
 
-        let (cos, sin) = talker::mrope_rows(
-            &[utterance.next_position as i64],
-            self.talker_config.head_dim,
-            MROPE_THETA,
-        );
+    fn step_talker_feedback(&mut self, next_input: &mut [f32]) -> Vec<f32> {
+        let position = self
+            .utterance
+            .as_ref()
+            .expect("selected frame has an utterance")
+            .next_position;
+        let (cos, sin) =
+            talker::mrope_rows(&[position as i64], self.talker_config.head_dim, MROPE_THETA);
         let mask = vec![0.0_f32; self.kv.len() + 1];
         let mut logits = vec![0.0_f32; PRIMARY_CODE_VOCAB_SIZE];
         let rotary = RotaryRows {
@@ -1997,7 +2129,7 @@ impl QwenGenerator<'_> {
                 &route.talker,
                 rotary,
                 &mask,
-                &mut next_input,
+                next_input,
                 1,
                 &mut self.kv,
                 &mut logits,
@@ -2008,17 +2140,34 @@ impl QwenGenerator<'_> {
                 &self.talker_weights,
                 rotary,
                 &mask,
-                &mut next_input,
+                next_input,
                 1,
                 &mut self.kv,
                 &mut logits,
             ),
         }
 
-        self.timings.talker += talker_started.elapsed();
+        logits
+    }
+
+    fn publish_generated_frame(
+        &mut self,
+        feedback: PreparedFrameFeedback,
+        logits: Vec<f32>,
+    ) -> FrameStep {
+        let SelectedFrame {
+            primary,
+            frame_index,
+            entry_logits_hash,
+        } = feedback.selected;
+        let codes = feedback.codes;
+        let utterance = self
+            .utterance
+            .as_mut()
+            .expect("selected frame has an utterance");
         self.timings.frames += 1;
 
-        utterance.pending_hidden = next_input;
+        utterance.pending_hidden = feedback.next_input;
         utterance.pending_logits = logits;
         utterance.next_position += 1;
         utterance.frames_emitted += 1;
@@ -2622,6 +2771,12 @@ mod tests {
                         .all(|generator| { generator.timings.batched_microdecoder_frames > 0 }),
                     "the test must execute shared residual projections"
                 );
+                assert!(
+                    actual
+                        .iter()
+                        .all(|generator| generator.timings.batched_talker_frames > 0),
+                    "the test must execute shared talker projections"
+                );
                 // Compare the next draw as well as past tokens. Extra primary draws
                 // can otherwise hide until a later continuation.
                 let logits: Vec<_> = (0..RESIDUAL_VOCAB)
@@ -2696,8 +2851,11 @@ mod tests {
         }
         assert_eq!(actual[0].kv, stalled_kv, "waiting must not grow KV");
         assert_eq!(actual[0].timings.frames, 0);
+        assert_eq!(actual[0].timings.batched_talker_frames, 0);
         assert!(actual[1].timings.batched_microdecoder_frames > 0);
+        assert!(actual[1].timings.batched_talker_frames > 0);
         let before = actual[2].timings.batched_microdecoder_frames;
+        let talker_before = actual[2].timings.batched_talker_frames;
         for generator in [&mut actual[1], &mut expected[1]] {
             let utterance = generator.utterance.as_mut().unwrap();
             utterance.pending_logits.fill(f32::NEG_INFINITY);
@@ -2714,6 +2872,7 @@ mod tests {
             actual[2].timings.batched_microdecoder_frames, before,
             "one remaining ready row uses the already-selected singleton continuation"
         );
+        assert_eq!(actual[2].timings.batched_talker_frames, talker_before);
         for (actual, expected) in actual.iter().zip(&expected) {
             assert_shared_batch_state(actual, expected, "EOS shrinks cohort");
         }
@@ -2736,6 +2895,7 @@ mod tests {
             }
         }
         assert!(actual[0].timings.batched_microdecoder_frames > 0);
+        assert!(actual[0].timings.batched_talker_frames > 0);
         for generator in [&mut actual[0], &mut expected[0]] {
             generator.finish_text().unwrap();
         }
@@ -2762,7 +2922,8 @@ mod tests {
         let route = shared_batch_route(&weights);
         let other_route = shared_batch_route(&weights);
         let other_norm = vec![0.75; HIDDEN];
-        for mismatch in 0..4 {
+        let other_head: Vec<_> = weights.codec_head.iter().map(|value| value * 0.9).collect();
+        for mismatch in 0..6 {
             let make = || {
                 let mut generators: Vec<_> = (0..2)
                     .map(|row| {
@@ -2787,7 +2948,9 @@ mod tests {
                             ..microdecoder_config()
                         })
                     }
-                    _ => peer.int8 = None,
+                    3 => peer.int8 = None,
+                    4 => peer.talker_weights.final_norm = &other_norm,
+                    _ => peer.talker_weights.codec_head = &other_head,
                 }
                 for generator in &mut generators {
                     generator
@@ -2815,6 +2978,7 @@ mod tests {
                 for (actual, expected) in actual.iter().zip(&expected) {
                     assert_shared_batch_state(actual, expected, "incompatible cohort");
                     assert_eq!(actual.timings.batched_microdecoder_frames, 0);
+                    assert_eq!(actual.timings.batched_talker_frames, 0);
                 }
             }
         }
@@ -2868,6 +3032,7 @@ mod tests {
         for row in [0, 3] {
             assert!(matches!(batch[row], Ok(FrameStep::Frame(_))));
             assert_eq!(actual[row].timings.batched_microdecoder_frames, 1);
+            assert_eq!(actual[row].timings.batched_talker_frames, 1);
         }
         for (actual, expected) in actual.iter().zip(&expected) {
             assert_shared_batch_state(actual, expected, "failed neighbours");
@@ -2888,7 +3053,195 @@ mod tests {
         for (actual, expected) in actual.iter().zip(&expected) {
             assert_shared_batch_state(actual, expected, "healthy follow-up");
             assert_eq!(actual.timings.batched_microdecoder_frames, 2);
+            assert_eq!(actual.timings.batched_talker_frames, 2);
         }
+    }
+
+    #[test]
+    fn shared_model_batch_keeps_micro_only_routes_on_the_singleton_talker() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let mut route = shared_batch_route(&weights);
+        std::sync::Arc::get_mut(&mut route).unwrap().talker.clear();
+        let make = || {
+            (0..3)
+                .map(|row| {
+                    let mut generator = shared_batch_generator(
+                        &weights,
+                        &layers,
+                        &residual,
+                        &heads,
+                        &route,
+                        410 + row as u64,
+                        SamplingMode::Production,
+                    );
+                    generator
+                        .begin_with_prefill(
+                            &vec![0.25 + row as f32 * 0.03; (row + 1) * HIDDEN],
+                            row + 1,
+                            vec![vec![0.5; HIDDEN]; 3],
+                        )
+                        .unwrap();
+                    generator
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut actual = make();
+        let mut expected = make();
+        for _ in 0..2 {
+            let singleton: Vec<_> = expected
+                .iter_mut()
+                .map(FrameGenerator::next_frame)
+                .collect();
+            assert_eq!(drive_shared_batch(&mut actual), singleton);
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_shared_batch_state(actual, expected, "micro-only Q8 route");
+                assert_eq!(actual.timings.batched_talker_frames, 0);
+                assert_eq!(
+                    actual.timings.batched_microdecoder_frames,
+                    actual.timings.frames
+                );
+                assert!(actual.timings.batched_microdecoder_frames > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_talker_single_survivor_never_resamples_decoded_codes() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let make = || {
+            let mut generator = shared_batch_generator(
+                &weights,
+                &layers,
+                &residual,
+                &heads,
+                &route,
+                511,
+                SamplingMode::Production,
+            );
+            generator
+                .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+                .unwrap();
+            generator
+        };
+        let mut actual = make();
+        let mut expected = make();
+        let FrameStart::Ready(selected) = actual.prepare_next_frame().unwrap() else {
+            panic!("the first frame must select a primary code");
+        };
+        let singleton = expected.next_frame();
+        assert!(matches!(singleton, Ok(FrameStep::Frame(_))));
+        // Model the boundary after a residual cohort has decoded this survivor
+        // but its neighbours failed. The saved sampler includes every residual
+        // draw; the remaining operation may only run feedback and the talker.
+        actual
+            .microdecoder_codes
+            .clone_from(&expected.microdecoder_codes);
+        actual.sampler = expected.sampler.clone();
+        let mut outputs = vec![Err(GenerationError::new("unreported survivor"))];
+        QwenGenerator::finish_compatible_frames(vec![(0, &mut actual, selected)], &mut outputs);
+        assert_eq!(outputs, vec![singleton]);
+        assert_shared_batch_state(&actual, &expected, "already decoded survivor");
+        assert_eq!(actual.timings.batched_talker_frames, 0);
+        let logits: Vec<_> = (0..RESIDUAL_VOCAB)
+            .map(|token| (token % 17) as f32 * 0.01)
+            .collect();
+        assert_eq!(
+            actual
+                .sampler
+                .select_microdecoder(&logits, SamplingMode::Production),
+            expected
+                .sampler
+                .select_microdecoder(&logits, SamplingMode::Production),
+            "finishing a shrinking cohort must not consume any further random draw"
+        );
+    }
+
+    #[test]
+    fn shared_talker_filters_residual_errors_before_advancing_any_stream() {
+        microdecoder::set_spec_mtp_override(Some(false));
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let mut route = shared_batch_route(&weights);
+        std::sync::Arc::get_mut(&mut route)
+            .unwrap()
+            .micro_heads
+            .clear();
+        let mut broken_head = weights.micro_heads[0].clone();
+        broken_head[0] = f32::NAN;
+        let mut broken_heads = heads.clone();
+        broken_heads[0] = &broken_head;
+        for count in [2, 3] {
+            let make = || {
+                (0..count)
+                    .map(|row| {
+                        let mut generator = shared_batch_generator(
+                            &weights,
+                            &layers,
+                            &residual,
+                            &heads,
+                            &route,
+                            600 + row as u64,
+                            if row == 0 {
+                                SamplingMode::Production
+                            } else {
+                                SamplingMode::CanonicalGreedy
+                            },
+                        );
+                        // The strict production selector reports the malformed
+                        // head. Greedy's existing infallible selector still
+                        // produces codes, giving one or two healthy survivors.
+                        generator.microdecoder_weights.heads = &broken_heads;
+                        generator
+                            .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+                            .unwrap();
+                        generator
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut actual = make();
+            let mut expected = make();
+            let failed_kv = actual[0].kv.clone();
+            let singleton: Vec<_> = expected
+                .iter_mut()
+                .map(FrameGenerator::next_frame)
+                .collect();
+            let batch = drive_shared_batch(&mut actual);
+            assert_eq!(batch, singleton);
+            assert!(batch[0].is_err());
+            assert_eq!(actual[0].kv, failed_kv);
+            assert_eq!(actual[0].timings.frames, 0);
+            assert_eq!(actual[0].timings.batched_talker_frames, 0);
+            for (row, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_shared_batch_state(actual, expected, "residual sampler failure");
+                if row != 0 {
+                    assert!(matches!(batch[row], Ok(FrameStep::Frame(_))));
+                    assert_eq!(actual.timings.batched_microdecoder_frames, 1);
+                    assert_eq!(actual.timings.batched_talker_frames, u64::from(count > 2));
+                }
+            }
+        }
+        microdecoder::set_spec_mtp_override(None);
     }
 
     #[test]
