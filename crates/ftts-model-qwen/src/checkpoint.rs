@@ -3186,8 +3186,8 @@ mod tests {
             tables[index].scales[0] = 33_554_432.0;
         }
         let mut codes = vec![0_u16; CODE_GROUP_COUNT];
-        for group in 2..CODE_GROUP_COUNT - 1 {
-            tables[group].data[0] = 0;
+        for table in &mut tables[2..CODE_GROUP_COUNT - 1] {
+            table.data[0] = 0;
         }
         let mut mixed = [2047_u16; CODE_GROUP_COUNT];
         mixed[0] = (PRIMARY_CODE_VOCAB_SIZE - 1) as u16;

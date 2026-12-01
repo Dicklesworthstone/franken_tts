@@ -339,11 +339,11 @@ where
 {
     let mut discarded = Vec::new();
     checkpoint(&[]).await?;
-    let frames = reference
+    let (frames, _) = reference
         .codec_codes
-        .chunks_exact(ftts_model_qwen::codec::CODEC_GROUPS);
+        .as_chunks::<{ ftts_model_qwen::codec::CODEC_GROUPS }>();
     let frame_count = frames.len();
-    for (index, frame) in frames.enumerate() {
+    for (index, frame) in frames.iter().enumerate() {
         let mut codes = [0_i32; ftts_model_qwen::codec::CODEC_GROUPS];
         for (output, &input) in codes.iter_mut().zip(frame) {
             *output = i32::from(input);
