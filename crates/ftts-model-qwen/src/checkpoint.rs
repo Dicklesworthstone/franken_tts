@@ -2752,6 +2752,37 @@ impl CodecCheckpoint {
             .map_err(CheckpointError::Codec)
     }
 
+    /// Prime one reference frame, allowing a host to yield between decoder calls.
+    ///
+    /// `frames_remaining` includes this frame. Drive every reference frame before generating
+    /// speech, or clear/drop the state when interrupted. Early frames skip waveform work using
+    /// the same history bound as [`Self::stream_prime_reference_interruptible`]. `discarded`
+    /// reuses a single frame's PCM allocation and is empty on return.
+    ///
+    /// # Errors
+    ///
+    /// On invalid frame geometry or codes; the partial state is cleared on any error.
+    pub fn stream_prime_reference_frame(
+        &self,
+        state: &mut crate::codec::CodecStreamingState,
+        codes: &[i32],
+        frames_remaining: usize,
+        discarded: &mut Vec<f32>,
+    ) -> Result<(), CheckpointError> {
+        let layers: Vec<CodecTransformerLayerWeights<'_>> =
+            self.layers.iter().map(OwnedCodecLayer::borrow).collect();
+        let weights = self.decoder_weights(&layers);
+        state
+            .prime_reference_frame(
+                self.quantizer(),
+                &weights,
+                codes,
+                frames_remaining,
+                discarded,
+            )
+            .map_err(CheckpointError::Codec)
+    }
+
     /// Decodes one nonempty packet of `frames` code rows, appending finalized PCM to `output`.
     ///
     /// # Errors

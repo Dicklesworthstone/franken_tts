@@ -2703,6 +2703,49 @@ impl CodecStreamingState {
         Ok((warmup, rate))
     }
 
+    /// Prime one reference frame, skipping waveform work outside the retained histories.
+    ///
+    /// `frames_remaining` includes this frame. Call once per reference frame, decreasing that
+    /// count to one, before using the state for generated audio. Every frame still reaches the
+    /// RVQ and transformer at its absolute position; only the finite-history waveform network
+    /// may skip early frames. Diagnostic taps request the complete intermediate trace.
+    ///
+    /// This is the cooperative counterpart of [`Self::prime_reference_interruptible`]: a host
+    /// may await cancellation or backpressure between calls. A cancelled host must clear or drop
+    /// the incomplete state. `discarded` reuses one frame's PCM allocation and is empty on return.
+    ///
+    /// # Errors
+    ///
+    /// On an incomplete code row, a zero remaining count, or an invalid code. Any error clears
+    /// the partial reference state. Invalid-code coordinates are local to this single frame.
+    pub fn prime_reference_frame(
+        &mut self,
+        quantizer: SplitResidualVectorQuantizer<'_>,
+        weights: &CodecDecoderWeights<'_>,
+        codes: &[i32],
+        frames_remaining: usize,
+        discarded: &mut Vec<f32>,
+    ) -> Result<(), CodecError> {
+        discarded.clear();
+        let outcome = (|| {
+            if frames_remaining == 0 || self.config.groups == 0 || codes.len() != self.config.groups
+            {
+                return Err(CodecError::CodeLayout);
+            }
+            let (warmup, _) = self.waveform_warmup()?;
+            if !taps_active() && frames_remaining > warmup {
+                self.decode_latents(quantizer, weights, codes, 1).map(drop)
+            } else {
+                self.push(quantizer, weights, codes, 1, discarded)
+            }
+        })();
+        discarded.clear();
+        if outcome.is_err() {
+            self.clear();
+        }
+        outcome
+    }
+
     /// Prime a reference one frame at a time, checking for interruption at every boundary.
     ///
     /// The streaming codec's packet-invariance contract makes a completed prime identical to
@@ -2732,29 +2775,18 @@ impl CodecStreamingState {
             return Err(CodecError::CodeLayout);
         }
 
-        let Some((warmup, discarded_samples)) = self
+        let Some(discarded_samples) = self
             .waveform_warmup()
             .ok()
-            .and_then(|(warmup, rate)| frames.checked_mul(rate).map(|samples| (warmup, samples)))
+            .and_then(|(_, rate)| frames.checked_mul(rate))
         else {
             self.clear();
             return Err(CodecError::CodeLayout);
         };
-        // Every reference code still reaches the RVQ and transformer, including its
-        // absolute rotary position. Only the finite-history waveform network can skip
-        // earlier packets. Diagnostic taps request the complete intermediate trace.
-        let skip_waveform = if taps_active() {
-            0
-        } else {
-            frames.saturating_sub(warmup)
-        };
         let mut discarded = Vec::new();
         for (frame, row) in codes.chunks_exact(self.config.groups).enumerate() {
-            let step = if frame < skip_waveform {
-                self.decode_latents(quantizer, weights, row, 1).map(drop)
-            } else {
-                self.push(quantizer, weights, row, 1, &mut discarded)
-            };
+            let step =
+                self.prime_reference_frame(quantizer, weights, row, frames - frame, &mut discarded);
             if let Err(error) = step {
                 self.clear();
                 return Err(match error {
@@ -3693,6 +3725,7 @@ mod tests {
             for frames in [warmup - 1, warmup, warmup + 1, 3 * warmup] {
                 // Start with live history to cover priming an existing stream.
                 let mut fast = exact.clone();
+                let mut stepped = exact.clone();
                 let codes: Vec<i32> = (0..frames * config.groups)
                     .map(|i| ((i * 17 + i / 5) % 7 < 3) as i32)
                     .collect();
@@ -3713,6 +3746,31 @@ mod tests {
                     exact.save(),
                     "state at {frames} reference frames"
                 );
+                let mut discarded = Vec::new();
+                for (frame, row) in codes.chunks_exact(config.groups).enumerate() {
+                    stepped
+                        .prime_reference_frame(
+                            quantizer,
+                            &weights,
+                            row,
+                            frames - frame,
+                            &mut discarded,
+                        )
+                        .unwrap();
+                    assert!(discarded.is_empty(), "reference PCM must remain private");
+                    if frame + warmup < frames {
+                        assert_eq!(
+                            discarded.capacity(),
+                            0,
+                            "early reference frames must not materialize waveform PCM"
+                        );
+                    }
+                }
+                assert_eq!(
+                    stepped.save(),
+                    exact.save(),
+                    "cooperative state at {frames} reference frames"
+                );
                 let mut continued = Vec::new();
                 fast.push(quantizer, &weights, &[0, 0], 1, &mut continued)
                     .unwrap();
@@ -3725,6 +3783,44 @@ mod tests {
                         .zip(&pcm)
                         .all(|(a, b)| a.to_bits() == b.to_bits())
                 );
+                stepped
+                    .push(quantizer, &weights, &[0, 0], 1, &mut continued)
+                    .unwrap();
+                assert!(
+                    continued
+                        .iter()
+                        .zip(&pcm)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn reference_priming_frame_errors_clear_partial_state_and_discarded_pcm() {
+        with_small_decoder(|config, quantizer, weights| {
+            let fresh = CodecStreamingState::new(config, &weights);
+            for (codes, remaining) in [(&[0, 0][..], 0), (&[0][..], 1), (&[0, 2][..], 1)] {
+                let mut state = fresh.clone();
+                let mut discarded = Vec::new();
+                state
+                    .prime_reference_frame(quantizer, &weights, &[1, 0], 2, &mut discarded)
+                    .unwrap();
+                assert_ne!(state.save(), fresh.save());
+                discarded.push(0.5);
+                assert!(
+                    state
+                        .prime_reference_frame(
+                            quantizer,
+                            &weights,
+                            codes,
+                            remaining,
+                            &mut discarded
+                        )
+                        .is_err()
+                );
+                assert_eq!(state.save(), fresh.save());
+                assert!(discarded.is_empty());
             }
         });
     }
