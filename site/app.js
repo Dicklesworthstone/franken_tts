@@ -2,6 +2,7 @@
 
 import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
+import { READING_TEXT_LIMIT, readSections } from "./reading.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import {
   PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readSpeakerFile,
@@ -51,6 +52,7 @@ const ui = Object.fromEntries(
     "error",
     "clear-cache",
     "char-count",
+    "read-sections",
     "dice",
     "wave-canvas",
     "voice-cards",
@@ -92,6 +94,7 @@ let worker = null;
 let workerInitialization = null;
 const pending = new Map();
 let requestCounter = 0;
+let readingController = null;
 
 // The last line of defense against a wedged engine Worker. A dead kernel Worker strands the
 // engine Worker inside `memory.atomic.wait`, where it can run no JS ever again — no reply,
@@ -317,12 +320,15 @@ function initializeWorker() {
 }
 
 function stopSynthesis() {
-  if (![...pending.keys()].some((key) => key.startsWith("synthesize:"))) return;
-  retireWorker(new DOMException("Synthesis stopped.", "AbortError"));
+  const generating = [...pending.keys()].some((key) => key.startsWith("synthesize:"));
+  if (!readingController && !generating) return;
+  const reason = new DOMException("Synthesis stopped.", "AbortError");
+  readingController?.abort(reason);
+  if (generating) retireWorker(reason);
   clearStage();
   ui.synthBar.style.width = "0%";
   ui.synthStatus.textContent = "Synthesis stopped.";
-  ui.dlStatus.textContent = "Model unloaded. Load it from the cache to speak again.";
+  if (generating) ui.dlStatus.textContent = "Model unloaded. Load it from the cache to speak again.";
 }
 ui.stopSynthesis.addEventListener("click", stopSynthesis);
 
@@ -442,6 +448,7 @@ function stopPreview() {
 /// Starts a preview on `button`. `source` is a clip URL, or an async function producing one (the
 /// cloned voice, which synthesizes on first use); a null URL means nothing to play.
 async function playPreview(button, source) {
+  if (readingController) stopSynthesis();
   // Pressing the control that is already playing (or synthesizing) stops it.
   if (activePreview?.button === button) {
     stopPreview();
@@ -496,7 +503,10 @@ previewAudio.addEventListener("error", () => {
   if (activePreview?.playing) stopPreview();
 });
 // The main player and a preview never talk over each other, in either direction.
-ui.player.addEventListener("play", stopPreview);
+ui.player.addEventListener("play", () => {
+  if (readingController) stopSynthesis();
+  stopPreview();
+});
 
 /// The cloned voice's preview URL, synthesizing it on first use and caching it per clone. The
 /// engine is busy for those seconds, so the main Synthesize control waits too rather than
@@ -917,6 +927,11 @@ function updateCharCount() {
   ui.charCount.textContent = `${ui.text.value.length} / ${ui.text.maxLength}`;
 }
 ui.text.addEventListener("input", updateCharCount);
+function updateReadingLimit() {
+  ui.text.maxLength = ui.readSections.checked ? READING_TEXT_LIMIT : 600;
+  updateCharCount();
+}
+ui.readSections.addEventListener("change", updateReadingLimit);
 
 // One-click sample texts, kept short so a first try returns quickly. At 0.31x real time a
 // sentence is seconds of compute rather than the minutes the single-threaded build cost.
@@ -1067,7 +1082,13 @@ ui.speak.addEventListener("click", async () => {
   ui.stopSynthesis.classList.remove("hidden");
   ui.synthBar.style.width = "10%";
   const startedAt = performance.now();
-  const ticker = setInterval(() => {
+  const reading = ui.readSections.checked;
+  if (reading) {
+    stopPreview();
+    ui.player.pause();
+    readingController = new AbortController();
+  }
+  const ticker = reading ? null : setInterval(() => {
     const seconds = ((performance.now() - startedAt) / 1000).toFixed(0);
     // The engine reports its own team width at load; say what THIS session is actually running
     // rather than a figure baked in at authoring time, which is how the previous copy ended up
@@ -1100,7 +1121,19 @@ ui.speak.addEventListener("click", async () => {
     if (globalThis.__fttsCanonicalNorm) {
       payload.canonicalNorm = true;
     }
-    const { pcm, sampleRate, elapsedMs } = await call("synthesize", payload);
+    if (payload.text.length > ui.text.maxLength) throw new Error(`This mode accepts up to ${ui.text.maxLength} characters.`);
+    const result = reading
+      ? await readSections({
+          text: payload.text,
+          signal: readingController.signal,
+          synthesize: (text) => call("synthesize", { ...payload, text }),
+          onProgress: (done, total) => {
+            ui.synthStatus.textContent = done === total ? "Finishing playback…" : `Generating section ${done + 1} of ${total}…`;
+            ui.synthBar.style.width = `${100 * done / total}%`;
+          },
+        })
+      : await call("synthesize", payload);
+    const { pcm, sampleRate, elapsedMs } = result;
     const samples = new Float32Array(pcm);
     setWavBlob(pcmToWavBlob(samples, sampleRate));
     lastSamples = samples;
@@ -1121,11 +1154,12 @@ ui.speak.addEventListener("click", async () => {
     const audioSeconds = samples.length / sampleRate;
     ui.synthStatus.textContent = `${audioSeconds.toFixed(1)}s of audio in ${(elapsedMs / 1000).toFixed(1)}s (${(audioSeconds / (elapsedMs / 1000)).toFixed(2)}× real time)`;
     ui.synthBar.style.width = "100%";
-    ui.player.play().catch(() => {});
+    if (!result.played) ui.player.play().catch(() => {});
   } catch (error) {
     if (error.name !== "AbortError") showError(error);
   } finally {
     ui.stopSynthesis.classList.add("hidden");
+    readingController = null;
     clearInterval(ticker);
     engineBusy = false;
     updateEngineControls();
@@ -1202,7 +1236,10 @@ ui.record.addEventListener("click", () => {
 });
 // A permission prompt can resolve after navigation. Dispose owns that late
 // stream too; a page restored from the back/forward cache gets a fresh controller.
-window.addEventListener("pagehide", () => { void voiceRecorder.dispose(); });
+window.addEventListener("pagehide", () => {
+  if (readingController) stopSynthesis();
+  void voiceRecorder.dispose();
+});
 window.addEventListener("pageshow", () => {
   if (voiceRecorder.state !== "disposed") return;
   recordingState = "idle";
@@ -1300,6 +1337,7 @@ function buildShareUrl() {
   params.set("t", base64UrlEncode(new TextEncoder().encode(ui.text.value)));
   params.set("s", String(Number.parseInt(ui.seed.value, 10) || 0));
   params.set("lang", normalizeSynthesisLanguage(ui.language.value));
+  if (ui.readSections.checked) params.set("read", "1");
   if (ui.voice.value === "__cloned__" && clonedVector) {
     params.set("vec", base64UrlEncode(encodeSpeakerVector(clonedVector)));
     params.set("name", encodeURIComponent(clonedName));
@@ -1330,6 +1368,8 @@ function applySharedFragment() {
     const sharedVector = vec === null ? null : decodeSpeakerVector(base64UrlDecode(vec));
     const sharedName = sharedVector ? decodeURIComponent(params.get("name") ?? "shared voice") : "";
     const text = params.get("t");
+    ui.readSections.checked = params.get("read") === "1";
+    updateReadingLimit();
     if (text) ui.text.value = new TextDecoder().decode(base64UrlDecode(text));
     if (params.get("s")) ui.seed.value = params.get("s");
     ui.language.value = language;
