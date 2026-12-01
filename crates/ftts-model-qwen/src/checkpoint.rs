@@ -1792,30 +1792,12 @@ impl TalkerCheckpoint {
         &self,
         codes: &[u16],
     ) -> Result<Vec<HiddenState>, CheckpointError> {
-        // Under embedding elision the widened tables are empty; materialize the rows
-        // once per call from the artifact-native Q8 — bit-identical, and this path runs
-        // once per utterance, not per frame.
-        let dequantized: Vec<Vec<f32>>;
-        let residual: Vec<&[f32]> = match self.residual_embeddings_q8.as_deref() {
-            Some(q8) => {
-                dequantized = q8
-                    .iter()
-                    .map(|matrix| {
-                        matrix
-                            .data
-                            .chunks_exact(matrix.k)
-                            .zip(matrix.scales.iter())
-                            .flat_map(|(row, scale)| {
-                                row.iter().map(move |value| *value as f32 * scale)
-                            })
-                            .collect::<Vec<f32>>()
-                    })
-                    .collect();
-                dequantized.iter().map(Vec::as_slice).collect()
-            }
-            None => self.residual_embeddings.iter().map(Vec::as_slice).collect(),
-        };
-        icl_reference_codec_frames(&self.codec_embedding, &residual, codes, TALKER_HIDDEN)
+        sum_icl_reference_codec_frames(
+            &self.codec_embedding,
+            self.residual_embedding_source(),
+            codes,
+            TALKER_HIDDEN,
+        )
     }
 
     /// The fifteen per-depth 2,048-way heads.
@@ -2763,6 +2745,20 @@ pub fn icl_reference_codec_frames(
     codes: &[u16],
     hidden: usize,
 ) -> Result<Vec<HiddenState>, CheckpointError> {
+    sum_icl_reference_codec_frames(
+        talker_codec,
+        ResidualEmbeddings::Widened(residual_tables.to_vec()),
+        codes,
+        hidden,
+    )
+}
+
+fn sum_icl_reference_codec_frames(
+    talker_codec: &[f32],
+    residual_tables: ResidualEmbeddings<'_>,
+    codes: &[u16],
+    hidden: usize,
+) -> Result<Vec<HiddenState>, CheckpointError> {
     if !codes.len().is_multiple_of(CODE_GROUP_COUNT) {
         return Err(CheckpointError::IclCodecFrameLength {
             len: codes.len(),
@@ -2782,9 +2778,15 @@ pub fn icl_reference_codec_frames(
         return Err(CheckpointError::TensorShape {
             tensor: "residual embedding tables".to_owned(),
             expected: (CODE_GROUP_COUNT - 1) * RESIDUAL_VOCAB * hidden,
-            actual: residual_tables.iter().map(|t| t.len()).sum(),
+            actual: match &residual_tables {
+                ResidualEmbeddings::Widened(tables) => tables.iter().map(|t| t.len()).sum(),
+                ResidualEmbeddings::Quantized(tables) => tables.iter().map(|t| t.data.len()).sum(),
+            },
         });
     }
+    // Dequantize a selected row into one reusable buffer. These same fifteen tables
+    // occupy 120 MiB if widened in full at the production width.
+    let mut q8_row = Vec::new();
     let mut frames = Vec::with_capacity(codes.len() / CODE_GROUP_COUNT);
     for frame in codes.as_chunks::<CODE_GROUP_COUNT>().0 {
         let c0 = usize::from(frame[0]);
@@ -2805,17 +2807,53 @@ pub fn icl_reference_codec_frames(
                     vocab: RESIDUAL_VOCAB,
                 });
             }
-            let table = residual_tables[group];
-            if !table.len().is_multiple_of(RESIDUAL_VOCAB) || table.len() / RESIDUAL_VOCAB != hidden
-            {
-                return Err(CheckpointError::TensorShape {
-                    tensor: format!("residual_embedding[{group}]"),
-                    expected: RESIDUAL_VOCAB * hidden,
-                    actual: table.len(),
-                });
-            }
-            for (slot, value) in acc.iter_mut().enumerate() {
-                *value += table[code * hidden + slot];
+            let row = match &residual_tables {
+                ResidualEmbeddings::Widened(tables) => {
+                    let table = tables[group];
+                    if table.len() != RESIDUAL_VOCAB * hidden {
+                        return Err(CheckpointError::TensorShape {
+                            tensor: format!("residual_embedding[{group}]"),
+                            expected: RESIDUAL_VOCAB * hidden,
+                            actual: table.len(),
+                        });
+                    }
+                    &table[code * hidden..(code + 1) * hidden]
+                }
+                ResidualEmbeddings::Quantized(tables) => {
+                    let table = &tables[group];
+                    if (table.n, table.k) != (RESIDUAL_VOCAB, hidden) {
+                        return Err(CheckpointError::TensorAxes {
+                            tensor: format!("residual_embedding[{group}]"),
+                            expected: format!("[{RESIDUAL_VOCAB}, {hidden}]"),
+                            actual: vec![table.n, table.k],
+                        });
+                    }
+                    if table.data.len() != RESIDUAL_VOCAB * hidden {
+                        return Err(CheckpointError::TensorShape {
+                            tensor: format!("residual_embedding[{group}]"),
+                            expected: RESIDUAL_VOCAB * hidden,
+                            actual: table.data.len(),
+                        });
+                    }
+                    if table.scales.len() != RESIDUAL_VOCAB {
+                        return Err(CheckpointError::TensorShape {
+                            tensor: format!("residual_embedding[{group}].scales"),
+                            expected: RESIDUAL_VOCAB,
+                            actual: table.scales.len(),
+                        });
+                    }
+                    q8_row.resize(hidden, 0.0);
+                    crate::microdecoder::residual_embedding_row_into(
+                        table,
+                        code,
+                        hidden,
+                        &mut q8_row,
+                    );
+                    q8_row.as_slice()
+                }
+            };
+            for (value, addend) in acc.iter_mut().zip(row) {
+                *value += *addend;
             }
         }
         frames.push(acc);
@@ -2827,6 +2865,145 @@ mod tests {
     use super::*;
     use ftts_artifacts::fttsq::{AccessClass, FttsqWriter, TensorEntry};
     use std::io::Write as _;
+
+    #[test]
+    fn gathered_icl_reference_matches_whole_table_widening_for_repeated_codes_and_roundoff() {
+        let hidden = 4;
+        let primary = vec![1.0; PRIMARY_CODE_VOCAB_SIZE * hidden];
+        let mut tables: Vec<_> = (0..CODE_GROUP_COUNT - 1)
+            .map(|g| QuantizedMatrix {
+                n: RESIDUAL_VOCAB,
+                k: hidden,
+                data: (0..RESIDUAL_VOCAB * hidden)
+                    .map(|i| (((i + g * 19) % 251) as i16 - 125) as i8)
+                    .collect(),
+                scales: (0..RESIDUAL_VOCAB)
+                    .map(|i| ((i + 1) as f32 / 101.0) * (g + 1) as f32)
+                    .collect(),
+            })
+            .collect();
+        // 1 + large - large differs from 1 + (large - large). Preserve depth order.
+        for (index, value) in [(0, 1), (1, -1)] {
+            tables[index].data[0] = value;
+            tables[index].scales[0] = 33_554_432.0;
+        }
+        let mut codes = vec![0_u16; CODE_GROUP_COUNT];
+        for group in 2..CODE_GROUP_COUNT - 1 {
+            tables[group].data[0] = 0;
+        }
+        let mut mixed = [2047_u16; CODE_GROUP_COUNT];
+        mixed[0] = (PRIMARY_CODE_VOCAB_SIZE - 1) as u16;
+        mixed[4] = 37;
+        codes.extend(mixed);
+        codes.extend(mixed);
+        let widened: Vec<Vec<f32>> = tables
+            .iter()
+            .map(|matrix| {
+                matrix
+                    .data
+                    .chunks_exact(hidden)
+                    .zip(&matrix.scales)
+                    .flat_map(|(row, scale)| row.iter().map(move |value| f32::from(*value) * scale))
+                    .collect()
+            })
+            .collect();
+        let expected = icl_reference_codec_frames(
+            &primary,
+            &widened.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            &codes,
+            hidden,
+        )
+        .unwrap();
+        let (frames, allocations) = ftts_kernels::test_alloc::CountingAlloc::with_counting(|| {
+            sum_icl_reference_codec_frames(
+                &primary,
+                ResidualEmbeddings::Quantized(&tables),
+                &codes,
+                hidden,
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            allocations,
+            frames.len() + 2,
+            "one result per frame, the outer vector, and one shared dequantized row"
+        );
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0][0].to_bits(), 0_f32.to_bits());
+        assert_eq!(frames[1], frames[2]);
+        for (frame, reference) in frames.iter().zip(expected) {
+            assert!(
+                frame
+                    .iter()
+                    .zip(reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+
+    #[test]
+    fn gathered_icl_reference_checks_frame_codes_and_q8_table_bounds() {
+        let primary = vec![0.0; PRIMARY_CODE_VOCAB_SIZE];
+        let mut tables = vec![
+            QuantizedMatrix {
+                n: RESIDUAL_VOCAB,
+                k: 1,
+                data: vec![1; RESIDUAL_VOCAB],
+                scales: vec![0.25; RESIDUAL_VOCAB],
+            };
+            CODE_GROUP_COUNT - 1
+        ];
+        let sum = |tables: &[QuantizedMatrix], codes: &[u16]| {
+            sum_icl_reference_codec_frames(
+                &primary,
+                ResidualEmbeddings::Quantized(tables),
+                codes,
+                1,
+            )
+        };
+        let (empty, allocations) =
+            ftts_kernels::test_alloc::CountingAlloc::with_counting(|| sum(&tables, &[]).unwrap());
+        assert!(empty.is_empty());
+        assert_eq!(allocations, 0);
+        let mut codes = [0_u16; CODE_GROUP_COUNT];
+        assert!(matches!(
+            sum(&tables, &codes[1..]),
+            Err(CheckpointError::IclCodecFrameLength { .. })
+        ));
+        codes[0] = PRIMARY_CODE_VOCAB_SIZE as u16;
+        assert!(matches!(
+            sum(&tables, &codes),
+            Err(CheckpointError::IclCodecCode { index: 0, .. })
+        ));
+        codes[0] = 0;
+        codes[8] = RESIDUAL_VOCAB as u16;
+        assert!(matches!(
+            sum(&tables, &codes),
+            Err(CheckpointError::IclCodecCode { index: 8, .. })
+        ));
+        codes[8] = 0;
+        assert!(matches!(
+            sum(&tables[1..], &codes),
+            Err(CheckpointError::TensorShape { .. })
+        ));
+        tables[1].k = 2;
+        assert!(matches!(
+            sum(&tables, &codes),
+            Err(CheckpointError::TensorAxes { .. })
+        ));
+        tables[1].k = 1;
+        tables[1].scales.pop();
+        assert!(matches!(
+            sum(&tables, &codes),
+            Err(CheckpointError::TensorShape { .. })
+        ));
+        tables[1].scales.push(0.25);
+        tables[1].data.pop();
+        assert!(matches!(
+            sum(&tables, &codes),
+            Err(CheckpointError::TensorShape { .. })
+        ));
+    }
 
     /// A synthetic artifact shaped like the real one: a hot section, then a cold bf16 table LAST.
     ///
