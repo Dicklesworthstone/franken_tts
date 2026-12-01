@@ -4,6 +4,7 @@
 
 mod audition;
 pub(crate) mod card;
+mod codec_conversion;
 pub mod diagnostics;
 mod error;
 mod micro_pack;
@@ -39,7 +40,8 @@ use clap::CommandFactory;
 use clap::{Parser, Subcommand, ValueEnum};
 use ftts_artifacts::census::{ExpectedTensor, WeightsManifest};
 use ftts_artifacts::converter::{
-    StreamingConversionPlan, TensorConversion, TensorStoragePolicy, convert_safetensors_streaming,
+    SafetensorsConversionSource, StreamingConversionPlan, TensorConversion, TensorStoragePolicy,
+    convert_safetensors_bundle_streaming,
 };
 use ftts_artifacts::fttsq::{AccessClass, MappedFttsq};
 use ftts_artifacts::safetensors::Dtype;
@@ -976,6 +978,14 @@ struct ConvertArgs {
     #[arg(short = 'o', long, value_name = "PATH")]
     output: PathBuf,
 
+    /// Include the pinned speech codec in the same artifact. Accepts its file or model directory.
+    #[arg(long, value_name = "SOURCE", conflicts_with = "codec_only")]
+    codec: Option<PathBuf>,
+
+    /// Convert SOURCE as a standalone speech codec, preserving every F32 weight exactly.
+    #[arg(long, conflicts_with_all = ["codec", "embed_q8", "micro_q8"])]
+    codec_only: bool,
+
     /// EXPERIMENTAL: store the 622 MB cold text embedding as Q8 (per-row scales) instead of
     /// bf16, roughly halving it. The loader already reads both forms; bf16 remains the default
     /// until the artifact-v2 gates pass (teacher-forced logit parity on the conformance corpus
@@ -1640,14 +1650,46 @@ fn run_convert_events(
     let mut seq = 0_u64;
 
     emit_stage(run, emit, "source_preflight", "begin", &mut seq)?;
-    let source = resolve_pinned_main_source(&args.source)?;
+    let source = if args.codec_only {
+        codec_conversion::resolve_source(&args.source)?
+    } else {
+        resolve_pinned_main_source(&args.source)?
+    };
     let mapping = MappedFile::open(&source).map_err(|error| {
         FttsError::Input(format!(
             "cannot memory-map pinned source checkpoint {}: {error}",
             source.display()
         ))
     })?;
-    let (manifest, plan) = pinned_main_conversion_plan(args.embed_q8, args.micro_q8)?;
+    let (manifest, plan) = if args.codec_only {
+        codec_conversion::standalone_plan()?
+    } else {
+        pinned_main_conversion_plan(args.embed_q8, args.micro_q8, args.codec.is_some())?
+    };
+    let codec_mapping = args
+        .codec
+        .as_deref()
+        .map(|source| {
+            let path = codec_conversion::resolve_source(source)?;
+            MappedFile::open(&path).map_err(|error| {
+                FttsError::Input(format!(
+                    "cannot memory-map codec source {}: {error}",
+                    path.display()
+                ))
+            })
+        })
+        .transpose()?;
+    let codec_manifest = if codec_mapping.is_some() {
+        let (manifest, _) = codec_conversion::manifest_and_policies()?;
+        Some(manifest)
+    } else {
+        None
+    };
+    let source_sha256 = if args.codec_only {
+        codec_conversion::SHA256
+    } else {
+        PINNED_MAIN_WEIGHTS_SHA256
+    };
     let staging = conversion_staging_path(&args.output)?;
     emit_stage(run, emit, "source_preflight", "end", &mut seq)?;
 
@@ -1662,18 +1704,25 @@ fn run_convert_events(
                 staging.display()
             ))
         })?;
-    let destination = convert_safetensors_streaming(
-        mapping.as_slice(),
-        &manifest,
-        &plan,
-        destination,
-    )
-    .map_err(|error| {
-        FttsError::ArtifactFormat(format!(
-            "conversion failed before publication: {error}; staging artifact retained at {}",
-            staging.display()
-        ))
-    })?;
+    let mut sources = vec![SafetensorsConversionSource {
+        bytes: mapping.as_slice(),
+        manifest: &manifest,
+        expected_sha256: source_sha256,
+    }];
+    if let (Some(mapping), Some(manifest)) = (&codec_mapping, &codec_manifest) {
+        sources.push(SafetensorsConversionSource {
+            bytes: mapping.as_slice(),
+            manifest,
+            expected_sha256: codec_conversion::SHA256,
+        });
+    }
+    let destination =
+        convert_safetensors_bundle_streaming(&sources, &plan, destination).map_err(|error| {
+            FttsError::ArtifactFormat(format!(
+                "conversion failed before publication: {error}; staging artifact retained at {}",
+                staging.display()
+            ))
+        })?;
     destination.sync_all().map_err(|error| {
         FttsError::ArtifactFormat(format!(
             "cannot sync converted artifact at {}: {error}; staging artifact retained",
@@ -1690,7 +1739,7 @@ fn run_convert_events(
             staging.display()
         ))
     })?;
-    if verified.reader().source_sha256() != PINNED_MAIN_WEIGHTS_SHA256 {
+    if verified.reader().source_sha256() != source_sha256 {
         return Err(FttsError::ArtifactFormat(format!(
             "converted staging artifact recorded an unexpected source digest {}; retained at {}",
             verified.reader().source_sha256(),
@@ -1764,8 +1813,14 @@ fn conversion_staging_path(output: &Path) -> Result<PathBuf, FttsError> {
 fn pinned_main_conversion_plan(
     embed_q8: bool,
     micro_q8: bool,
+    include_codec: bool,
 ) -> Result<(WeightsManifest, StreamingConversionPlan), FttsError> {
     let specs = pinned_main_tensor_specs(embed_q8, micro_q8)?;
+    let codec_policies = if include_codec {
+        codec_conversion::manifest_and_policies()?.1
+    } else {
+        Vec::new()
+    };
     let manifest = WeightsManifest::from_expectations(
         "Qwen/Qwen3-TTS-12Hz-0.6B-Base main checkpoint",
         specs
@@ -1781,13 +1836,7 @@ fn pinned_main_conversion_plan(
         .iter()
         .filter(|spec| spec.storage == TensorStoragePolicy::Q8PerOutputChannel)
         .count();
-    let mut plan = StreamingConversionPlan::new(
-        "qwen3-tts-12hz-0.6b-base",
-        PINNED_MAIN_WEIGHTS_SHA256,
-    )
-    .license_notice(pinned_license_notice())
-    .model_config(model_config)
-    .quantization_manifest(json!({
+    let mut quantization_manifest = json!({
         "source": {
             "repository": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
             "revision": PINNED_MODEL_REVISION,
@@ -1796,7 +1845,7 @@ fn pinned_main_conversion_plan(
         },
         "q8_recipe": "symmetric per-output-channel int8; zero_point=0; scale=max_abs(row)/127",
         "q8_tensor_count": q8_count,
-        "verbatim_tensor_count": specs.len() - q8_count,
+        "verbatim_tensor_count": specs.len() - q8_count + codec_policies.len(),
         "q8_scope": match (embed_q8, micro_q8) {
             (true, true) => "talker and residual-code-microdecoder attention/MLP projection matrices, plus the cold text embedding (per-64-element-group scales; --embed-q8) and the microdecoder per-depth embedding/head tables (--micro-q8)",
             (true, false) => "talker and residual-code-microdecoder attention/MLP projection matrices, plus the cold text embedding (per-64-element-group scales; --embed-q8)",
@@ -1810,7 +1859,20 @@ fn pinned_main_conversion_plan(
         },
         "embedding_q8": embed_q8,
         "micro_tables_q8": micro_q8,
-    }));
+    });
+    if include_codec {
+        quantization_manifest["codec_source"] = codec_conversion::provenance();
+    }
+    let mut plan =
+        StreamingConversionPlan::new("qwen3-tts-12hz-0.6b-base", PINNED_MAIN_WEIGHTS_SHA256)
+            .license_notice(pinned_license_notice())
+            .model_config(model_config)
+            .quantization_manifest(quantization_manifest);
+    // Keep the cold text table last, so a browser can still retain a verified prefix and
+    // fetch its text rows separately. Appending codec sections after it would break that layout.
+    for policy in codec_policies {
+        plan = plan.tensor(policy);
+    }
     for spec in specs {
         let conversion = match spec.storage {
             TensorStoragePolicy::Verbatim => {
@@ -3804,14 +3866,29 @@ fn run_enroll(
     }
     .map_err(|error| FttsError::Generic(format!("cannot write transcript assessment: {error}")))?;
 
-    let (speaker, cleaned_pcm) = synth::enroll_outputs_from_reference_pcm(
-        &bundle,
+    // Keep one verified integrated artifact across both encoder stages, including any
+    // interactive consent wait. A pathname replacement must not mix two models in one voice.
+    let enrollment_artifact = if matches!(resolved, ResolvedEnrollMode::Quality)
+        && bundle.canonical_main.as_deref() == Some(bundle.codec.as_path())
+    {
+        Some(MappedFttsq::open(&bundle.codec).map_err(|error| {
+            FttsError::ArtifactFormat(format!("cannot open integrated enrollment model: {error}"))
+        })?)
+    } else {
+        None
+    };
+    let mut enrollment = match enrollment_artifact.as_ref() {
+        Some(artifact) => synth::ReferenceEnrollment::from_mapped(&bundle, artifact),
+        None => synth::ReferenceEnrollment::new(&bundle),
+    };
+    let (speaker, cleaned_pcm) = enrollment.encode(
         raw_pcm,
         synth::ReferenceCleanup {
             denoise: denoise.then_some(&mut denoise_report),
             dereverb: args.dereverb.then_some(&mut dereverb_report),
         },
     )?;
+    drop(enrollment);
     if let Some(report) = dereverb_report {
         style::ok(
             stdout,
@@ -3865,13 +3942,21 @@ fn run_enroll(
     // embedding came from, so one pack conditions one voice, not two.
     let (codec_codes, pack_transcript) = match resolved {
         ResolvedEnrollMode::Quality => {
-            let encoder = ftts_model_qwen::speech_encoder::SpeechEncoder::load(&bundle.codec)
-                .map_err(|error| {
-                    FttsError::Input(format!(
-                        "quality-mode enrollment needs the codec encoder \
-                     (speech_tokenizer/model.safetensors): {error}"
-                    ))
-                })?;
+            let encoder = match enrollment_artifact.as_ref() {
+                Some(artifact) => {
+                    ftts_model_qwen::speech_encoder::SpeechEncoder::load_fttsq_mapped(
+                        artifact,
+                        &bundle.codec,
+                    )
+                }
+                None => bundle.load_speech_encoder(),
+            }
+            .map_err(|error| {
+                FttsError::Input(format!(
+                    "quality-mode enrollment could not load the codec encoder at {}: {error}",
+                    bundle.codec.display()
+                ))
+            })?;
             let codes = encoder.encode_24khz_pcm(&cleaned_pcm).map_err(|error| {
                 FttsError::Input(format!("cannot encode reference to codec tokens: {error}"))
             })?;
@@ -6416,7 +6501,7 @@ mod tests {
     fn pinned_main_conversion_plan_preserves_the_reviewed_q8_boundary() {
         let specs =
             pinned_main_tensor_specs(false, false).expect("checked-in main inventory parses");
-        let (_manifest, _plan) = pinned_main_conversion_plan(false, false)
+        let (_manifest, _plan) = pinned_main_conversion_plan(false, false, false)
             .expect("checked-in main conversion plan builds");
         assert_eq!(specs.len(), PINNED_MAIN_TENSOR_COUNT);
         assert_eq!(
@@ -6571,6 +6656,8 @@ mod tests {
             // before any destination is created.
             source: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
             output: PathBuf::from("never-created.fttsq"),
+            codec: None,
+            codec_only: false,
             embed_q8: false,
             micro_q8: false,
         };

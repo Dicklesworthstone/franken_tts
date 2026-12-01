@@ -359,8 +359,36 @@ minimal packs omit the transcript, codec tokens, recording, and signal diagnosti
 ICL features, so `--mode quality --voice-pack minimal` is rejected before encoding.
 
 For an enrollment-only installation, QUICK needs the speaker weights from the main
-`.fttsq` or safetensors checkpoint. QUALITY also needs `speech_tokenizer/model.safetensors`
-alongside it. You can leave the text tokenizer files out of an enrollment-only installation.
+`.fttsq` or safetensors checkpoint. QUALITY also needs the speech encoder, either embedded
+in the main `.fttsq`, in `speech_tokenizer/model.fttsq`, or in the original
+`speech_tokenizer/model.safetensors`. You can leave the text tokenizer files out of an
+enrollment-only installation.
+
+### Canonical model bundles
+
+You can package the main checkpoint and the speech codec into one portable artifact:
+
+```bash
+ftts convert /path/to/qwen-model --codec /path/to/qwen-model -o combined.fttsq
+ftts say --model combined.fttsq --voice me.ftvoice "Hello" hello.wav
+```
+
+Keep `vocab.json`, `merges.txt`, and `tokenizer_config.json` beside the combined artifact
+for synthesis. The codec decoder and reference-audio encoder occupy separate access-class
+sections. Every codec weight and acoustic codebook keeps its original F32 bytes; this option
+does not change the codec's precision. Both source checkpoints must match the pinned
+revision, tensor inventory, and SHA-256 before conversion writes any payload.
+
+To convert only the codec in an existing model directory:
+
+```bash
+ftts convert /path/to/qwen-model/speech_tokenizer --codec-only \
+  -o /path/to/qwen-model/speech_tokenizer/model.fttsq
+```
+
+The CLI selects an embedded codec first, then the canonical codec sidecar, then the raw
+safetensors sidecar. Combined artifacts share one verified mapping between the talker and
+decoder. Existing installations and `ftts pull` continue to use the published model bundle.
 
 Transcript checks run before the enrollment encoders. Explicit `--mode quality` requires a
 nonempty, locally plausible transcript and warns when no recognizer checked it; correct a failed

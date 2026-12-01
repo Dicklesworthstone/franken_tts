@@ -95,7 +95,7 @@ pub struct ModelBundle {
     pub main: PathBuf,
     /// The portable main-weight artifact selected for synthesis, when present.
     pub canonical_main: Option<PathBuf>,
-    /// The codec decoder checkpoint.
+    /// The codec checkpoint: embedded in the main artifact, a canonical sidecar, or safetensors.
     pub codec: PathBuf,
 }
 
@@ -109,18 +109,26 @@ impl ModelBundle {
     /// [`FttsError::ModelNotFound`] naming the exact missing file, so a partial download is
     /// diagnosable without guessing which resource is absent.
     pub fn resolve(model: &Path) -> Result<Self, FttsError> {
-        let bundle = Self::resolve_for_enrollment(model)?;
+        let mut bundle = Self::resolve_for_enrollment(model)?;
+        bundle.codec = select_codec_source(
+            &bundle.root,
+            bundle.canonical_main.as_deref(),
+            ftts_artifacts::fttsq::AccessClass::HotCodecDecoder,
+        );
         for (label, path) in [
             ("codec checkpoint", &bundle.codec),
             ("tokenizer vocabulary", &bundle.root.join("vocab.json")),
             ("tokenizer merges", &bundle.root.join("merges.txt")),
-            ("tokenizer config", &bundle.root.join("tokenizer_config.json")),
+            (
+                "tokenizer config",
+                &bundle.root.join("tokenizer_config.json"),
+            ),
         ] {
             if !path.is_file() {
                 return Err(FttsError::ModelNotFound(format!(
                     "{label} is missing at {}; `ftts say` needs a complete model directory \
                      ({CANONICAL_MODEL_BASENAME} or model.safetensors, \
-                     speech_tokenizer/model.safetensors, \
+                     embedded codec or speech_tokenizer/model.fttsq or speech_tokenizer/model.safetensors, \
                      vocab.json, merges.txt, tokenizer_config.json)",
                     path.display()
                 )));
@@ -166,7 +174,6 @@ impl ModelBundle {
         } else {
             root.join("model.safetensors")
         };
-        let codec = root.join("speech_tokenizer/model.safetensors");
         let selected_main = canonical_main.as_deref().unwrap_or(&main);
         if !selected_main.is_file() {
             return Err(FttsError::ModelNotFound(format!(
@@ -174,6 +181,11 @@ impl ModelBundle {
                 selected_main.display()
             )));
         }
+        let codec = select_codec_source(
+            &root,
+            canonical_main.as_deref(),
+            ftts_artifacts::fttsq::AccessClass::EnrollmentCodecEncoder,
+        );
         Ok(Self {
             root,
             main,
@@ -190,6 +202,21 @@ impl ModelBundle {
             "QUALITY enrollment requires speech encoder weights at {}; supply the codec checkpoint or explicitly choose --mode quick",
             self.codec.display()
         )))
+    }
+
+    pub(crate) fn load_speech_encoder(
+        &self,
+    ) -> Result<ftts_model_qwen::speech_encoder::SpeechEncoder, CheckpointError> {
+        if self
+            .codec
+            .extension()
+            .and_then(|extension| extension.to_str())
+            == Some("fttsq")
+        {
+            ftts_model_qwen::speech_encoder::SpeechEncoder::load_fttsq(&self.codec)
+        } else {
+            ftts_model_qwen::speech_encoder::SpeechEncoder::load(&self.codec)
+        }
     }
 
     /// The resident protocol selects only a directory, so it cannot represent an
@@ -212,6 +239,38 @@ impl ModelBundle {
             (Ok(selected), Ok(default_selected)) => selected == default_selected,
             _ => false,
         }
+    }
+}
+
+/// Directory metadata selects the codec source without hashing gigabytes during path resolution.
+/// This is only a hint: both loaders verify the selected artifact's section digests before using
+/// any weights. Invalid main artifacts are still selected as the main model and fail at hydration.
+fn canonical_contains_codec(path: &Path, class: ftts_artifacts::fttsq::AccessClass) -> bool {
+    let Ok(mapping) = ftts_kernels::mmap::MappedFile::open(path) else {
+        return false;
+    };
+    let Ok(reader) = ftts_artifacts::fttsq::FttsqReader::parse_directory(mapping.as_slice()) else {
+        return false;
+    };
+    reader
+        .sections()
+        .iter()
+        .any(|section| section.access_class == class)
+}
+
+fn select_codec_source(
+    root: &Path,
+    canonical_main: Option<&Path>,
+    class: ftts_artifacts::fttsq::AccessClass,
+) -> PathBuf {
+    if let Some(path) = canonical_main.filter(|path| canonical_contains_codec(path, class)) {
+        return path.to_path_buf();
+    }
+    let canonical_codec = root.join("speech_tokenizer/model.fttsq");
+    if canonical_codec.is_file() {
+        canonical_codec
+    } else {
+        root.join("speech_tokenizer/model.safetensors")
     }
 }
 
@@ -316,11 +375,39 @@ impl LoadedModel {
         let merges = read("merges.txt")?;
         let config = read("tokenizer_config.json")?;
 
+        // An integrated artifact is verified once. Both hydrators borrow the same mapping, so a
+        // pathname replacement cannot pair one talker with another artifact's codec.
+        let shared_artifact = if bundle.canonical_main.as_deref() == Some(bundle.codec.as_path()) {
+            Some(std::sync::Arc::new(
+                ftts_artifacts::fttsq::MappedFttsq::open(&bundle.codec).map_err(|error| {
+                    FttsError::ArtifactFormat(format!(
+                        "cannot open integrated model {}: {error}",
+                        bundle.codec.display()
+                    ))
+                })?,
+            ))
+        } else {
+            None
+        };
+
         // The three heavyweight hydrations are independent, so the codec checkpoint and the
         // tokenizer build overlap the talker load instead of queueing behind it. Each result is
         // computed exactly as it was serially; only wall time changes.
         let (talker, codec, tokenizer) = std::thread::scope(|scope| -> Result<_, FttsError> {
-            let codec = scope.spawn(|| CodecCheckpoint::load(&bundle.codec));
+            let codec = scope.spawn(|| {
+                if let Some(artifact) = shared_artifact.as_deref() {
+                    CodecCheckpoint::load_fttsq_mapped(artifact, &bundle.codec)
+                } else if bundle
+                    .codec
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    == Some("fttsq")
+                {
+                    CodecCheckpoint::load_fttsq(&bundle.codec)
+                } else {
+                    CodecCheckpoint::load(&bundle.codec)
+                }
+            });
             let tokenizer = scope.spawn(|| {
                 QwenTokenizer::from_files_using_environment(TokenizerFiles {
                     vocab_json: &vocab,
@@ -332,10 +419,17 @@ impl LoadedModel {
                 // The elision mirrors the generator's own hydration decision for this process:
                 // stacks that will run artifact-native int8 skip their dead f32 projections
                 // (~2.5 GB of widening nobody reads).
-                Some(path) => TalkerCheckpoint::load_fttsq_elided(
-                    path,
-                    ftts_model_qwen::generate::hot_elision_from_environment(),
-                ),
+                Some(path) => match &shared_artifact {
+                    Some(artifact) => TalkerCheckpoint::load_fttsq_mapped(
+                        std::sync::Arc::clone(artifact),
+                        path,
+                        ftts_model_qwen::generate::hot_elision_from_environment(),
+                    ),
+                    None => TalkerCheckpoint::load_fttsq_elided(
+                        path,
+                        ftts_model_qwen::generate::hot_elision_from_environment(),
+                    ),
+                },
                 None => TalkerCheckpoint::load(&bundle.main),
             };
             Ok((
@@ -712,6 +806,16 @@ impl<'a> ReferenceEnrollment<'a> {
             bundle,
             artifact: None,
             speaker: None,
+        }
+    }
+
+    pub(crate) fn from_mapped(
+        bundle: &'a ModelBundle,
+        artifact: &'a ftts_artifacts::fttsq::MappedFttsq,
+    ) -> Self {
+        Self {
+            artifact: Some(artifact),
+            ..Self::new(bundle)
         }
     }
 
@@ -3774,6 +3878,128 @@ mod tests {
             fs::write(dir.join(name), []).expect("bundle fixture file");
         }
         dir
+    }
+
+    #[test]
+    fn canonical_codec_sidecars_and_integrated_artifacts_replace_the_raw_codec() {
+        use ftts_artifacts::fttsq::{AccessClass, FttsqWriter, StoredDtype, TensorEntry};
+        let dir = model_bundle_fixture("canonical-codec", &["model.safetensors"]);
+        let write_codec = |path: &Path| {
+            FttsqWriter::new("qwen3-tts-12hz-0.6b-base", crate::codec_conversion::SHA256)
+                .license_notice("Apache-2.0; synthetic path-selection fixture")
+                .section(
+                    "decoder",
+                    AccessClass::HotCodecDecoder,
+                    1.0_f32.to_le_bytes().to_vec(),
+                )
+                .tensor(TensorEntry {
+                    name: "decoder.fixture.weight".to_owned(),
+                    section: "decoder".to_owned(),
+                    dtype: StoredDtype::F32,
+                    shape: vec![1],
+                    offset: 0,
+                    length: 4,
+                    scales: None,
+                })
+                .write_to_path(path)
+                .unwrap();
+        };
+        let sidecar = dir.join("speech_tokenizer/model.fttsq");
+        write_codec(&sidecar);
+        let bundle = ModelBundle::resolve(&dir).unwrap();
+        assert!(bundle.canonical_main.is_none());
+        assert_eq!(bundle.codec, sidecar);
+        assert!(
+            matches!(
+                bundle.load_speech_encoder(),
+                Err(CheckpointError::MissingTensor { .. })
+            ),
+            "canonical codec is parsed as an artifact, not as safetensors"
+        );
+
+        let integrated = dir.join(CANONICAL_MODEL_BASENAME);
+        write_codec(&integrated);
+        let bundle = ModelBundle::resolve(&dir).unwrap();
+        assert_eq!(bundle.canonical_main.as_deref(), Some(integrated.as_path()));
+        assert_eq!(bundle.codec, integrated);
+        assert_eq!(ModelBundle::resolve(&integrated).unwrap().codec, integrated);
+        assert!(bundle.uses_directory_default());
+        assert_eq!(
+            ModelBundle::resolve(&dir.join("model.safetensors"))
+                .unwrap()
+                .codec,
+            sidecar,
+            "an explicitly selected raw model retains its sidecar codec"
+        );
+    }
+
+    #[test]
+    fn canonical_codec_selection_requires_the_requested_direction() {
+        use ftts_artifacts::fttsq::{AccessClass, FttsqWriter, StoredDtype, TensorEntry};
+
+        let write_codec = |path: &Path, sections: &[(&str, AccessClass)]| {
+            let mut writer =
+                FttsqWriter::new("qwen3-tts-12hz-0.6b-base", crate::codec_conversion::SHA256)
+                    .license_notice("Apache-2.0; synthetic codec direction fixture");
+            for &(name, class) in sections {
+                writer = writer
+                    .section(name, class, 1.0_f32.to_le_bytes().to_vec())
+                    .tensor(TensorEntry {
+                        name: format!("{name}.fixture.weight"),
+                        section: name.to_owned(),
+                        dtype: StoredDtype::F32,
+                        shape: vec![1],
+                        offset: 0,
+                        length: 4,
+                        scales: None,
+                    });
+            }
+            writer.write_to_path(path).unwrap();
+        };
+
+        for (label, embedded_section, embedded_class) in [
+            ("decoder-only-main", "decoder", AccessClass::HotCodecDecoder),
+            (
+                "encoder-only-main",
+                "encoder",
+                AccessClass::EnrollmentCodecEncoder,
+            ),
+        ] {
+            let dir = model_bundle_fixture(label, &["model.safetensors"]);
+            let sidecar = dir.join("speech_tokenizer/model.fttsq");
+            write_codec(
+                &sidecar,
+                &[
+                    ("decoder", AccessClass::HotCodecDecoder),
+                    ("encoder", AccessClass::EnrollmentCodecEncoder),
+                ],
+            );
+            let integrated = dir.join(CANONICAL_MODEL_BASENAME);
+            write_codec(&integrated, &[(embedded_section, embedded_class)]);
+
+            // Both directory and explicit-file selection preserve the chosen
+            // main model while finding the codec direction this operation needs.
+            for requested in [&dir, &integrated] {
+                let synthesis = ModelBundle::resolve(requested).unwrap();
+                let enrollment = ModelBundle::resolve_for_enrollment(requested).unwrap();
+                assert_eq!(synthesis.canonical_main.as_ref(), Some(&integrated));
+                assert_eq!(enrollment.canonical_main.as_ref(), Some(&integrated));
+                enrollment.require_enrollment_codec().unwrap();
+                if embedded_class == AccessClass::HotCodecDecoder {
+                    assert_eq!(synthesis.codec, integrated, "{label}: embedded decoder");
+                    assert_eq!(
+                        enrollment.codec, sidecar,
+                        "{label}: QUALITY needs the sidecar encoder"
+                    );
+                } else {
+                    assert_eq!(enrollment.codec, integrated, "{label}: embedded encoder");
+                    assert_eq!(
+                        synthesis.codec, sidecar,
+                        "{label}: synthesis needs the sidecar decoder"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
