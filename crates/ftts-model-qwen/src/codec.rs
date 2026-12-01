@@ -130,8 +130,12 @@ mod state_blob {
     }
 
     pub(super) fn put_f32s(out: &mut Vec<u8>, values: &[f32]) {
-        put_usize(out, values.len());
-        for value in values {
+        put_f32_parts(out, values, &[]);
+    }
+
+    pub(super) fn put_f32_parts(out: &mut Vec<u8>, first: &[f32], second: &[f32]) {
+        put_usize(out, first.len() + second.len());
+        for value in first.iter().chain(second) {
             out.extend_from_slice(&value.to_bits().to_le_bytes());
         }
     }
@@ -455,6 +459,8 @@ pub struct CodecTransformerLayerWeights<'a> {
 /// Bounded per-layer K/V state for causal codec decoding.
 #[derive(Clone, Debug)]
 pub struct CodecKvCache {
+    /// Physical row holding the oldest live position. Zero until the first eviction.
+    oldest: usize,
     keys: Vec<f32>,
     values: Vec<f32>,
     positions: usize,
@@ -467,6 +473,7 @@ impl CodecKvCache {
     #[must_use]
     pub fn new(config: CodecConfig) -> Self {
         Self {
+            oldest: 0,
             keys: Vec::with_capacity(config.sliding_window * config.attention_dim()),
             values: Vec::with_capacity(config.sliding_window * config.attention_dim()),
             positions: 0,
@@ -492,12 +499,28 @@ impl CodecKvCache {
         self.keys.clear();
         self.values.clear();
         self.positions = 0;
+        self.oldest = 0;
+    }
+
+    fn chronological<'a>(&self, buffer: &'a [f32]) -> (&'a [f32], &'a [f32]) {
+        let (before, after) = buffer.split_at(self.oldest * self.width);
+        (after, before)
+    }
+
+    fn rows<'a>(&self, buffer: &'a [f32]) -> impl Iterator<Item = &'a [f32]> {
+        let (first, second) = self.chronological(buffer);
+        first
+            .chunks_exact(self.width)
+            .chain(second.chunks_exact(self.width))
     }
 
     fn save(&self, out: &mut Vec<u8>) {
+        // Version 1 stores chronological rows, independent of the physical ring position.
         state_blob::put_usize(out, self.positions);
-        state_blob::put_f32s(out, &self.keys);
-        state_blob::put_f32s(out, &self.values);
+        for buffer in [&self.keys, &self.values] {
+            let (first, second) = self.chronological(buffer);
+            state_blob::put_f32_parts(out, first, second);
+        }
     }
 
     fn restore(&mut self, input: &mut &[u8]) -> Result<(), CodecError> {
@@ -514,6 +537,7 @@ impl CodecKvCache {
             });
         }
         self.positions = positions;
+        self.oldest = 0;
         self.keys = keys;
         self.values = values;
         Ok(())
@@ -523,9 +547,14 @@ impl CodecKvCache {
         assert_eq!(key.len(), self.width, "codec key width");
         assert_eq!(value.len(), self.width, "codec value width");
         if self.positions == self.capacity {
-            self.keys.drain(..self.width);
-            self.values.drain(..self.width);
-            self.positions -= 1;
+            let start = self.oldest * self.width;
+            self.keys[start..start + self.width].copy_from_slice(key);
+            self.values[start..start + self.width].copy_from_slice(value);
+            self.oldest += 1;
+            if self.oldest == self.capacity {
+                self.oldest = 0;
+            }
+            return;
         }
         self.keys.extend_from_slice(key);
         self.values.extend_from_slice(value);
@@ -630,9 +659,8 @@ pub fn forward_codec_transformer_step(
     let scaling = (config.attention_head_dim as f32).sqrt().recip();
     for head in 0..config.attention_heads {
         let head_offset = head * config.attention_head_dim;
-        for (cache_position, score) in scores.iter_mut().enumerate() {
-            let cached_key = &cache.keys[cache_position * attention + head_offset..]
-                [..config.attention_head_dim];
+        for (score, row) in scores.iter_mut().zip(cache.rows(&cache.keys)) {
+            let cached_key = &row[head_offset..head_offset + config.attention_head_dim];
             let mut dot = 0.0f32;
             for lane in 0..config.attention_head_dim {
                 dot += query[head_offset + lane] * cached_key[lane];
@@ -651,9 +679,8 @@ pub fn forward_codec_transformer_step(
         );
         let target = &mut context[head_offset..head_offset + config.attention_head_dim];
         target.fill(0.0);
-        for (cache_position, &score) in scores.iter().enumerate() {
-            let cached_value = &cache.values[cache_position * attention + head_offset..]
-                [..config.attention_head_dim];
+        for (&score, row) in scores.iter().zip(cache.rows(&cache.values)) {
+            let cached_value = &row[head_offset..head_offset + config.attention_head_dim];
             for lane in 0..config.attention_head_dim {
                 target[lane] += score * cached_value[lane];
             }
@@ -2962,6 +2989,46 @@ mod tests {
                 reduction_k: CODEC_MAX_INT8_REDUCTION_K * 10
             })
         );
+    }
+
+    #[test]
+    fn codec_kv_ring_matches_chronological_rows_and_version_one_state() {
+        for window in [1, 2, 3, 72] {
+            let config = CodecConfig {
+                sliding_window: window,
+                ..small_config()
+            };
+            let mut cache = CodecKvCache::new(config);
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            for position in 0..3 * window + 1 {
+                let key = [position as f32, -0.0];
+                let value = [-(position as f32), 0.5];
+                if keys.len() == window * 2 {
+                    keys.drain(..2);
+                    values.drain(..2);
+                }
+                keys.extend_from_slice(&key);
+                values.extend_from_slice(&value);
+                cache.push(&key, &value);
+                assert!(cache.rows(&cache.keys).flatten().eq(&keys));
+                assert!(cache.rows(&cache.values).flatten().eq(&values));
+
+                let mut legacy = Vec::new();
+                state_blob::put_usize(&mut legacy, keys.len() / 2);
+                state_blob::put_f32s(&mut legacy, &keys);
+                state_blob::put_f32s(&mut legacy, &values);
+                let mut saved = Vec::new();
+                cache.save(&mut saved);
+                assert_eq!(saved, legacy);
+                if position == window + 1 {
+                    cache.restore(&mut &legacy[..]).unwrap();
+                }
+            }
+            cache.clear();
+            cache.push(&[1.0, 2.0], &[3.0, 4.0]);
+            assert!(cache.rows(&cache.keys).flatten().copied().eq([1.0, 2.0]));
+        }
     }
 
     #[test]
