@@ -811,6 +811,7 @@ dependencies = [
 name = "ftts-ffi"
 version = "0.1.12"
 dependencies = [
+ "ftts-artifacts",
  "ftts-cli",
  "ftts-core",
  "ftts-model-qwen",

@@ -27,6 +27,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,8 +35,8 @@ use std::sync::{Arc, OnceLock};
 
 use ftts_cli::synth::{
     DENOISE_ARTIFACT_RELPATH, LoadedModel, ModelBundle, ReferenceCleanup, SynthesizedAudio,
-    VoiceConditioning, denoise_pcm_24k, last_synthesis_profile, prepare_xvector_synthesis_with_policy,
-    synthesize, synthesize_prepared_xvector,
+    VoiceConditioning, denoise_pcm_24k, last_synthesis_profile,
+    prepare_xvector_synthesis_with_policy, synthesize, synthesize_prepared_xvector,
 };
 use ftts_core::{CancellationToken, SynthesisLanguage, SynthesisRequest, TtsEngine};
 
@@ -384,6 +385,199 @@ pub struct FttsEngine {
     engine: TtsEngine,
     language: SynthesisLanguage,
     last_profile_json: CString,
+}
+
+/// Largest accepted portable voice file or in-memory import (64 MiB).
+pub const FTTS_MAX_VOICE_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Immutable, model-independent synthesis conditioning owned by a C handle.
+///
+/// Concurrent reads are allowed, including use by independently serialized engines.
+/// The caller must keep the handle alive until every call borrowing it has returned.
+pub struct FttsVoice {
+    conditioning: VoiceConditioning,
+}
+
+impl FttsVoice {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > FTTS_MAX_VOICE_FILE_BYTES {
+            return Err(format!(
+                "voice file exceeds the {FTTS_MAX_VOICE_FILE_BYTES}-byte limit"
+            ));
+        }
+        let conditioning = if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
+            VoiceConditioning::from_voice_pack(bytes).map_err(|error| error.to_string())?
+        } else {
+            if bytes.len() != SPEAKER_WIDTH * 4 {
+                return Err(format!(
+                    "voice must be a .ftvoice pack or exactly {} bytes of .spk data",
+                    SPEAKER_WIDTH * 4
+                ));
+            }
+            let mut embedding = Vec::with_capacity(SPEAKER_WIDTH);
+            for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+                let value = f32::from_le_bytes(chunk.try_into().expect("four-byte chunk"));
+                if !value.is_finite() {
+                    return Err(format!(
+                        "speaker vector contains a non-finite value at index {index}"
+                    ));
+                }
+                embedding.push(value);
+            }
+            VoiceConditioning::XVector(embedding)
+        };
+        Ok(Self { conditioning })
+    }
+
+    fn open(path: &Path) -> Result<Self, String> {
+        // Refuse directories and named pipes before open; the descriptor check
+        // below also prevents reading a replacement that is not a regular file.
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("cannot inspect voice {}: {error}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("voice {} is not a regular file", path.display()));
+        }
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("cannot open voice {}: {error}", path.display()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("cannot inspect voice {}: {error}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("voice {} is not a regular file", path.display()));
+        }
+        if metadata.len() > FTTS_MAX_VOICE_FILE_BYTES as u64 {
+            return Err(format!(
+                "voice file exceeds the {FTTS_MAX_VOICE_FILE_BYTES}-byte limit"
+            ));
+        }
+        // Limit the actual read too, so growth after metadata cannot allocate
+        // unbounded memory. One extra byte distinguishes truncation from success.
+        let mut bytes = Vec::new();
+        file.take(FTTS_MAX_VOICE_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read voice {}: {error}", path.display()))?;
+        if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ftvoice"))
+            && !bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC)
+        {
+            return Err("voice pack is missing its .ftvoice format signature".to_owned());
+        }
+        Self::from_bytes(&bytes)
+    }
+}
+
+/// Opens a validated portable voice or raw speaker vector without loading a model.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// The path must be a live NUL-terminated UTF-8 string.
+pub unsafe extern "C" fn ftts_voice_open(path: *const c_char) -> *mut FttsVoice {
+    guarded(std::ptr::null_mut(), || {
+        if path.is_null() {
+            set_error("null path to ftts_voice_open");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller supplies a live NUL-terminated string.
+        let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+            Ok(path) => path,
+            Err(_) => {
+                set_error("voice path is not UTF-8");
+                return std::ptr::null_mut();
+            }
+        };
+        match FttsVoice::open(Path::new(path)) {
+            Ok(voice) => Box::into_raw(Box::new(voice)),
+            Err(error) => {
+                set_error(error);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Copies validated conditioning from a bounded in-memory voice artifact.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// The input must point to len readable bytes for this synchronous call. The returned
+/// voice owns all conditioning; the input can be released or changed after return.
+pub unsafe extern "C" fn ftts_voice_from_bytes(bytes: *const u8, len: usize) -> *mut FttsVoice {
+    guarded(std::ptr::null_mut(), || {
+        if bytes.is_null() {
+            set_error("null bytes to ftts_voice_from_bytes");
+            return std::ptr::null_mut();
+        }
+        if len > FTTS_MAX_VOICE_FILE_BYTES {
+            set_error(format!(
+                "voice file exceeds the {FTTS_MAX_VOICE_FILE_BYTES}-byte limit"
+            ));
+            return std::ptr::null_mut();
+        }
+        // SAFETY: non-null and bounded above; the caller guarantees len readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+        match FttsVoice::from_bytes(bytes) {
+            Ok(voice) => Box::into_raw(Box::new(voice)),
+            Err(error) => {
+                set_error(error);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Releases a voice. Null is a no-op.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// The voice must be null or an unfreed handle from a successful voice open/import.
+/// No call may still borrow it, and each successful handle must be closed once.
+pub unsafe extern "C" fn ftts_voice_close(voice: *mut FttsVoice) {
+    if !voice.is_null() {
+        // SAFETY: one close consumes the unique allocation from Box::into_raw.
+        drop(unsafe { Box::from_raw(voice) });
+    }
+}
+
+/// Returns 1 for transcript-backed ICL, 0 for embedding-only, and -1 on failure.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// The voice must be null or a live handle that remains alive for this call.
+pub unsafe extern "C" fn ftts_voice_is_icl(voice: *const FttsVoice) -> i32 {
+    guarded(-1, || {
+        // SAFETY: the caller keeps a non-null handle alive; null is checked here.
+        let Some(voice) = (unsafe { voice.as_ref() }) else {
+            set_error("null voice to ftts_voice_is_icl");
+            return -1;
+        };
+        i32::from(!voice.conditioning.is_xvector())
+    })
+}
+
+/// Copies the voice's original embedding for visualization or comparison.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// The voice must be a live handle; out must have room for SPEAKER_WIDTH floats
+/// and must not overlap any input borrowed by another call.
+pub unsafe extern "C" fn ftts_voice_vector(voice: *const FttsVoice, out: *mut f32) -> i32 {
+    guarded(1, || {
+        if voice.is_null() || out.is_null() {
+            set_error("null pointer to ftts_voice_vector");
+            return 1;
+        }
+        // SAFETY: the handle remains alive and the writable output has the documented width.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (*voice).conditioning.embedding().as_ptr(),
+                out,
+                SPEAKER_WIDTH,
+            );
+        }
+        0
+    })
 }
 
 fn update_synthesis_language(current: &mut SynthesisLanguage, value: &CStr) -> Result<(), String> {
@@ -758,68 +952,148 @@ pub unsafe extern "C" fn ftts_synthesize_with_progress(
             ));
             return 1;
         }
-        let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
-        let cancellation = CancellationToken::new();
-        let progress = ProgressEmitter {
-            callback: on_progress,
-            ctx,
-            cancellation: Some(cancellation.clone()),
-        };
-        let predicted_max_frames = Arc::new(AtomicU64::new(0));
-        let decoded_frames = Arc::new(AtomicU64::new(0));
-        let observer_progress = progress.clone();
-        let observer_predicted = Arc::clone(&predicted_max_frames);
-        let observer_decoded = Arc::clone(&decoded_frames);
-        let observer = move |event: ftts_core::SynthesisEvent| {
-            let translated =
-                translate_synthesis_event(event, &observer_predicted, &observer_decoded);
-            if let Some(event) = translated {
-                observer_progress.emit(event);
-            }
-        };
-        match synthesize(
-            &engine.loaded,
-            &engine.engine,
-            &request,
-            // The v1 wire surface carries x-vectors only; ICL packs bypass the FFI
-            // fast path by contract (`VoiceConditioning::is_xvector`).
-            &VoiceConditioning::XVector(speaker.to_vec()),
-            seed,
-            &cancellation,
-            &observer,
-            // Whole-buffer ABI: packet size is unobservable to callers until the
-            // streaming FFI (chunk callback) exposes it; 4 is the historical cadence.
-            4,
-            None,
-            None,
-        )
-        .and_then(SynthesizedAudio::into_complete)
-        {
-            Ok(audio) => {
-                if cancellation.is_cancelled() {
-                    return FTTS_SYNTH_CANCELLED;
-                }
-                engine.last_profile_json = synthesis_profile_json();
-                let mut pcm = audio.pcm.into_boxed_slice();
-                let len = pcm.len();
-                let pointer = pcm.as_mut_ptr();
-                std::mem::forget(pcm);
-                // SAFETY: out_pcm/out_len are non-null per the check above; each is written once.
-                #[allow(unsafe_code)]
-                unsafe {
-                    *out_pcm = pointer;
-                    *out_len = len;
-                }
-                0
-            }
-            Err(_) if cancellation.is_cancelled() => FTTS_SYNTH_CANCELLED,
-            Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
-            Err(error) => {
-                set_error(error.to_string());
-                1
-            }
+        let voice = VoiceConditioning::XVector(speaker.to_vec());
+        // SAFETY: the output slots were checked above; all borrowed inputs remain live.
+        unsafe {
+            synthesize_voice_with_progress_inner(
+                engine,
+                text,
+                &voice,
+                seed,
+                on_progress,
+                ctx,
+                out_pcm,
+                out_len,
+            )
         }
     })
+}
+
+/// Synthesizes with all conditioning from a validated voice, including ICL references.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// The engine is a live, externally serialized handle. The text is NUL-terminated
+/// UTF-8. The immutable voice and callback context remain live until return. Output
+/// slots are writable, distinct, and disjoint from every borrowed input.
+pub unsafe extern "C" fn ftts_synthesize_voice_with_progress(
+    engine: *mut FttsEngine,
+    text: *const c_char,
+    voice: *const FttsVoice,
+    seed: u64,
+    on_progress: Option<FttsProgressFn>,
+    ctx: *mut c_void,
+    out_pcm: *mut *mut f32,
+    out_len: *mut usize,
+) -> i32 {
+    guarded(1, || {
+        if out_pcm.is_null() || out_len.is_null() {
+            set_error("null output pointer to ftts_synthesize_voice_with_progress");
+            return 1;
+        }
+        // SAFETY: the caller provides writable output slots, checked non-null above.
+        unsafe {
+            *out_pcm = std::ptr::null_mut();
+            *out_len = 0;
+        }
+        if engine.is_null() || text.is_null() || voice.is_null() {
+            set_error("null pointer to ftts_synthesize_voice_with_progress");
+            return 1;
+        }
+        // SAFETY: live inputs under the header's engine serialization/voice lifetime contract.
+        let (engine, text, voice) = unsafe { (&mut *engine, CStr::from_ptr(text), &*voice) };
+        let Ok(text) = text.to_str() else {
+            set_error("text is not UTF-8");
+            return 1;
+        };
+        // SAFETY: the output slots are valid and every borrowed input remains live.
+        unsafe {
+            synthesize_voice_with_progress_inner(
+                engine,
+                text,
+                &voice.conditioning,
+                seed,
+                on_progress,
+                ctx,
+                out_pcm,
+                out_len,
+            )
+        }
+    })
+}
+
+// Both ABI surfaces share progress, cancellation, completion checks, and caches.
+// SAFETY: callers validate writable output slots before entering this helper.
+#[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)] // mirrors both public ABI entry points
+unsafe fn synthesize_voice_with_progress_inner(
+    engine: &mut FttsEngine,
+    text: &str,
+    voice: &VoiceConditioning,
+    seed: u64,
+    on_progress: Option<FttsProgressFn>,
+    ctx: *mut c_void,
+    out_pcm: *mut *mut f32,
+    out_len: *mut usize,
+) -> i32 {
+    let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
+    let cancellation = CancellationToken::new();
+    let progress = ProgressEmitter {
+        callback: on_progress,
+        ctx,
+        cancellation: Some(cancellation.clone()),
+    };
+    let predicted_max_frames = Arc::new(AtomicU64::new(0));
+    let decoded_frames = Arc::new(AtomicU64::new(0));
+    let observer_progress = progress.clone();
+    let observer_predicted = Arc::clone(&predicted_max_frames);
+    let observer_decoded = Arc::clone(&decoded_frames);
+    let observer = move |event: ftts_core::SynthesisEvent| {
+        let translated = translate_synthesis_event(event, &observer_predicted, &observer_decoded);
+        if let Some(event) = translated {
+            observer_progress.emit(event);
+        }
+    };
+    match synthesize(
+        &engine.loaded,
+        &engine.engine,
+        &request,
+        voice,
+        seed,
+        &cancellation,
+        &observer,
+        // Whole-buffer ABI: packet size is unobservable to callers until the
+        // streaming FFI (chunk callback) exposes it; 4 is the historical cadence.
+        4,
+        None,
+        None,
+    )
+    .and_then(SynthesizedAudio::into_complete)
+    {
+        Ok(audio) => {
+            if cancellation.is_cancelled() {
+                return FTTS_SYNTH_CANCELLED;
+            }
+            engine.last_profile_json = synthesis_profile_json();
+            let mut pcm = audio.pcm.into_boxed_slice();
+            let len = pcm.len();
+            let pointer = pcm.as_mut_ptr();
+            std::mem::forget(pcm);
+            // SAFETY: out_pcm/out_len are non-null per the check above; each is written once.
+            #[allow(unsafe_code)]
+            unsafe {
+                *out_pcm = pointer;
+                *out_len = len;
+            }
+            0
+        }
+        Err(_) if cancellation.is_cancelled() => FTTS_SYNTH_CANCELLED,
+        Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
+        Err(error) => {
+            set_error(error.to_string());
+            1
+        }
+    }
 }
 
 /// Synthesizes one text with every supplied x-vector while sharing its tokenizer,
@@ -1197,49 +1471,127 @@ pub unsafe extern "C" fn ftts_synthesize_streaming_with_cancellation(
             ));
             return 1;
         }
-        let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
+        let voice = VoiceConditioning::XVector(speaker.to_vec());
         // SAFETY: the optional caller-owned handle remains live for this call.
         let cancellation = unsafe { handle.as_ref() }
             .map(|handle| handle.token.clone())
             .unwrap_or_default();
-        if cancellation.is_cancelled() {
-            return FTTS_SYNTH_CANCELLED;
-        }
-        let observer = |_event: ftts_core::SynthesisEvent| {};
-        let mut sink = CallbackSink {
+        synthesize_voice_streaming_inner(
+            engine,
+            text,
+            &voice,
+            seed,
+            packet_frames,
             on_packet,
             ctx,
-            cancellation: cancellation.clone(),
-            frames_delivered: 0,
-        };
-        let result = synthesize(
-            &engine.loaded,
-            &engine.engine,
-            &request,
-            &VoiceConditioning::XVector(speaker.to_vec()),
-            seed,
-            &cancellation,
-            &observer,
-            packet_frames,
-            None,
-            Some(&mut sink),
-        );
-        match result.and_then(SynthesizedAudio::into_complete) {
-            // A callback request owns the outcome even if it arrived on the final
-            // packet and the generator had no later checkpoint at which to turn its
-            // otherwise-successful return into a cancellation error.
-            _ if cancellation.is_cancelled() => FTTS_SYNTH_CANCELLED,
-            Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
-            Ok(_) => {
-                engine.last_profile_json = synthesis_profile_json();
-                0
-            }
-            Err(error) => {
-                set_error(error.to_string());
-                1
-            }
-        }
+            cancellation,
+        )
     })
+}
+
+/// Streams speech with full portable-voice conditioning and cooperative cancellation.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// The engine is live and externally serialized; text is NUL-terminated UTF-8.
+/// The voice, optional cancellation handle, and callback/context remain live for
+/// this synchronous call. Callback PCM is borrowed only until the callback returns.
+pub unsafe extern "C" fn ftts_synthesize_voice_streaming(
+    engine: *mut FttsEngine,
+    text: *const c_char,
+    voice: *const FttsVoice,
+    seed: u64,
+    packet_frames: usize,
+    on_packet: Option<FttsPacketFn>,
+    ctx: *mut c_void,
+    handle: *const FttsCancellation,
+) -> i32 {
+    guarded(1, || {
+        let Some(on_packet) = on_packet else {
+            set_error("null packet callback to ftts_synthesize_voice_streaming");
+            return 1;
+        };
+        if engine.is_null() || text.is_null() || voice.is_null() {
+            set_error("null pointer to ftts_synthesize_voice_streaming");
+            return 1;
+        }
+        if packet_frames == 0 {
+            set_error("packet_frames must be at least 1");
+            return 1;
+        }
+        // SAFETY: live inputs under the header's engine serialization/voice lifetime contract.
+        let (engine, text, voice) = unsafe { (&mut *engine, CStr::from_ptr(text), &*voice) };
+        let Ok(text) = text.to_str() else {
+            set_error("text is not UTF-8");
+            return 1;
+        };
+        // SAFETY: the optional caller-owned handle remains live for this call.
+        let cancellation = unsafe { handle.as_ref() }
+            .map(|handle| handle.token.clone())
+            .unwrap_or_default();
+        synthesize_voice_streaming_inner(
+            engine,
+            text,
+            &voice.conditioning,
+            seed,
+            packet_frames,
+            on_packet,
+            ctx,
+            cancellation,
+        )
+    })
+}
+
+// Keep packet delivery and cancellation identical for raw vectors and full voice packs.
+#[allow(clippy::too_many_arguments)] // mirrors both public ABI entry points
+fn synthesize_voice_streaming_inner(
+    engine: &mut FttsEngine,
+    text: &str,
+    voice: &VoiceConditioning,
+    seed: u64,
+    packet_frames: usize,
+    on_packet: FttsPacketFn,
+    ctx: *mut c_void,
+    cancellation: CancellationToken,
+) -> i32 {
+    let request = SynthesisRequest::new(text.to_owned()).with_language(engine.language);
+    if cancellation.is_cancelled() {
+        return FTTS_SYNTH_CANCELLED;
+    }
+    let observer = |_event: ftts_core::SynthesisEvent| {};
+    let mut sink = CallbackSink {
+        on_packet,
+        ctx,
+        cancellation: cancellation.clone(),
+        frames_delivered: 0,
+    };
+    let result = synthesize(
+        &engine.loaded,
+        &engine.engine,
+        &request,
+        voice,
+        seed,
+        &cancellation,
+        &observer,
+        packet_frames,
+        None,
+        Some(&mut sink),
+    );
+    match result.and_then(SynthesizedAudio::into_complete) {
+        // A callback request owns the outcome even if it arrived on the final
+        // packet and the generator had no later checkpoint at which to turn its
+        // otherwise-successful return into a cancellation error.
+        _ if cancellation.is_cancelled() => FTTS_SYNTH_CANCELLED,
+        Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
+        Ok(_) => {
+            engine.last_profile_json = synthesis_profile_json();
+            0
+        }
+        Err(error) => {
+            set_error(error.to_string());
+            1
+        }
+    }
 }
 
 /// JSON attribution for the most recent successful synthesis on this engine.
@@ -1294,7 +1646,14 @@ pub unsafe extern "C" fn ftts_denoise_available(engine: *const FttsEngine) -> i3
         // SAFETY: engine from ftts_engine_open with serialized access; shared read only.
         #[allow(unsafe_code)]
         let engine = unsafe { &*engine };
-        i32::from(engine.loaded.bundle().root.join(DENOISE_ARTIFACT_RELPATH).is_file())
+        i32::from(
+            engine
+                .loaded
+                .bundle()
+                .root
+                .join(DENOISE_ARTIFACT_RELPATH)
+                .is_file(),
+        )
     })
 }
 
@@ -1424,12 +1783,20 @@ pub unsafe extern "C" fn ftts_enroll(
         // same default `ftts enroll` applies - and inside the pipeline the neural route
         // is preferred with spectral subtraction as its fallback.
         let mut denoise_report = None;
-        let denoise_available = engine.loaded.bundle().root.join(DENOISE_ARTIFACT_RELPATH).is_file();
+        let denoise_available = engine
+            .loaded
+            .bundle()
+            .root
+            .join(DENOISE_ARTIFACT_RELPATH)
+            .is_file();
         let cleanup = ReferenceCleanup {
             denoise: denoise_available.then_some(&mut denoise_report),
             dereverb: None,
         };
-        let vector = match engine.loaded.speaker_from_reference_pcm(pcm.to_vec(), cleanup) {
+        let vector = match engine
+            .loaded
+            .speaker_from_reference_pcm(pcm.to_vec(), cleanup)
+        {
             Ok(vector) => vector,
             Err(error) => {
                 set_error(error.to_string());
@@ -1623,6 +1990,202 @@ pub unsafe extern "C" fn ftts_video_close(renderer: *mut FttsVideoRenderer) {
 #[allow(unsafe_code)] // tests exercise the C ABI exactly as a caller would
 mod tests {
     use super::*;
+
+    fn portable_voice_fixture(quality: bool) -> ftts_artifacts::voice::VoicePack {
+        use ftts_artifacts::voice::{ConsentAttestation, ConsentMethod, Provenance, VoiceProfile};
+        ftts_artifacts::voice::VoicePack {
+            profile: if quality {
+                VoiceProfile::Private
+            } else {
+                VoiceProfile::Minimal
+            },
+            consent: ConsentAttestation {
+                attested: true,
+                method: ConsentMethod::Flag,
+            },
+            language: Some("en".to_owned()),
+            transcript: quality.then(|| "  A reference — exactly as spoken.\n".to_owned()),
+            speech_regions: vec![(0, 3840)],
+            diagnostics: None,
+            preprocessing: None,
+            provenance: Provenance {
+                engine: "ffi-test".to_owned(),
+                source_audio_sha256: None,
+                source_frames: Some(3840),
+            },
+            embedding: (0..SPEAKER_WIDTH)
+                .map(|index| (index as f32 - 512.0) / 1024.0)
+                .collect(),
+            codec_codes: quality.then(|| (0..32).map(|index| index * 67 % 2048).collect()),
+            reference_audio: None,
+            section_digests: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn portable_voice_import_preserves_icl_and_owns_conditioning_without_a_model() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<FttsVoice>();
+        let pack = portable_voice_fixture(true);
+        let mut bytes = ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap();
+        // SAFETY: a live byte buffer is borrowed for the duration of import only.
+        let voice = unsafe { ftts_voice_from_bytes(bytes.as_ptr(), bytes.len()) };
+        assert!(!voice.is_null(), "{}", last_error());
+        bytes.fill(0); // The handle must not retain a view into caller-owned storage.
+        // SAFETY: live immutable voice and correctly sized, disjoint output storage.
+        unsafe {
+            assert_eq!(ftts_voice_is_icl(voice), 1);
+            let mut vector = vec![f32::NAN; SPEAKER_WIDTH];
+            assert_eq!(ftts_voice_vector(voice, vector.as_mut_ptr()), 0);
+            assert_eq!(vector, pack.embedding);
+            let VoiceConditioning::Icl {
+                transcript,
+                codec_codes,
+                embedding,
+            } = &(*voice).conditioning
+            else {
+                panic!("quality import silently lost its ICL identity");
+            };
+            assert_eq!(Some(transcript), pack.transcript.as_ref());
+            assert_eq!(
+                codec_codes
+                    .iter()
+                    .map(|&code| u32::from(code))
+                    .collect::<Vec<_>>(),
+                *pack.codec_codes.as_ref().unwrap()
+            );
+            assert_eq!(embedding, &pack.embedding);
+            ftts_voice_close(voice);
+        }
+    }
+
+    #[test]
+    fn minimal_packs_and_legacy_vectors_keep_the_same_speaker_embedding() {
+        let pack = portable_voice_fixture(false);
+        let minimal = ftts_artifacts::voice::serialize_voice_pack(&pack).unwrap();
+        let raw: Vec<u8> = pack
+            .embedding
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        for bytes in [minimal, raw] {
+            // SAFETY: input and output buffers remain live and have their declared sizes.
+            unsafe {
+                let voice = ftts_voice_from_bytes(bytes.as_ptr(), bytes.len());
+                assert!(!voice.is_null(), "{}", last_error());
+                assert_eq!(ftts_voice_is_icl(voice), 0);
+                let mut vector = vec![0.0; SPEAKER_WIDTH];
+                assert_eq!(ftts_voice_vector(voice, vector.as_mut_ptr()), 0);
+                assert_eq!(vector, pack.embedding);
+                ftts_voice_close(voice);
+            }
+        }
+    }
+
+    #[test]
+    fn portable_voice_import_rejects_corruption_and_oversize_before_borrowing() {
+        let mut corrupt =
+            ftts_artifacts::voice::serialize_voice_pack(&portable_voice_fixture(true)).unwrap();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let mut nonfinite = vec![0_u8; SPEAKER_WIDTH * 4];
+        nonfinite[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        for bytes in [corrupt, nonfinite, vec![0_u8; SPEAKER_WIDTH * 4 - 1]] {
+            // SAFETY: all supplied buffers remain live for their declared lengths.
+            assert!(unsafe { ftts_voice_from_bytes(bytes.as_ptr(), bytes.len()) }.is_null());
+            assert!(!last_error().is_empty());
+        }
+        let byte = 0_u8;
+        // SAFETY: the oversize length is refused before a slice is formed, so the
+        // deliberately short pointer is not read. Null handles exercise refusal paths.
+        unsafe {
+            assert!(ftts_voice_from_bytes(&byte, FTTS_MAX_VOICE_FILE_BYTES + 1).is_null());
+            assert!(last_error().contains("limit"));
+            assert!(ftts_voice_from_bytes(std::ptr::null(), 0).is_null());
+            assert!(ftts_voice_open(std::ptr::null()).is_null());
+            assert_eq!(ftts_voice_is_icl(std::ptr::null()), -1);
+            ftts_voice_close(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn portable_voice_file_import_is_model_independent_and_bounded() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("ftts-ffi-voice-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("reference.ftvoice");
+        std::fs::write(
+            &path,
+            ftts_artifacts::voice::serialize_voice_pack(&portable_voice_fixture(true)).unwrap(),
+        )
+        .unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a live path string and one close for the successfully imported voice.
+        unsafe {
+            let voice = ftts_voice_open(c_path.as_ptr());
+            assert!(!voice.is_null(), "{}", last_error());
+            assert_eq!(ftts_voice_is_icl(voice), 1);
+            ftts_voice_close(voice);
+        }
+        let oversized = directory.join("oversize.ftvoice");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(FTTS_MAX_VOICE_FILE_BYTES as u64 + 1)
+            .unwrap();
+        let oversized = CString::new(oversized.to_str().unwrap()).unwrap();
+        // SAFETY: live path; the sparse file exceeds the cap before it is read.
+        assert!(unsafe { ftts_voice_open(oversized.as_ptr()) }.is_null());
+        assert!(last_error().contains("limit"));
+
+        // Extension is authoritative for file import: malformed packs are never raw .spk.
+        let invalid = directory.join("invalid.ftvoice");
+        std::fs::write(&invalid, vec![0_u8; SPEAKER_WIDTH * 4]).unwrap();
+        let invalid = CString::new(invalid.to_str().unwrap()).unwrap();
+        // SAFETY: the path string remains live for the synchronous call.
+        assert!(unsafe { ftts_voice_open(invalid.as_ptr()) }.is_null());
+        assert!(last_error().contains("signature"));
+    }
+
+    #[test]
+    fn portable_voice_synthesis_validation_clears_outputs_and_checks_callback_first() {
+        let mut pcm = std::ptr::dangling_mut::<f32>();
+        let mut len = usize::MAX;
+        // SAFETY: output slots are valid; null inputs take the checked refusal path.
+        unsafe {
+            assert_eq!(
+                ftts_synthesize_voice_with_progress(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                    &mut pcm,
+                    &mut len,
+                ),
+                1
+            );
+            assert!(pcm.is_null());
+            assert_eq!(len, 0);
+            assert_eq!(
+                ftts_synthesize_voice_streaming(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    1,
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                ),
+                1
+            );
+            assert!(last_error().contains("null packet callback"));
+        }
+    }
 
     #[test]
     fn reference_selection_returns_original_sample_coordinates_and_whole_take_fallback() {

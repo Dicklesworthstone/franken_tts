@@ -16,6 +16,7 @@ ultra-tests = ["ftts-cli/ultra-tests"]
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+ftts-artifacts = { path = "../ftts-artifacts", version = "0.1.12" }
 ftts-cli = { path = "../ftts-cli", version = "0.1.12" }
 ftts-core = { path = "../ftts-core", version = "0.1.12" }
 ftts-model-qwen = { path = "../ftts-model-qwen", version = "0.1.12" }

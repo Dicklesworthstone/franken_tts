@@ -23,6 +23,7 @@ extern "C" {
 #define FTTS_SPEAKER_WIDTH 1024
 
 typedef struct FttsEngine FttsEngine;
+typedef struct FttsVoice FttsVoice;
 typedef struct FttsCancellation FttsCancellation;
 
 /* Versioned, privacy-safe lifecycle telemetry. No event contains text, voice data,
@@ -86,6 +87,25 @@ FttsEngine *ftts_engine_open_with_progress(const char *model_dir,
 /* Releases an engine. NULL is a no-op. */
 void ftts_engine_close(FttsEngine *engine);
 
+/* Portable voices: validated .ftvoice packs or raw 4096-byte little-endian .spk
+ * vectors. Imports do not require an engine/model. QUALITY packs retain transcript,
+ * codec tokens, and embedding; corrupt packs fail rather than degrading to quick voices.
+ * A handle owns copied conditioning and is immutable. Concurrent reads (including
+ * synthesis on independent, externally serialized engines) are allowed. Keep the
+ * handle alive until every call borrowing it returns, then close it exactly once.
+ * Hosts retain the original artifact if they need its provenance/consent metadata. */
+#define FTTS_MAX_VOICE_FILE_BYTES (64 * 1024 * 1024)
+FttsVoice *ftts_voice_open(const char *path);
+/* Same parser, limited to FTTS_MAX_VOICE_FILE_BYTES. bytes must be readable for len
+ * bytes during this call only; it may be released or modified after return.
+ * NULL signals failure for either constructor; see ftts_last_error_message(). */
+FttsVoice *ftts_voice_from_bytes(const uint8_t *bytes, size_t len);
+void ftts_voice_close(FttsVoice *voice); /* NULL is a no-op. */
+/* 1 = transcript-backed ICL, 0 = embedding-only, -1 = invalid handle. */
+int32_t ftts_voice_is_icl(const FttsVoice *voice);
+/* Copies the original embedding to out[FTTS_SPEAKER_WIDTH]; 0 on success. */
+int32_t ftts_voice_vector(const FttsVoice *voice, float *out);
+
 /* Selects the target language for ALL subsequent synthesis calls on this handle,
  * including progress, streaming, and multi-voice comparison. New engines default
  * to English. Enrollment/reference metadata is unaffected. The caller serializes
@@ -112,6 +132,14 @@ int32_t ftts_synthesize_with_progress(FttsEngine *engine, const char *text,
                                       const float *speaker, size_t speaker_len,
                                       uint64_t seed, FttsProgressFn on_progress,
                                       void *ctx, float **out_pcm, size_t *out_len);
+
+/* Full portable-voice synthesis. Uses the same progress, completion, cancellation,
+ * profile, and PCM-ownership contract as ftts_synthesize_with_progress.
+ * The voice stays alive until return. A NULL progress callback is allowed.
+ * Valid output slots are cleared to NULL / 0 before any input validation failure. */
+int32_t ftts_synthesize_voice_with_progress(
+    FttsEngine *engine, const char *text, const FttsVoice *voice, uint64_t seed,
+    FttsProgressFn on_progress, void *ctx, float **out_pcm, size_t *out_len);
 
 /* Multi-voice comparison: tokenization and sparse cold text-row preparation happen
  * once, then every x-vector runs through its own real speaker-conditioned prefill,
@@ -177,6 +205,15 @@ void ftts_cancellation_free(FttsCancellation *handle);
 int32_t ftts_synthesize_streaming_with_cancellation(
     FttsEngine *engine, const char *text, const float *speaker, size_t speaker_len,
     uint64_t seed, size_t packet_frames, FttsPacketFn on_packet, void *ctx,
+    const FttsCancellation *handle);
+
+/* Full portable-voice streaming. Packet delivery, cancellation, end-of-speech
+ * requirements, and callback ownership match the streaming API above. The voice
+ * and optional cancellation handle must stay alive until this call returns.
+ * on_packet is required and is checked before any input pointer is read. */
+int32_t ftts_synthesize_voice_streaming(
+    FttsEngine *engine, const char *text, const FttsVoice *voice, uint64_t seed,
+    size_t packet_frames, FttsPacketFn on_packet, void *ctx,
     const FttsCancellation *handle);
 
 /* Selects a reference for transcript-free enrollment using the same signal ranking

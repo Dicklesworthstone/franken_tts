@@ -491,6 +491,34 @@ pub enum VoiceConditioning {
 }
 
 impl VoiceConditioning {
+    /// Load all synthesis conditioning from a portable voice artifact without a model.
+    ///
+    /// Transcript-backed identity remains ICL; no host should silently reduce a
+    /// QUALITY pack to its embedding. Packs without the identity pair stay quick voices.
+    ///
+    /// # Errors
+    ///
+    /// Refuses malformed, corrupt, or unsupported packs through the shared artifact reader.
+    pub fn from_voice_pack(bytes: &[u8]) -> Result<Self, FttsError> {
+        let pack = ftts_artifacts::voice::parse_voice_pack(bytes)
+            .map_err(|error| FttsError::Input(error.to_string()))?;
+        if let (Some(codes), Some(transcript)) = (pack.codec_codes, pack.transcript) {
+            let codec_codes = codes
+                .into_iter()
+                .map(u16::try_from)
+                .collect::<Result<Vec<u16>, _>>()
+                .map_err(|error| {
+                    FttsError::ArtifactFormat(format!("pack codec code out of u16 range: {error}"))
+                })?;
+            return Ok(Self::Icl {
+                transcript,
+                codec_codes,
+                embedding: pack.embedding,
+            });
+        }
+        Ok(Self::XVector(pack.embedding))
+    }
+
     /// Tokenize the same reference wrapper for admission and synthesis.
     pub(crate) fn wrapped_reference(
         &self,
@@ -635,27 +663,13 @@ pub fn say_voice_conditioning(
         ))
     })?;
     if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
-        let pack = ftts_artifacts::voice::parse_voice_pack(&bytes).map_err(|error| {
-            FttsError::Input(format!(
-                "voice pack {} cannot be used: {error}",
+        return VoiceConditioning::from_voice_pack(&bytes).map_err(|error| match error {
+            FttsError::Input(message) => FttsError::Input(format!(
+                "voice pack {} cannot be used: {message}",
                 path.display()
-            ))
-        })?;
-        if let (Some(codes), Some(transcript)) = (&pack.codec_codes, &pack.transcript) {
-            let codec_codes = codes
-                .iter()
-                .map(|&code| u16::try_from(code))
-                .collect::<Result<Vec<u16>, _>>()
-                .map_err(|error| {
-                    FttsError::ArtifactFormat(format!("pack codec code out of u16 range: {error}"))
-                })?;
-            return Ok(VoiceConditioning::Icl {
-                transcript: transcript.clone(),
-                codec_codes,
-                embedding: pack.embedding.clone(),
-            });
-        }
-        return Ok(VoiceConditioning::XVector(pack.embedding));
+            )),
+            error => error,
+        });
     }
     Ok(VoiceConditioning::XVector(speaker_from_voice(
         bundle,
