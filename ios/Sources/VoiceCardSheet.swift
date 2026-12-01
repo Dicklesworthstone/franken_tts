@@ -53,8 +53,11 @@ private actor VoiceCardArtifactStore {
 
 struct VoiceCardSheet: View {
     let voice: EnrolledVoice
+    let library: VoiceLibrary
     @Environment(\.dismiss) private var dismiss
 
+    @State private var packUrl: URL?
+    @State private var packError: String?
     @State private var cardUrl: URL?
     @State private var cardData: Data?
     @State private var preview: UIImage?
@@ -103,6 +106,21 @@ struct VoiceCardSheet: View {
                 Text("Only share a voice that is yours to share.")
                     .font(.system(size: Lab.typeSize(12), design: .monospaced))
                     .foregroundStyle(Lab.textSecondary)
+                if voice.pack != nil {
+                    Text("The .ftvoice file preserves the complete imported pack, including any reference speech, transcript, and enrollment metadata.")
+                        .font(.system(size: Lab.typeSize(14)))
+                        .foregroundStyle(Lab.textSecondary)
+                    if let packUrl {
+                        ShareLink(item: packUrl) {
+                            Label("Share the complete voice pack", systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                    }
+                    if let packError {
+                        Text(packError).foregroundStyle(Lab.danger)
+                    }
+                }
                 if let cardUrl {
                     ShareLink(item: cardUrl) {
                         HStack(spacing: 8) {
@@ -137,6 +155,13 @@ struct VoiceCardSheet: View {
         }
         .presentationDetents([.large])
         .task {
+            if voice.pack != nil {
+                do {
+                    packUrl = try library.exportPack(id: voice.id)
+                } catch {
+                    packError = error.localizedDescription
+                }
+            }
             do {
                 let artifact = try await VoiceCardArtifactStore.shared.artifact(for: voice)
                 try Task.checkCancellation()

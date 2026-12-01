@@ -592,11 +592,13 @@ final class LabModel {
         let chunks = UtteranceChunker.split(text)
         guard !chunks.isEmpty else { return }
         let speaker: [Float]
+        let voicePack: PackedVoice?
         let voiceLabel = currentVoiceLabel
         do {
             // Snapshot the exact conditioning at button press. Resolving it after the
             // asynchronous task starts lets a fast voice-tile tap silently change the run.
             speaker = try speakerVector()
+            voicePack = try enrolledSelection().flatMap { try library.packedVoice(id: $0) }
         } catch {
             lastError = error.localizedDescription
             return
@@ -678,7 +680,8 @@ final class LabModel {
                         text: chunk.text,
                         speaker: speaker,
                         seed: seed &+ UInt64(index),
-                        language: language
+                        language: language,
+                        voicePack: voicePack
                     ) { [weak self] event in
                         DispatchQueue.main.async {
                             self?.receive(
@@ -851,6 +854,7 @@ final class LabModel {
                 throw EngineError.native("profiling requires a verified downloaded model")
             }
             let speaker: [Float]
+            let voicePack: PackedVoice?
             if voice.hasPrefix("enrolled") {
                 let wanted = voice.split(separator: ":").dropFirst().first.map(String.init)
                 let match = library.voices.first { candidate in
@@ -864,8 +868,10 @@ final class LabModel {
                     )
                 }
                 speaker = match.vector
+                voicePack = try library.packedVoice(id: match.id)
             } else {
                 speaker = try Engine.presetVector(named: voice)
+                voicePack = nil
             }
             try appendReceipt([
                 "event": "run_start",
@@ -873,6 +879,7 @@ final class LabModel {
                 "runs": runs,
                 "scenario": scenario,
                 "voice": voice,
+                "conditioning": voicePack?.usesReference == true ? "icl" : "x_vector",
                 "seed": benchmarkSeed,
                 "streaming_packet_frames": packetFrames,
                 "device_model": UIDevice.current.model,
@@ -916,7 +923,8 @@ final class LabModel {
                 let output = try await engine.synthesize(
                     text: benchmarkText,
                     speaker: speaker,
-                    seed: benchmarkSeed
+                    seed: benchmarkSeed,
+                    voicePack: voicePack
                 )
                 let wallMs = (ProcessInfo.processInfo.systemUptime - startedUptime) * 1_000
                 let audioSeconds = Double(output.pcm.count) / Double(WavWriter.sampleRate)
@@ -942,7 +950,8 @@ final class LabModel {
                         text: benchmarkText,
                         speaker: speaker,
                         seed: benchmarkSeed,
-                        packetFrames: packetFrames
+                        packetFrames: packetFrames,
+                        voicePack: voicePack
                     )
                     ttfaMs = Double(streamed.firstAudioNanos) / 1_000_000
                     let streamingWav = WavWriter.data(from: streamed.pcm)
@@ -1483,6 +1492,18 @@ final class LabModel {
             }
             do {
                 try Task.checkCancellation()
+                if ext == "ftvoice" || ext == "spk" {
+                    let artifact = try await Task.detached(priority: .userInitiated) {
+                        try ImportedVoiceArtifact.read(from: url)
+                    }.value
+                    guard generation == importGeneration, !Task.isCancelled else { return }
+                    let name = library.suggestedEnrollmentName(
+                        base: url.deletingPathExtension().lastPathComponent
+                    )
+                    let voice = try library.add(name: name, artifact: artifact)
+                    selectedVoice = "voice:\(voice.id.uuidString)"
+                    return
+                }
                 if isTextFile {
                     let imported = try await Task.detached(priority: .userInitiated) {
                         try TextImportLoader.readTextFile(from: url)
@@ -1798,7 +1819,7 @@ struct LabView: View {
             // must own the card sheet. Asking the obscured root view to present a
             // second modal could be delayed or silently dropped by UIKit.
             .sheet(item: $cardVoice) { voice in
-                VoiceCardSheet(voice: voice)
+                VoiceCardSheet(voice: voice, library: model.library)
             }
         }
         .fullScreenCover(isPresented: $showVoiceComparison) {
@@ -1827,7 +1848,7 @@ struct LabView: View {
         sheetView
         .fileImporter(
             isPresented: $showDesktopImporter,
-            allowedContentTypes: [.plainText, .pdf, .image],
+            allowedContentTypes: [.data],
             allowsMultipleSelection: false
         ) { result in
             switch result {
@@ -2499,8 +2520,17 @@ struct LabView: View {
             }
             .accessibilityHint("Pick a voice card someone sent you; the voice joins your library")
 
+            Button {
+                showDesktopImporter = true
+            } label: {
+                Label("Import a .ftvoice or .spk file", systemImage: "doc.badge.plus")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(GhostButtonStyle())
+            .accessibilityIdentifier("import-voice-file")
+
             Label(
-                "Everything here stays on this device. Recordings are discarded after the 4 KB voiceprint exists. Clone or import only voices you have the right to use.",
+                "Microphone recordings are discarded after enrollment. Imported voice packs are saved on this device and may contain reference speech and its transcript. Clone or import only voices you have the right to use.",
                 systemImage: "lock.shield.fill"
             )
             .font(.system(size: Lab.typeSize(11), weight: .medium))
@@ -2529,6 +2559,10 @@ struct LabView: View {
     }
 
     private var selectedVoiceCharacter: String {
+        if let id = model.enrolledSelection(),
+           model.library.voice(id: id)?.pack?.usesReference == true {
+            return "Uses reference speech and its transcript"
+        }
         if model.enrolledSelection() != nil { return "Your private, locally cloned voiceprint" }
         return model.presets.first(where: { $0.name == model.selectedVoice })?.character
             ?? "Ready to become the voice of your next utterance"

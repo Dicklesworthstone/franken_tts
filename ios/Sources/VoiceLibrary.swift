@@ -1,15 +1,42 @@
 // Persistent enrolled voices: one JSON file per voice under Application Support.
 //
-// A voice is 4 KB of vector plus its name, so plain files beat a database: trivially
-// inspectable, trivially deletable, and backed up with the app (unlike the 2 GB model,
-// voices are user-created and worth backing up).
+// Imported voice packs keep their exact portable bytes beside the small JSON metadata.
+// The voice library is backed up with the app, independently of model downloads.
 
 import Foundation
+import Observation
+
+struct SavedVoicePack: Codable, Equatable, Sendable {
+    let usesReference: Bool
+}
 
 struct EnrolledVoice: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     var name: String
     var vector: [Float]
+    var pack: SavedVoicePack? = nil
+}
+
+struct ImportedVoiceArtifact: Sendable {
+    let data: Data
+    let voice: PackedVoice
+    let isPack: Bool
+
+    static func read(from url: URL) throws -> ImportedVoiceArtifact {
+        let maximumBytes = 64 * 1_024 * 1_024
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        let data = try input.read(upToCount: maximumBytes + 1) ?? Data()
+        guard data.count <= maximumBytes else {
+            throw EngineError.native("voice file exceeds the 64 MiB import limit")
+        }
+        let isPack = data.starts(with: [0x46, 0x54, 0x56, 0x43, 0x45, 0, 0, 0])
+        guard url.pathExtension.lowercased() != "ftvoice" || isPack else {
+            throw EngineError.native("the voice pack header is damaged; import the original file again")
+        }
+        let voice = try PackedVoice(data: data)
+        return ImportedVoiceArtifact(data: data, voice: voice, isPack: isPack)
+    }
 }
 
 @MainActor
@@ -17,12 +44,12 @@ struct EnrolledVoice: Identifiable, Codable, Equatable, Sendable {
 final class VoiceLibrary {
     private(set) var voices: [EnrolledVoice] = []
 
-    private let directory: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("franken_tts/voices", isDirectory: true)
-    }()
+    private let directory: URL
 
-    init() {
+    init(directory: URL? = nil) {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        self.directory = directory
+            ?? base.appendingPathComponent("franken_tts/voices", isDirectory: true)
         reload()
     }
 
@@ -98,6 +125,56 @@ final class VoiceLibrary {
         return voice
     }
 
+    @discardableResult
+    func add(name: String, artifact: ImportedVoiceArtifact) throws -> EnrolledVoice {
+        if !artifact.isPack {
+            return try add(name: name, vector: artifact.voice.vector)
+        }
+        var voice = EnrolledVoice(id: UUID(), name: name, vector: artifact.voice.vector)
+        voice.pack = SavedVoicePack(usesReference: artifact.voice.usesReference)
+        try validate(voice)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Publish metadata only after the complete immutable pack has been saved.
+        let destination = packURL(for: voice.id)
+        try artifact.data.write(to: destination, options: .atomic)
+        do {
+            try persist(voice)
+        } catch {
+            // A failed import must not leave unlisted reference speech in the app's backup.
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+        reload()
+        return voice
+    }
+
+    func packedVoice(id: UUID) throws -> PackedVoice? {
+        try storedArtifact(id: id)?.voice
+    }
+
+    private func storedArtifact(id: UUID) throws -> ImportedVoiceArtifact? {
+        guard let voice = voice(id: id) else {
+            throw EngineError.native("that saved voice no longer exists")
+        }
+        guard let pack = voice.pack else { return nil }
+        let artifact = try ImportedVoiceArtifact.read(from: packURL(for: id))
+        guard artifact.isPack, artifact.voice.vector == voice.vector,
+              artifact.voice.usesReference == pack.usesReference else {
+            throw EngineError.native("the saved voice pack no longer matches this voice; import it again")
+        }
+        return artifact
+    }
+
+    func exportPack(id: UUID) throws -> URL {
+        guard let artifact = try storedArtifact(id: id) else {
+            throw EngineError.native("this voice has no imported voice pack")
+        }
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FrankenTTS-\(id.uuidString).ftvoice")
+        try artifact.data.write(to: destination, options: .atomic)
+        return destination
+    }
+
     func rename(id: UUID, to name: String) throws {
         guard var voice = voice(id: id) else {
             throw EngineError.native("that saved voice no longer exists")
@@ -112,7 +189,9 @@ final class VoiceLibrary {
             throw EngineError.native("that saved voice no longer exists")
         }
         voice.vector = vector
+        voice.pack = nil
         try persist(voice)
+        try? FileManager.default.removeItem(at: packURL(for: id))
         reload()
     }
 
@@ -125,20 +204,28 @@ final class VoiceLibrary {
         }
         voice.name = name
         voice.vector = vector
+        voice.pack = nil
         try persist(voice)
+        try? FileManager.default.removeItem(at: packURL(for: id))
         reload()
     }
 
     func delete(id: UUID) {
-        try? FileManager.default.removeItem(at: url(for: id))
+        if (try? FileManager.default.removeItem(at: url(for: id))) != nil {
+            try? FileManager.default.removeItem(at: packURL(for: id))
+        }
         reload()
+    }
+
+    private func packURL(for id: UUID) -> URL {
+        directory.appendingPathComponent("\(id.uuidString).ftvoice")
     }
 
     private func url(for id: UUID) -> URL {
         directory.appendingPathComponent("\(id.uuidString).json")
     }
 
-    private func persist(_ voice: EnrolledVoice) throws {
+    private func validate(_ voice: EnrolledVoice) throws {
         guard voice.vector.count == Engine.speakerWidth,
               voice.vector.allSatisfy(\.isFinite)
         else {
@@ -149,6 +236,10 @@ final class VoiceLibrary {
         else {
             throw EngineError.native("voice name must contain visible text without NUL characters")
         }
+    }
+
+    private func persist(_ voice: EnrolledVoice) throws {
+        try validate(voice)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try JSONEncoder().encode(voice).write(to: url(for: voice.id), options: .atomic)
     }

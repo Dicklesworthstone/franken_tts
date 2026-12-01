@@ -158,6 +158,36 @@ struct SynthesisOutput: Sendable {
 
 struct MultiVoiceSynthesisInput: Sendable {
     let speaker: [Float]
+    var voicePack: PackedVoice? = nil
+}
+
+/// Immutable native conditioning stays alive for the entire async synthesis run.
+final class PackedVoice: @unchecked Sendable {
+    fileprivate let handle: OpaquePointer
+    let vector: [Float]
+    let usesReference: Bool
+
+    init(data: Data) throws {
+        let opened = data.withUnsafeBytes { bytes in
+            ftts_voice_from_bytes(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+        }
+        guard let opened else { throw EngineError.lastFromNative() }
+        var vector = [Float](repeating: 0, count: Engine.speakerWidth)
+        let code = vector.withUnsafeMutableBufferPointer {
+            ftts_voice_vector(opened, $0.baseAddress)
+        }
+        let kind = ftts_voice_is_icl(opened)
+        guard code == 0, kind >= 0 else {
+            let error = EngineError.lastFromNative()
+            ftts_voice_close(opened)
+            throw error
+        }
+        handle = opened
+        self.vector = vector
+        usesReference = kind == 1
+    }
+
+    deinit { ftts_voice_close(handle) }
 }
 
 struct EngineProgress: Sendable, Equatable {
@@ -541,6 +571,7 @@ actor Engine {
         speaker: [Float],
         seed: UInt64,
         language: SynthesisLanguage = .english,
+        voicePack: PackedVoice? = nil,
         onProgress: @escaping @Sendable (EngineProgress) -> Void = { _ in }
     ) throws -> SynthesisOutput {
         guard !Task.isCancelled else { throw EngineError.cancelled }
@@ -560,18 +591,21 @@ actor Engine {
         try cancellationController.begin(callback)
         defer { cancellationController.end(callback) }
         let context = Unmanaged.passUnretained(callback).toOpaque()
-        let code = speaker.withUnsafeBufferPointer { buffer in
-            ftts_synthesize_with_progress(
-                handle,
-                text,
-                buffer.baseAddress,
-                buffer.count,
-                seed,
-                nativeProgressCallback,
-                context,
-                &pcm,
-                &length
-            )
+        let code: Int32
+        if let voicePack {
+            code = withExtendedLifetime(voicePack) {
+                ftts_synthesize_voice_with_progress(
+                    handle, text, voicePack.handle, seed,
+                    nativeProgressCallback, context, &pcm, &length
+                )
+            }
+        } else {
+            code = speaker.withUnsafeBufferPointer { buffer in
+                ftts_synthesize_with_progress(
+                    handle, text, buffer.baseAddress, buffer.count, seed,
+                    nativeProgressCallback, context, &pcm, &length
+                )
+            }
         }
         if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
         guard code == 0, let pcm else { throw EngineError.lastFromNative() }
@@ -596,7 +630,8 @@ actor Engine {
         speaker: [Float],
         seed: UInt64,
         packetFrames: Int,
-        language: SynthesisLanguage = .english
+        language: SynthesisLanguage = .english,
+        voicePack: PackedVoice? = nil
     ) throws -> (pcm: [Float], firstAudioNanos: UInt64) {
         guard !Task.isCancelled else { throw EngineError.cancelled }
         guard !text.utf8.contains(0) else {
@@ -614,18 +649,21 @@ actor Engine {
         defer { cancellationController.end(box) }
         let startUptime = DispatchTime.now().uptimeNanoseconds
         let context = Unmanaged.passUnretained(box).toOpaque()
-        let code = speaker.withUnsafeBufferPointer { buffer in
-            ftts_synthesize_streaming_with_cancellation(
-                handle,
-                text,
-                buffer.baseAddress,
-                buffer.count,
-                seed,
-                packetFrames,
-                nativeStreamingPacketCallback,
-                context,
-                box.cancellation
-            )
+        let code: Int32
+        if let voicePack {
+            code = withExtendedLifetime(voicePack) {
+                ftts_synthesize_voice_streaming(
+                    handle, text, voicePack.handle, seed, packetFrames,
+                    nativeStreamingPacketCallback, context, box.cancellation
+                )
+            }
+        } else {
+            code = speaker.withUnsafeBufferPointer { buffer in
+                ftts_synthesize_streaming_with_cancellation(
+                    handle, text, buffer.baseAddress, buffer.count, seed, packetFrames,
+                    nativeStreamingPacketCallback, context, box.cancellation
+                )
+            }
         }
         if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
         guard code == 0 else { throw EngineError.lastFromNative() }
@@ -639,9 +677,9 @@ actor Engine {
         )
     }
 
-    /// Synthesizes one utterance across every supplied voice through one native batch.
-    /// Rust prepares/tokenizes the text and gathers its cold embedding rows exactly once;
-    /// each result still runs a genuine speaker-conditioned autoregressive decode.
+    /// Compare the same utterance and seed across every supplied voice. Vector-only
+    /// comparisons share one native text preparation; imported reference-conditioned
+    /// voices retain their individual transcript and codec prefix for each decode.
     func synthesizeMany(
         text: String,
         voices: [MultiVoiceSynthesisInput],
@@ -665,6 +703,21 @@ actor Engine {
         }
         guard ftts_engine_set_language(handle, language.rawValue) == 0 else {
             throw EngineError.lastFromNative()
+        }
+
+        if voices.contains(where: { $0.voicePack != nil }) {
+            // Each reference-conditioned voice has its own transcript and codec prefix.
+            for (index, voice) in voices.enumerated() {
+                try Task.checkCancellation()
+                let output = try synthesize(
+                    text: text, speaker: voice.speaker, seed: seed, language: language,
+                    voicePack: voice.voicePack,
+                    onProgress: { onProgress(index, $0) }
+                )
+                try Task.checkCancellation()
+                onVoice(index, output)
+            }
+            return
         }
 
         let flatSpeakers = voices.flatMap(\.speaker)

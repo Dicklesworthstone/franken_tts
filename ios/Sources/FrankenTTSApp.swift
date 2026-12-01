@@ -88,7 +88,7 @@ private struct VoiceForgeCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Voice Forge") {
-            Button("Open Text or Voice Card…") { actions?.importFile() }
+            Button("Open Text or Voice File…") { actions?.importFile() }
                 .keyboardShortcut("o", modifiers: [.command])
 
             Divider()

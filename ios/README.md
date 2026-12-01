@@ -11,6 +11,16 @@ does not translate the text or change the reference voice's language metadata.
 Long utterances keep the choice captured when synthesis starts, and Voice Lab
 comparisons use the same language for every candidate.
 
+The voice library's **Import a .ftvoice or .spk file** action accepts native CLI voice
+packs and browser-exported speaker vectors without loading the model. Imported
+quality packs retain their reference transcript and codec frames for ordinary
+synthesis, Voice Lab comparisons, and profiling. Saving, renaming, and reopening
+the app preserve the complete pack; re-recording a voice replaces its conditioning.
+
+The share sheet offers **Share the complete voice pack** for imported packs. This
+exports the original bytes, including any reference speech, transcript, and
+enrollment metadata. The picture card remains an embedding-only export.
+
 ## Building
 
 ```bash

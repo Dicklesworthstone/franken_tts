@@ -14,6 +14,7 @@ struct VoiceComparisonCandidate: Identifiable, Sendable {
     let character: String
     let speaker: [Float]
     let personal: Bool
+    var voicePackID: UUID? = nil
 }
 
 struct VoiceComparisonResult: Sendable {
@@ -122,9 +123,11 @@ final class VoiceComparisonSession {
                 id: "voice:\(voice.id.uuidString)",
                 selectionID: "voice:\(voice.id.uuidString)",
                 name: voice.name,
-                character: "Your private, locally enrolled voice",
+                character: voice.pack?.usesReference == true
+                    ? "Reference speech and transcript" : "Your private, locally enrolled voice",
                 speaker: voice.vector,
-                personal: true
+                personal: true,
+                voicePackID: voice.pack == nil ? nil : voice.id
             )
         })
         candidates = built
@@ -153,6 +156,20 @@ final class VoiceComparisonSession {
 
     func start() {
         guard canStart else { return }
+        let inputs: [MultiVoiceSynthesisInput]
+        do {
+            inputs = try candidates.map { candidate in
+                MultiVoiceSynthesisInput(
+                    speaker: candidate.speaker,
+                    voicePack: try candidate.voicePackID.flatMap {
+                        try model.library.packedVoice(id: $0)
+                    }
+                )
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
         stopPlayback()
         runTask?.cancel()
         tickerTask?.cancel()
@@ -199,7 +216,6 @@ final class VoiceComparisonSession {
         }
 
         let text = excerpt
-        let inputs = candidates.map { MultiVoiceSynthesisInput(speaker: $0.speaker) }
         let seed = model.seed
         let language = model.synthesisLanguage
         let lifecycleToken = model.nextEngineLifecycleToken()
