@@ -122,36 +122,57 @@ pub(crate) fn q8_from_artifact(
     n: usize,
     k: usize,
 ) -> Option<QuantizedMatrix> {
-    if q8_artifact_matrix_shape(artifact, name) != Some((n, k)) {
-        return None;
+    let rows = artifact_q8_rows(artifact, name)?.with_shape(n, k)?;
+    materialize_q8_rows(&[rows])
+}
+
+/// Borrow the mapped data and little-endian row scales until the final executable
+/// layout is known. Views never own a projection-sized buffer.
+struct ArtifactQ8Rows<'a> {
+    data: &'a [u8],
+    scales: &'a [[u8; 4]],
+    width: usize,
+}
+
+impl ArtifactQ8Rows<'_> {
+    fn with_shape(self, n: usize, k: usize) -> Option<Self> {
+        (self.scales.len() == n && self.width == k).then_some(self)
     }
-    let entry = artifact.reader().tensor(name)?;
-    let scales_name = entry.scales.clone()?;
-    let data_bytes = artifact.tensor_bytes(name).ok()?;
-    let scales_bytes = artifact.tensor_bytes(&scales_name).ok()?;
-    // Q8 payload bytes are the two's-complement values themselves; this cast-copy is the whole
-    // hydration cost (a memcpy), replacing a widen + max-scan + rounding pass per row.
-    let data = data_bytes.iter().map(|&byte| byte as i8).collect();
-    let scales = scales_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect();
+}
+
+/// Stack validated views directly in kernel row order. Allocate each final
+/// buffer once, preserving signed byte patterns and little-endian scale bits.
+fn materialize_q8_rows(parts: &[ArtifactQ8Rows<'_>]) -> Option<QuantizedMatrix> {
+    let k = parts.first()?.width;
+    let mut n = 0usize;
+    for part in parts {
+        if part.width != k {
+            return None;
+        }
+        n = n.checked_add(part.scales.len())?;
+    }
+    let mut data = Vec::new();
+    let mut scales = Vec::new();
+    data.try_reserve_exact(n.checked_mul(k)?).ok()?;
+    scales.try_reserve_exact(n).ok()?;
+    for part in parts {
+        data.extend(part.data.iter().map(|&byte| byte as i8));
+        scales.extend(part.scales.iter().map(|&bytes| f32::from_le_bytes(bytes)));
+    }
     Some(QuantizedMatrix { data, scales, n, k })
 }
 
-/// Validates the complete executable shape of one artifact-native Q8 matrix.
-///
-/// This is deliberately shared with checkpoint elision: the loader may discard a
-/// projection's f32 form only when the exact Q8 reader that will replace it can run.
-/// Merely seeing `dtype=q8` and a scale tensor name is insufficient—a transposed or
-/// flat declaration, short scale vector, NaN, infinity, or non-positive scale would
-/// otherwise survive hydration and fail much later inside synthesis.
+/// Checkpoint elision and executable hydration use the same geometry, dtype,
+/// payload-length and finite-scale checks.
 pub(crate) fn q8_artifact_matrix_shape(
     artifact: &MappedFttsq,
     name: &str,
 ) -> Option<(usize, usize)> {
+    let rows = artifact_q8_rows(artifact, name)?;
+    Some((rows.scales.len(), rows.width))
+}
+
+fn artifact_q8_rows<'a>(artifact: &'a MappedFttsq, name: &str) -> Option<ArtifactQ8Rows<'a>> {
     let entry = artifact.reader().tensor(name)?;
     if entry.dtype != StoredDtype::Q8 || entry.shape.len() != 2 {
         return None;
@@ -163,7 +184,8 @@ pub(crate) fn q8_artifact_matrix_shape(
         .ok()
         .filter(|value| *value > 0)?;
     let elements = rows.checked_mul(width)?;
-    if artifact.tensor_bytes(name).ok()?.len() != elements {
+    let data = artifact.tensor_bytes(name).ok()?;
+    if data.len() != elements {
         return None;
     }
 
@@ -179,13 +201,18 @@ pub(crate) fn q8_artifact_matrix_shape(
     if scales.len() != rows.checked_mul(std::mem::size_of::<f32>())? {
         return None;
     }
-    if !scales.as_chunks::<4>().0.iter().all(|chunk| {
+    let (scales, _) = scales.as_chunks::<4>();
+    if !scales.iter().all(|chunk| {
         let scale = f32::from_le_bytes(*chunk);
         q8_scale_is_executable(scale)
     }) {
         return None;
     }
-    Some((rows, width))
+    Some(ArtifactQ8Rows {
+        data,
+        scales,
+        width,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,53 +289,22 @@ fn fused_layer_from_artifact(
     QuantizedMatrix,
     QuantizedMatrix,
 )> {
-    let q = q8_from_artifact(
-        artifact,
-        &format!("{base}.self_attn.q_proj.weight"),
-        q_width,
-        hidden,
-    )?;
-    let k = q8_from_artifact(
-        artifact,
-        &format!("{base}.self_attn.k_proj.weight"),
-        kv_width,
-        hidden,
-    )?;
-    let v = q8_from_artifact(
-        artifact,
-        &format!("{base}.self_attn.v_proj.weight"),
-        kv_width,
-        hidden,
-    )?;
-    let o = q8_from_artifact(
-        artifact,
-        &format!("{base}.self_attn.o_proj.weight"),
-        hidden,
-        q_width,
-    )?;
-    let gate = q8_from_artifact(
-        artifact,
-        &format!("{base}.mlp.gate_proj.weight"),
-        intermediate,
-        hidden,
-    )?;
-    let up = q8_from_artifact(
-        artifact,
-        &format!("{base}.mlp.up_proj.weight"),
-        intermediate,
-        hidden,
-    )?;
-    let down = q8_from_artifact(
-        artifact,
-        &format!("{base}.mlp.down_proj.weight"),
-        hidden,
-        intermediate,
-    )?;
+    let projection = |suffix: &str, n, k| {
+        artifact_q8_rows(artifact, &format!("{base}.{suffix}.weight"))?.with_shape(n, k)
+    };
+    // Check all seven views before committing memory to a whole-layer route.
+    let q = projection("self_attn.q_proj", q_width, hidden)?;
+    let k = projection("self_attn.k_proj", kv_width, hidden)?;
+    let v = projection("self_attn.v_proj", kv_width, hidden)?;
+    let o = projection("self_attn.o_proj", hidden, q_width)?;
+    let gate = projection("mlp.gate_proj", intermediate, hidden)?;
+    let up = projection("mlp.up_proj", intermediate, hidden)?;
+    let down = projection("mlp.down_proj", hidden, intermediate)?;
     Some((
-        QuantizedMatrix::concat_rows(&[&q, &k, &v]),
-        o,
-        QuantizedMatrix::concat_rows(&[&gate, &up]),
-        down,
+        materialize_q8_rows(&[q, k, v])?,
+        materialize_q8_rows(&[o])?,
+        materialize_q8_rows(&[gate, up])?,
+        materialize_q8_rows(&[down])?,
     ))
 }
 
@@ -1735,6 +1731,29 @@ mod tests {
     use crate::prompt::CloneMode;
     use crate::talker::{TALKER_LAYER_COUNT, TalkerLayerWeights};
     use ftts_core::{NormalizationMode, NormalizationTrace};
+
+    #[test]
+    fn artifact_row_fusion_preserves_signed_bytes_and_scale_bits() {
+        let first_scales = [f32::from_bits(1).to_le_bytes(), 0.25_f32.to_le_bytes()];
+        let second_scales = [MAX_FINITE_Q8_SCALE.to_le_bytes()];
+        let first = ArtifactQ8Rows {
+            data: &[0x80, 0xff, 0x00, 0x7f],
+            scales: &first_scales,
+            width: 2,
+        };
+        let second = ArtifactQ8Rows {
+            data: &[0x81, 0x01],
+            scales: &second_scales,
+            width: 2,
+        };
+        let fused = materialize_q8_rows(&[first, second]).unwrap();
+        assert_eq!((fused.n, fused.k), (3, 2));
+        assert_eq!(fused.data, [-128, -1, 0, 127, -127, 1]);
+        assert_eq!(
+            fused.scales.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            [1, 0.25_f32.to_bits(), MAX_FINITE_Q8_SCALE.to_bits()]
+        );
+    }
 
     #[test]
     fn int8_process_configuration_parses_once_shared_route_semantics() {
