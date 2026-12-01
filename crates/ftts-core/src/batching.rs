@@ -47,6 +47,7 @@ pub enum BatchingPolicy {
     /// weight-stationary scheduling, configurable cohort delay and batch size limit.
     Throughput {
         /// Maximum number of streams coalesced into one batched forward step.
+        /// A zero limit falls back to one stream per quantum.
         max_batch_size: usize,
         /// Maximum duration a quantum will wait for new streams before dispatching an undersized cohort.
         queue_delay: Duration,
@@ -59,6 +60,18 @@ impl Default for BatchingPolicy {
             max_batch_size: 8,
             queue_delay: Duration::from_millis(5),
         }
+    }
+}
+
+impl BatchingPolicy {
+    /// Only runnable streams are queued. Bound allocation by the ready work,
+    /// including when callers use usize::MAX to express an unlimited batch.
+    pub(super) fn take_cohort(self, ready: &mut VecDeque<StreamId>) -> Vec<StreamId> {
+        let limit = match self {
+            Self::Latency => 1,
+            Self::Throughput { max_batch_size, .. } => max_batch_size.max(1),
+        };
+        ready.drain(..limit.min(ready.len())).collect()
     }
 }
 
@@ -452,30 +465,6 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         None
     }
 
-    /// Forms the next scheduling cohort according to the active batching policy.
-    fn form_cohort(&mut self) -> Vec<StreamId> {
-        let max_batch = match self.config.policy {
-            BatchingPolicy::Latency => 1,
-            BatchingPolicy::Throughput { max_batch_size, .. } => max_batch_size,
-        };
-
-        let mut cohort = Vec::with_capacity(max_batch);
-
-        while cohort.len() < max_batch {
-            let Some(id) = self.ready_queue.pop_front() else {
-                break;
-            };
-
-            if let Some(stream) = self.streams.get(&id)
-                && stream.status == StreamStatus::Active
-            {
-                cohort.push(id);
-            }
-        }
-
-        cohort
-    }
-
     /// Executes one scheduling quantum across active streams.
     ///
     /// 1. Coalesces ready streams up to `max_batch_size`.
@@ -494,7 +483,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         self.metrics.total_quanta += 1;
         self.last_quantum_time = Instant::now();
 
-        let cohort = self.form_cohort();
+        let cohort = self.config.policy.take_cohort(&mut self.ready_queue);
         if cohort.is_empty() {
             return Ok(QuantumOutcome::Idle);
         }
@@ -776,6 +765,28 @@ mod tests {
         assert_eq!(metrics.peak_batch_size, 2);
         assert!(metrics.mean_batch_size() >= 1.0);
         assert!(metrics.estimated_bandwidth_savings() > 0.0);
+    }
+
+    #[test]
+    fn extreme_batch_limits_schedule_exactly_the_available_work() {
+        let text = dummy_prepared();
+        for (limit, expected_size) in [(0, 1), (usize::MAX, 2)] {
+            let mut scheduler = test_scheduler(limit, 2);
+            assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+            let [a, b] = [1, 2].map(|id| {
+                scheduler
+                    .admit(MockGenerator::new(id, 1), &text, UtteranceStart::Fresh)
+                    .unwrap()
+            });
+            assert!(matches!(
+                scheduler.step_quantum().unwrap(),
+                QuantumOutcome::Stepped { cohort_size, .. } if cohort_size == expected_size
+            ));
+            assert_eq!(scheduler.take_frames(a).unwrap(), singleton_frames(1, 1));
+            // Singleton fallback must give the second stream the next turn.
+            scheduler.step_quantum().unwrap();
+            assert_eq!(scheduler.take_frames(b).unwrap(), singleton_frames(2, 1));
+        }
     }
 
     #[test]

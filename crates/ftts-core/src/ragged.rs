@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::{
     CodeFrame, EngineError, FrameGenerator, GenerationError, PreparedText, UtteranceStart,
-    batching::{BatchSchedulerConfig, BatchTextUpdate, BatchingPolicy, StreamId, StreamStatus},
+    batching::{BatchSchedulerConfig, BatchTextUpdate, StreamId, StreamStatus},
 };
 
 /// Outcome of a speculative draft-and-verify step for one stream.
@@ -338,27 +338,6 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         None
     }
 
-    /// Forms the next scheduling cohort based on batching policy.
-    fn form_cohort(&mut self) -> Vec<StreamId> {
-        let max_batch = match self.config.policy {
-            BatchingPolicy::Latency => 1,
-            BatchingPolicy::Throughput { max_batch_size, .. } => max_batch_size,
-        };
-
-        let mut cohort = Vec::with_capacity(max_batch);
-        while cohort.len() < max_batch {
-            let Some(id) = self.ready_queue.pop_front() else {
-                break;
-            };
-            if let Some(stream) = self.streams.get(&id)
-                && stream.status == StreamStatus::Active
-            {
-                cohort.push(id);
-            }
-        }
-        cohort
-    }
-
     /// Steps one quantum using the dual-lane architecture.
     ///
     /// Phase 1: Lane 1 (Block-Verify Lane) executes batched speculative verification.
@@ -376,7 +355,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
     /// fail the stream rather than leaving it active without queued work.
     pub fn step_quantum(&mut self) -> Result<usize, EngineError> {
         self.metrics.total_quanta += 1;
-        let cohort = self.form_cohort();
+        let cohort = self.config.policy.take_cohort(&mut self.ready_queue);
         if cohort.is_empty() {
             return Ok(0);
         }
@@ -536,7 +515,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FrameStep, NormalizationMode, NormalizationTrace};
+    use crate::{FrameStep, NormalizationMode, NormalizationTrace, batching::BatchingPolicy};
     use std::time::Duration;
 
     /// Synthetic generator with configurable speculative acceptance depth per frame.
