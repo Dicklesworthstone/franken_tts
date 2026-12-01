@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::{
     CodeFrame, EngineError, FrameGenerator, GenerationError, PreparedText, UtteranceStart,
-    batching::{BatchSchedulerConfig, BatchingPolicy, StreamId, StreamStatus},
+    batching::{BatchSchedulerConfig, BatchTextUpdate, BatchingPolicy, StreamId, StreamStatus},
 };
 
 /// Outcome of a speculative draft-and-verify step for one stream.
@@ -266,6 +266,50 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         Ok(id)
     }
 
+    /// Appends prepared continuation text. New speech input resumes a stalled stream.
+    pub fn append_text(
+        &mut self,
+        id: StreamId,
+        prepared: &PreparedText,
+    ) -> Result<(), EngineError> {
+        self.update_text(id, BatchTextUpdate::Append(prepared))
+    }
+
+    /// Marks continuation text complete and schedules a stalled stream to reach EOS.
+    pub fn finish_text(&mut self, id: StreamId) -> Result<(), EngineError> {
+        self.update_text(id, BatchTextUpdate::Finish)
+    }
+
+    fn update_text(
+        &mut self,
+        id: StreamId,
+        update: BatchTextUpdate<'_>,
+    ) -> Result<(), EngineError> {
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or_else(|| EngineError::Generation(GenerationError::new("unknown stream id")))?;
+        update.apply(
+            &mut stream.generator,
+            &mut stream.status,
+            stream.failure.as_ref(),
+            id,
+            &mut self.ready_queue,
+        )
+    }
+
+    /// Cancels a runnable or text-stalled stream while retaining its completed frames.
+    pub fn cancel(&mut self, id: StreamId) -> bool {
+        if let Some(stream) = self.streams.get_mut(&id)
+            && !stream.status.is_terminal()
+        {
+            stream.status = StreamStatus::Cancelled;
+            self.ready_queue.retain(|queued| *queued != id);
+            return true;
+        }
+        false
+    }
+
     /// Retrieves the lifecycle status of a stream, including terminal failures.
     #[must_use]
     pub fn stream_status(&self, id: StreamId) -> Option<StreamStatus> {
@@ -287,10 +331,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
     /// The returned stream retains any undrained frames and its original failure.
     pub fn retire(&mut self, id: StreamId) -> Option<RaggedStream<G>> {
         if let Some(stream) = self.streams.get(&id)
-            && matches!(
-                stream.status,
-                StreamStatus::Finished | StreamStatus::Cancelled | StreamStatus::Failed
-            )
+            && stream.status.is_terminal()
         {
             return self.streams.remove(&id);
         }
@@ -504,6 +545,8 @@ mod tests {
         total_frames: usize,
         current_frame: usize,
         speculative_accept_depths: Vec<usize>,
+        /// When present, wait for more speech input at this frame.
+        text_limit: Option<usize>,
     }
 
     impl ConfigurableSpecGenerator {
@@ -513,6 +556,7 @@ mod tests {
                 total_frames,
                 current_frame: 0,
                 speculative_accept_depths: spec_depths,
+                text_limit: None,
             }
         }
     }
@@ -527,11 +571,22 @@ mod tests {
             Ok(())
         }
 
-        fn append_text(&mut self, _prepared: &PreparedText) -> Result<(), GenerationError> {
+        fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
+            // Simulate a tokenizer that wraps chunks with a structural token.
+            Ok(prepared.token_ids.len().saturating_sub(1) as u64)
+        }
+
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            let added = self.appended_text_tokens(prepared)? as usize;
+            assert!(added > 0, "a wrapper alone must never reach the generator");
+            if let Some(limit) = &mut self.text_limit {
+                *limit += added;
+            }
             Ok(())
         }
 
         fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.text_limit = None;
             Ok(())
         }
 
@@ -560,6 +615,9 @@ mod tests {
                 return Ok(SpeculativeStepOutcome::Finished);
             }
 
+            if self.text_limit == Some(self.current_frame) {
+                return Ok(SpeculativeStepOutcome::AwaitingText);
+            }
             let accept_depth = self
                 .speculative_accept_depths
                 .get(self.current_frame)
@@ -622,6 +680,59 @@ mod tests {
                 changes: Vec::new(),
             },
         )
+    }
+
+    #[test]
+    fn stalled_streams_resume_once_on_speech_or_finish_and_can_cancel_between_frames() {
+        let text = sample_prep();
+        let mut scheduler = RaggedBatchScheduler::new(fault_test_config(3, 3));
+        let [resume, finish, cancel] = [0, 1, 2].map(|n| {
+            let mut generator = ConfigurableSpecGenerator::new(n, 4, vec![16, 8, 1, 16]);
+            generator.text_limit = Some(1);
+            scheduler
+                .admit(generator, &text, UtteranceStart::Continuation, true)
+                .unwrap()
+        });
+        scheduler.step_quantum().unwrap();
+        scheduler.step_quantum().unwrap();
+        assert_eq!(scheduler.active_stream_count(), 0);
+
+        let mut wrappers = text.clone();
+        wrappers.token_ids.truncate(1);
+        scheduler.append_text(resume, &wrappers).unwrap();
+        assert_eq!(scheduler.step_quantum().unwrap(), 0);
+        assert_eq!(scheduler.stream_status(resume), Some(StreamStatus::AwaitingText));
+        assert!(scheduler.cancel(cancel));
+        assert!(!scheduler.cancel(cancel));
+        assert!(scheduler.finish_text(cancel).is_err());
+        assert_eq!(scheduler.retire(cancel).unwrap().code_frames(), sequential_frames(2, 1));
+
+        scheduler.finish_text(finish).unwrap();
+        scheduler.append_text(resume, &text).unwrap();
+        assert_eq!(scheduler.ready_queue, VecDeque::from([finish, resume]));
+        scheduler.step_quantum().unwrap();
+        scheduler.step_quantum().unwrap();
+        scheduler.step_quantum().unwrap();
+        assert_eq!(scheduler.stream_status(resume), Some(StreamStatus::AwaitingText));
+        assert_eq!(scheduler.take_frames(resume).unwrap(), sequential_frames(0, 3));
+        scheduler.finish_text(resume).unwrap();
+        scheduler.step_quantum().unwrap();
+        scheduler.step_quantum().unwrap();
+        assert_eq!(scheduler.stream_status(finish), Some(StreamStatus::Finished));
+        assert_eq!(scheduler.take_frames(finish).unwrap(), sequential_frames(1, 4));
+        assert_eq!(scheduler.stream_status(resume), Some(StreamStatus::Finished));
+        assert_eq!(scheduler.take_frames(resume).unwrap(), sequential_frames(0, 4)[3..]);
+
+        let next = scheduler
+            .admit(
+                ConfigurableSpecGenerator::new(4, 1, vec![]),
+                &text,
+                UtteranceStart::Fresh,
+                true,
+            )
+            .unwrap();
+        assert!(scheduler.cancel(next));
+        assert!(scheduler.ready_queue.is_empty());
     }
 
     #[test]

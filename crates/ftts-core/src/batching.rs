@@ -79,6 +79,57 @@ pub enum StreamStatus {
     Failed,
 }
 
+impl StreamStatus {
+    pub(super) fn is_terminal(self) -> bool {
+        matches!(self, Self::Finished | Self::Cancelled | Self::Failed)
+    }
+}
+
+/// A control applied at a frame boundary in either batch scheduler.
+pub(super) enum BatchTextUpdate<'a> {
+    Append(&'a PreparedText),
+    Finish,
+}
+
+impl BatchTextUpdate<'_> {
+    pub(super) fn apply(
+        self,
+        generator: &mut impl FrameGenerator,
+        status: &mut StreamStatus,
+        failure: Option<&GenerationError>,
+        id: StreamId,
+        ready: &mut VecDeque<StreamId>,
+    ) -> Result<(), EngineError> {
+        if let Some(error) = failure {
+            return Err(EngineError::Generation(error.clone()));
+        }
+        if status.is_terminal() {
+            return Err(EngineError::Generation(GenerationError::new(
+                "cannot update text of a terminal stream",
+            )));
+        }
+        match self {
+            Self::Append(chunk) => {
+                if generator
+                    .appended_text_tokens(chunk)
+                    .map_err(EngineError::Generation)?
+                    == 0
+                {
+                    return Ok(());
+                }
+                generator.append_text(chunk)
+            }
+            Self::Finish => generator.finish_text(),
+        }
+        .map_err(EngineError::Generation)?;
+        if *status == StreamStatus::AwaitingText {
+            *status = StreamStatus::Active;
+            ready.push_back(id);
+        }
+        Ok(())
+    }
+}
+
 /// State tracking for a single stream within the continuous batch scheduler.
 pub struct BatchedStream<G: FrameGenerator> {
     id: StreamId,
@@ -123,21 +174,6 @@ impl<G: FrameGenerator> BatchedStream<G> {
     #[must_use]
     pub fn error(&self) -> Option<&GenerationError> {
         self.failure.as_ref()
-    }
-
-    fn ensure_text_open(&self) -> Result<(), EngineError> {
-        if let Some(error) = &self.failure {
-            return Err(EngineError::Generation(error.clone()));
-        }
-        if matches!(
-            self.status,
-            StreamStatus::Finished | StreamStatus::Cancelled | StreamStatus::Failed
-        ) {
-            return Err(EngineError::Generation(GenerationError::new(
-                "cannot update text of a terminal stream",
-            )));
-        }
-        Ok(())
     }
 
     /// Total frames generated so far for this stream.
@@ -346,23 +382,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         id: StreamId,
         prepared: &PreparedText,
     ) -> Result<(), EngineError> {
-        let stream = self
-            .streams
-            .get_mut(&id)
-            .ok_or_else(|| EngineError::Generation(GenerationError::new("unknown stream id")))?;
-
-        stream.ensure_text_open()?;
-        stream
-            .generator
-            .append_text(prepared)
-            .map_err(EngineError::Generation)?;
-
-        if stream.status == StreamStatus::AwaitingText {
-            stream.status = StreamStatus::Active;
-            self.ready_queue.push_back(id);
-        }
-
-        Ok(())
+        self.update_text(id, BatchTextUpdate::Append(prepared))
     }
 
     /// Marks an open continuation stream's text finished.
@@ -371,34 +391,35 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     /// Rejects unknown or terminal streams before calling the generator. A failed stream
     /// returns its original generation error.
     pub fn finish_text(&mut self, id: StreamId) -> Result<(), EngineError> {
+        self.update_text(id, BatchTextUpdate::Finish)
+    }
+
+    fn update_text(
+        &mut self,
+        id: StreamId,
+        update: BatchTextUpdate<'_>,
+    ) -> Result<(), EngineError> {
         let stream = self
             .streams
             .get_mut(&id)
             .ok_or_else(|| EngineError::Generation(GenerationError::new("unknown stream id")))?;
-
-        stream.ensure_text_open()?;
-        stream
-            .generator
-            .finish_text()
-            .map_err(EngineError::Generation)?;
-
-        if stream.status == StreamStatus::AwaitingText {
-            stream.status = StreamStatus::Active;
-            self.ready_queue.push_back(id);
-        }
-
-        Ok(())
+        update.apply(
+            &mut stream.generator,
+            &mut stream.status,
+            stream.failure.as_ref(),
+            id,
+            &mut self.ready_queue,
+        )
     }
 
     /// Cancels an active stream, terminating further generation.
     pub fn cancel(&mut self, id: StreamId) -> bool {
         if let Some(stream) = self.streams.get_mut(&id)
-            && stream.status != StreamStatus::Finished
-            && stream.status != StreamStatus::Cancelled
-            && stream.status != StreamStatus::Failed
+            && !stream.status.is_terminal()
         {
             stream.status = StreamStatus::Cancelled;
             stream.completion_time = Some(Instant::now());
+            self.ready_queue.retain(|queued| *queued != id);
             return true;
         }
         false
@@ -424,10 +445,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     /// Removes a finished, cancelled, or failed stream, preserving its frames and error.
     pub fn retire(&mut self, id: StreamId) -> Option<BatchedStream<G>> {
         if let Some(stream) = self.streams.get(&id)
-            && matches!(
-                stream.status,
-                StreamStatus::Finished | StreamStatus::Cancelled | StreamStatus::Failed
-            )
+            && stream.status.is_terminal()
         {
             return self.streams.remove(&id);
         }
@@ -844,6 +862,12 @@ mod tests {
         // Idle step does nothing
         let outcome = scheduler.step_quantum().unwrap();
         assert_eq!(outcome, QuantumOutcome::Idle);
+
+        let mut empty = text.clone();
+        empty.token_ids.clear();
+        scheduler.append_text(id, &empty).unwrap();
+        assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+        assert_eq!(scheduler.streams[&id].generator.append_calls, 0);
 
         // Append text resumes the stream
         scheduler.append_text(id, &text).unwrap();
