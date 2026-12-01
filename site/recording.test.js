@@ -50,6 +50,7 @@ function fixture(options = {}) {
       return options.permission?.promise ?? Promise.resolve(stream);
     },
     createAudioContext: () => { contextCalls += 1; return context; },
+    createOfflineContext: options.createOfflineContext,
     enroll: (pcm) => {
       events.push("enroll");
       enrolled.push(pcm);
@@ -209,13 +210,77 @@ test("partial audio setup failure stops the acquired stream and closes its conte
   assert.match(f.errors[0].message, /processor unavailable/);
 });
 
-test("an unexpected sample rate is refused instead of silently mislabeling reference audio", async () => {
-  const f = fixture({ sampleRate: 48000 });
+test("an unsupported capture rate fails before allocating a recording buffer", async () => {
+  const f = fixture({ sampleRate: 384000 });
   assert.equal(await f.recorder.start(), false);
   assert.equal(f.enrolled.length, 0);
   assert.ok(f.events.includes("track:stop"));
   assert.ok(f.events.includes("context:close"));
-  assert.match(f.errors[0].message, /24 kHz/);
+  assert.match(f.errors[0].message, /Unsupported microphone sample rate/);
+});
+
+test("native-rate capture preserves duration and submits one resampled 24 kHz mono buffer", async () => {
+  for (const [sourceRate, seconds] of [[44100, 3], [48000, 60]]) {
+    let input;
+    const createOfflineContext = (channels, length, outputRate) => {
+      assert.equal(channels, 1);
+      assert.equal(outputRate, RECORDING_SAMPLE_RATE);
+      assert.equal(length, seconds * outputRate);
+      const source = { connect() {}, start() {} };
+      const inputBuffer = { getChannelData: () => input };
+      return {
+        createBuffer(channels, frames, rate) {
+          assert.equal(channels, 1);
+          assert.equal(rate, sourceRate);
+          assert.equal(frames, seconds * sourceRate);
+          input = new Float32Array(frames);
+          return inputBuffer;
+        },
+        createBufferSource: () => source,
+        async startRendering() {
+          assert.equal(source.buffer, inputBuffer);
+          assert.equal(input[0], 0.25);
+          assert.equal(input.at(-1), 0.75);
+          return { copyFromChannel: (target) => target.fill(0.5) };
+        },
+      };
+    };
+    const f = fixture({ sampleRate: sourceRate, createOfflineContext });
+    assert.equal(await f.recorder.start(), true);
+    f.push(Float32Array.of(0.25));
+    // At the cap the last callback is only partially retained.
+    const frames = seconds * sourceRate - 1 + (seconds === 60 ? 19 : 0);
+    f.push(new Float32Array(frames).fill(0.75));
+    await f.recorder.stop();
+    assert.deepEqual(f.errors, []);
+    assert.equal(f.enrolled.length, 1);
+    assert.equal(f.enrolled[0].length, seconds * RECORDING_SAMPLE_RATE);
+    assert.equal(f.enrolled[0].at(-1), 0.5);
+    assert.ok(f.events.includes("progress:" + seconds));
+  }
+});
+
+test("disposal during offline resampling suppresses stale enrollment", async () => {
+  const rendering = deferred();
+  const entered = deferred();
+  const f = fixture({
+    sampleRate: 48000,
+    createOfflineContext: () => ({
+      createBuffer: (_, length) => ({ getChannelData: () => new Float32Array(length) }),
+      createBufferSource: () => ({ connect() {}, start() {} }),
+      startRendering() { entered.resolve(); return rendering.promise; },
+    }),
+  });
+  await f.recorder.start();
+  f.push(new Float32Array(48000 * 3));
+  const stopped = f.recorder.stop();
+  await entered.promise;
+  assert.ok(f.events.includes("track:stop"));
+  await f.recorder.dispose();
+  rendering.resolve({ copyFromChannel() {} });
+  await stopped;
+  assert.deepEqual(f.enrolled, []);
+  assert.deepEqual(f.errors, []);
 });
 
 test("a failed AudioContext resume releases the microphone", async () => {

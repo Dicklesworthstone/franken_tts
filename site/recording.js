@@ -1,13 +1,16 @@
 // Own the microphone from permission acquisition through bounded recording and enrollment.
 // The browser/engine hooks are injected so the real lifecycle can be tested without a model.
 export const RECORDING_SAMPLE_RATE = 24000;
-export const MIN_RECORDING_SAMPLES = RECORDING_SAMPLE_RATE * 3;
-export const MAX_RECORDING_SAMPLES = RECORDING_SAMPLE_RATE * 60;
+const MIN_SECONDS = 3;
+const MAX_SECONDS = 60;
+export const MIN_RECORDING_SAMPLES = RECORDING_SAMPLE_RATE * MIN_SECONDS;
+export const MAX_RECORDING_SAMPLES = RECORDING_SAMPLE_RATE * MAX_SECONDS;
 
 export function createVoiceRecorder({
   isReady,
   getUserMedia,
   createAudioContext,
+  createOfflineContext = (...args) => new OfflineAudioContext(...args),
   enroll,
   onState = () => {},
   onProgress = () => {},
@@ -46,24 +49,47 @@ export function createVoiceRecorder({
     try { await context?.close(); } catch { /* tracks are already stopped */ }
   }
 
+  // Keep the live graph at the device rate. Some browsers cannot connect a
+  // microphone to a 24 kHz context when the hardware runs at 44.1 or 48 kHz.
+  // Render the whole bounded reference in one pass to preserve filter state
+  // across capture blocks, then give the worker a transferable mono buffer.
+  async function enrollmentPcm(value) {
+    const needsResampling = value.sampleRate !== RECORDING_SAMPLE_RATE;
+    const outputLength = Math.round(value.samples * RECORDING_SAMPLE_RATE / value.sampleRate);
+    const pcm = new Float32Array(outputLength);
+    const offline = needsResampling ? createOfflineContext(1, outputLength, RECORDING_SAMPLE_RATE) : null;
+    const input = offline?.createBuffer(1, value.samples, value.sampleRate);
+    const destination = input ? input.getChannelData(0) : pcm;
+    let offset = 0;
+    for (const chunk of value.chunks) {
+      destination.set(chunk, offset);
+      offset += chunk.length;
+    }
+    value.chunks = [];
+    if (offline) {
+      const source = offline.createBufferSource();
+      source.buffer = input;
+      source.connect(offline.destination);
+      source.start();
+      const rendered = await offline.startRendering();
+      rendered.copyFromChannel(pcm, 0);
+    }
+    return pcm;
+  }
+
   async function finish(value) {
     changeState("enrolling");
     try {
       await releaseMedia(value);
       if (!current(value)) return;
-      if (value.samples < MIN_RECORDING_SAMPLES) {
+      if (value.samples < value.sampleRate * MIN_SECONDS) {
         throw new Error("recording too short; read at least a few seconds of the script");
       }
+      const pcm = await enrollmentPcm(value);
+      if (!current(value)) return;
       if (!isReady()) {
         throw new Error("The model is no longer ready; load it again before recording a voice.");
       }
-      const pcm = new Float32Array(value.samples);
-      let offset = 0;
-      for (const chunk of value.chunks) {
-        pcm.set(chunk, offset);
-        offset += chunk.length;
-      }
-      value.chunks = [];
       const result = await enroll(pcm);
       if (current(value)) onComplete(result);
     } catch (error) {
@@ -105,11 +131,13 @@ export function createVoiceRecorder({
         await releaseMedia(value);
         return false;
       }
-      const context = createAudioContext({ sampleRate: RECORDING_SAMPLE_RATE });
+      const context = createAudioContext();
       value.context = context;
-      if (context.sampleRate !== RECORDING_SAMPLE_RATE) {
-        throw new Error("The microphone could not provide 24 kHz audio; try another browser.");
+      value.sampleRate = context.sampleRate;
+      if (!Number.isInteger(value.sampleRate) || value.sampleRate < 8000 || value.sampleRate > 192000) {
+        throw new Error(`Unsupported microphone sample rate: ${value.sampleRate} Hz.`);
       }
+      const sampleLimit = value.sampleRate * MAX_SECONDS;
       const source = context.createMediaStreamSource(value.stream);
       value.source = source;
       const node = context.createScriptProcessor(4096, 1, 1);
@@ -122,22 +150,22 @@ export function createVoiceRecorder({
       node.onaudioprocess = (event) => {
         if (!current(value) || state !== "recording") return;
         const input = event.inputBuffer.getChannelData(0);
-        const count = Math.min(input.length, MAX_RECORDING_SAMPLES - value.samples);
+        const count = Math.min(input.length, sampleLimit - value.samples);
         if (count > 0) {
           value.chunks.push(new Float32Array(input.subarray(0, count)));
           value.samples += count;
-          onProgress(value.samples / RECORDING_SAMPLE_RATE);
+          onProgress(value.samples / value.sampleRate);
         }
         // Timers may be throttled in a background tab. The sample bound is the
         // authoritative memory/duration limit, including the final partial block.
-        if (value.samples >= MAX_RECORDING_SAMPLES) void stop();
+        if (value.samples >= sampleLimit) void stop();
       };
       source.connect(node);
       node.connect(context.destination);
       changeState("recording");
       value.timer = setTimer(() => {
         if (current(value) && state === "recording") void stop();
-      }, 60_000);
+      }, MAX_SECONDS * 1000);
       return true;
     } catch (error) {
       await releaseMedia(value);
