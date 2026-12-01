@@ -68,6 +68,12 @@ pub(crate) struct AuditionArgs {
     #[arg(long)]
     score_identity: bool,
 
+    /// Score all generated WAVs against one separate WAV/FLAC take of the same speaker.
+    /// Implies --score-identity. Supply a consented recording up to 30 seconds long.
+    /// It is used only for measurement, including when comparing whole-recording controls.
+    #[arg(long, value_name = "HELD_OUT_AUDIO")]
+    identity_reference: Option<PathBuf>,
+
     /// Explicitly denoise candidates, using spectral cleanup if neural weights are absent.
     /// With neural weights present, denoising is on by default, as in enroll.
     #[arg(long, overrides_with = "no_denoise")]
@@ -134,6 +140,50 @@ struct AuditionSource {
     source_sample_count: usize,
 }
 
+struct HeldOutRecording {
+    digest: String,
+    pcm: Vec<f32>,
+}
+
+impl HeldOutRecording {
+    fn read(path: &Path) -> Result<Self, FttsError> {
+        let (digest, pcm) = read_verified_audio(path)?;
+        let request = ftts_core::EnrollmentRequest {
+            pcm,
+            sample_rate: RATE,
+            include_codec_codes: false,
+        };
+        request
+            .validate(&ftts_model_qwen::enrollment::limits(false))
+            .map_err(|error| FttsError::Input(format!("invalid identity reference: {error}")))?;
+        let dx = diagnostics::diagnose(&request.pcm, None);
+        if let Some(reason) = unusable_reference_reason(&dx, request.pcm.len()) {
+            return Err(FttsError::EnrollmentQualityRefusal(format!(
+                "identity reference cannot be scored: {reason}"
+            )));
+        }
+        Ok(Self {
+            digest,
+            pcm: request.pcm,
+        })
+    }
+
+    fn require_distinct(&self, source_digest: &str, pcm: &[f32]) -> Result<(), FttsError> {
+        if self.digest == source_digest || self.pcm.as_slice() == pcm {
+            return Err(FttsError::Input(
+                "the identity reference matches a conditioning recording or excerpt; supply a separate take of the same speaker".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct HeldOutTarget {
+    digest: String,
+    sample_count: usize,
+    embedding: Vec<f32>,
+}
+
 struct PreparedCandidate {
     source_id: usize,
     candidate: Candidate,
@@ -168,11 +218,19 @@ pub(crate) fn run(
     let mut sources = Vec::with_capacity(args.reference_audio.len());
     let mut prepared = Vec::with_capacity(ReferenceSegment::MAX_CANDIDATES);
     let mut enrollment = synth::ReferenceEnrollment::new(&bundle);
+    let held_out = args
+        .identity_reference
+        .as_deref()
+        .map(HeldOutRecording::read)
+        .transpose()?;
     let mut baselines = Vec::new();
     for (index, path) in args.reference_audio.iter().enumerate() {
         check_cancelled(&cancellation)?;
         let (source, pcm) = read_source(path, index + 1)?;
         check_cancelled(&cancellation)?;
+        if let Some(target) = &held_out {
+            target.require_distinct(&source.source_audio_sha256, &pcm)?;
+        }
         let mut candidates =
             candidates_for_source(&pcm, source.source_id, args.reference_audio.len() > 1)?;
         if args.whole_recording_baseline {
@@ -192,6 +250,9 @@ pub(crate) fn run(
         for candidate in candidates {
             check_cancelled(&cancellation)?;
             let clip = candidate.slice(&pcm)?;
+            if let Some(target) = &held_out {
+                target.require_distinct(&source.source_audio_sha256, clip)?;
+            }
             let dx = diagnostics::diagnose(clip, synth::reverb_time_s(clip).map(f64::from));
             if let Some(reason) = unusable_reference_reason(&dx, clip.len()) {
                 return Err(FttsError::EnrollmentQualityRefusal(format!(
@@ -246,12 +307,27 @@ pub(crate) fn run(
     }
     check_cancelled(&cancellation)?;
 
-    // Only the opt-in measurement needs the already hydrated speaker encoder during synthesis.
-    let mut scorer = args.score_identity.then_some(enrollment);
+    // Encode the separate take once, without applying any candidate-specific cleanup.
+    let held_out = match held_out {
+        Some(recording) => {
+            let sample_count = recording.pcm.len();
+            let (embedding, _) =
+                enrollment.encode(recording.pcm, synth::ReferenceCleanup::default())?;
+            Some(HeldOutTarget {
+                digest: recording.digest,
+                sample_count,
+                embedding,
+            })
+        }
+        None => None,
+    };
+    check_cancelled(&cancellation)?;
+    let score_identity = args.score_identity || held_out.is_some();
+    let mut scorer = score_identity.then_some(enrollment);
     // Each excerpt from a source must be compared to the same target to measure the
     // effect of selection. Keep only the small whole-source embeddings for scoring.
     let mut baseline_embeddings = std::collections::BTreeMap::new();
-    if args.score_identity {
+    if score_identity && held_out.is_none() {
         for &(source_id, baseline_id) in &baselines {
             let control = prepared
                 .iter()
@@ -289,8 +365,10 @@ pub(crate) fn run(
         let audio = complete_probe(audio)?;
         if let Some(encoder) = scorer.as_mut() {
             let id = candidate.candidate.rank;
-            let reference = baseline_embeddings
-                .get(&candidate.source_id)
+            let reference = held_out
+                .as_ref()
+                .map(|target| &target.embedding)
+                .or_else(|| baseline_embeddings.get(&candidate.source_id))
                 .unwrap_or(&candidate.pack.embedding);
             let cosine = audio.speaker_cosine(encoder, reference).map_err(|error| {
                 FttsError::Input(format!("cannot score audition candidate {id}: {error}"))
@@ -302,11 +380,11 @@ pub(crate) fn run(
     }
     check_cancelled(&cancellation)?;
     let mut report = completion_report(&sources, profile, seed, args.export_references, entries);
-    if args.score_identity {
-        add_identity_comparison(&mut report, identity_scores);
-    }
     if args.whole_recording_baseline {
         add_baseline_comparison(&mut report, &baselines);
+    }
+    if score_identity {
+        add_identity_comparison(&mut report, identity_scores, held_out.as_ref());
     }
     let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
         FttsError::Generic(format!("cannot serialize audition report: {error}"))
@@ -329,10 +407,14 @@ fn check_cancelled(state: &CancelState) -> Result<(), FttsError> {
     }
 }
 
-fn read_source(path: &Path, source_id: usize) -> Result<(AuditionSource, Vec<f32>), FttsError> {
+fn read_verified_audio(path: &Path) -> Result<(String, Vec<f32>), FttsError> {
     let source = crate::reference_source::ReferenceSource::capture(path)?;
     let pcm = synth::decode_reference_audio(path)?;
-    let source_hash = source.verified_digest()?;
+    Ok((source.verified_digest()?, pcm))
+}
+
+fn read_source(path: &Path, source_id: usize) -> Result<(AuditionSource, Vec<f32>), FttsError> {
+    let (source_hash, pcm) = read_verified_audio(path)?;
     Ok((
         AuditionSource {
             source_id,
@@ -568,19 +650,38 @@ fn publish_candidate(
     }))
 }
 
-fn add_identity_comparison(report: &mut Value, mut scores: Vec<(usize, f64)>) {
+fn add_identity_comparison(
+    report: &mut Value,
+    mut scores: Vec<(usize, f64)>,
+    held_out: Option<&HeldOutTarget>,
+) {
     identity::rank_scores(&mut scores);
-    report["schema_version"] = json!(3);
+    let (version, reference) = if held_out.is_some() {
+        (5, "held_out_recording_embedding")
+    } else if report.get("whole_recording_baselines").is_some() {
+        (4, "same_source_whole_recording_embedding")
+    } else {
+        (3, "candidate_conditioning_embedding")
+    };
+    report["schema_version"] = json!(version);
     report["ranking"] = json!("source_signal_and_rendered_speaker_cosine");
     report["identity_comparison"] = json!({
         "metric": "qwen_speaker_encoder_cosine",
-        "reference": "candidate_conditioning_embedding",
+        "reference": reference,
         "probe": "complete_pcm16_audition_wav_no_cleanup",
         "interpretation": "Higher cosine means the model's speaker embeddings are closer. Listen to judge identity and naturalness.",
         "ranked_candidates": scores.into_iter().map(|(candidate, cosine)| {
             json!({ "candidate": candidate, "cosine": cosine })
         }).collect::<Vec<_>>(),
     });
+    if let Some(target) = held_out {
+        report["identity_comparison"]["held_out_recording"] = json!({
+            "source_audio_sha256": target.digest,
+            "sample_count": target.sample_count,
+            "sample_rate_hz": RATE,
+            "preprocessing": "decoded_mono_no_cleanup",
+        });
+    }
 }
 
 fn add_baseline_comparison(report: &mut Value, baselines: &[(usize, usize)]) {
@@ -594,9 +695,6 @@ fn add_baseline_comparison(report: &mut Value, baselines: &[(usize, usize)]) {
             .collect::<Vec<_>>()
     );
     report["candidate_order"] = json!("by_source_signal_rank_then_whole_recording");
-    if let Some(comparison) = report.get_mut("identity_comparison") {
-        comparison["reference"] = json!("same_source_whole_recording_embedding");
-    }
 }
 
 fn completion_report(
@@ -828,10 +926,10 @@ mod tests {
     fn baseline_manifest_links_controls_and_names_the_shared_scoring_target() {
         for scored in [false, true] {
             let mut report = completion_report(&[], VoiceProfile::Private, 19, false, vec![]);
-            if scored {
-                add_identity_comparison(&mut report, vec![(1, 0.75), (2, 0.5), (5, 0.6)]);
-            }
             add_baseline_comparison(&mut report, &[(1, 1), (2, 5)]);
+            if scored {
+                add_identity_comparison(&mut report, vec![(1, 0.75), (2, 0.5), (5, 0.6)], None);
+            }
             assert_eq!(report["schema_version"], 4);
             assert_eq!(
                 report["whole_recording_baselines"],
@@ -895,6 +993,7 @@ mod tests {
             consent_attest: false,
             export_references: false,
             score_identity: false,
+            identity_reference: None,
             whole_recording_baseline: false,
             denoise: false,
             no_denoise: false,
@@ -1062,7 +1161,7 @@ mod tests {
                 json!({"candidate": 3}),
             ],
         );
-        add_identity_comparison(&mut report, vec![(3, 0.75), (1, -0.4), (2, 0.75)]);
+        add_identity_comparison(&mut report, vec![(3, 0.75), (1, -0.4), (2, 0.75)], None);
         assert_eq!(report["schema_version"], 3);
         assert!(report["selected_candidate"].is_null());
         assert_eq!(report["candidates"][0]["candidate"], 1);
@@ -1073,6 +1172,67 @@ mod tests {
                 {"candidate": 1, "cosine": -0.4}
             ])
         );
+    }
+
+    #[test]
+    fn held_out_recording_rejects_silence_and_a_reused_conditioning_take() {
+        let directory = scratch_directory("held-out");
+        let path = directory.join("unused-take.wav");
+        let pcm: Vec<_> = (0..2 * RATE as usize)
+            .map(|i| {
+                if i % (RATE as usize) < RATE as usize / 2 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let digest = write_new(&path, &encode_reference(&pcm).unwrap()).unwrap();
+        let recording = HeldOutRecording::read(&path).unwrap();
+        assert_eq!(recording.digest, digest);
+        assert!(recording.require_distinct(&digest, &[0.1]).is_err());
+        assert!(recording.require_distinct("other", &recording.pcm).is_err());
+        recording.require_distinct("other", &[0.1]).unwrap();
+        let path = directory.join("silence.wav");
+        write_new(&path, &encode_reference(&vec![0.0; pcm.len()]).unwrap()).unwrap();
+        assert!(matches!(
+            HeldOutRecording::read(&path),
+            Err(FttsError::EnrollmentQualityRefusal(_))
+        ));
+    }
+
+    #[test]
+    fn held_out_scores_keep_controls_and_disclose_only_the_measurement_provenance() {
+        let target = HeldOutTarget {
+            digest: "f".repeat(64),
+            sample_count: 72_000,
+            embedding: vec![1.0],
+        };
+        for controls in [false, true] {
+            let mut report = completion_report(&[], VoiceProfile::Private, 19, true, vec![]);
+            if controls {
+                add_baseline_comparison(&mut report, &[(1, 3)]);
+            }
+            add_identity_comparison(&mut report, vec![(1, 0.5), (3, 0.7)], Some(&target));
+            assert_eq!(report["schema_version"], 5);
+            assert_eq!(
+                report["identity_comparison"]["reference"],
+                "held_out_recording_embedding"
+            );
+            assert_eq!(
+                report["identity_comparison"]["held_out_recording"],
+                json!({
+                    "source_audio_sha256": target.digest, "sample_count": 72_000,
+                    "sample_rate_hz": RATE, "preprocessing": "decoded_mono_no_cleanup",
+                })
+            );
+            assert_eq!(
+                report["identity_comparison"]["ranked_candidates"][0]["candidate"],
+                3
+            );
+            assert_eq!(report.get("whole_recording_baselines").is_some(), controls);
+            assert!(report["selected_candidate"].is_null());
+        }
     }
 
     #[test]

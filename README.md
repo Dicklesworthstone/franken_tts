@@ -386,6 +386,14 @@ control candidate under `whole_recording_baselines`. With `--score-identity`, ev
 probe from that source is scored against the same whole-recording embedding. The
 control uses the same cleanup, seed and synthesis settings as the excerpts.
 
+To compare several takes against one common target, pass a separate WAV or FLAC
+recording of the same speaker with `--identity-reference held-out.wav`. Choose a
+consented take of up to 30 seconds, recorded independently of every conditioning
+excerpt. This option enables scoring and measures every generated probe, including
+whole-recording controls, against the same unprocessed reference embedding. The
+schema v5 report records the held-out file's SHA-256 and decoded sample count.
+Only candidate recordings are eligible for packing or reference export.
+
 The command requires `--consent-attest` and a **new output directory whose parent already
 exists**. It never overwrites a destination. The default private profile writes no source
 recording; minimal packs retain only the embedding and consent/provenance, while
