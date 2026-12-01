@@ -107,8 +107,31 @@ impl ModelBundle {
     /// # Errors
     ///
     /// [`FttsError::ModelNotFound`] naming the exact missing file, so a partial download is
-    /// diagnosable without guessing which of the four is absent.
+    /// diagnosable without guessing which resource is absent.
     pub fn resolve(model: &Path) -> Result<Self, FttsError> {
+        let bundle = Self::resolve_for_enrollment(model)?;
+        for (label, path) in [
+            ("codec checkpoint", &bundle.codec),
+            ("tokenizer vocabulary", &bundle.root.join("vocab.json")),
+            ("tokenizer merges", &bundle.root.join("merges.txt")),
+            ("tokenizer config", &bundle.root.join("tokenizer_config.json")),
+        ] {
+            if !path.is_file() {
+                return Err(FttsError::ModelNotFound(format!(
+                    "{label} is missing at {}; `ftts say` needs a complete model directory \
+                     ({CANONICAL_MODEL_BASENAME} or model.safetensors, \
+                     speech_tokenizer/model.safetensors, \
+                     vocab.json, merges.txt, tokenizer_config.json)",
+                    path.display()
+                )));
+            }
+        }
+        Ok(bundle)
+    }
+
+    /// Locate the speaker weights without requiring synthesis tokenizer files or a codec.
+    /// QUALITY callers must also check the codec after resolving the conditioning mode.
+    pub(crate) fn resolve_for_enrollment(model: &Path) -> Result<Self, FttsError> {
         let is_directory = model.is_dir();
         if !is_directory && !model.is_file() {
             return Err(FttsError::ModelNotFound(format!(
@@ -144,26 +167,12 @@ impl ModelBundle {
             root.join("model.safetensors")
         };
         let codec = root.join("speech_tokenizer/model.safetensors");
-        let (main_label, main_path) = match canonical_main.as_ref() {
-            Some(path) => ("canonical talker artifact", path),
-            None => ("talker checkpoint", &main),
-        };
-        for (label, path) in [
-            (main_label, main_path),
-            ("codec checkpoint", &codec),
-            ("tokenizer vocabulary", &root.join("vocab.json")),
-            ("tokenizer merges", &root.join("merges.txt")),
-            ("tokenizer config", &root.join("tokenizer_config.json")),
-        ] {
-            if !path.is_file() {
-                return Err(FttsError::ModelNotFound(format!(
-                    "{label} is missing at {}; `ftts say` needs a complete model directory \
-                     ({CANONICAL_MODEL_BASENAME} or model.safetensors, \
-                     speech_tokenizer/model.safetensors, \
-                     vocab.json, merges.txt, tokenizer_config.json)",
-                    path.display()
-                )));
-            }
+        let selected_main = canonical_main.as_deref().unwrap_or(&main);
+        if !selected_main.is_file() {
+            return Err(FttsError::ModelNotFound(format!(
+                "model weights are missing at {}; supply {CANONICAL_MODEL_BASENAME}, model.safetensors or an explicit checkpoint",
+                selected_main.display()
+            )));
         }
         Ok(Self {
             root,
@@ -171,6 +180,16 @@ impl ModelBundle {
             canonical_main,
             codec,
         })
+    }
+
+    pub(crate) fn require_enrollment_codec(&self) -> Result<(), FttsError> {
+        if self.codec.is_file() {
+            return Ok(());
+        }
+        Err(FttsError::ModelNotFound(format!(
+            "QUALITY enrollment requires speech encoder weights at {}; supply the codec checkpoint or explicitly choose --mode quick",
+            self.codec.display()
+        )))
     }
 
     /// The resident protocol selects only a directory, so it cannot represent an
@@ -3731,6 +3750,49 @@ mod tests {
             fs::write(dir.join(name), []).expect("bundle fixture file");
         }
         dir
+    }
+
+    #[test]
+    fn encoder_only_installations_resolve_by_conditioning_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "ftts-encoder-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        assert!(ModelBundle::resolve_for_enrollment(&dir).is_err());
+        let raw = dir.join("model.safetensors");
+        fs::write(&raw, []).unwrap();
+        let quick = ModelBundle::resolve_for_enrollment(&dir).unwrap();
+        assert_eq!(quick.main, raw);
+        assert!(quick.canonical_main.is_none());
+        let missing = quick.require_enrollment_codec().unwrap_err();
+        assert!(matches!(missing, FttsError::ModelNotFound(_)));
+        assert!(
+            missing
+                .to_string()
+                .contains("speech_tokenizer/model.safetensors")
+        );
+
+        let artifact = dir.join(CANONICAL_MODEL_BASENAME);
+        fs::write(&artifact, []).unwrap();
+        let quality = ModelBundle::resolve_for_enrollment(&dir).unwrap();
+        assert_eq!(quality.canonical_main.as_ref(), Some(&artifact));
+        assert!(
+            ModelBundle::resolve_for_enrollment(&raw)
+                .unwrap()
+                .canonical_main
+                .is_none()
+        );
+        fs::create_dir(dir.join("speech_tokenizer")).unwrap();
+        fs::write(&quality.codec, []).unwrap();
+        quality.require_enrollment_codec().unwrap();
+        // Synthesis and audition still need the text tokenizer even when both encoders exist.
+        let missing = ModelBundle::resolve(&dir).unwrap_err();
+        assert!(missing.to_string().contains("vocab.json"));
     }
 
     #[test]

@@ -341,6 +341,10 @@ Choose `--voice-pack minimal --mode quick` for just the embedding plus consent/p
 minimal packs omit the transcript, codec tokens, recording, and signal diagnostics. QUALITY needs
 ICL features, so `--mode quality --voice-pack minimal` is rejected before encoding.
 
+For an enrollment-only installation, QUICK needs the speaker weights from the main
+`.fttsq` or safetensors checkpoint. QUALITY also needs `speech_tokenizer/model.safetensors`
+alongside it. You can leave the text tokenizer files out of an enrollment-only installation.
+
 Transcript checks run before the enrollment encoders. Explicit `--mode quality` requires a
 nonempty, locally plausible transcript and warns when no recognizer checked it; correct a failed
 transcript or choose `--mode quick` explicitly. AUTO selects ICL only when an optional

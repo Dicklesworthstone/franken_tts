@@ -3546,7 +3546,7 @@ fn run_enroll(
         resolve_enroll_pack_mode(args.mode, None, privacy)?;
     }
     let model = resolve_model(args.model.as_deref(), environment)?;
-    let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
+    let bundle = synth::ModelBundle::resolve_for_enrollment(Path::new(&model))?;
     let output = match (&args.output, args.default) {
         (Some(path), false) => path.clone(),
         (None, true) => bundle.root.join("default.ftvoice"),
@@ -3629,6 +3629,9 @@ fn run_enroll(
         assess_enrollment_transcript(args, text, raw_pcm.len(), speech_samples as f64 / 24_000.0)
     });
     let resolved = resolve_enroll_pack_mode(args.mode, assessment.as_ref(), privacy)?;
+    if matches!(resolved, ResolvedEnrollMode::Quality) {
+        bundle.require_enrollment_codec()?;
+    }
     match &resolved {
         ResolvedEnrollMode::Quick { reason } => style::warn(
             stdout,
@@ -3720,15 +3723,13 @@ fn run_enroll(
     // embedding came from, so one pack conditions one voice, not two.
     let (codec_codes, pack_transcript) = match resolved {
         ResolvedEnrollMode::Quality => {
-            let encoder = ftts_model_qwen::speech_encoder::SpeechEncoder::load(
-                &bundle.root.join("speech_tokenizer/model.safetensors"),
-            )
-            .map_err(|error| {
-                FttsError::Input(format!(
-                    "quality-mode enrollment needs the codec encoder \
+            let encoder = ftts_model_qwen::speech_encoder::SpeechEncoder::load(&bundle.codec)
+                .map_err(|error| {
+                    FttsError::Input(format!(
+                        "quality-mode enrollment needs the codec encoder \
                      (speech_tokenizer/model.safetensors): {error}"
-                ))
-            })?;
+                    ))
+                })?;
             let codes = encoder.encode_24khz_pcm(&cleaned_pcm).map_err(|error| {
                 FttsError::Input(format!("cannot encode reference to codec tokens: {error}"))
             })?;
