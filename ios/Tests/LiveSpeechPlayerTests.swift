@@ -177,6 +177,32 @@ final class LiveSpeechPlayerTests: XCTestCase {
         XCTAssertEqual(gate.queuedSamples, 0)
     }
 
+    func testAsyncDrainTimesOutWithoutAnyAudioCompletion() async throws {
+        let gate = try LivePlaybackGate(maximumSamples: 1, stallTimeout: 0.03)
+        _ = try gate.reserve(1)
+        let returned = expectation(description: "stalled drain returned")
+        let results = PlaybackResults()
+        let task = Task.detached {
+            do {
+                try await gate.waitUntilFinished()
+                results.append(.success(()))
+            } catch {
+                results.append(.failure(error))
+            }
+            returned.fulfill()
+        }
+        defer {
+            task.cancel()
+            gate.fail(CancellationError())
+        }
+        await fulfillment(of: [returned], timeout: 2)
+        guard case .failure(let error)? = results.first else {
+            return XCTFail("A drain must fail when the device stops completing buffers")
+        }
+        XCTAssertEqual(error as? LiveSpeechPlaybackError, .stalled)
+        XCTAssertEqual(gate.queuedSamples, 0)
+    }
+
     func testOutputFailureIsPreservedForProducerAndDrain() throws {
         let gate = try LivePlaybackGate(maximumSamples: 4)
         let reservation = try gate.reserve(4)

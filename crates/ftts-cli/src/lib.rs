@@ -725,7 +725,7 @@ fn assess_enrollment_transcript(
     if report.unit_count == 0 {
         return report;
     }
-    match request_enrollment_recognition(args, text, sample_count) {
+    match request_enrollment_recognition(args, text, sample_count, None) {
         Ok(response) => assess_transcript(text, speech_duration_s, Some(&response)),
         Err(message) => {
             report.accepted = false;
@@ -743,13 +743,23 @@ fn request_enrollment_recognition(
     args: &EnrollArgs,
     text: &str,
     sample_count: usize,
+    selected_pcm: Option<&[f32]>,
 ) -> Result<VerifierResponse, String> {
     let executable = args
         .transcript_verifier
         .as_deref()
         .ok_or("transcription requires --transcript-verifier")?;
-    let audio_path = args
-        .reference_audio
+    let selected = selected_pcm
+        .map(transcript_verifier::TemporaryReference::from_pcm)
+        .transpose()?;
+    let selected_source = selected
+        .as_ref()
+        .map(|reference| reference_source::ReferenceSource::capture(reference.path()))
+        .transpose()
+        .map_err(|error| format!("cannot fingerprint selected reference: {error}"))?;
+    let audio_path = selected
+        .as_ref()
+        .map_or(args.reference_audio.as_path(), |reference| reference.path())
         .canonicalize()
         .map_err(|error| format!("cannot resolve reference path for verifier: {error}"))?;
     let audio_path = audio_path
@@ -760,15 +770,22 @@ fn request_enrollment_recognition(
         schema_version: VERIFIER_SCHEMA_VERSION,
         audio_path,
         sample_rate_hz: 24_000,
-        sample_count: sample_count as u64,
+        sample_count: selected_pcm.map_or(sample_count, <[f32]>::len) as u64,
         transcript: text.to_owned(),
         language: reference_language(args),
     };
-    transcript_verifier::verify(
+    let result = transcript_verifier::verify(
         executable,
         &request,
         std::time::Duration::from_millis(args.verifier_timeout_ms.unwrap_or(30_000)),
-    )
+    );
+    if let Some(source) = selected_source {
+        source
+            .verified_digest()
+            .map_err(|error| format!("selected reference changed during transcription: {error}"))?;
+    }
+    // The selected WAV guard stays alive until the helper has exited and its input is checked.
+    result
 }
 
 fn prepare_enrollment_transcript(
@@ -776,6 +793,7 @@ fn prepare_enrollment_transcript(
     supplied: Option<String>,
     sample_count: usize,
     speech_duration_s: f64,
+    selected_pcm: Option<&[f32]>,
 ) -> (Option<String>, Option<TranscriptReport>) {
     if !args.transcribe {
         let assessment = supplied
@@ -783,7 +801,7 @@ fn prepare_enrollment_transcript(
             .map(|text| assess_enrollment_transcript(args, text, sample_count, speech_duration_s));
         return (supplied, assessment);
     }
-    match request_enrollment_recognition(args, "", sample_count) {
+    match request_enrollment_recognition(args, "", sample_count, selected_pcm) {
         Ok(response) => {
             let report = assess_transcription(&response, speech_duration_s);
             (Some(response.recognized_transcript), Some(report))
@@ -869,11 +887,12 @@ struct EnrollArgs {
     #[arg(long, value_enum, default_value_t = EnrollMode::Auto)]
     mode: EnrollMode,
 
-    /// Enroll the best six-second excerpt for transcript-free conditioning. If none
+    /// Enroll the best six-second excerpt. If none
     /// qualifies in a longer recording, try three-second excerpts.
     /// Short recordings and recordings without a suitable window use the whole file.
+    /// Pair with --transcribe and --transcript-verifier for QUALITY conditioning.
     /// Preview the candidates with `ftts voice segments REFERENCE_AUDIO`.
-    #[arg(long, conflicts_with_all = ["transcript_text", "transcript_file", "transcript_verifier", "transcribe"])]
+    #[arg(long, conflicts_with_all = ["transcript_text", "transcript_file"])]
     select_segment: bool,
 
     /// Reference transcript text, verbatim (quality path / AUTO input). The ICL prompt
@@ -892,7 +911,8 @@ struct EnrollArgs {
     transcribe: bool,
 
     /// Local executable that verifies the reference transcript over versioned JSON stdin/stdout.
-    /// It receives the recording path; no shell or network service is invoked by ftts.
+    /// It receives the recording path (a private temporary WAV for a selected excerpt);
+    /// no shell or network service is invoked by ftts.
     #[arg(long, value_name = "PATH")]
     transcript_verifier: Option<PathBuf>,
 
@@ -3645,9 +3665,12 @@ fn run_enroll(
                 .to_owned(),
         ));
     }
-    if args.select_segment && args.mode == EnrollMode::Quality {
+    if args.select_segment
+        && !args.transcribe
+        && (args.mode == EnrollMode::Quality || args.transcript_verifier.is_some())
+    {
         return Err(FttsError::Usage(
-            "--select-segment supports transcript-free enrollment; for QUALITY, supply the exact clip and its transcript".to_owned(),
+            "--select-segment requires --transcribe with --transcript-verifier to obtain words from the exact excerpt for QUALITY; use --mode quick for transcript-free enrollment".to_owned(),
         ));
     }
     let started = std::time::Instant::now();
@@ -3740,6 +3763,7 @@ fn run_enroll(
         transcript,
         raw_pcm.len(),
         speech_samples as f64 / 24_000.0,
+        (!candidates.is_empty()).then_some(raw_pcm.as_slice()),
     );
     let source_hash = source.verified_digest()?;
     let resolved = resolve_enroll_pack_mode(args.mode, assessment.as_ref(), privacy)?;
@@ -7369,11 +7393,7 @@ mod tests {
 
     #[test]
     fn selection_keeps_transcripts_aligned() {
-        for transcript in [
-            "--transcript-text",
-            "--transcript-file",
-            "--transcript-verifier",
-        ] {
+        for transcript in ["--transcript-text", "--transcript-file"] {
             assert!(
                 Cli::try_parse_from([
                     "ftts",
@@ -7386,24 +7406,25 @@ mod tests {
                 .is_err()
             );
         }
-        let cli = Cli::parse_from([
-            "ftts",
-            "enroll",
-            "ref.wav",
-            "--select-segment",
-            "--mode",
-            "quality",
-        ]);
-        let err = dispatch(
-            cli,
-            &Environment::default(),
-            &mut &[][..],
-            &mut Vec::new(),
-            &mut Vec::new(),
-            IoCapabilities::default(),
-        )
-        .unwrap_err();
-        assert!(matches!(err, FttsError::Usage(_)));
+        for unpaired in [
+            ["--mode", "quality"],
+            ["--transcript-verifier", "/selected/recognizer"],
+        ] {
+            let mut argv = vec!["ftts", "enroll", "ref.wav", "--select-segment"];
+            argv.extend(unpaired);
+            let err = dispatch(
+                Cli::parse_from(argv),
+                &Environment::default(),
+                &mut &[][..],
+                &mut Vec::new(),
+                &mut Vec::new(),
+                IoCapabilities::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, FttsError::Usage(ref message) if message.contains("--transcribe"))
+            );
+        }
     }
 
     #[test]
@@ -7775,7 +7796,8 @@ mod tests {
             std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
             let supplied = read_enrollment_transcript(&args, VoicePackProfile::Private).unwrap();
             assert!(supplied.is_none());
-            let (transcript, report) = prepare_enrollment_transcript(&args, supplied, 72_000, 3.0);
+            let (transcript, report) =
+                prepare_enrollment_transcript(&args, supplied, 72_000, 3.0, None);
             assert_eq!(transcript.as_deref(), Some(recognized));
             let report = report.unwrap();
             assert_eq!(report.evidence, TranscriptEvidence::ExternalTranscription);
@@ -7800,7 +7822,7 @@ mod tests {
             );
         }
         std::fs::write(&verifier, "#!/bin/sh\ncat >/dev/null\nprintf 'malformed'\n").unwrap();
-        let (transcript, report) = prepare_enrollment_transcript(&args, None, 72_000, 3.0);
+        let (transcript, report) = prepare_enrollment_transcript(&args, None, 72_000, 3.0, None);
         assert!(transcript.is_none());
         let report = report.unwrap();
         assert!(
@@ -7826,7 +7848,6 @@ mod tests {
         for supplied in [
             vec!["--transcript-text", "manual words"],
             vec!["--transcript-file", "manual.txt"],
-            vec!["--select-segment"],
         ] {
             let mut argv = base.to_vec();
             argv.extend(["--transcript-verifier", "/selected/recognizer"]);
@@ -7835,6 +7856,7 @@ mod tests {
         }
         let mut argv = base.to_vec();
         argv.extend(["--transcript-verifier", "/selected/recognizer"]);
+        argv.push("--select-segment");
         let cli = Cli::parse_from(argv);
         let Command::Enroll(mut args) = cli.command else {
             panic!("enroll args")
@@ -7855,6 +7877,181 @@ mod tests {
             .unwrap_err();
             assert!(matches!(error, FttsError::Usage(ref message)
                 if message.contains("--transcribe requires auto or quality mode")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_transcription_reads_the_exact_excerpt_and_releases_its_recording() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("ftts-selected-transcribe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recording = dir.join("source.wav");
+        let mut source_pcm = vec![1.0; 6 * 24_000];
+        source_pcm.extend((0..6 * 24_000).map(|i| {
+            if i % 24_000 < 16_000 {
+                (i as f32 * 0.04).sin() * 0.3
+            } else {
+                0.0
+            }
+        }));
+        let original = ftts_core::audio::encode_reference_wav(&source_pcm, 24_000).unwrap();
+        std::fs::write(&recording, &original).unwrap();
+        let candidates = segments::ranked(&source_pcm);
+        let chosen = candidates.first().unwrap();
+        assert_eq!((chosen.start_sample, chosen.end_sample), (144_000, 288_000));
+        let excerpt = &source_pcm[chosen.start_sample as usize..chosen.end_sample as usize];
+        let original_source = reference_source::ReferenceSource::capture(&recording).unwrap();
+
+        let verifier = dir.join("recognize");
+        // The fixture's generated paths contain no JSON escapes. The copied input lets the
+        // parent inspect exactly what the helper opened after the private staging file is gone.
+        std::fs::write(
+            &verifier,
+            concat!(
+                "#!/bin/sh\nset -eu\ncd -- \"$(dirname -- \"$0\")\"\n",
+                "request=$(cat)\nprintf '%s' \"$request\" > request.json\n",
+                "path=$(printf '%s' \"$request\" | sed -n 's/.*\"audio_path\":\"\\([^\"]*\\)\".*/\\1/p')\n",
+                "cp -- \"$path\" observed.wav\n",
+                "printf '%s\\n' '{\"schema_version\":1,\"recognized_transcript\":\"Bonjour, voici les mots du passage choisi.\",\"confidence\":0.99}'\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli::parse_from([
+            "ftts",
+            "enroll",
+            recording.to_str().unwrap(),
+            "--select-segment",
+            "--transcribe",
+            "--transcript-verifier",
+            verifier.to_str().unwrap(),
+            "--language",
+            "fr",
+        ]);
+        let Command::Enroll(args) = cli.command else {
+            panic!("enroll args")
+        };
+        let (transcript, report) =
+            prepare_enrollment_transcript(&args, None, excerpt.len(), 4.0, Some(excerpt));
+        assert_eq!(
+            transcript.as_deref(),
+            Some("Bonjour, voici les mots du passage choisi.")
+        );
+        let report = report.unwrap();
+        assert!(report.is_recognition_backed(), "{report:?}");
+        assert!(matches!(
+            resolve_enroll_mode(EnrollMode::Auto, Some(&report)).unwrap(),
+            ResolvedEnrollMode::Quality
+        ));
+        assert!(resolve_enroll_mode(EnrollMode::Quality, Some(&report)).is_ok());
+        let request: VerifierRequest =
+            serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
+        assert_eq!(request.sample_count, 144_000);
+        assert_eq!(request.sample_rate_hz, 24_000);
+        assert_eq!(request.language.as_deref(), Some("french"));
+        assert!(request.transcript.is_empty());
+        assert_ne!(
+            Path::new(&request.audio_path),
+            recording.canonicalize().unwrap()
+        );
+        assert!(!Path::new(&request.audio_path).exists());
+        assert_eq!(
+            synth::decode_reference_audio(&dir.join("observed.wav")).unwrap(),
+            excerpt
+        );
+        assert_eq!(
+            original_source.verified_digest().unwrap(),
+            ftts_artifacts::sha256::hex_digest(&original)
+        );
+        assert_eq!(std::fs::read(&recording).unwrap(), original);
+
+        // When discovery keeps the whole recording, the existing original-path protocol stays
+        // intact, including source-bound ASR sidecars. No selected WAV is needed.
+        let (_, report) = prepare_enrollment_transcript(&args, None, source_pcm.len(), 8.0, None);
+        assert!(report.unwrap().is_recognition_backed());
+        let request: VerifierRequest =
+            serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
+        assert_eq!(
+            Path::new(&request.audio_path),
+            recording.canonicalize().unwrap()
+        );
+        assert_eq!(request.sample_count, source_pcm.len() as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_transcription_refuses_changed_or_failed_helpers_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ftts-selected-transcribe-failures-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recording = dir.join("source.wav");
+        std::fs::write(&recording, b"the original source must never be staged over").unwrap();
+        let verifier = dir.join("recognize");
+        let cli = Cli::parse_from([
+            "ftts",
+            "enroll",
+            recording.to_str().unwrap(),
+            "--select-segment",
+            "--transcribe",
+            "--transcript-verifier",
+            verifier.to_str().unwrap(),
+        ]);
+        let Command::Enroll(mut args) = cli.command else {
+            panic!("enroll args")
+        };
+        let excerpt = vec![0.1; 72_000];
+        for (behavior, expected) in [
+            (
+                "printf 'changed audio' > \"$path\"\nprintf '%s' '{\"schema_version\":1,\"recognized_transcript\":\"These words should never be accepted.\",\"confidence\":0.99}'",
+                "changed during transcription",
+            ),
+            ("printf 'not json'", "invalid verifier JSON"),
+            ("while :; do :; done", "deadline"),
+            // An original recording's sidecar is never silently attached to a different clip.
+            ("test -f \"$path.asr.json\" || exit 7", "verifier failed"),
+        ] {
+            std::fs::write(
+                recording.with_extension("wav.asr.json"),
+                b"an ASR sidecar for the full source",
+            )
+            .unwrap();
+            std::fs::write(
+                &verifier,
+                format!(
+                    "#!/bin/sh\nset -eu\ncd -- \"$(dirname -- \"$0\")\"\nrequest=$(cat)\nprintf '%s' \"$request\" > request.json\npath=$(printf '%s' \"$request\" | sed -n 's/.*\"audio_path\":\"\\([^\"]*\\)\".*/\\1/p')\n{behavior}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+            args.verifier_timeout_ms = Some(if expected == "deadline" { 300 } else { 3_000 });
+            let original_source = reference_source::ReferenceSource::capture(&recording).unwrap();
+            let (transcript, report) =
+                prepare_enrollment_transcript(&args, None, excerpt.len(), 3.0, Some(&excerpt));
+            assert!(transcript.is_none());
+            let report = report.unwrap();
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.code == TranscriptIssueCode::VerifierFailure
+                        && issue.message.contains(expected)
+                }),
+                "{report:?}"
+            );
+            assert!(matches!(
+                resolve_enroll_mode(EnrollMode::Auto, Some(&report)).unwrap(),
+                ResolvedEnrollMode::Quick { .. }
+            ));
+            assert!(resolve_enroll_mode(EnrollMode::Quality, Some(&report)).is_err());
+            let request: VerifierRequest =
+                serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
+            assert!(!Path::new(&request.audio_path).exists(), "{expected}");
+            original_source.verified_digest().unwrap();
         }
     }
 

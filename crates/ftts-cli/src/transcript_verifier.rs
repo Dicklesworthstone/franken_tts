@@ -1,10 +1,12 @@
 //! Explicitly selected local transcript verifier: one JSON request on stdin, one response on
-//! stdout. No shell interprets paths/text, and no transcript or recording is staged to disk.
+//! stdout. No shell interprets paths/text. Selected excerpts use a bounded, private WAV that
+//! is removed after the helper finishes; ordinary requests read the original recording.
 //! Input, stdout, stderr and process exit all share one deadline.
 
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,70 @@ use ftts_core::transcript::{VERIFIER_SCHEMA_VERSION, VerifierRequest, VerifierRe
 const MAX_REQUEST_BYTES: usize = 512 * 1024;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
+
+/// The recognizer must hear precisely the selected PCM, not the rest of the source recording.
+/// Float WAV preserves those samples without quantization, resampling, or another decoder.
+pub(crate) struct TemporaryReference {
+    path: PathBuf,
+}
+
+impl TemporaryReference {
+    pub(crate) fn from_pcm(pcm: &[f32]) -> Result<Self, String> {
+        // Discovery currently selects six or three seconds. Keep this allocation bounded even
+        // if a future caller accidentally supplies a whole recording instead of its excerpt.
+        const MAX_SAMPLES: usize = 12 * 24_000;
+        if pcm.is_empty() || pcm.len() > MAX_SAMPLES {
+            return Err(
+                "selected reference must contain at most twelve seconds of audio".to_owned(),
+            );
+        }
+        let wav = ftts_core::audio::encode_reference_wav(pcm, 24_000)
+            .map_err(|error| format!("cannot encode selected reference: {error}"))?;
+        let dir = crate::synth::private_staging_dir().map_err(|error| {
+            format!("cannot create selected-reference staging directory: {error}")
+        })?;
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..64 {
+            let path = dir.join(format!(
+                "ftts-transcribe-{}-{}.wav",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = match options.open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!("cannot stage selected reference: {error}"));
+                }
+            };
+            // Own cleanup immediately after exclusive creation, including partial writes.
+            let reference = Self { path };
+            let written = file.write_all(&wav);
+            // Windows also needs the handle closed before the guard can remove the file.
+            drop(file);
+            written.map_err(|error| format!("cannot write selected reference: {error}"))?;
+            return Ok(reference);
+        }
+        Err("cannot reserve a unique selected-reference staging file".to_owned())
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TemporaryReference {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 struct VerifierChild(Child);
 
@@ -185,6 +251,32 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn selected_reference_is_private_lossless_bounded_and_removed_on_drop() {
+        let pcm = [0.0, -0.0, f32::MIN_POSITIVE, -0.987_654_3, 1.01];
+        let reference = TemporaryReference::from_pcm(&pcm).unwrap();
+        let path = reference.path().to_owned();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let decoded = crate::synth::decode_reference_audio(&path).unwrap();
+        assert_eq!(
+            decoded
+                .iter()
+                .map(|sample| sample.to_bits())
+                .collect::<Vec<_>>(),
+            pcm.iter()
+                .map(|sample| sample.to_bits())
+                .collect::<Vec<_>>()
+        );
+        drop(reference);
+        assert!(!path.exists());
+        assert!(TemporaryReference::from_pcm(&[]).is_err());
+        assert!(TemporaryReference::from_pcm(&[f32::NAN]).is_err());
+        assert!(TemporaryReference::from_pcm(&vec![0.0; 12 * 24_000 + 1]).is_err());
+    }
 
     fn request() -> VerifierRequest {
         VerifierRequest {

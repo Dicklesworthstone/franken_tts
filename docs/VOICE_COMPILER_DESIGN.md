@@ -104,9 +104,10 @@ transcript unchanged.
 
 `ftts enroll --transcribe --transcript-verifier /path/to/recognizer` obtains the words from the
 selected local recognizer. This supports AUTO and QUALITY with private or portable packs. It
-conflicts with supplied transcript text/files and automatic excerpt selection, so the recognizer
-always sees the entire recording that supplies the voice. The returned words are kept verbatim
-in an accepted QUALITY pack, including case, punctuation and whitespace.
+conflicts with supplied transcript text/files. Add `--select-segment` to recognize only the chosen
+excerpt from a longer recording and use that same excerpt for speaker and codec encoding. The
+returned words are kept verbatim in an accepted QUALITY pack, including case, punctuation and
+whitespace. Automatic selection still conflicts with manually supplied whole-recording transcripts.
 
 Transcription uses the same size, duration, repetition and confidence limits. The assessment
 records `external_transcription` and leaves its comparison field empty. A supplied transcript
@@ -133,9 +134,15 @@ Request version 1:
 }
 ```
 
-The path names the original container; rate/count describe its decoded mono enrollment audio before
-cleanup. The helper opens the original container itself. `language` carries the enrollment's
-language hint, or null when automatic detection is selected.
+The path normally names the original container; rate/count describe its decoded mono enrollment
+audio before cleanup. With `--select-segment --transcribe`, a selected excerpt instead supplies a
+private temporary mono 24 kHz IEEE-float WAV containing exactly the selected samples, without
+quantization or cleanup. Its count describes that excerpt, and the helper must recognize this
+path rather than the original source. The file is bounded to twelve seconds (discovery currently
+selects six or three), hashed before and after the helper, and removed after success, error or
+timeout. The original container is also checked for changes, and the voice pack retains its hash
+and source-timeline excerpt coordinates. When discovery uses the complete recording, the original
+path protocol applies. `language` carries the enrollment's language hint, or null for auto detection.
 
 With `--transcribe`, the v1 request carries `"transcript": ""`. The companion recognizes the source
 without a supplied transcript to compare. The response uses the same schema below. Existing
@@ -169,7 +176,8 @@ uses two bounded rows. Transport caps are 512 KiB request, 256 KiB stdout, 16 Ki
 30-second deadline (`--verifier-timeout-ms`, 1–300000). The deadline includes blocked input, output
 collection and process exit; failure kills/reaps the direct helper. Helpers own their subprocesses
 and must not leave inherited pipes open; this is not process-tree containment. The adapter stages
-neither recordings nor transcripts to disk.
+no transcript to disk. Only explicitly selected excerpts need the private temporary recording
+described above; ordinary transcription and verification open the original file.
 
 ### Reference companion for precomputed recognition
 
@@ -179,6 +187,11 @@ The sidecar contains `audio_sha256`, `recognized_transcript`, `confidence`, and 
 `alignment_confidence`; the hash must match the exact source recording. `--recognition-json PATH`
 selects a different sidecar when used through a wrapper. Normal verification only reads its inputs
 and emits the response. `--self-test` exercises the protocol without neural weights.
+
+A sidecar for the entire original recording cannot transcribe a selected excerpt. For
+`--select-segment --transcribe`, use a recognizer that opens the supplied temporary WAV. The sidecar
+adapter will reject a missing excerpt sidecar or a source hash that does not match that WAV; it
+does not fall back to the original recording's words.
 
 ```bash
 ftts enroll reference.wav -o voice.ftvoice --mode auto \
@@ -194,7 +207,7 @@ The seeded-defect, subprocess deadline/failure, and AUTO/QUALITY integration tes
 screening and fallback behavior. They do not establish audible clone quality; that still requires
 the enrollment campaign's oracle and listening evidence.
 
-## Selecting a transcript-free reference excerpt
+## Selecting a reference excerpt
 
 `ftts voice segments recording.wav` previews candidates without loading weights.
 `ftts enroll recording.wav --select-segment --mode quick -o speaker.ftvoice`
@@ -205,6 +218,18 @@ alternatives, also printed by `ftts voice inspect`. Coordinates are exclusive-en
 sample ranges on the decoded mono 24 kHz source timeline. The ordinary speech
 activity regions remain relative to the enrolled audio. Minimal packs omit the recipe.
 
+For QUALITY conditioning from a longer recording, recognize the selected excerpt directly:
+
+```bash
+ftts enroll recording.wav --select-segment --transcribe --mode quality \
+  --transcript-verifier /path/to/local-recognizer -o speaker.ftvoice
+```
+
+The recognizer hears exactly the excerpt whose cleaned PCM supplies the speaker embedding and
+codec tokens. A QUALITY request refuses failed recognition before encoder work; AUTO warns and
+falls back to QUICK. Selection without `--transcribe` remains transcript-free. Manually supplied
+transcripts require preparing an exact audio/text pair before enrollment.
+
 The selector scans six-second windows on a three-second hop and includes the final
 window at the end of the file. If none qualifies in a recording longer than six seconds,
 it tries three-second windows. A rolling count chooses the least-clipped start within
@@ -213,10 +238,9 @@ require two seconds of detected activity and exclude windows with at least 2% sa
 are ranked by active duration, clipping, estimated SNR, sustained tonality, and
 reverberation, with earlier windows winning tied scores. The score (0–10,000) ranks
 signal properties only. `ftts voice audition` can render the candidates for comparison.
-Speaker separation and calibration against listener preferences remain open. Short inputs and recordings with no
-eligible window use the existing whole-recording path and its diagnostics. QUALITY
-and whole-recording transcripts require an exact audio/text pair; use the preview
-to choose an excerpt and supply a matching transcript when preparing an ICL pack.
+Speaker separation and calibration against listener preferences remain open. Short inputs and
+recordings with no eligible window use the existing whole-recording path and its diagnostics;
+with `--transcribe`, the recognizer then sees that complete recording.
 
 ## Cache-key tuple
 

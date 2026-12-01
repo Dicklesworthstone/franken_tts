@@ -1,4 +1,4 @@
-//! Opt-in signal-based selection for transcript-free enrollment.
+//! Opt-in signal-based reference selection for QUICK or transcribed QUALITY enrollment.
 //! Candidate coordinates refer to decoded mono 24 kHz audio, before cleanup.
 
 use crate::{diagnostics, synth};

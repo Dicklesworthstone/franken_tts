@@ -384,6 +384,20 @@ ftts enroll reference.wav -o me.ftvoice --transcribe \
 The supplied sidecar adapter also supports this command when an independent ASR result already
 exists at `reference.wav.asr.json`. Transcription requires a private or portable pack.
 
+For a longer recording, select a cleaner excerpt and recognize its words in one enrollment:
+
+```bash
+ftts enroll recording.wav --select-segment --transcribe --mode quality \
+  --transcript-verifier /path/to/local-recognizer -o me.ftvoice
+```
+
+The recognizer receives a private temporary WAV of the exact selected samples. The speaker
+embedding and codec tokens use that same excerpt, while the pack retains the original source
+hash and excerpt coordinates. The temporary WAV is removed after recognition, including failures
+and timeouts. Use a recognizer that reads the supplied audio path; a precomputed transcript or ASR
+sidecar for the entire recording cannot supply the words of an automatically selected excerpt.
+
+
 A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). Both buffered and raw `ftts say` requests can reuse the resident model with quality packs. Requests larger than the resident protocol’s 1 MiB limit synthesize in-process. A listening-based comparison of ICL against x-vector cloning is still open.
 
 ### Compare reference excerpts by listening
