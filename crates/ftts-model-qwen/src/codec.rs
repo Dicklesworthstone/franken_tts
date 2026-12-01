@@ -1174,11 +1174,45 @@ pub fn causal_conv1d(
     dilation: usize,
     output: &mut [f32],
 ) {
+    causal_conv1d_suffix(
+        input,
+        frames,
+        0,
+        input_channels,
+        weight,
+        bias,
+        output_channels,
+        kernel,
+        dilation,
+        output,
+    );
+}
+
+/// Evaluate only the requested output rows, retaining the full input's causal context.
+///
+/// Unfolding a suffix keeps every row's `[input_channel, tap]` reduction unchanged, including
+/// left-padding zeros. This is safe for the scalar-order kernels; callers using a platform BLAS
+/// must separately preserve its row-count-dependent arithmetic contract.
+#[allow(clippy::too_many_arguments)]
+fn causal_conv1d_suffix(
+    input: &[f32],
+    frames: usize,
+    first_output: usize,
+    input_channels: usize,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    output_channels: usize,
+    kernel: usize,
+    dilation: usize,
+    output: &mut [f32],
+) {
     assert_eq!(
         input.len(),
         frames * input_channels,
         "causal conv input shape"
     );
+    assert!(first_output <= frames, "causal conv output range");
+    let output_frames = frames - first_output;
     assert_eq!(
         weight.len(),
         output_channels * input_channels * kernel,
@@ -1186,7 +1220,7 @@ pub fn causal_conv1d(
     );
     assert_eq!(
         output.len(),
-        frames * output_channels,
+        output_frames * output_channels,
         "causal conv output shape"
     );
     assert!(
@@ -1216,9 +1250,10 @@ pub fn causal_conv1d(
     // exact. See `ftts-conformance/tests/codec_gemm_bisect.rs`, which is the probe that measured
     // this.
     let reduction = input_channels * kernel;
-    scratch::with(&scratch::IM2COL, frames * reduction, |columns| {
-        for frame in 0..frames {
-            let target = &mut columns[frame * reduction..][..reduction];
+    scratch::with(&scratch::IM2COL, output_frames * reduction, |columns| {
+        for output_frame in 0..output_frames {
+            let frame = first_output + output_frame;
+            let target = &mut columns[output_frame * reduction..][..reduction];
             for tap in 0..kernel {
                 let past = (kernel - 1 - tap) * dilation;
                 let Some(source_frame) = frame.checked_sub(past) else {
@@ -1238,7 +1273,7 @@ pub fn causal_conv1d(
         }
         causal_conv1d_gemm(
             columns,
-            frames,
+            output_frames,
             reduction,
             weight,
             bias,
@@ -1467,6 +1502,17 @@ impl CausalConvStream {
         let history_frames = self.history.len() / self.input_channels;
         let joined_frames = history_frames + frames;
         let history_len = self.history.len();
+        // The history supplies context, not new output. Scalar/packed kernels reduce each row
+        // identically regardless of M, so avoid unfolding and computing rows we would discard.
+        // Keep the existing M on Apple's fast path: Accelerate can change its reduction with
+        // the row count, even when requesting the row-invariant route on some OS versions.
+        let first_output = if cfg!(any(target_os = "macos", target_os = "ios"))
+            && !f32ref::canonical_norm_requested()
+        {
+            0
+        } else {
+            history_frames
+        };
         // Both scratch buffers are fully written before they are read: `joined` by the two
         // copies, `all` by the convolution's GEMM.
         scratch::with(
@@ -1477,11 +1523,12 @@ impl CausalConvStream {
                 joined[history_len..].copy_from_slice(input);
                 scratch::with(
                     &scratch::STREAM_OUTPUT,
-                    joined_frames * output_channels,
+                    (joined_frames - first_output) * output_channels,
                     |all| {
-                        causal_conv1d(
+                        causal_conv1d_suffix(
                             joined,
                             joined_frames,
+                            first_output,
                             self.input_channels,
                             weight,
                             bias,
@@ -1491,7 +1538,9 @@ impl CausalConvStream {
                             all,
                         );
                         output.clear();
-                        output.extend_from_slice(&all[history_frames * output_channels..]);
+                        output.extend_from_slice(
+                            &all[(history_frames - first_output) * output_channels..],
+                        );
                     },
                 );
                 let retain = ((self.kernel - 1) * self.dilation).min(joined_frames);
@@ -3006,6 +3055,141 @@ mod tests {
         stream.push(&input[2..], 3, &weight, None, 1, &mut second);
         first.extend(second);
         assert_eq!(first, offline);
+    }
+
+    #[test]
+    fn causal_conv_stream_matches_legacy_history_recomputation_bit_for_bit() {
+        let bits = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let signal = |len: usize, seed: u32| {
+            let mut state = seed;
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 8) as f32 / 8_388_608.0 - 1.0
+                })
+                .collect::<Vec<_>>()
+        };
+        const FRAMES: usize = 37;
+        for (input_channels, output_channels) in [(1, 1), (3, 5), (8, 17)] {
+            let input = signal(FRAMES * input_channels, 73);
+            let bias_values = signal(output_channels, 91);
+            for (kernel, dilation) in [(1, 1), (3, 1), (7, 1), (3, 5), (7, 5)] {
+                let weight = signal(output_channels * input_channels * kernel, 107);
+                for bias in [None, Some(bias_values.as_slice())] {
+                    for schedule in [&[1][..], &[4][..], &[0, 1, 0, 2, 4, 7, 3][..]] {
+                        let mut stream = CausalConvStream::new(input_channels, kernel, dilation);
+                        let mut history = Vec::new();
+                        let mut packet = vec![f32::NAN; output_channels];
+                        let mut collected = Vec::new();
+                        let mut consumed = 0;
+                        let mut restored = false;
+                        for requested in schedule.iter().cycle() {
+                            let frames = (*requested).min(FRAMES - consumed);
+                            let incoming = &input
+                                [consumed * input_channels..(consumed + frames) * input_channels];
+                            let history_frames = history.len() / input_channels;
+                            let mut joined = history.clone();
+                            joined.extend_from_slice(incoming);
+                            let joined_frames = history_frames + frames;
+                            let mut legacy = vec![0.0; joined_frames * output_channels];
+                            causal_conv1d(
+                                &joined,
+                                joined_frames,
+                                input_channels,
+                                &weight,
+                                bias,
+                                output_channels,
+                                kernel,
+                                dilation,
+                                &mut legacy,
+                            );
+                            stream.push(
+                                incoming,
+                                frames,
+                                &weight,
+                                bias,
+                                output_channels,
+                                &mut packet,
+                            );
+                            assert_eq!(
+                                bits(&packet),
+                                bits(&legacy[history_frames * output_channels..]),
+                                "channels={input_channels}->{output_channels}, kernel={kernel}, \
+                                 dilation={dilation}, biased={}, schedule={schedule:?}, at={consumed}",
+                                bias.is_some(),
+                            );
+                            let retain = ((kernel - 1) * dilation).min(joined_frames);
+                            history = joined[(joined_frames - retain) * input_channels..].to_vec();
+                            assert_eq!(bits(&stream.history), bits(&history));
+                            collected.extend_from_slice(&packet);
+                            consumed += frames;
+                            if !restored && consumed >= FRAMES / 2 {
+                                let mut saved = Vec::new();
+                                stream.save(&mut saved);
+                                let mut reader = saved.as_slice();
+                                let mut resumed =
+                                    CausalConvStream::new(input_channels, kernel, dilation);
+                                resumed.restore(&mut reader).expect("own convolution state");
+                                assert!(reader.is_empty());
+                                stream = resumed;
+                                restored = true;
+                            }
+                            if consumed == FRAMES {
+                                break;
+                            }
+                        }
+                        stream.push(&[], 0, &weight, bias, output_channels, &mut packet);
+                        assert!(packet.is_empty(), "an empty packet must not replay history");
+                        assert_eq!(bits(&stream.history), bits(&history));
+                        // The scalar-order routes are also independent of packet boundaries.
+                        // Apple's fast route above is compared to its unchanged legacy M.
+                        if !cfg!(any(target_os = "macos", target_os = "ios"))
+                            || f32ref::canonical_norm_requested()
+                        {
+                            let mut offline = vec![0.0; FRAMES * output_channels];
+                            causal_conv1d(
+                                &input,
+                                FRAMES,
+                                input_channels,
+                                &weight,
+                                bias,
+                                output_channels,
+                                kernel,
+                                dilation,
+                                &mut offline,
+                            );
+                            assert_eq!(bits(&collected), bits(&offline));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn causal_conv_projection_scratch_is_bounded_by_new_packet_rows() {
+        // A separate thread starts with empty TLS scratch. Growing causal context must not
+        // increase the projection rows or its unfolded input for a fixed one-frame packet.
+        std::thread::spawn(|| {
+            let mut stream = CausalConvStream::new(3, 7, 5);
+            let weight = vec![0.125; 5 * 3 * 7];
+            let mut packet = Vec::new();
+            for _ in 0..40 {
+                stream.push(&[0.2, -0.3, 0.7], 1, &weight, None, 5, &mut packet);
+                assert_eq!(packet.len(), 5);
+            }
+            assert_eq!(stream.history.len(), 30 * 3, "the full context is retained");
+            scratch::IM2COL.with(|buffer| assert_eq!(buffer.borrow().len(), 3 * 7));
+            scratch::STREAM_OUTPUT.with(|buffer| assert_eq!(buffer.borrow().len(), 5));
+        })
+        .join()
+        .expect("convolution scratch check");
     }
 
     #[test]
