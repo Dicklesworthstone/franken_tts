@@ -16,6 +16,7 @@ mod pronunciation;
 pub mod sampler;
 pub mod speaker;
 pub mod speech_encoder;
+pub mod streaming;
 pub mod surgery;
 pub mod talker;
 mod taps;

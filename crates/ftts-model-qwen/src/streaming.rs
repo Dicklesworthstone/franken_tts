@@ -1,0 +1,298 @@
+//! Native-rate PCM decoding for [`ftts_core::TtsEngine::synthesize_pcm_to`].
+//!
+//! Construct a [`QwenStreamingDecoder`] alongside the request's `QwenGenerator`,
+//! borrowing the already-loaded [`CodecCheckpoint`]. Select [`CodecConditioning`]
+//! explicitly: an ICL generator and decoder must use the same reference codes.
+//! The adapter primes the causal decoder, discards only the reference waveform,
+//! and emits generated audio unchanged. It does not trim or resample streaming PCM.
+//! Packet conversion scratch is reported to core admission. Loaded weights,
+//! persistent convolution state, and temporary model activations still require
+//! the caller's configured/measured memory policy; this is not an RSS guarantee.
+//!
+//! ```no_run
+//! use ftts_core::{
+//!     CancellationToken, EngineError, FrameGenerator, GenerationError,
+//!     PcmSynthesisResult, SynthesisRequest, TextPreparer, TtsEngine,
+//! };
+//! use ftts_model_qwen::{checkpoint::CodecCheckpoint,
+//!     streaming::{CodecConditioning, QwenStreamingDecoder}};
+//!
+//! fn speak(
+//!     engine: &TtsEngine,
+//!     request: SynthesisRequest,
+//!     preparer: &impl TextPreparer,
+//!     generator: &mut dyn FrameGenerator,
+//!     codec: &CodecCheckpoint,
+//!     reference_codes: Option<&[u32]>,
+//!     mut play: impl FnMut(&[f32]) -> Result<(), GenerationError>,
+//! ) -> Result<PcmSynthesisResult, EngineError> {
+//!     // The generator must have been configured with this same clone mode
+//!     // and, for ICL, these exact reference codes and the matching transcript.
+//!     let conditioning = match reference_codes {
+//!         None => CodecConditioning::XVector,
+//!         Some(reference_codes) => CodecConditioning::Icl { reference_codes },
+//!     };
+//!     let mut decoder = QwenStreamingDecoder::new(codec, conditioning)?;
+//!     engine.synthesize_pcm_to(
+//!         request, preparer, generator, &mut decoder, 4,
+//!         &CancellationToken::new(), &|_event| {}, None,
+//!         |samples, _frames| play(samples), // borrowed mono 24 kHz f32 PCM
+//!     )
+//! }
+//! ```
+
+use std::ops::ControlFlow;
+
+use ftts_core::{CodecDecoder, EngineError, GenerationError};
+
+use crate::{
+    checkpoint::CodecCheckpoint,
+    codec::{CODEBOOK_SIZE, CODEC_GROUPS, CodecStreamingState},
+};
+
+/// Codec history corresponding to the request's explicitly selected clone mode.
+#[derive(Clone, Copy, Debug)]
+pub enum CodecConditioning<'a> {
+    /// A fresh codec history, for x-vector conditioning.
+    XVector,
+    /// The same frame-major reference tokens used by the ICL generator.
+    /// The 30-second limit matches the public Qwen enrollment adapter.
+    Icl { reference_codes: &'a [u32] },
+}
+
+/// Maximum reference duration accepted by this library adapter, in codec frames.
+pub const MAX_REFERENCE_FRAMES: usize = crate::enrollment::MAX_REFERENCE_SECONDS
+    * ftts_core::audio::SAMPLE_RATE_HZ as usize
+    / ftts_core::audio::SAMPLES_PER_FRAME;
+
+/// A request-local streaming decoder borrowing immutable Qwen codec weights.
+///
+/// Construction validates conditioning without allocating codec state. The core
+/// engine initializes state after admission and ends it before releasing its
+/// inference lease. Reusing this adapter always starts a fresh, fully primed
+/// utterance; cancelled or failed state cannot carry into the next request.
+pub struct QwenStreamingDecoder<'a> {
+    codec: &'a CodecCheckpoint,
+    reference_codes: &'a [u32],
+    state: Option<CodecStreamingState>,
+    codes: Vec<i32>,
+}
+
+impl<'a> QwenStreamingDecoder<'a> {
+    /// Borrow loaded decoder weights and select the reference-conditioning mode.
+    ///
+    /// ICL references must contain 1..=375 complete 16-code frames with every
+    /// id below 2,048. Empty ICL conditioning is refused, not changed to x-vector.
+    pub fn new(
+        codec: &'a CodecCheckpoint,
+        conditioning: CodecConditioning<'a>,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            codec,
+            reference_codes: reference_codes(conditioning)?,
+            state: None,
+            codes: Vec::new(),
+        })
+    }
+
+    fn decode(
+        &mut self,
+        codes: &[u32],
+        frames: usize,
+        output: &mut Vec<f32>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        checkpoint()?;
+        validate_codes(codes, frames, ftts_core::audio::MAX_CODEC_PACKET_FRAMES)?;
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| codec_error("codec decoding requires a successfully begun utterance"))?;
+        copy_codes(codes, &mut self.codes)?;
+        self.codec
+            .stream_push(state, &self.codes, frames, output)
+            .map_err(|error| codec_error(error.to_string()))?;
+        checkpoint()
+    }
+}
+
+impl CodecDecoder for QwenStreamingDecoder<'_> {
+    fn codes_per_frame(&self) -> usize {
+        CODEC_GROUPS
+    }
+
+    fn packet_scratch_bytes(&self, packet_frames: usize) -> u64 {
+        // Reference conversion and packet conversion reuse this one buffer.
+        (packet_frames as u64)
+            .saturating_mul(CODEC_GROUPS as u64)
+            .max(self.reference_codes.len() as u64)
+            .max(self.codes.capacity() as u64)
+            .saturating_mul(size_of::<i32>() as u64)
+    }
+
+    fn begin_utterance(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.end_utterance();
+        checkpoint()?;
+        let mut state = self.codec.stream_state();
+        if !self.reference_codes.is_empty() {
+            copy_codes(self.reference_codes, &mut self.codes)?;
+            let mut interrupted = None;
+            let primed = self.codec.stream_prime_reference_interruptible(
+                &mut state,
+                &self.codes,
+                self.reference_codes.len() / CODEC_GROUPS,
+                || match checkpoint() {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(error) => {
+                        interrupted = Some(error);
+                        ControlFlow::Break(())
+                    }
+                },
+            );
+            self.codes.clear();
+            if let Some(error) = interrupted {
+                return Err(error);
+            }
+            if primed
+                .map_err(|error| codec_error(error.to_string()))?
+                .is_break()
+            {
+                return Err(codec_error(
+                    "reference priming stopped without a checkpoint error",
+                ));
+            }
+        }
+        checkpoint()?;
+        self.state = Some(state);
+        Ok(())
+    }
+
+    fn decode_packet(
+        &mut self,
+        codes: &[u32],
+        frames: usize,
+        output: &mut Vec<f32>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        output.clear();
+        let result = self.decode(codes, frames, output, checkpoint);
+        if result.is_err() {
+            output.clear();
+            self.end_utterance();
+        }
+        result
+    }
+
+    fn end_utterance(&mut self) {
+        self.state = None;
+        self.codes.clear();
+    }
+}
+
+fn reference_codes(conditioning: CodecConditioning<'_>) -> Result<&[u32], EngineError> {
+    match conditioning {
+        CodecConditioning::XVector => Ok(&[]),
+        CodecConditioning::Icl { reference_codes } => {
+            validate_codes(
+                reference_codes,
+                reference_codes.len() / CODEC_GROUPS,
+                MAX_REFERENCE_FRAMES,
+            )?;
+            Ok(reference_codes)
+        }
+    }
+}
+
+fn validate_codes(codes: &[u32], frames: usize, max_frames: usize) -> Result<(), EngineError> {
+    if frames == 0 || frames > max_frames || frames.checked_mul(CODEC_GROUPS) != Some(codes.len()) {
+        return Err(codec_error(format!(
+            "codec input must contain 1..={max_frames} complete {CODEC_GROUPS}-code frames"
+        )));
+    }
+    if let Some((index, code)) = codes
+        .iter()
+        .enumerate()
+        .find(|(_, code)| **code >= CODEBOOK_SIZE as u32)
+    {
+        return Err(codec_error(format!(
+            "codec code {code} at index {index} exceeds vocabulary size {CODEBOOK_SIZE}"
+        )));
+    }
+    Ok(())
+}
+
+fn copy_codes(source: &[u32], target: &mut Vec<i32>) -> Result<(), EngineError> {
+    target.clear();
+    target
+        .try_reserve_exact(source.len())
+        .map_err(|error| codec_error(format!("cannot allocate codec code scratch: {error}")))?;
+    // Every caller validates the codec vocabulary before this lossless conversion.
+    target.extend(source.iter().map(|&code| code as i32));
+    Ok(())
+}
+
+fn codec_error(message: impl Into<String>) -> EngineError {
+    EngineError::Generation(GenerationError::new(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_conditioning_is_explicit_and_matches_enrollment_limits() {
+        assert!(
+            reference_codes(CodecConditioning::XVector)
+                .unwrap()
+                .is_empty()
+        );
+        for codes in [
+            vec![],
+            vec![0; CODEC_GROUPS - 1],
+            vec![0; CODEC_GROUPS + 1],
+            vec![0; (MAX_REFERENCE_FRAMES + 1) * CODEC_GROUPS],
+            vec![CODEBOOK_SIZE as u32; CODEC_GROUPS],
+        ] {
+            assert!(
+                reference_codes(CodecConditioning::Icl {
+                    reference_codes: &codes
+                })
+                .is_err()
+            );
+        }
+        let codes = vec![CODEBOOK_SIZE as u32 - 1; MAX_REFERENCE_FRAMES * CODEC_GROUPS];
+        assert_eq!(
+            reference_codes(CodecConditioning::Icl {
+                reference_codes: &codes
+            })
+            .unwrap(),
+            codes
+        );
+        assert_eq!(MAX_REFERENCE_FRAMES, 375);
+    }
+
+    #[test]
+    fn generated_packets_reject_partial_rows_and_preserve_code_order() {
+        for (codes, frames) in [
+            (vec![0; CODEC_GROUPS], 0),
+            (vec![0; CODEC_GROUPS - 1], 1),
+            (vec![u32::MAX; CODEC_GROUPS], 1),
+            (vec![], usize::MAX),
+        ] {
+            assert!(
+                validate_codes(&codes, frames, ftts_core::audio::MAX_CODEC_PACKET_FRAMES).is_err()
+            );
+        }
+        let codes: Vec<u32> = (0..2 * CODEC_GROUPS as u32).collect();
+        validate_codes(&codes, 2, 2).unwrap();
+        let mut copied = vec![-1; 64];
+        copy_codes(&codes, &mut copied).unwrap();
+        assert_eq!(
+            copied,
+            codes.iter().map(|&code| code as i32).collect::<Vec<_>>()
+        );
+    }
+}

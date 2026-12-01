@@ -14,11 +14,13 @@ pub mod batching;
 pub mod health;
 pub mod language;
 pub mod numa;
+pub mod pcm;
 pub mod ragged;
 pub mod server_admission;
 pub mod transcript;
 
 pub use language::SynthesisLanguage;
+pub use pcm::{CodecDecoder, PcmSynthesisResult};
 
 use std::{
     env, fmt,
@@ -1280,7 +1282,14 @@ impl TtsEngine {
         geometry: PromptGeometry,
         text_tokens: u64,
     ) -> Result<admission::AdmissionPlan, EngineError> {
-        let mut policy = self.config.admission;
+        Self::admit_prompt_with_policy(self.config.admission, geometry, text_tokens)
+    }
+
+    fn admit_prompt_with_policy(
+        mut policy: admission::AdmissionPolicy,
+        geometry: PromptGeometry,
+        text_tokens: u64,
+    ) -> Result<admission::AdmissionPlan, EngineError> {
         if let Some(dtype) = geometry.kv_dtype {
             policy.kv_dtype = dtype;
         }
@@ -1334,7 +1343,40 @@ impl TtsEngine {
         text_feed: Option<&BoundedReceiver<TextControl>>,
         mut consume_frame: impl FnMut(CodeFrame) -> Result<(), GenerationError>,
     ) -> Result<SynthesisResult, EngineError> {
+        self.synthesize_with_consumer(
+            request,
+            text_preparer,
+            frame_generator,
+            cancellation,
+            observer,
+            text_feed,
+            &mut consume_frame,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize_with_consumer<P: TextPreparer + ?Sized>(
+        &self,
+        request: SynthesisRequest,
+        text_preparer: &P,
+        frame_generator: &mut dyn FrameGenerator,
+        cancellation: &CancellationToken,
+        observer: &dyn SynthesisObserver,
+        text_feed: Option<&BoundedReceiver<TextControl>>,
+        consumer: &mut dyn pcm::FrameConsumer,
+    ) -> Result<SynthesisResult, EngineError> {
         let _admission = self.acquire_synthesis_admission(observer)?;
+        // The consumer releases codec state before the engine's single-owner lease.
+        let mut consumer = pcm::ConsumerGuard::new(consumer);
+        let mut policy = self.config.admission;
+        policy.ring_buffer_bytes = policy
+            .ring_buffer_bytes
+            .checked_add(consumer.buffer_bytes())
+            .ok_or(EngineError::ResourceAdmission(
+                admission::AdmissionRejection::Overflow {
+                    term: "codec packet buffers",
+                },
+            ))?;
         let check_cancellation = || {
             cancellation.checkpoint().inspect_err(|_| {
                 observer.on_event(SynthesisEvent::Health {
@@ -1369,31 +1411,33 @@ impl TtsEngine {
             geometry,
             text_tokens: prepared.token_ids.len() as u64,
         };
-        let plan = match self.admit_prompt(geometry, utterance_admission.text_tokens) {
-            Ok(plan) => {
-                observer.on_event(SynthesisEvent::ResourceAdmission {
-                    admitted: true,
-                    predicted_max_frames: plan.predicted_max_frames,
-                    predicted_peak_bytes: plan.predicted_peak_bytes,
-                    budget_bytes: plan.budget_bytes,
-                });
-                plan
-            }
-            Err(error) => {
-                if let EngineError::ResourceAdmission(
-                    admission::AdmissionRejection::BudgetExceeded { plan },
-                ) = &error
-                {
+        let plan =
+            match Self::admit_prompt_with_policy(policy, geometry, utterance_admission.text_tokens)
+            {
+                Ok(plan) => {
                     observer.on_event(SynthesisEvent::ResourceAdmission {
-                        admitted: false,
+                        admitted: true,
                         predicted_max_frames: plan.predicted_max_frames,
                         predicted_peak_bytes: plan.predicted_peak_bytes,
                         budget_bytes: plan.budget_bytes,
                     });
+                    plan
                 }
-                return Err(error);
-            }
-        };
+                Err(error) => {
+                    if let EngineError::ResourceAdmission(
+                        admission::AdmissionRejection::BudgetExceeded { plan },
+                    ) = &error
+                    {
+                        observer.on_event(SynthesisEvent::ResourceAdmission {
+                            admitted: false,
+                            predicted_max_frames: plan.predicted_max_frames,
+                            predicted_peak_bytes: plan.predicted_peak_bytes,
+                            budget_bytes: plan.budget_bytes,
+                        });
+                    }
+                    return Err(error);
+                }
+            };
 
         check_cancellation()?;
         observer.on_event(SynthesisEvent::StageStarted {
@@ -1436,6 +1480,8 @@ impl TtsEngine {
             Ok(())
         };
         checkpoint(generated_frames, stalled_total)?;
+        consumer.begin(&|| checkpoint(generated_frames, stalled_total))?;
+        checkpoint(generated_frames, stalled_total)?;
         frame_generator
             .begin_utterance(&prepared, mode)
             .map_err(EngineError::Generation)?;
@@ -1453,13 +1499,14 @@ impl TtsEngine {
                     checkpoint(generated_frames, stalled_total)?;
                     match feed.try_next() {
                         Ok(Some(control)) => {
-                            if self.apply_text_control(
+                            if Self::apply_text_control(
                                 control,
                                 frame_generator,
                                 &mut plan,
                                 &mut utterance_admission,
                                 &mut text_done,
                                 observer,
+                                policy,
                             )? {
                                 break;
                             }
@@ -1489,7 +1536,7 @@ impl TtsEngine {
             checkpoint(generated_frames, stalled_total)?;
             match step.map_err(EngineError::Generation)? {
                 FrameStep::Frame(frame) => {
-                    consume_frame(frame).map_err(EngineError::Generation)?;
+                    consumer.consume(frame, &|| checkpoint(generated_frames, stalled_total))?;
                     observer.on_event(SynthesisEvent::FrameProgress {
                         frame: generated_frames,
                     });
@@ -1505,6 +1552,10 @@ impl TtsEngine {
                             "generator is waiting for text after finish_text",
                         )));
                     }
+                    // Deliver ready audio before waiting on a continuation producer.
+                    // Packet decoding is CPU work, so it precedes the excluded stall time.
+                    consumer.flush(&|| checkpoint(generated_frames, stalled_total))?;
+                    checkpoint(generated_frames, stalled_total)?;
                     let stall_started = Instant::now();
                     let mut stall_waited = Duration::ZERO;
                     let resumed = 'stall: {
@@ -1531,13 +1582,14 @@ impl TtsEngine {
                             match received {
                                 Ok(control) => {
                                     let previous_tokens = utterance_admission.text_tokens;
-                                    let finished = self.apply_text_control(
+                                    let finished = Self::apply_text_control(
                                         control,
                                         frame_generator,
                                         &mut plan,
                                         &mut utterance_admission,
                                         &mut text_done,
                                         observer,
+                                        policy,
                                     )?;
                                     checkpoint(
                                         generated_frames,
@@ -1582,6 +1634,8 @@ impl TtsEngine {
         // At the cap there is no next iteration to observe cancellation from
         // the final blocking consumer or progress callback.
         checkpoint(generated_frames, stalled_total)?;
+        consumer.flush(&|| checkpoint(generated_frames, stalled_total))?;
+        checkpoint(generated_frames, stalled_total)?;
         observer.on_event(SynthesisEvent::StageFinished {
             stage: EngineStage::Synthesis,
             elapsed: started.elapsed(),
@@ -1608,13 +1662,13 @@ impl TtsEngine {
     /// an admitted one updates the frame cap so a growing utterance earns proportionally
     /// more frames, with the context ceiling as the hard bound protecting the KV budget.
     fn apply_text_control(
-        &self,
         control: TextControl,
         frame_generator: &mut dyn FrameGenerator,
         plan: &mut admission::AdmissionPlan,
         utterance_admission: &mut UtteranceAdmission,
         text_done: &mut bool,
         observer: &dyn SynthesisObserver,
+        policy: admission::AdmissionPolicy,
     ) -> Result<bool, EngineError> {
         match control {
             TextControl::Append(prepared) => {
@@ -1642,7 +1696,7 @@ impl TtsEngine {
                     };
                     geometry.prefill_positions = prefill_positions;
                 }
-                match self.admit_prompt(geometry, requested) {
+                match Self::admit_prompt_with_policy(policy, geometry, requested) {
                     Ok(new_plan) => {
                         frame_generator
                             .append_text(&prepared)
