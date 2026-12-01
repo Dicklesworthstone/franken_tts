@@ -30,8 +30,9 @@ use std::{
 };
 
 use crate::{
-    CodeFrame, EngineError, FrameGenerator, FrameStep, GenerationError, PreparedText,
-    PromptGeometry, UtteranceStart,
+    CancellationToken, CodeFrame, EngineError, EngineStage, FrameGenerator, FrameStep,
+    GenerationError, NormalizationTraceSummary, PreparedText, PromptGeometry, SynthesisResult,
+    TtsEngine, UtteranceStart,
     admission::{
         AdmissionPlan, AdmissionPolicy, AdmissionRejection, MAX_CONTEXT_TOKENS, StopReason,
     },
@@ -375,6 +376,60 @@ impl Default for BatchSchedulerConfig {
             policy: BatchingPolicy::default(),
             max_admitted_streams: 64,
             quantum_slice: Duration::from_micros(500),
+        }
+    }
+}
+
+/// One complete, already-prepared request for blocking shared-model synthesis.
+///
+/// The generator borrows the engine's shared resident model and owns independent
+/// request state. Preparation, cold embedding rows and voice conditioning remain
+/// caller-owned. The batch facade starts every request with [`UtteranceStart::Fresh`].
+pub struct PreparedBatchRequest<G: FrameGenerator> {
+    /// The exact token IDs and normalization evidence the generator will consume.
+    pub prepared: PreparedText,
+    /// Request-local generator; consumed and dropped before the batch releases its lease.
+    pub generator: G,
+    /// Caller-owned cancellation, checked before prefill, between cohorts and around delivery.
+    pub cancellation: CancellationToken,
+}
+
+struct BatchProgress {
+    id: StreamId,
+    cancellation: CancellationToken,
+    started: Instant,
+    delivered_frames: u64,
+    frame_limit: u64,
+    prepared_token_count: usize,
+    normalization: NormalizationTraceSummary,
+}
+
+impl BatchProgress {
+    fn checkpoint(&self, engine: &TtsEngine) -> Result<(), EngineError> {
+        self.cancellation.checkpoint()?;
+        // Match the ordinary engine's rolling budget, including saturating an
+        // unrepresentable caller-supplied duration rather than wrapping it.
+        let deadline = engine
+            .config
+            .synthesis_frame_budget
+            .checked_mul(u32::try_from(self.delivered_frames).unwrap_or(u32::MAX))
+            .and_then(|earned| earned.checked_add(engine.config.synthesis_stage_budget))
+            .unwrap_or(Duration::MAX);
+        if self.started.elapsed() > deadline {
+            return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
+        }
+        Ok(())
+    }
+
+    fn complete(self, stop_reason: StopReason) -> SynthesisResult {
+        SynthesisResult {
+            stop_reason,
+            frame_limit: self.frame_limit,
+            utterance_start: UtteranceStart::Fresh,
+            normalization: self.normalization,
+            generated_frames: self.delivered_frames,
+            code_frames: Vec::new(),
+            prepared_token_count: self.prepared_token_count,
         }
     }
 }
@@ -771,6 +826,259 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             active_remaining,
         })
     }
+}
+
+impl TtsEngine {
+    /// Synthesize a bounded batch of complete requests through one engine lease.
+    ///
+    /// Requests and returned results retain input order. `consume_frame` receives
+    /// that original zero-based request index and ownership of one complete frame.
+    /// Every frame is drained before the next quantum, so the facade retains at
+    /// most one completed frame per request; it does not collect utterance output.
+    /// The callback supplies blocking backpressure for the whole batch. It must
+    /// return or cooperate with cancellation; the engine cannot interrupt a
+    /// caller's blocking system write or an in-progress model operation.
+    ///
+    /// All prompt/resource plans are checked before any generator begins prefill.
+    /// Aggregate admission uses the server controller's accounting: the maximum
+    /// shared weight reservation once, plus each admitted request's private state.
+    /// The sum must fit this engine's `admission.budget_bytes`. All generators must
+    /// belong to the engine's one shared resident model; core cannot infer model
+    /// identity from opaque `G`. Configure its weights/rings in the admission policy.
+    /// This is the existing modeled payload bound, not a process-RSS guarantee;
+    /// caller-owned input/output and unmodeled transient activations are excluded.
+    ///
+    /// Prefill failure, model failure, callback failure, cancellation and expiry
+    /// terminate only that request. Healthy requests continue and every row gets
+    /// its own result. Delivered callbacks remain the caller's partial recording
+    /// after an error. Failed/cancelled generators are never retried. A reached
+    /// frame cap is reported as [`StopReason::FrameCapReached`], never inferred EOS.
+    /// `AwaitingText` is an error because all requests are fresh and complete.
+    ///
+    /// A row's rolling deadline starts before its prefill and adds the configured
+    /// frame budget only after delivery. Peer prefill, queue and callback wall time
+    /// count toward that deadline. Cohorts dispatch immediately; `queue_delay` and
+    /// `quantum_slice` do not add waits to a fully supplied batch. Like the native
+    /// scheduler, this API requires working `std::time::Instant` clock support.
+    ///
+    /// # Errors
+    /// Outer errors reject invalid/zero bounds, an oversized request count, a busy
+    /// engine, or an excessive/overflowed aggregate reservation before prefill.
+    /// Per-request errors are returned at that request's original index.
+    pub fn synthesize_prepared_batch_to<G: FrameGenerator>(
+        &self,
+        requests: Vec<PreparedBatchRequest<G>>,
+        config: BatchSchedulerConfig,
+        mut consume_frame: impl FnMut(usize, CodeFrame) -> Result<(), GenerationError>,
+    ) -> Result<Vec<Result<SynthesisResult, EngineError>>, EngineError> {
+        if config.max_admitted_streams == 0 {
+            return Err(EngineError::InvalidConfiguration(
+                "batch max_admitted_streams must be greater than zero",
+            ));
+        }
+        if matches!(
+            config.policy,
+            BatchingPolicy::Throughput {
+                max_batch_size: 0,
+                ..
+            }
+        ) {
+            return Err(EngineError::InvalidConfiguration(
+                "batch max_batch_size must be greater than zero",
+            ));
+        }
+        if requests.len() > config.max_admitted_streams {
+            return Err(EngineError::InvalidConfiguration(
+                "batch request count exceeds max_admitted_streams",
+            ));
+        }
+        let _lease = self.acquire_synthesis_admission(&|_| {})?;
+        // Keep owned generators in a local declared after the lease, so even
+        // aggregate-preflight refusal drops them before releasing ownership.
+        let pending_requests = requests;
+        let count = pending_requests.len();
+        let mut results: Vec<Option<Result<SynthesisResult, EngineError>>> =
+            (0..count).map(|_| None).collect();
+        let mut admissions = Vec::with_capacity(count);
+        let mut shared_weights = 0_u64;
+        let mut private_bytes = 0_u64;
+        let overflow = || {
+            EngineError::ResourceAdmission(AdmissionRejection::Overflow {
+                term: "aggregate batch reservation",
+            })
+        };
+        for (index, request) in pending_requests.iter().enumerate() {
+            let admitted = request.cancellation.checkpoint().and_then(|()| {
+                BatchAdmission::new(
+                    self.config.admission,
+                    &request.generator,
+                    &request.prepared,
+                    UtteranceStart::Fresh,
+                )
+            });
+            match admitted {
+                Ok(admission) => {
+                    let plan = admission.plan;
+                    shared_weights = shared_weights.max(plan.weights_resident_bytes);
+                    let request_bytes = plan
+                        .predicted_peak_bytes
+                        .checked_sub(plan.weights_resident_bytes)
+                        .ok_or_else(overflow)?;
+                    private_bytes = private_bytes
+                        .checked_add(request_bytes)
+                        .ok_or_else(overflow)?;
+                    admissions.push(Some(admission));
+                }
+                Err(error) => {
+                    results[index] = Some(Err(error));
+                    admissions.push(None);
+                }
+            }
+        }
+        let predicted_peak_bytes = shared_weights
+            .checked_add(private_bytes)
+            .ok_or_else(overflow)?;
+        if predicted_peak_bytes > self.config.admission.budget_bytes {
+            return Err(EngineError::BatchResourceAdmission {
+                predicted_peak_bytes,
+                budget_bytes: self.config.admission.budget_bytes,
+            });
+        }
+
+        let mut scheduler =
+            ContinuousBatchScheduler::with_admission_policy(config, self.config.admission);
+        let mut live: Vec<Option<BatchProgress>> = (0..count).map(|_| None).collect();
+        for (index, (request, admission)) in
+            pending_requests.into_iter().zip(admissions).enumerate()
+        {
+            let Some(admission) = admission else { continue };
+            let PreparedBatchRequest {
+                prepared,
+                generator,
+                cancellation,
+            } = request;
+            if let Err(error) = cancellation.checkpoint() {
+                results[index] = Some(Err(error));
+                continue;
+            }
+            let started = Instant::now();
+            let id = match scheduler.admit_reserved(
+                generator,
+                &prepared,
+                UtteranceStart::Fresh,
+                admission.plan,
+            ) {
+                Ok(id) => id,
+                Err(error) => {
+                    results[index] = Some(Err(error));
+                    continue;
+                }
+            };
+            let progress = BatchProgress {
+                id,
+                cancellation,
+                started,
+                delivered_frames: 0,
+                frame_limit: admission.plan.predicted_max_frames,
+                prepared_token_count: prepared.token_ids.len(),
+                normalization: prepared.normalization_trace.summary(),
+            };
+            if let Err(error) = progress.checkpoint(self) {
+                retire_batch_request(&mut scheduler, id);
+                results[index] = Some(Err(error));
+            } else {
+                live[index] = Some(progress);
+            }
+        }
+
+        while live.iter().any(Option::is_some) {
+            for (index, slot) in live.iter_mut().enumerate() {
+                if let Some(progress) = slot.as_ref()
+                    && let Err(error) = progress.checkpoint(self)
+                {
+                    retire_batch_request(&mut scheduler, progress.id);
+                    results[index] = Some(Err(error));
+                    *slot = None;
+                }
+            }
+            if live.iter().all(Option::is_none) {
+                break;
+            }
+            let quantum_error = match scheduler.step_quantum() {
+                // The scheduler retained every row failure and still advanced peers.
+                Err(EngineError::Generation(_)) | Ok(QuantumOutcome::Stepped { .. }) => None,
+                Err(error) => Some(error),
+                Ok(QuantumOutcome::Idle) => Some(EngineError::Generation(GenerationError::new(
+                    "fresh batch requests have no runnable scheduling work",
+                ))),
+            };
+            for (index, slot) in live.iter_mut().enumerate() {
+                let Some(mut progress) = slot.take() else {
+                    continue;
+                };
+                let outcome = (|| {
+                    progress.checkpoint(self)?;
+                    if let Some(error) = &quantum_error {
+                        return Err(error.clone());
+                    }
+                    if let Some(error) = scheduler.stream_error(progress.id) {
+                        return Err(EngineError::Generation(error.clone()));
+                    }
+                    let frames = scheduler.take_frames(progress.id).ok_or_else(|| {
+                        EngineError::Generation(GenerationError::new("batch stream disappeared"))
+                    })?;
+                    for frame in frames {
+                        progress.checkpoint(self)?;
+                        let delivery = consume_frame(index, frame);
+                        // Cancellation/expiry has the same priority as after a model
+                        // step. Late delivery cannot extend its own deadline.
+                        progress.checkpoint(self)?;
+                        delivery.map_err(EngineError::Generation)?;
+                        progress.delivered_frames += 1;
+                    }
+                    match scheduler.stream_status(progress.id) {
+                        Some(StreamStatus::Finished) => Ok(Some(StopReason::EndOfSpeech)),
+                        Some(StreamStatus::FrameCapReached) => {
+                            Ok(Some(StopReason::FrameCapReached))
+                        }
+                        Some(StreamStatus::Queued | StreamStatus::Active) => Ok(None),
+                        Some(StreamStatus::Cancelled) => Err(EngineError::Cancelled),
+                        Some(StreamStatus::AwaitingText) => {
+                            Err(EngineError::Generation(GenerationError::new(
+                                "a fresh batch request cannot await additional text",
+                            )))
+                        }
+                        Some(StreamStatus::Failed) | None => Err(EngineError::Generation(
+                            GenerationError::new("batch stream has no recorded terminal outcome"),
+                        )),
+                    }
+                })();
+                match outcome {
+                    Ok(Some(reason)) => {
+                        retire_batch_request(&mut scheduler, progress.id);
+                        results[index] = Some(Ok(progress.complete(reason)));
+                    }
+                    Ok(None) => *slot = Some(progress),
+                    Err(error) => {
+                        retire_batch_request(&mut scheduler, progress.id);
+                        results[index] = Some(Err(error));
+                    }
+                }
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.expect("every batch request has a terminal result"))
+            .collect())
+    }
+}
+
+fn retire_batch_request<G: FrameGenerator>(
+    scheduler: &mut ContinuousBatchScheduler<G>,
+    id: StreamId,
+) {
+    scheduler.cancel(id);
+    let _ = scheduler.retire(id);
 }
 
 #[cfg(test)]
@@ -1240,6 +1548,652 @@ mod tests {
             singleton_frames(2, 1)
         );
         assert_eq!(*calls.borrow(), vec![vec![1, 2], vec![2]]);
+    }
+
+    fn facade_config(max_batch_size: usize, max_admitted_streams: usize) -> BatchSchedulerConfig {
+        BatchSchedulerConfig {
+            policy: BatchingPolicy::Throughput {
+                max_batch_size,
+                queue_delay: Duration::ZERO,
+            },
+            max_admitted_streams,
+            ..Default::default()
+        }
+    }
+
+    fn facade_engine(max_frames: u64) -> TtsEngine {
+        TtsEngine::new(crate::EngineConfig {
+            admission: AdmissionPolicy {
+                max_new_tokens: max_frames,
+                heuristic_eos_backstop: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn facade_request(
+        inner: MockGenerator,
+        calls: &CohortCalls,
+    ) -> PreparedBatchRequest<CohortGenerator> {
+        PreparedBatchRequest {
+            prepared: dummy_prepared(),
+            generator: CohortGenerator::new(inner, calls),
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    type DropEvidence = std::rc::Rc<std::cell::Cell<(usize, bool)>>;
+
+    struct ObservedBatchGenerator<'a> {
+        inner: CohortGenerator,
+        engine: &'a TtsEngine,
+        drops: DropEvidence,
+        prefill_error: bool,
+        prefill_delay: Duration,
+        step_delay: Duration,
+        cancel_after_step: Option<CancellationToken>,
+    }
+
+    impl<'a> ObservedBatchGenerator<'a> {
+        fn new(
+            engine: &'a TtsEngine,
+            inner: MockGenerator,
+            calls: &CohortCalls,
+            drops: &DropEvidence,
+        ) -> Self {
+            Self {
+                inner: CohortGenerator::new(inner, calls),
+                engine,
+                drops: std::rc::Rc::clone(drops),
+                prefill_error: false,
+                prefill_delay: Duration::ZERO,
+                step_delay: Duration::ZERO,
+                cancel_after_step: None,
+            }
+        }
+
+        fn request(self) -> PreparedBatchRequest<Self> {
+            PreparedBatchRequest {
+                prepared: dummy_prepared(),
+                generator: self,
+                cancellation: CancellationToken::new(),
+            }
+        }
+    }
+
+    impl FrameGenerator for ObservedBatchGenerator<'_> {
+        fn prompt_geometry(
+            &self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<PromptGeometry, GenerationError> {
+            self.inner.prompt_geometry(prepared, mode)
+        }
+        fn begin_utterance(
+            &mut self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            if !self.prefill_delay.is_zero() {
+                std::thread::sleep(self.prefill_delay);
+            }
+            if self.prefill_error {
+                return Err(GenerationError::new("injected prefill failure"));
+            }
+            self.inner.begin_utterance(prepared, mode)
+        }
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.inner.append_text(prepared)
+        }
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.inner.finish_text()
+        }
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            panic!("batch facade bypassed the cohort hook")
+        }
+        fn next_frames(
+            generators: &mut [&mut Self],
+            outputs: &mut [Result<FrameStep, GenerationError>],
+        ) {
+            {
+                let mut inner: Vec<_> = generators.iter_mut().map(|row| &mut row.inner).collect();
+                CohortGenerator::next_frames(&mut inner, outputs);
+            }
+            for row in generators {
+                if !row.step_delay.is_zero() {
+                    std::thread::sleep(row.step_delay);
+                }
+                if let Some(token) = row.cancel_after_step.take() {
+                    token.cancel();
+                }
+            }
+        }
+    }
+
+    impl Drop for ObservedBatchGenerator<'_> {
+        fn drop(&mut self) {
+            let result = self.engine.synthesize_prepared_batch_to::<CohortGenerator>(
+                Vec::new(),
+                facade_config(1, 1),
+                |_, _| Ok(()),
+            );
+            let (count, held) = self.drops.get();
+            // Record instead of asserting in Drop: a failing unwind test should
+            // report the contract violation, never double-panic and abort.
+            self.drops
+                .set((count + 1, held && result == Err(EngineError::Busy)));
+        }
+    }
+
+    #[test]
+    fn prepared_batch_callbacks_keep_original_indices_and_report_caps_without_eos() {
+        let engine = facade_engine(3);
+        let calls = CohortCalls::default();
+        let requests = vec![
+            facade_request(MockGenerator::new(1, 1), &calls),
+            facade_request(MockGenerator::new(2, 10), &calls),
+            facade_request(MockGenerator::new(3, 0), &calls),
+        ];
+        let mut output = vec![Vec::new(); 3];
+        let results = engine
+            .synthesize_prepared_batch_to(requests, facade_config(2, 3), |index, frame| {
+                assert_eq!(
+                    engine.synthesize_prepared_batch_to::<CohortGenerator>(
+                        Vec::new(),
+                        facade_config(1, 1),
+                        |_, _| Ok(())
+                    ),
+                    Err(EngineError::Busy),
+                    "one lease must cover every callback",
+                );
+                output[index].push(frame);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            vec![vec![1, 2], vec![3, 1], vec![2], vec![2]]
+        );
+        assert_eq!(output[0], singleton_frames(1, 1));
+        assert_eq!(output[1], singleton_frames(2, 3));
+        assert!(output[2].is_empty());
+        for (index, expected) in [
+            (0, StopReason::EndOfSpeech),
+            (1, StopReason::FrameCapReached),
+            (2, StopReason::EndOfSpeech),
+        ] {
+            let result = results[index].as_ref().unwrap();
+            assert_eq!(result.stop_reason, expected);
+            assert_eq!(result.frame_limit, 3);
+            assert_eq!(result.generated_frames as usize, output[index].len());
+            assert_eq!(result.prepared_token_count, 3);
+            assert_eq!(result.utterance_start, UtteranceStart::Fresh);
+            assert!(result.code_frames.is_empty());
+        }
+        assert!(
+            engine
+                .synthesize_prepared_batch_to::<CohortGenerator>(
+                    Vec::new(),
+                    facade_config(1, 1),
+                    |_, _| Ok(())
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn prepared_batch_isolates_model_callback_and_unexpected_text_stall_errors() {
+        let engine = facade_engine(5);
+        let calls = CohortCalls::default();
+        let requests = vec![
+            facade_request(MockGenerator::with_failure(1, 2, 0), &calls),
+            facade_request(MockGenerator::new(2, 3), &calls),
+            facade_request(MockGenerator::with_stall(3, 1, 0), &calls),
+            facade_request(MockGenerator::new(4, 2), &calls),
+        ];
+        let callback_error = GenerationError::new("sink refused this stream's frame");
+        let mut output = vec![Vec::new(); 4];
+        let results = engine
+            .synthesize_prepared_batch_to(requests, facade_config(4, 4), |index, frame| {
+                if index == 1 {
+                    return Err(callback_error.clone());
+                }
+                output[index].push(frame);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            results[0],
+            Err(EngineError::Generation(GenerationError::new(
+                "stream 1 failed at frame 0"
+            )))
+        );
+        assert_eq!(results[1], Err(EngineError::Generation(callback_error)));
+        assert_eq!(
+            results[2],
+            Err(EngineError::Generation(GenerationError::new(
+                "a fresh batch request cannot await additional text"
+            )))
+        );
+        assert_eq!(
+            results[3].as_ref().unwrap().stop_reason,
+            StopReason::EndOfSpeech
+        );
+        assert_eq!(output[3], singleton_frames(4, 2));
+        assert!(output[..3].iter().all(Vec::is_empty));
+        assert_eq!(*calls.borrow(), vec![vec![1, 2, 3, 4], vec![4], vec![4]]);
+    }
+
+    #[test]
+    fn prepared_batch_callback_cancels_an_already_capped_peer_before_delivery() {
+        let engine = facade_engine(1);
+        let calls = CohortCalls::default();
+        let first = facade_request(MockGenerator::new(1, 10), &calls);
+        let mut skipped = facade_request(MockGenerator::new(2, 10), &calls);
+        skipped.generator.inner.forbid_begin = true;
+        skipped.cancellation.cancel();
+        let peer = facade_request(MockGenerator::new(3, 10), &calls);
+        let peer_token = peer.cancellation.clone();
+        let mut delivered = Vec::new();
+        let results = engine
+            .synthesize_prepared_batch_to(
+                vec![first, skipped, peer],
+                facade_config(3, 3),
+                |index, frame| {
+                    delivered.push((index, frame));
+                    peer_token.cancel();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            results[0].as_ref().unwrap().stop_reason,
+            StopReason::FrameCapReached
+        );
+        assert_eq!(results[1], Err(EngineError::Cancelled));
+        assert_eq!(results[2], Err(EngineError::Cancelled));
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, 0);
+        assert_eq!(delivered[0].1, singleton_frames(1, 1)[0]);
+        assert_eq!(*calls.borrow(), vec![vec![1, 3]]);
+    }
+
+    #[test]
+    fn prepared_batch_callback_cancellation_precedes_its_returned_error() {
+        let engine = facade_engine(1);
+        let calls = CohortCalls::default();
+        let request = facade_request(MockGenerator::new(1, 2), &calls);
+        let cancellation = request.cancellation.clone();
+        let results = engine
+            .synthesize_prepared_batch_to(vec![request], facade_config(1, 1), |_, _| {
+                cancellation.cancel();
+                Err(GenerationError::new("callback also returned an error"))
+            })
+            .unwrap();
+        assert_eq!(results, vec![Err(EngineError::Cancelled)]);
+        assert_eq!(*calls.borrow(), vec![vec![1]]);
+    }
+
+    #[test]
+    fn prepared_batch_rejects_invalid_bounds_and_oversized_input_before_prefill() {
+        let engine = facade_engine(2);
+        for config in [
+            facade_config(1, 0),
+            facade_config(0, 2),
+            facade_config(1, 1),
+        ] {
+            let calls = CohortCalls::default();
+            let mut requests: Vec<_> = (1..=2)
+                .map(|id| facade_request(MockGenerator::new(id, 1), &calls))
+                .collect();
+            for request in &mut requests {
+                request.generator.inner.forbid_begin = true;
+            }
+            let result = engine.synthesize_prepared_batch_to(requests, config, |_, _| {
+                panic!("refused batch emitted a frame")
+            });
+            assert!(matches!(result, Err(EngineError::InvalidConfiguration(_))));
+            assert!(calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn prepared_batch_zero_frames_empty_and_all_cancelled_requests_release_the_lease() {
+        let engine = facade_engine(2);
+        for count in [0, 2] {
+            let calls = CohortCalls::default();
+            let mut requests: Vec<_> = (1..=count)
+                .map(|id| facade_request(MockGenerator::new(id, 1), &calls))
+                .collect();
+            for request in &mut requests {
+                request.generator.inner.forbid_begin = true;
+                request.cancellation.cancel();
+            }
+            let results = engine
+                .synthesize_prepared_batch_to(requests, facade_config(2, 2), |_, _| {
+                    panic!("cancelled batch emitted")
+                })
+                .unwrap();
+            assert_eq!(results, vec![Err(EngineError::Cancelled); count]);
+            assert!(calls.borrow().is_empty());
+        }
+        let zero = facade_engine(0);
+        let calls = CohortCalls::default();
+        let mut request = facade_request(MockGenerator::new(1, 1), &calls);
+        request.generator.inner.forbid_begin = true;
+        assert_eq!(
+            zero.synthesize_prepared_batch_to(vec![request], facade_config(1, 1), |_, _| panic!(
+                "zero-frame request emitted"
+            ))
+            .unwrap(),
+            vec![Err(EngineError::ResourceAdmission(
+                AdmissionRejection::NoFramesRequested
+            ))],
+        );
+        assert!(
+            zero.synthesize_prepared_batch_to::<CohortGenerator>(
+                Vec::new(),
+                facade_config(1, 1),
+                |_, _| Ok(())
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn prepared_batch_admission_refusal_is_per_row_and_healthy_indices_do_not_shift() {
+        let engine = facade_engine(2);
+        let calls = CohortCalls::default();
+        let mut rejected = MockGenerator::new(1, 1);
+        rejected.forbid_begin = true;
+        rejected.geometry = Some(PromptGeometry::for_text_tokens(MAX_CONTEXT_TOKENS));
+        let mut delivered = Vec::new();
+        let results = engine
+            .synthesize_prepared_batch_to(
+                vec![
+                    facade_request(rejected, &calls),
+                    facade_request(MockGenerator::new(2, 1), &calls),
+                ],
+                facade_config(2, 2),
+                |index, frame| {
+                    delivered.push((index, frame));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            results[0],
+            Err(EngineError::ResourceAdmission(
+                AdmissionRejection::PromptExceedsContext { .. }
+            ))
+        ));
+        assert_eq!(
+            results[1].as_ref().unwrap().stop_reason,
+            StopReason::EndOfSpeech
+        );
+        assert_eq!(delivered, vec![(1, singleton_frames(2, 1)[0].clone())]);
+        assert_eq!(*calls.borrow(), vec![vec![2], vec![2]]);
+    }
+
+    #[test]
+    fn prepared_batch_aggregate_reserves_shared_weights_once_and_refuses_before_any_prefill() {
+        let mut policy = AdmissionPolicy {
+            max_new_tokens: 2,
+            heuristic_eos_backstop: false,
+            weights_resident_bytes: 32 * 1024 * 1024,
+            ..Default::default()
+        };
+        let plan = policy.admit(3).unwrap();
+        let total = plan.weights_resident_bytes
+            + 2 * (plan.predicted_peak_bytes - plan.weights_resident_bytes);
+        policy.budget_bytes = total;
+        let engine = TtsEngine::new(crate::EngineConfig {
+            admission: policy,
+            ..Default::default()
+        })
+        .unwrap();
+        let calls = CohortCalls::default();
+        let results = engine
+            .synthesize_prepared_batch_to(
+                vec![
+                    facade_request(MockGenerator::new(1, 1), &calls),
+                    facade_request(MockGenerator::new(2, 1), &calls),
+                ],
+                facade_config(2, 2),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(results.iter().all(Result::is_ok));
+
+        policy.budget_bytes -= 1;
+        let engine = TtsEngine::new(crate::EngineConfig {
+            admission: policy,
+            ..Default::default()
+        })
+        .unwrap();
+        let calls = CohortCalls::default();
+        let drops = std::rc::Rc::new(std::cell::Cell::new((0, true)));
+        let requests: Vec<_> = (1..=2)
+            .map(|id| {
+                let mut inner = MockGenerator::new(id, 1);
+                inner.forbid_begin = true;
+                ObservedBatchGenerator::new(&engine, inner, &calls, &drops).request()
+            })
+            .collect();
+        assert_eq!(
+            engine.synthesize_prepared_batch_to(requests, facade_config(2, 2), |_, _| panic!(
+                "over-budget batch emitted"
+            )),
+            Err(EngineError::BatchResourceAdmission {
+                predicted_peak_bytes: total,
+                budget_bytes: total - 1
+            }),
+        );
+        assert_eq!(
+            drops.get(),
+            (2, true),
+            "early-return generators must drop before lease release"
+        );
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn prepared_batch_aggregate_overflow_fails_closed_before_prefill() {
+        let engine = TtsEngine::new(crate::EngineConfig {
+            admission: AdmissionPolicy {
+                max_new_tokens: 1,
+                heuristic_eos_backstop: false,
+                budget_bytes: u64::MAX,
+                ring_buffer_bytes: u64::MAX / 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let calls = CohortCalls::default();
+        let drops = std::rc::Rc::new(std::cell::Cell::new((0, true)));
+        let requests: Vec<_> = (1..=2)
+            .map(|id| {
+                let mut inner = MockGenerator::new(id, 1);
+                inner.forbid_begin = true;
+                ObservedBatchGenerator::new(&engine, inner, &calls, &drops).request()
+            })
+            .collect();
+        assert_eq!(
+            engine.synthesize_prepared_batch_to(requests, facade_config(2, 2), |_, _| panic!(
+                "overflowed batch emitted"
+            )),
+            Err(EngineError::ResourceAdmission(
+                AdmissionRejection::Overflow {
+                    term: "aggregate batch reservation"
+                }
+            )),
+        );
+        assert_eq!(drops.get(), (2, true));
+    }
+
+    #[test]
+    fn prepared_batch_prefill_error_and_mid_cohort_cancellation_do_not_poison_peers() {
+        let engine = facade_engine(3);
+        let calls = CohortCalls::default();
+        let drops = std::rc::Rc::new(std::cell::Cell::new((0, true)));
+        let mut failed =
+            ObservedBatchGenerator::new(&engine, MockGenerator::new(1, 1), &calls, &drops);
+        failed.prefill_error = true;
+        let mut cancelled =
+            ObservedBatchGenerator::new(&engine, MockGenerator::new(2, 2), &calls, &drops)
+                .request();
+        cancelled.generator.cancel_after_step = Some(cancelled.cancellation.clone());
+        let healthy =
+            ObservedBatchGenerator::new(&engine, MockGenerator::new(3, 2), &calls, &drops);
+        let mut output = Vec::new();
+        let results = engine
+            .synthesize_prepared_batch_to(
+                vec![failed.request(), cancelled, healthy.request()],
+                facade_config(3, 3),
+                |index, frame| {
+                    output.push((index, frame));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            results[0],
+            Err(EngineError::Generation(GenerationError::new(
+                "injected prefill failure"
+            )))
+        );
+        assert_eq!(results[1], Err(EngineError::Cancelled));
+        assert_eq!(
+            results[2].as_ref().unwrap().stop_reason,
+            StopReason::EndOfSpeech
+        );
+        assert_eq!(
+            output,
+            singleton_frames(3, 2)
+                .into_iter()
+                .map(|frame| (2, frame))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(drops.get(), (3, true));
+        assert_eq!(*calls.borrow(), vec![vec![2, 3], vec![3], vec![3]]);
+    }
+
+    #[test]
+    fn prepared_batch_enforces_prefill_and_per_row_rolling_deadlines() {
+        let engine = TtsEngine::new(crate::EngineConfig {
+            synthesis_stage_budget: Duration::from_millis(100),
+            synthesis_frame_budget: Duration::from_secs(1),
+            admission: AdmissionPolicy {
+                max_new_tokens: 3,
+                heuristic_eos_backstop: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        for delayed_prefill in [true, false] {
+            let calls = CohortCalls::default();
+            let drops = std::rc::Rc::new(std::cell::Cell::new((0, true)));
+            let healthy =
+                ObservedBatchGenerator::new(&engine, MockGenerator::new(1, 1), &calls, &drops);
+            let mut slow =
+                ObservedBatchGenerator::new(&engine, MockGenerator::new(2, 2), &calls, &drops);
+            let requests = if delayed_prefill {
+                slow.prefill_delay = Duration::from_millis(150);
+                vec![slow.request(), healthy.request()]
+            } else {
+                // The first row earns a frame allowance before waiting on this
+                // peer's slow first step. Only the row without that allowance expires.
+                slow.step_delay = Duration::from_millis(150);
+                vec![healthy.request(), slow.request()]
+            };
+            let healthy_index = usize::from(delayed_prefill);
+            let mut delivered = Vec::new();
+            let results = engine
+                .synthesize_prepared_batch_to(requests, facade_config(1, 2), |index, frame| {
+                    delivered.push((index, frame));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                results[1 - healthy_index],
+                Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+            );
+            assert_eq!(
+                results[healthy_index].as_ref().unwrap().stop_reason,
+                StopReason::EndOfSpeech
+            );
+            assert_eq!(
+                delivered,
+                vec![(healthy_index, singleton_frames(1, 1)[0].clone())]
+            );
+            assert_eq!(drops.get(), (2, true));
+        }
+    }
+
+    #[test]
+    fn prepared_batch_late_final_callback_cannot_earn_its_way_out_of_expiry() {
+        let engine = TtsEngine::new(crate::EngineConfig {
+            synthesis_stage_budget: Duration::from_millis(100),
+            synthesis_frame_budget: Duration::from_secs(1),
+            admission: AdmissionPolicy {
+                max_new_tokens: 1,
+                heuristic_eos_backstop: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let calls = CohortCalls::default();
+        let mut delivered = 0;
+        let results = engine
+            .synthesize_prepared_batch_to(
+                vec![facade_request(MockGenerator::new(1, 2), &calls)],
+                facade_config(1, 1),
+                |_, _| {
+                    delivered += 1;
+                    std::thread::sleep(Duration::from_millis(150));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(delivered, 1, "accepted partial output remains caller-owned");
+        assert_eq!(
+            results,
+            vec![Err(EngineError::BudgetExceeded(EngineStage::Synthesis))]
+        );
+        assert_eq!(*calls.borrow(), vec![vec![1]]);
+    }
+
+    #[test]
+    fn prepared_batch_callback_unwind_drops_model_state_before_releasing_engine() {
+        let engine = facade_engine(2);
+        let calls = CohortCalls::default();
+        let drops = std::rc::Rc::new(std::cell::Cell::new((0, true)));
+        let generator =
+            ObservedBatchGenerator::new(&engine, MockGenerator::new(1, 2), &calls, &drops);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.synthesize_prepared_batch_to(
+                vec![generator.request()],
+                facade_config(1, 1),
+                |_, _| panic!("injected consumer panic"),
+            )
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(drops.get(), (1, true));
+        assert!(
+            engine
+                .synthesize_prepared_batch_to::<CohortGenerator>(
+                    Vec::new(),
+                    facade_config(1, 1),
+                    |_, _| Ok(())
+                )
+                .is_ok()
+        );
     }
 
     #[test]

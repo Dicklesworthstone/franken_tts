@@ -3244,6 +3244,198 @@ mod tests {
         microdecoder::set_spec_mtp_override(None);
     }
 
+    // The facade consumes requests. Reborrow real generators so the test can
+    // inspect their exact KV, sampler and execution counters after it returns.
+    struct BorrowedBatchGenerator<'g, 'w>(&'g mut QwenGenerator<'w>);
+
+    impl FrameGenerator for BorrowedBatchGenerator<'_, '_> {
+        fn prompt_geometry(
+            &self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<PromptGeometry, GenerationError> {
+            self.0.prompt_geometry(prepared, mode)
+        }
+
+        fn begin_utterance(
+            &mut self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            self.0.begin_utterance(prepared, mode)
+        }
+
+        fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
+            self.0.appended_text_tokens(prepared)
+        }
+
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.0.append_text(prepared)
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.0.finish_text()
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            self.0.next_frame()
+        }
+
+        fn next_frames(
+            generators: &mut [&mut Self],
+            outputs: &mut [Result<FrameStep, GenerationError>],
+        ) {
+            let mut rows: Vec<_> = generators.iter_mut().map(|row| &mut *row.0).collect();
+            QwenGenerator::next_frames(&mut rows, outputs);
+        }
+    }
+
+    #[test]
+    fn prepared_batch_engine_runs_shared_qwen_and_isolates_callback_cancellation() {
+        use ftts_core::{
+            CancellationToken, EngineConfig, EngineError, PreparedBatchRequest, TtsEngine,
+            admission::{AdmissionPolicy, StopReason},
+            batching::{BatchSchedulerConfig, BatchingPolicy},
+        };
+
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let make = || {
+            (0..3)
+                .map(|row| {
+                    shared_batch_generator(
+                        &weights,
+                        &layers,
+                        &residual,
+                        &heads,
+                        &route,
+                        700 + row as u64,
+                        SamplingMode::Production,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let texts = [prepared(&[1, 2]), prepared(&[2]), prepared(&[3, 2, 1])];
+        let engine = TtsEngine::new(EngineConfig {
+            admission: AdmissionPolicy {
+                budget_bytes: 64 * 1024 * 1024,
+                max_new_tokens: 2,
+                heuristic_eos_backstop: false,
+                ..AdmissionPolicy::default()
+            },
+            synthesis_stage_budget: Duration::from_secs(60),
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let config = BatchSchedulerConfig {
+            policy: BatchingPolicy::Throughput {
+                max_batch_size: 3,
+                queue_delay: Duration::ZERO,
+            },
+            max_admitted_streams: 3,
+            quantum_slice: Duration::ZERO,
+        };
+
+        for cancel_peer in [false, true] {
+            let mut actual = make();
+            let mut expected = make();
+            let cancellations: [_; 3] = std::array::from_fn(|_| CancellationToken::new());
+            // A skipped middle input must not renumber callbacks or results.
+            cancellations[1].cancel();
+            let mut expected_frames = [Vec::new(), Vec::new(), Vec::new()];
+            for row in [0, 2] {
+                expected[row]
+                    .begin_utterance(&texts[row], UtteranceStart::Fresh)
+                    .unwrap();
+                let frames = if cancel_peer && row == 2 { 1 } else { 2 };
+                for _ in 0..frames {
+                    let FrameStep::Frame(frame) = expected[row].next_frame().unwrap() else {
+                        panic!("the admitted first two frames cannot reach EOS");
+                    };
+                    expected_frames[row].push(frame);
+                }
+            }
+            let requests = actual
+                .iter_mut()
+                .enumerate()
+                .map(|(index, generator)| PreparedBatchRequest {
+                    prepared: texts[index].clone(),
+                    generator: BorrowedBatchGenerator(generator),
+                    cancellation: cancellations[index].clone(),
+                })
+                .collect();
+            let mut frames = [Vec::new(), Vec::new(), Vec::new()];
+            let mut delivery_order = Vec::new();
+            let results = engine
+                .synthesize_prepared_batch_to(requests, config, |index, frame| {
+                    frames[index].push(frame);
+                    delivery_order.push(index);
+                    if cancel_peer && index == 0 && frames[0].len() == 1 {
+                        // The cohort already advanced both models, but this peer
+                        // must receive no callback and join no later cohort.
+                        cancellations[2].cancel();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            assert_eq!(results.len(), 3);
+            assert_eq!(results[1], Err(EngineError::Cancelled));
+            assert!(frames[1].is_empty());
+            assert!(actual[1].utterance.is_none());
+            assert_eq!(actual[1].timings.frames, 0);
+            assert_eq!(frames[0], expected_frames[0]);
+            let first = results[0].as_ref().unwrap();
+            assert_eq!(first.stop_reason, StopReason::FrameCapReached);
+            assert_eq!(first.generated_frames, 2);
+            assert_eq!(first.frame_limit, 2);
+            assert!(first.code_frames.is_empty());
+            assert_eq!(first.prepared_token_count, texts[0].token_ids.len());
+            if cancel_peer {
+                assert_eq!(results[2], Err(EngineError::Cancelled));
+                assert!(frames[2].is_empty());
+                assert_eq!(delivery_order, [0, 0]);
+            } else {
+                let peer = results[2].as_ref().unwrap();
+                assert_eq!(peer.stop_reason, StopReason::FrameCapReached);
+                assert_eq!(peer.generated_frames, 2);
+                assert_eq!(peer.frame_limit, 2);
+                assert!(peer.code_frames.is_empty());
+                assert_eq!(peer.prepared_token_count, texts[2].token_ids.len());
+                assert_eq!(frames[2], expected_frames[2]);
+                assert_eq!(delivery_order, [0, 2, 0, 2]);
+            }
+            let shared_frames = if cancel_peer { 1 } else { 2 };
+            let logits: Vec<_> = (0..RESIDUAL_VOCAB)
+                .map(|token| (token % 17) as f32 * 0.01)
+                .collect();
+            for row in [0, 2] {
+                assert_shared_batch_state(&actual[row], &expected[row], "public batch engine");
+                assert_eq!(
+                    actual[row].timings.batched_microdecoder_frames,
+                    shared_frames
+                );
+                assert_eq!(actual[row].timings.batched_talker_frames, shared_frames);
+                assert_eq!(
+                    actual[row]
+                        .sampler
+                        .select_microdecoder(&logits, SamplingMode::Production),
+                    expected[row]
+                        .sampler
+                        .select_microdecoder(&logits, SamplingMode::Production),
+                    "the engine must preserve per-stream RNG across cancellation"
+                );
+            }
+        }
+    }
+
     #[test]
     fn prompt_geometry_counts_icl_prefix_without_starting_generation() {
         let weights = TinyWeights::new(0.0);

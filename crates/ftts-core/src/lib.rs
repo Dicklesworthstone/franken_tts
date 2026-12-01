@@ -19,6 +19,7 @@ pub mod ragged;
 pub mod server_admission;
 pub mod transcript;
 
+pub use batching::PreparedBatchRequest;
 pub use language::SynthesisLanguage;
 pub use pcm::{CodecDecoder, PcmSynthesisResult};
 
@@ -1232,6 +1233,14 @@ pub enum EngineError {
     /// Raised **before** any KV or codec state is allocated, so a rejected request has committed
     /// nothing and the caller can retry with shorter text or a different cap.
     ResourceAdmission(admission::AdmissionRejection),
+    /// Shared weights plus all admitted requests' private reservations exceed
+    /// the engine's aggregate batch budget. No request has begun prefill.
+    BatchResourceAdmission {
+        /// One shared weight reservation plus the sum of private request state.
+        predicted_peak_bytes: u64,
+        /// Engine memory ceiling applied to the whole batch.
+        budget_bytes: u64,
+    },
     /// Engine construction received an invalid setting.
     InvalidConfiguration(&'static str),
     /// The owned runtime could not be constructed.
@@ -1255,6 +1264,14 @@ impl fmt::Display for EngineError {
                     "resource admission refused the request: {rejection}"
                 )
             }
+            Self::BatchResourceAdmission {
+                predicted_peak_bytes,
+                budget_bytes,
+            } => write!(
+                formatter,
+                "aggregate batch reservation {predicted_peak_bytes} bytes exceeds \
+                 the {budget_bytes} byte engine budget"
+            ),
             Self::InvalidConfiguration(message) => formatter.write_str(message),
             Self::Runtime(message) => write!(formatter, "runtime initialization failed: {message}"),
         }
