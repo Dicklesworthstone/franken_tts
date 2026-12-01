@@ -1335,11 +1335,14 @@ impl TtsEngine {
         mut consume_frame: impl FnMut(CodeFrame) -> Result<(), GenerationError>,
     ) -> Result<SynthesisResult, EngineError> {
         let _admission = self.acquire_synthesis_admission(observer)?;
-        cancellation.checkpoint().inspect_err(|_| {
-            observer.on_event(SynthesisEvent::Health {
-                event: HealthEvent::Cancelled,
-            });
-        })?;
+        let check_cancellation = || {
+            cancellation.checkpoint().inspect_err(|_| {
+                observer.on_event(SynthesisEvent::Health {
+                    event: HealthEvent::Cancelled,
+                });
+            })
+        };
+        check_cancellation()?;
         let prepared = text_preparer
             .prepare(&request.text, &request.normalization_options)
             .map_err(EngineError::TextPreparation)?;
@@ -1350,6 +1353,7 @@ impl TtsEngine {
             });
         }
 
+        check_cancellation()?;
         // Ask the generator for actual prefill geometry before any stage or model allocation.
         // A long ICL reference consumes context even when its target text is only a few tokens.
         // A text feed holds the terminal EOS until Finish, disconnect, or the stall cap.
@@ -1391,6 +1395,7 @@ impl TtsEngine {
             }
         };
 
+        check_cancellation()?;
         observer.on_event(SynthesisEvent::StageStarted {
             stage: EngineStage::Synthesis,
         });
@@ -1404,9 +1409,6 @@ impl TtsEngine {
         let startup_budget = self.config.synthesis_stage_budget;
         let frame_budget = self.config.synthesis_frame_budget;
         let mut generated_frames = 0_u64;
-        frame_generator
-            .begin_utterance(&prepared, mode)
-            .map_err(EngineError::Generation)?;
         let mut plan = plan;
         // Stall time is a waiting caller, not a wedged generator: it is excluded from the
         // rolling deadline so a slow LLM cannot trip the wedge detector, while a generator
@@ -1418,11 +1420,7 @@ impl TtsEngine {
         let mut feed_closed = text_feed.is_none();
         let mut stop_reason = admission::StopReason::FrameCapReached;
         let checkpoint = |generated_frames: u64, stalled_total: Duration| {
-            cancellation.checkpoint().inspect_err(|_| {
-                observer.on_event(SynthesisEvent::Health {
-                    event: HealthEvent::Cancelled,
-                });
-            })?;
+            check_cancellation()?;
             // Saturating, because a caller-supplied frame budget times a large frame count can
             // overflow `Duration`; an unreachable deadline is the right answer there, not a panic.
             let deadline = frame_budget
@@ -1437,6 +1435,10 @@ impl TtsEngine {
             }
             Ok(())
         };
+        checkpoint(generated_frames, stalled_total)?;
+        frame_generator
+            .begin_utterance(&prepared, mode)
+            .map_err(EngineError::Generation)?;
         while generated_frames < plan.predicted_max_frames {
             checkpoint(generated_frames, stalled_total)?;
             // Apply any text controls that arrived while frames were being generated, so
@@ -1481,10 +1483,11 @@ impl TtsEngine {
                 }
             }
             checkpoint(generated_frames, stalled_total)?;
-            match frame_generator
-                .next_frame()
-                .map_err(EngineError::Generation)?
-            {
+            let step = frame_generator.next_frame();
+            // A frame earns its time allowance only after delivery. Check the
+            // current deadline and cancellation before exposing a frame or EOS.
+            checkpoint(generated_frames, stalled_total)?;
+            match step.map_err(EngineError::Generation)? {
                 FrameStep::Frame(frame) => {
                     consume_frame(frame).map_err(EngineError::Generation)?;
                     observer.on_event(SynthesisEvent::FrameProgress {
@@ -1497,23 +1500,21 @@ impl TtsEngine {
                     break;
                 }
                 FrameStep::AwaitingText => {
+                    if text_done {
+                        return Err(EngineError::Generation(GenerationError::new(
+                            "generator is waiting for text after finish_text",
+                        )));
+                    }
                     let stall_started = Instant::now();
                     let mut stall_waited = Duration::ZERO;
                     let resumed = 'stall: {
-                        if feed_closed || text_done {
-                            // Nothing can arrive (no feed, or it already ended) yet the
-                            // generator still awaits text — end the stream for it rather
-                            // than spin. `text_done` here means a logic mismatch a test
-                            // would catch; `feed_closed` is the documented no-feed case.
+                        if feed_closed {
+                            // A caller without a feed cannot supply more text.
                             break 'stall false;
                         }
                         let feed = text_feed.expect("feed_closed is true when text_feed is None");
                         loop {
-                            cancellation.checkpoint().inspect_err(|_| {
-                                observer.on_event(SynthesisEvent::Health {
-                                    event: HealthEvent::Cancelled,
-                                });
-                            })?;
+                            check_cancellation()?;
                             if stall_started.elapsed() >= self.config.text_stall_timeout {
                                 break 'stall false;
                             }
@@ -1578,6 +1579,9 @@ impl TtsEngine {
                 }
             }
         }
+        // At the cap there is no next iteration to observe cancellation from
+        // the final blocking consumer or progress callback.
+        checkpoint(generated_frames, stalled_total)?;
         observer.on_event(SynthesisEvent::StageFinished {
             stage: EngineStage::Synthesis,
             elapsed: started.elapsed(),
@@ -2069,6 +2073,15 @@ mod tests {
             }),
             "the stall must be reported on the health channel, not only as a return value"
         );
+        assert_eq!(
+            observer
+                .events()
+                .iter()
+                .filter(|event| matches!(event, SynthesisEvent::FrameProgress { .. }))
+                .count(),
+            3,
+            "the frame produced after the deadline must not be delivered"
+        );
         // Three frames earn 50 + 3*30 = 140 ms. One 400 ms stall crosses it; the run must end on
         // that stall rather than accumulating further deadline it never earned.
         assert!(
@@ -2411,6 +2424,67 @@ mod tests {
             generator.polls, 4,
             "the ceiling is reached first, so the generator is never asked for a fifth frame"
         );
+    }
+
+    #[test]
+    fn cancellation_from_the_final_consumer_preserves_delivery_without_reporting_completion() {
+        let engine = engine_with_frame_ceiling(1);
+        let token = CancellationToken::new();
+        let observer = RecordingObserver::default();
+        let mut generator = ScriptedFrameGenerator::endless();
+        let mut delivered = 0;
+        let error = engine
+            .synthesize_to(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &token,
+                &observer,
+                None,
+                |_| {
+                    delivered += 1;
+                    token.cancel();
+                    Ok(())
+                },
+            )
+            .expect_err("a cancellation at the frame cap must end the run");
+        assert_eq!(error, EngineError::Cancelled);
+        assert_eq!(delivered, 1);
+        assert!(observer.events().ends_with(&[
+            SynthesisEvent::FrameProgress { frame: 0 },
+            SynthesisEvent::Health {
+                event: HealthEvent::Cancelled
+            },
+        ]));
+    }
+
+    #[test]
+    fn cancellation_after_preparation_or_admission_prevents_prefill() {
+        let engine = engine_with_frame_ceiling(1);
+        for cancel_at_preparation in [true, false] {
+            let token = CancellationToken::new();
+            let mut generator = ScriptedFrameGenerator::endless();
+            let error = engine
+                .synthesize(
+                    SynthesisRequest::new("").with_normalization_trace(true),
+                    &TestTextPreparer,
+                    &mut generator,
+                    &token,
+                    &|event| {
+                        if (cancel_at_preparation
+                            && matches!(event, SynthesisEvent::TextPrepared { .. }))
+                            || (!cancel_at_preparation
+                                && matches!(event, SynthesisEvent::StageStarted { .. }))
+                        {
+                            token.cancel();
+                        }
+                    },
+                    None,
+                )
+                .expect_err("cancel before prefill");
+            assert_eq!(error, EngineError::Cancelled);
+            assert!(!generator.began);
+        }
     }
 
     #[test]
@@ -3428,6 +3502,7 @@ mod tests {
         struct CancelPartway {
             remaining: usize,
             token: CancellationToken,
+            terminal_step: FrameStep,
         }
         impl FrameGenerator for CancelPartway {
             fn begin_utterance(
@@ -3449,7 +3524,7 @@ mod tests {
             fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
                 if self.remaining == 0 {
                     self.token.cancel();
-                    return Ok(FrameStep::Finished);
+                    return Ok(self.terminal_step.clone());
                 }
                 self.remaining -= 1;
                 Ok(FrameStep::Frame(CodeFrame { codes: vec![0; 16] }))
@@ -3471,23 +3546,31 @@ mod tests {
                 let token = CancellationToken::new();
                 let frames = 1 + next() % 8;
                 let cancel_after = next() % (frames + 1);
-                let outcome = engine.synthesize(
+                let mut delivered = 0;
+                let outcome = engine.synthesize_to(
                     SynthesisRequest::new("storm"),
                     &TestTextPreparer,
                     &mut CancelPartway {
                         remaining: cancel_after,
                         token: token.clone(),
+                        terminal_step: if frames % 2 == 0 {
+                            FrameStep::Finished
+                        } else {
+                            FrameStep::Frame(CodeFrame { codes: vec![0; 16] })
+                        },
                     },
                     &token,
                     &observer,
                     None,
+                    |_| {
+                        delivered += 1;
+                        Ok(())
+                    },
                 );
-                // Both exits are clean: the generator ran out (Ok) or the token
-                // tripped mid-loop (Cancelled). Anything else — hang, other error —
-                // fails the watchdog below or panics here.
-                assert!(
-                    outcome.is_ok() || matches!(&outcome, Err(EngineError::Cancelled)),
-                    "unexpected storm outcome: {outcome:?}"
+                assert_eq!(outcome.unwrap_err(), EngineError::Cancelled);
+                assert_eq!(
+                    delivered, cancel_after,
+                    "late frames must not reach the sink"
                 );
             }
             done_sender
@@ -3801,6 +3884,29 @@ mod tests {
 
         assert_eq!(error, EngineError::BudgetExceeded(EngineStage::Synthesis));
         assert!(generator.appends <= 1);
+        assert_eq!(generator.frames, 0);
+    }
+
+    #[test]
+    fn waiting_for_text_after_an_explicit_finish_is_a_generator_error() {
+        let engine = stall_engine(Duration::from_secs(5));
+        let token = CancellationToken::new();
+        let (sender, receiver) = text_control_queue(1).expect("queue");
+        sender.send(TextControl::Finish, &token).expect("finish");
+        let mut generator = ReplenishingGenerator::new(sender, token.clone());
+        generator.stall_before_append = true;
+        let error = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &token,
+                &RecordingObserver::default(),
+                Some(&receiver),
+            )
+            .expect_err("finish is final");
+        assert!(matches!(error, EngineError::Generation(_)));
+        assert_eq!(generator.appends, 0);
         assert_eq!(generator.frames, 0);
     }
 
