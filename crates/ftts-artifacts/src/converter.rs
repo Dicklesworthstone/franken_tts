@@ -200,6 +200,13 @@ impl StreamingConversionPlan {
 /// A plan validation failure detected before a destination stream is opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConversionPlanError {
+    /// A bundle conversion did not supply a source checkpoint.
+    NoSourceCheckpoints,
+    /// Two source checkpoints use the same tensor name, making policy lookup ambiguous.
+    DuplicateSourceTensor {
+        /// Name present in more than one source checkpoint.
+        name: String,
+    },
     /// The plan did not declare a conversion recipe for any source tensor.
     NoTensorPolicies,
     /// One source tensor was declared twice with conflicting or duplicate policies.
@@ -272,6 +279,10 @@ pub enum ConversionPlanError {
 impl fmt::Display for ConversionPlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoSourceCheckpoints => f.write_str("conversion has no source checkpoints"),
+            Self::DuplicateSourceTensor { name } => {
+                write!(f, "source checkpoints contain duplicate tensor `{name}`")
+            }
             Self::NoTensorPolicies => f.write_str("conversion plan has no tensor policies"),
             Self::DuplicateSourcePolicy { name } => {
                 write!(
@@ -855,18 +866,86 @@ pub fn convert_safetensors_streaming<W: std::io::Write + std::io::Seek>(
     plan: &StreamingConversionPlan,
     destination: W,
 ) -> Result<W, StreamingConversionError> {
-    let index = SafetensorsIndex::parse(source).map_err(StreamingConversionError::Source)?;
-    manifest
-        .verify(&index)
-        .map_err(StreamingConversionError::SourceCensus)?;
+    convert_safetensors_bundle_streaming(
+        &[SafetensorsConversionSource {
+            bytes: source,
+            manifest,
+            expected_sha256: &plan.source_sha256,
+        }],
+        plan,
+        destination,
+    )
+}
 
-    let actual_digest = sha256_hex(source);
-    if actual_digest != plan.source_sha256 {
+/// One borrowed, independently pinned checkpoint in a model bundle.
+///
+/// Sources may be memory mappings; conversion never combines or copies their payloads in RAM.
+pub struct SafetensorsConversionSource<'a> {
+    /// Complete safetensors bytes, borrowed for the conversion.
+    pub bytes: &'a [u8],
+    /// Exact expected tensor names, shapes, and dtypes for this source.
+    pub manifest: &'a WeightsManifest,
+    /// Digest of this source file, independently checked before output begins.
+    pub expected_sha256: &'a str,
+}
+
+/// Streams several pinned checkpoints into one canonical artifact.
+///
+/// The first source is the primary checkpoint and must match `plan`'s source digest. All tensor
+/// names must be unique across sources, and the plan must explicitly cover every source tensor.
+/// The plan's metadata should record each source's provenance. Codec weights can therefore live
+/// in their own hot-decoder and optional-enrollment sections beside the main model without a
+/// multi-gigabyte intermediate checkpoint or a second quantization recipe.
+///
+/// # Errors
+///
+/// Refuses missing sources, ambiguous tensor names, incorrect per-source census or digests,
+/// incomplete conversion policies, and all failures of [`convert_safetensors_streaming`]. Every
+/// source is verified before the destination receives any bytes.
+pub fn convert_safetensors_bundle_streaming<W: std::io::Write + std::io::Seek>(
+    sources: &[SafetensorsConversionSource<'_>],
+    plan: &StreamingConversionPlan,
+    destination: W,
+) -> Result<W, StreamingConversionError> {
+    let Some(primary) = sources.first() else {
+        return Err(StreamingConversionError::Plan(
+            ConversionPlanError::NoSourceCheckpoints,
+        ));
+    };
+    if primary.expected_sha256 != plan.source_sha256 {
         return Err(StreamingConversionError::SourceDigestMismatch {
             expected: plan.source_sha256.clone(),
-            actual: actual_digest,
+            actual: primary.expected_sha256.to_owned(),
         });
     }
+    let mut indexes = Vec::with_capacity(sources.len());
+    let mut names = BTreeSet::new();
+    for source in sources {
+        let index =
+            SafetensorsIndex::parse(source.bytes).map_err(StreamingConversionError::Source)?;
+        source
+            .manifest
+            .verify(&index)
+            .map_err(StreamingConversionError::SourceCensus)?;
+        let actual_digest = sha256_hex(source.bytes);
+        if actual_digest != source.expected_sha256 {
+            return Err(StreamingConversionError::SourceDigestMismatch {
+                expected: source.expected_sha256.to_owned(),
+                actual: actual_digest,
+            });
+        }
+        for entry in index.entries() {
+            if !names.insert(entry.name.clone()) {
+                return Err(StreamingConversionError::Plan(
+                    ConversionPlanError::DuplicateSourceTensor {
+                        name: entry.name.clone(),
+                    },
+                ));
+            }
+        }
+        indexes.push(index);
+    }
+    let index = BundleIndex(&indexes);
 
     let artifact_plan =
         build_artifact_plan(&index, plan).map_err(StreamingConversionError::Plan)?;
@@ -875,11 +954,15 @@ pub fn convert_safetensors_streaming<W: std::io::Write + std::io::Seek>(
         .map_err(StreamingConversionError::Artifact)?;
 
     for tensor in tensors_in_write_order(plan) {
-        let matrix_or_values = index.view(&tensor.source_name, source).ok_or_else(|| {
-            StreamingConversionError::Plan(ConversionPlanError::SourceTensorMissing {
-                name: tensor.source_name.clone(),
-            })
-        })?;
+        let matrix_or_values = indexes
+            .iter()
+            .zip(sources)
+            .find_map(|(index, source)| index.view(&tensor.source_name, source.bytes))
+            .ok_or_else(|| {
+                StreamingConversionError::Plan(ConversionPlanError::SourceTensorMissing {
+                    name: tensor.source_name.clone(),
+                })
+            })?;
         let section = tensor.section_name();
         match tensor.storage {
             TensorStoragePolicy::Verbatim => writer
@@ -899,8 +982,21 @@ pub fn convert_safetensors_streaming<W: std::io::Write + std::io::Seek>(
     writer.finish().map_err(StreamingConversionError::Artifact)
 }
 
+/// Metadata-only union; source-name uniqueness is checked before constructing it.
+struct BundleIndex<'a>(&'a [SafetensorsIndex]);
+
+impl BundleIndex<'_> {
+    fn entry(&self, name: &str) -> Option<&crate::safetensors::TensorEntry> {
+        self.0.iter().find_map(|index| index.entry(name))
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &crate::safetensors::TensorEntry> {
+        self.0.iter().flat_map(SafetensorsIndex::entries)
+    }
+}
+
 fn build_artifact_plan(
-    index: &SafetensorsIndex,
+    index: &BundleIndex<'_>,
     plan: &StreamingConversionPlan,
 ) -> Result<FttsqStreamPlan, ConversionPlanError> {
     if plan.tensors.is_empty() {
@@ -1637,6 +1733,168 @@ mod tests {
                 "quiet element {index}: {value} vs {expected}"
             );
         }
+    }
+
+    #[test]
+    fn bundled_sources_preserve_codec_bytes_and_share_access_class_offsets() {
+        let main_bytes = [1.0_f32, -2.0].map(f32::to_le_bytes).concat();
+        let codec_bytes = [0.0_f32, -0.0, f32::MIN_POSITIVE]
+            .map(f32::to_le_bytes)
+            .concat();
+        let main = safetensors(&[("main.weight", Dtype::F32, &[1, 2], &main_bytes)]);
+        let codec = safetensors(&[("decoder.weight", Dtype::F32, &[3], &codec_bytes)]);
+        let main_manifest = WeightsManifest::from_expectations(
+            "main",
+            [ExpectedTensor::new("main.weight", vec![1, 2], Dtype::F32)],
+        );
+        let codec_manifest = WeightsManifest::from_expectations(
+            "codec",
+            [ExpectedTensor::new("decoder.weight", vec![3], Dtype::F32)],
+        );
+        let main_sha = sha256_hex(&main);
+        let codec_sha = sha256_hex(&codec);
+        // Sharing a class also checks that the two input streams do not reset section offsets.
+        let plan = StreamingConversionPlan::new("fixture", &main_sha)
+            .license_notice("Copyright 2026 Alibaba Cloud\nApache-2.0")
+            .tensor(TensorConversion::q8_per_output_channel(
+                "main.weight",
+                "main.weight",
+                AccessClass::HotCodecDecoder,
+            ))
+            .tensor(TensorConversion::verbatim(
+                "decoder.weight",
+                "decoder.weight",
+                AccessClass::HotCodecDecoder,
+            ));
+        let sources = [
+            SafetensorsConversionSource {
+                bytes: &main,
+                manifest: &main_manifest,
+                expected_sha256: &main_sha,
+            },
+            SafetensorsConversionSource {
+                bytes: &codec,
+                manifest: &codec_manifest,
+                expected_sha256: &codec_sha,
+            },
+        ];
+        let convert = || {
+            convert_safetensors_bundle_streaming(&sources, &plan, Cursor::new(Vec::new()))
+                .expect("both pinned sources convert")
+                .into_inner()
+        };
+        let artifact = convert();
+        assert_eq!(artifact, convert());
+        let reader = FttsqReader::open(&artifact).expect("combined section digest verifies");
+        assert_eq!(reader.source_sha256(), main_sha);
+        assert_eq!(reader.sections().len(), 1);
+        assert_eq!(
+            reader.tensor_bytes("decoder.weight", &artifact).unwrap(),
+            codec_bytes
+        );
+        assert_eq!(
+            reader.tensor_bytes("main.weight", &artifact).unwrap(),
+            &[64, 129]
+        );
+        assert_eq!(reader.tensor("decoder.weight").unwrap().offset, 6);
+    }
+
+    #[test]
+    fn bundled_sources_refuse_unverified_or_ambiguous_inputs_before_writing() {
+        let bytes = [1.0_f32.to_le_bytes()].concat();
+        let main = safetensors(&[("main", Dtype::F32, &[1], &bytes)]);
+        let codec = safetensors(&[("codec", Dtype::F32, &[1], &bytes)]);
+        let manifest = |name| {
+            WeightsManifest::from_expectations(
+                "fixture",
+                [ExpectedTensor::new(name, vec![1], Dtype::F32)],
+            )
+        };
+        let main_manifest = manifest("main");
+        let codec_manifest = manifest("codec");
+        let main_sha = sha256_hex(&main);
+        let codec_sha = sha256_hex(&codec);
+        let plan = StreamingConversionPlan::new("fixture", &main_sha)
+            .license_notice("Copyright 2026 Alibaba Cloud\nApache-2.0")
+            .tensor(TensorConversion::verbatim(
+                "main",
+                "main",
+                AccessClass::Metadata,
+            ))
+            .tensor(TensorConversion::verbatim(
+                "codec",
+                "codec",
+                AccessClass::HotCodecDecoder,
+            ));
+        let mut destination = Cursor::new(vec![0x55; 32]);
+        let cases = [
+            Vec::new(),
+            vec![
+                SafetensorsConversionSource {
+                    bytes: &main,
+                    manifest: &main_manifest,
+                    expected_sha256: &main_sha,
+                },
+                SafetensorsConversionSource {
+                    bytes: &codec,
+                    manifest: &codec_manifest,
+                    expected_sha256: &main_sha,
+                },
+            ],
+            vec![
+                SafetensorsConversionSource {
+                    bytes: &main,
+                    manifest: &main_manifest,
+                    expected_sha256: &main_sha,
+                },
+                SafetensorsConversionSource {
+                    bytes: &main,
+                    manifest: &main_manifest,
+                    expected_sha256: &main_sha,
+                },
+            ],
+            vec![
+                SafetensorsConversionSource {
+                    bytes: &main,
+                    manifest: &main_manifest,
+                    expected_sha256: &main_sha,
+                },
+                SafetensorsConversionSource {
+                    bytes: &codec,
+                    manifest: &main_manifest,
+                    expected_sha256: &codec_sha,
+                },
+            ],
+        ];
+        for sources in cases {
+            assert!(
+                convert_safetensors_bundle_streaming(&sources, &plan, &mut destination).is_err()
+            );
+            assert_eq!(destination.position(), 0);
+            assert_eq!(destination.get_ref(), &[0x55; 32]);
+        }
+        let sources = [
+            SafetensorsConversionSource {
+                bytes: &main,
+                manifest: &main_manifest,
+                expected_sha256: &main_sha,
+            },
+            SafetensorsConversionSource {
+                bytes: &codec,
+                manifest: &codec_manifest,
+                expected_sha256: &codec_sha,
+            },
+        ];
+        let incomplete = StreamingConversionPlan::new("fixture", &main_sha).tensor(
+            TensorConversion::verbatim("main", "main", AccessClass::Metadata),
+        );
+        assert!(matches!(
+            convert_safetensors_bundle_streaming(&sources, &incomplete, &mut destination),
+            Err(StreamingConversionError::Plan(
+                ConversionPlanError::SourceTensorUnplanned { .. }
+            ))
+        ));
+        assert_eq!(destination.get_ref(), &[0x55; 32]);
     }
 
     #[test]
