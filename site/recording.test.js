@@ -51,6 +51,7 @@ function fixture(options = {}) {
     },
     createAudioContext: () => { contextCalls += 1; return context; },
     createOfflineContext: options.createOfflineContext,
+    readRecording: options.readRecording,
     enroll: (pcm) => {
       events.push("enroll");
       enrolled.push(pcm);
@@ -371,6 +372,51 @@ test("engine enrollment errors leave no live capture and permit a fresh recordin
   await f.recorder.dispose();
 });
 
+test("an imported recording uses the same enrollment lifecycle without microphone access", async () => {
+  const reading = deferred();
+  const f = fixture({ readRecording: () => reading.promise });
+  const importing = f.recorder.importFile({ name: "reference.wav" });
+  assert.equal(f.recorder.state, "reading");
+  assert.equal(await f.recorder.start(), false);
+  assert.equal(await f.recorder.importFile({}), false);
+  reading.resolve({ pcm: new Float32Array(MIN_RECORDING_SAMPLES).fill(0.25), sampleRate: 24000 });
+  assert.equal(await importing, true);
+  assert.equal(f.mediaCalls, 0);
+  assert.equal(f.contextCalls, 0);
+  assert.equal(f.enrolled.length, 1);
+  assert.equal(f.enrolled[0][0], 0.25);
+  assert.equal(f.recorder.state, "idle");
+  assert.deepEqual(f.completions, ["voice"]);
+});
+
+test("invalid recordings recover and a file arriving after navigation cannot replace the voice", async () => {
+  const reading = deferred();
+  let signal;
+  const f = fixture({ readRecording: (_, options) => { signal = options.signal; return reading.promise; } });
+  const importing = f.recorder.importFile({ name: "reference.wav" });
+  await f.recorder.dispose();
+  assert.equal(signal.aborted, true);
+  reading.resolve({ pcm: new Float32Array(MIN_RECORDING_SAMPLES), sampleRate: 24000 });
+  assert.equal(await importing, false);
+  assert.equal(f.enrolled.length, 0);
+  assert.equal(f.recorder.state, "disposed");
+  assert.deepEqual(f.errors, []);
+
+  const failed = fixture({ readRecording: () => { throw new Error("invalid WAV"); } });
+  assert.equal(await failed.recorder.importFile({}), false);
+  assert.equal(failed.recorder.state, "idle");
+  assert.match(failed.errors[0].message, /invalid WAV/);
+  assert.equal(await failed.recorder.start(), true);
+  await failed.recorder.dispose();
+});
+
+test("file selection cannot submit an enrollment to an unloaded engine", async () => {
+  const f = fixture({ ready: false, readRecording: assert.fail });
+  assert.equal(await f.recorder.importFile({}), false);
+  assert.equal(f.recorder.state, "idle");
+  assert.equal(f.enrolled.length, 0);
+});
+
 // Execute the actual app control functions and event handler, with only DOM and
 // OPFS deletion doubled. No copied state-machine implementation lives in this test.
 const appSource = readFileSync(new URL("./app.js", import.meta.url), "utf8");
@@ -403,7 +449,7 @@ function element() {
 
 function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
-    "speak", "record", "importVoice", "loadModel", "clearCache", "consentYes",
+    "speak", "record", "cloneRecording", "importVoice", "loadModel", "clearCache", "consentYes",
     "recordStatus", "dlStatus", "dlBar", "synthStatus",
   ].map((key) => [key, element()]));
   const errors = [];
@@ -423,14 +469,17 @@ function appFixture(clearCache = async () => {}) {
 test("page readiness enables recording only with an idle loaded engine", () => {
   const f = appFixture();
   assert.equal(f.ui.record.disabled, true);
+  assert.equal(f.ui.cloneRecording.disabled, true);
   assert.match(f.ui.recordStatus.textContent, /Load the model/);
   f.setReady(true);
   assert.equal(f.ui.record.disabled, false);
+  assert.equal(f.ui.cloneRecording.disabled, false);
   assert.equal(f.ui.speak.disabled, false);
-  for (const state of ["acquiring", "recording", "enrolling"]) {
+  for (const state of ["acquiring", "recording", "reading", "enrolling"]) {
     f.setRecording(state);
     assert.equal(f.ui.record.disabled, state !== "recording");
     assert.equal(f.ui.speak.disabled, true);
+    assert.equal(f.ui.cloneRecording.disabled, true);
     assert.equal(f.ui.clearCache.disabled, true);
     assert.equal(f.ui.loadModel.disabled, true);
     assert.equal(f.ui.consentYes.disabled, true);

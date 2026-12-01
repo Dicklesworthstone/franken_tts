@@ -11,6 +11,7 @@ export function createVoiceRecorder({
   getUserMedia,
   createAudioContext,
   createOfflineContext = (...args) => new OfflineAudioContext(...args),
+  readRecording,
   enroll,
   onState = () => {},
   onProgress = () => {},
@@ -81,19 +82,22 @@ export function createVoiceRecorder({
     changeState("enrolling");
     try {
       await releaseMedia(value);
-      if (!current(value)) return;
+      if (!current(value)) return false;
       if (value.samples < value.sampleRate * MIN_SECONDS) {
         throw new Error("recording too short; read at least a few seconds of the script");
       }
       const pcm = await enrollmentPcm(value);
-      if (!current(value)) return;
+      if (!current(value)) return false;
       if (!isReady()) {
         throw new Error("The model is no longer ready; load it again before recording a voice.");
       }
       const result = await enroll(pcm);
-      if (current(value)) onComplete(result);
+      if (!current(value)) return false;
+      onComplete(result, value.name);
+      return true;
     } catch (error) {
       if (current(value)) onError(error);
+      return false;
     } finally {
       value.chunks = [];
       if (current(value)) {
@@ -179,6 +183,39 @@ export function createVoiceRecorder({
     }
   }
 
+  async function importFile(file) {
+    if (disposed || state !== "idle") return false;
+    if (!isReady()) {
+      onError(new Error("Load the model and wait for it to be idle before cloning a recording."));
+      return false;
+    }
+    const value = {
+      stream: null, context: null, source: null, node: null,
+      timer: null, finishing: null, chunks: [], samples: 0,
+      abort: new AbortController(), name: file.name?.replace(/\.wav$/i, ""),
+    };
+    session = value;
+    changeState("reading");
+    try {
+      const { pcm, sampleRate } = await readRecording(file, { signal: value.abort.signal });
+      if (!current(value)) return false;
+      value.sampleRate = sampleRate;
+      value.samples = pcm.length;
+      value.chunks = [pcm];
+      value.finishing = finish(value);
+      return await value.finishing;
+    } catch (error) {
+      if (current(value)) onError(error);
+      return false;
+    } finally {
+      value.chunks = [];
+      if (current(value)) {
+        session = null;
+        changeState("idle");
+      }
+    }
+  }
+
   async function dispose() {
     if (disposed) return;
     disposed = true;
@@ -186,10 +223,11 @@ export function createVoiceRecorder({
     session = null;
     changeState("disposed");
     if (value) {
+      value.abort?.abort();
       value.chunks = [];
       await releaseMedia(value);
     }
   }
 
-  return { start, stop, dispose, get state() { return state; } };
+  return { start, stop, importFile, dispose, get state() { return state; } };
 }

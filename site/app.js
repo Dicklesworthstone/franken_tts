@@ -4,6 +4,7 @@ import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { READING_TEXT_LIMIT, readSections } from "./reading.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
+import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
 import {
   PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readSpeakerFile,
 } from "./voices.js?v=@SITEV@";
@@ -31,6 +32,8 @@ const ui = Object.fromEntries(
     "voice-preview",
     "voice-character",
     "record",
+    "clone-recording",
+    "recording-file",
     "record-status",
     "script",
     "script-wrap",
@@ -78,6 +81,7 @@ function updateEngineControls() {
   const occupied = engineOccupied();
   ui.speak.disabled = !engineReady || occupied;
   ui.record.disabled = recordingState === "recording" ? false : !engineReady || occupied;
+  ui.cloneRecording.disabled = !engineReady || occupied;
   ui.importVoice.disabled = occupied;
   ui.loadModel.disabled = occupied;
   ui.clearCache.disabled = occupied;
@@ -1184,6 +1188,7 @@ function makeVoiceRecorder() {
     isReady: () => engineReady && !engineBusy && !modelLoading && !cacheClearing,
     getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
     createAudioContext: (options) => new AudioContext(options),
+    readRecording: readReferenceWav,
     enroll: async (pcm) => {
       engineBusy = true;
       updateEngineControls();
@@ -1207,6 +1212,9 @@ function makeVoiceRecorder() {
       } else if (state === "enrolling") {
         ui.record.textContent = "Cloning your voice…";
         ui.recordStatus.textContent = "computing your voice vector…";
+      } else if (state === "reading") {
+        ui.record.textContent = "Preparing recording…";
+        ui.recordStatus.textContent = "Reading and preparing the WAV recording…";
       } else {
         ui.record.textContent = "🎙 Record & clone my voice";
         if (state === "disposed") ui.recordStatus.textContent = "";
@@ -1217,8 +1225,8 @@ function makeVoiceRecorder() {
       ui.recordStatus.textContent =
         `recording… ${Math.floor(seconds)}s / 60s. Read the script aloud, then press Stop.`;
     },
-    onComplete: ({ vector }) => {
-      selectClonedVoice(new Float32Array(vector), ui.cloneName.value);
+    onComplete: ({ vector }, recordingName) => {
+      selectClonedVoice(new Float32Array(vector), ui.cloneName.value.trim() || recordingName || "my voice");
       ui.recordStatus.textContent = `cloned: “${clonedName}” is selected.`;
     },
     onError: (error) => {
@@ -1233,6 +1241,14 @@ ui.record.addEventListener("click", () => {
   clearError();
   if (voiceRecorder.state === "recording") void voiceRecorder.stop();
   else void voiceRecorder.start();
+});
+ui.cloneRecording.addEventListener("click", () => ui.recordingFile.click());
+ui.recordingFile.addEventListener("change", () => {
+  const file = ui.recordingFile.files[0];
+  ui.recordingFile.value = "";
+  if (!file || engineOccupied()) return;
+  clearError();
+  void voiceRecorder.importFile(file);
 });
 // A permission prompt can resolve after navigation. Dispose owns that late
 // stream too; a page restored from the back/forward cache gets a fresh controller.
