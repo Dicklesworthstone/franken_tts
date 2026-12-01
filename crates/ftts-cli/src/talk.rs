@@ -558,21 +558,35 @@ fn open_audio_channel(pcm_out: Option<&PathBuf>) -> Result<AudioChannel, FttsErr
     }
 }
 
-/// Split `text` so the emitted head never ends mid-word: everything up to and
-/// including the last whitespace goes out now, the trailing partial word is withheld
-/// for the next chunk (or a flush). `continue:false` sends everything.
+/// Emit only at a boundary shared by the official and native Qwen pre-tokenizers.
 fn split_tail(text: &str) -> (&str, &str) {
-    match text.rfind(char::is_whitespace) {
-        // The whitespace goes WITH the tail: BPE attaches a space to the FOLLOWING
-        // word ("Ġword"), so a head ending in space would tokenize the next chunk's
-        // first word bare and diverge from the whole-text stream — the exact seam the
-        // chunked==whole gate exists to catch (and did, live). Known residual: a run
-        // of MULTIPLE whitespace characters at a chunk boundary can still split a
-        // multi-space token; LLM sentence streams do not produce those, and the
-        // chunked==whole gate is the tripwire if one ever matters.
-        Some(at) => text.split_at(at),
-        None => ("", text),
+    let mut characters = text.char_indices().rev().peekable();
+    while let Some((offset, character)) = characters.next() {
+        let Some(&(_, previous)) = characters.peek() else {
+            break;
+        };
+        let stable = match character {
+            // Punctuation can prefix the NEXT word or merge with more punctuation.
+            // A newline can join preceding punctuation. Before either, cut only
+            // after a character known to finish a letter or digit piece in both regexes.
+            '\r' | '\n' | '。' | '、' | '，' | '！' | '？' | '；' | '：' => {
+                previous.is_ascii_alphanumeric()
+                    || matches!(
+                        previous,
+                        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' // Han
+                            | '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' // Kana
+                            | '\u{ac00}'..='\u{d7a3}' // Hangul syllables
+                    )
+            }
+            // Retain the whole separator run: Qwen can merge spaces, tabs and
+            // line endings, and a leading separator can belong to the next word.
+            _ => character.is_whitespace() && !previous.is_whitespace(),
+        };
+        if stable {
+            return text.split_at(offset);
+        }
     }
+    ("", text)
 }
 
 /// Keep literal pronunciation matches intact across incremental input. The final
@@ -2048,6 +2062,12 @@ mod tests {
     /// cross-character merges. In particular, splitting `tony` or a space from its
     /// following word must change these IDs and fail the equality gate below.
     fn pronunciation_tokenizer() -> QwenTokenizer {
+        merge_sensitive_tokenizer(ftts_model_qwen::tokenizer::TokenizerRegex::Official)
+    }
+
+    fn merge_sensitive_tokenizer(
+        mode: ftts_model_qwen::tokenizer::TokenizerRegex,
+    ) -> QwenTokenizer {
         let mut vocab: serde_json::Map<String, Value> = (0..512)
             .filter_map(|value| char::from_u32(value).map(|character| (character, value)))
             .map(|(character, value)| (character.to_string(), json!(value)))
@@ -2059,6 +2079,12 @@ mod tests {
             ("to", "n"),
             ("ton", "y"),
             ("Ġ", "Ġ"),
+            ("ĠĠ", "Ġ"),
+            ("!", "!"),
+            ("!!", "Ċ"),
+            ("ã", "Ģ"),
+            ("ãĢ", "Ĥ"), // UTF-8 bytes of U+3002 IDEOGRAPHIC FULL STOP
+            ("ãĢĤ", "ä"),
             ("a", "b"),
             ("ab", "c"),
             ("g", "o"),
@@ -2074,7 +2100,7 @@ mod tests {
                 merges_txt: &merges,
                 tokenizer_config_json: r#"{"added_tokens_decoder":{}}"#,
             },
-            ftts_model_qwen::tokenizer::TokenizerRegex::Official,
+            mode,
         )
         .expect("real tokenizer with merge-sensitive byte fixtures")
     }
@@ -2109,6 +2135,58 @@ mod tests {
             "the final operation flushes all retained text"
         );
         (spoken, ids)
+    }
+
+    #[test]
+    fn punctuation_and_separator_continuations_match_both_whole_text_tokenizers() {
+        use ftts_model_qwen::tokenizer::TokenizerRegex;
+        let options = ftts_core::NormalizationOptions::default();
+        for mode in [TokenizerRegex::Official, TokenizerRegex::Native] {
+            let tokenizer = merge_sensitive_tokenizer(mode);
+            for text in [
+                "Hello   world!!\nNext\r\nline",
+                "go。中。你好，世界！真的？",
+                "日本語です。次の文章、そして最後です。",
+                "한글。다음 문장",
+                "Cafe\u{301}  au\t \nlait.  🇫🇷",
+                "What's new?\r\nGPU  42",
+            ] {
+                let expected = chunk_target_ids(&tokenizer, text, &options).unwrap().0;
+                let chunks: Vec<_> = text
+                    .char_indices()
+                    .map(|(at, character)| &text[at..at + character.len_utf8()])
+                    .collect();
+                let (spoken, ids) = chunked_pronunciation(&tokenizer, &options, &chunks);
+                assert_eq!(
+                    spoken,
+                    ftts_model_qwen::tokenizer::normalize_text(text, &options)
+                        .unwrap()
+                        .text
+                );
+                assert_eq!(ids, expected, "{mode}: one scalar per call, {text:?}");
+                for (split, _) in text.char_indices() {
+                    let (_, ids) = chunked_pronunciation(
+                        &tokenizer,
+                        &options,
+                        &[&text[..split], &text[split..]],
+                    );
+                    assert_eq!(ids, expected, "{mode}: {text:?} at byte {split}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_sentence_boundary_starts_a_talk_job_without_flush() {
+        let (events, jobs, _) = run_router_script(vec![
+            json!({"op":"open", "context":"c"}),
+            json!({"op":"say", "context":"c", "text":"中", "continue":true}),
+            json!({"op":"say", "context":"c", "text":"。", "continue":true}),
+            json!({"op":"cancel", "context":"c"}),
+            json!({"op":"shutdown"}),
+        ]);
+        assert_eq!(jobs, [("中".to_owned(), 0, 11)]);
+        assert!(!events.iter().any(|event| event["event"] == "session_error"));
     }
 
     #[test]
