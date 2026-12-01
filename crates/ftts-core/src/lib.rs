@@ -708,8 +708,8 @@ pub trait FrameGenerator {
 
     /// Prepares per-utterance state (prompt assembly and talker prefill) for one request.
     ///
-    /// `Continuation` requires streaming x-vector assembly; ICL and non-streaming prompts
-    /// reject it explicitly rather than approximating it.
+    /// A continuation holds the terminal text EOS. Streaming ICL needs enough initial
+    /// target tokens to align with the reference codec prefix before it can start.
     fn begin_utterance(
         &mut self,
         prepared: &PreparedText,

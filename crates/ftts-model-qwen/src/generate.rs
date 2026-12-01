@@ -530,6 +530,9 @@ struct UtteranceState {
     /// The terminal EOS marker is inside the trailing stream: true for fresh utterances from
     /// the start, and for continuations once `finish_text` releases it.
     text_finished: bool,
+    /// Unused projection budget after the ICL header, reference, target, and eventual EOS.
+    /// Appended rows do not grow the original talker prefill, but do occupy this budget.
+    icl_append_budget: Option<usize>,
 }
 
 /// Request-local talker KV for the causal prompt positions before an x-vector speaker slot.
@@ -1184,6 +1187,7 @@ impl<'a> QwenGenerator<'a> {
             // Fresh semantics by default; `begin_utterance` overrides for continuations.
             continuation: false,
             text_finished: true,
+            icl_append_budget: None,
         });
         if taps_active() {
             let parked = self.utterance.as_ref().expect("just constructed above");
@@ -1354,14 +1358,10 @@ impl FrameGenerator for QwenGenerator<'_> {
     ) -> Result<(), GenerationError> {
         self.timings = GenerationTimings::default();
         let prefill_started = StageTimer::start();
-        if matches!(mode, UtteranceStart::Continuation)
-            && (self.prompt_mode.clone_mode == CloneMode::Icl || !self.prompt_mode.streaming())
-        {
-            return Err(GenerationError::new(
-                "continuations require streaming x-vector assembly; ICL and non-streaming \
-                 prompts reject them",
-            ));
-        }
+        // Direct generator callers also need geometry/wrapper validation before
+        // text projection or mutating any prior utterance. An incomplete ICL
+        // prefix can then be retried with more text or as a finished request.
+        self.prompt_geometry(prepared, mode)?;
         self.utterance = None;
         self.mtp_drafter = FrankenMtpDrafter::new();
         self.mtp_monitor.reset();
@@ -1413,15 +1413,31 @@ impl FrameGenerator for QwenGenerator<'_> {
         {
             utterance.continuation = true;
             utterance.text_finished = false;
+            if self.prompt_mode == PromptMode::STREAMING_ICL {
+                // At an admissible start, prefill plus trailing rows equals
+                // header + reference text + target. Geometry reserved one EOS.
+                utterance.icl_append_budget = Some(
+                    ftts_core::admission::MAX_CONTEXT_TOKENS as usize
+                        - seq - utterance.trailing_text_hidden.len() - 1,
+                );
+            }
         }
         self.timings.prefill = prefill_started.elapsed();
         Ok(())
     }
 
     fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
-        prompt::prompt_text_lengths(&prepared.token_ids, None)
-            .map(|(target_tokens, _)| target_tokens as u64)
-            .map_err(generation_error)
+        let added = prompt::target_text_ids(&prepared.token_ids)
+            .map_err(generation_error)?
+            .len();
+        if let Some(remaining) = self.utterance.as_ref().and_then(|u| u.icl_append_budget)
+            && added > remaining
+        {
+            return Err(GenerationError::new(format!(
+                "ICL continuation has room for {remaining} more target tokens after reserving EOS; append has {added}"
+            )));
+        }
+        Ok(added as u64)
     }
 
     fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
@@ -1453,14 +1469,17 @@ impl FrameGenerator for QwenGenerator<'_> {
                 "append_text after finish_text: the terminal EOS is already reachable",
             ));
         }
-        let ids =
-            prompt::extract_prompt_text_ids(&prepared.token_ids, None).map_err(generation_error)?;
-        self.ensure_text_rows(&ids.target)?;
-        let rows = self.project_text_ids(&ids.target)?;
+        self.appended_text_tokens(prepared)?;
+        let ids = prompt::target_text_ids(&prepared.token_ids).map_err(generation_error)?;
+        self.ensure_text_rows(ids)?;
+        let rows = self.project_text_ids(ids)?;
         // Appended rows join the trailing stream and are consumed at their index — position
         // numbering (`next_position`, the KV cache) is untouched by construction, which the
         // chunked-versus-whole test pins bit-for-bit.
         if let Some(utterance) = self.utterance.as_mut() {
+            if let Some(remaining) = &mut utterance.icl_append_budget {
+                *remaining -= rows.len();
+            }
             utterance.trailing_text_hidden.extend(rows);
         }
         Ok(())
@@ -2875,6 +2894,81 @@ mod tests {
         )
     }
 
+    #[test]
+    fn threshold_icl_continuation_matches_whole_prefill_decode_and_eos() {
+        let mut weights = TinyWeights::new(-1.0);
+        // Populate real KV and make the negative terminal text row select EOS.
+        weights.talker_kv.fill(0.02);
+        weights.talker_q.fill(0.01);
+        weights.talker_o.fill(0.01);
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let make = || {
+            let mut generator = continuation_generator(&weights, &layers, &residual, &heads);
+            generator.prompt_mode = PromptMode::STREAMING_ICL;
+            generator.tts_eos = vec![-1.0; HIDDEN];
+            generator.reference = Some(ReferencePrompt {
+                wrapped_ids: vec![151_644, 77_091, 198, 1, 151_645, 198],
+                codec: vec![vec![0.125; HIDDEN]; 2],
+            });
+            generator
+        };
+        let mut whole = make();
+        let mut live = make();
+        let short = live
+            .begin_utterance(&prepared(&[1]), UtteranceStart::Continuation)
+            .unwrap_err();
+        assert!(short.to_string().contains("2 initial target tokens"));
+        assert_eq!(live.cached_positions(), 0);
+        assert!(live.utterance.is_none());
+
+        whole
+            .begin_utterance(&prepared(&[1, 2, 3, 0]), UtteranceStart::Fresh)
+            .unwrap();
+        live.begin_utterance(&prepared(&[1, 2]), UtteranceStart::Continuation)
+            .unwrap();
+        assert_eq!(live.kv, whole.kv);
+        assert_eq!(
+            live.utterance.as_ref().unwrap().pending_logits,
+            whole.utterance.as_ref().unwrap().pending_logits
+        );
+        assert_eq!(live.next_frame().unwrap(), FrameStep::AwaitingText);
+
+        let free = live.utterance.as_ref().unwrap().icl_append_budget.unwrap();
+        let oversize = prepared(&vec![3; free + 1]);
+        assert!(live.appended_text_tokens(&oversize).is_err());
+        assert!(live.append_text(&oversize).is_err());
+        assert_eq!(
+            live.utterance.as_ref().unwrap().icl_append_budget,
+            Some(free)
+        );
+        for (offset, id) in [3, 0].into_iter().enumerate() {
+            live.append_text(&prepared(&[id])).unwrap();
+            let expected = whole.next_frame().unwrap();
+            assert!(matches!(&expected, FrameStep::Frame(_)));
+            assert_eq!(live.next_frame().unwrap(), expected);
+            assert_eq!(
+                live.utterance.as_ref().unwrap().icl_append_budget,
+                Some(free - offset - 1)
+            );
+            assert_eq!(live.next_frame().unwrap(), FrameStep::AwaitingText);
+            assert_eq!(live.kv, whole.kv);
+        }
+        live.finish_text().unwrap();
+        assert!(live.finish_text().is_err());
+        let terminal_input = whole.next_frame().unwrap();
+        assert!(matches!(&terminal_input, FrameStep::Frame(_)));
+        assert_eq!(live.next_frame().unwrap(), terminal_input);
+        assert_eq!(live.kv, whole.kv);
+        assert_eq!(live.next_frame().unwrap(), FrameStep::Finished);
+        assert_eq!(whole.next_frame().unwrap(), FrameStep::Finished);
+    }
+
     /// A fixed synthetic cold-row source over `(ids, rows)` pairs at embed width 4.
     struct FixedColdRows {
         ids: Vec<u32>,
@@ -3588,7 +3682,7 @@ mod tests {
             .begin_utterance(&prepared(&[1]), UtteranceStart::Continuation)
             .expect_err("non-streaming must reject continuations");
         assert!(
-            error.to_string().contains("streaming x-vector"),
+            error.to_string().contains("streaming prompt assembly"),
             "error should name the requirement: {error}"
         );
     }

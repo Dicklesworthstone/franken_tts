@@ -74,7 +74,7 @@ pub fn extract_prompt_text_ids(
     reference_wrapped: Option<&[u32]>,
 ) -> Result<PromptTextIds, PromptError> {
     Ok(PromptTextIds {
-        target: extract_wrapped(target_wrapped, &TARGET_SUFFIX_IDS, "target")?.to_vec(),
+        target: target_text_ids(target_wrapped)?.to_vec(),
         reference: reference_wrapped
             .map(|ids| {
                 reference_text_ids(ids).map(<[u32]>::to_vec)
@@ -83,13 +83,17 @@ pub fn extract_prompt_text_ids(
     })
 }
 
+pub(crate) fn target_text_ids(wrapped: &[u32]) -> Result<&[u32], PromptError> {
+    extract_wrapped(wrapped, &TARGET_SUFFIX_IDS, "target")
+}
+
 /// Validates the same wrappers as [`extract_prompt_text_ids`] without copying token buffers.
 pub fn prompt_text_lengths(
     target_wrapped: &[u32],
     reference_wrapped: Option<&[u32]>,
 ) -> Result<(usize, Option<usize>), PromptError> {
     Ok((
-        extract_wrapped(target_wrapped, &TARGET_SUFFIX_IDS, "target")?.len(),
+        target_text_ids(target_wrapped)?.len(),
         reference_wrapped
             .map(|ids| reference_text_ids(ids).map(<[u32]>::len))
             .transpose()?,
@@ -123,8 +127,7 @@ pub struct PromptAssemblyInput {
     pub tts_eos: HiddenState,
     /// Continuation mode (bead frankentts-g6an): hold the terminal `tts_eos` OUT of the
     /// assembled stream so codec EOS stays unreachable until [`PromptAssembly`] consumers
-    /// explicitly release it. Only meaningful for the streaming x-vector path; `validate_input`
-    /// rejects the combination everywhere else.
+    /// explicitly release it. Streaming ICL needs enough real text to cover its codec prefix.
     pub hold_tts_eos: bool,
 }
 
@@ -139,16 +142,20 @@ pub struct PromptAssembly {
 
 /// Prompt-building failures are explicit rather than silently truncating or broadcasting vectors.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PromptError {
-    InvalidWrapper {
+pub enum PromptError {    InvalidWrapper {
         kind: &'static str,
     },
     InvalidHeader,
     MissingIclReferenceText,
     MissingIclReferenceCodec,
     /// `hold_tts_eos` was requested for a prompt shape that cannot stream continuations
-    /// (ICL mode, or any non-streaming assembly whose text is fully embedded in prefill).
+    /// (a non-streaming assembly whose text is fully embedded in prefill).
     UnsupportedContinuation,
+    /// More initial target tokens are needed before streaming ICL can commit its prefill.
+    IncompleteIclContinuation {
+        available: usize,
+        required: usize,
+    },
     /// The prompt geometry cannot be represented without wrapping its position count.
     PositionOverflow,
     /// The ICL transcript, target and terminal text row cannot fit in the model context.
@@ -175,7 +182,10 @@ impl fmt::Display for PromptError {
             }
             Self::UnsupportedContinuation => write!(
                 formatter,
-                "continuations require streaming x-vector prompt assembly"
+                "continuations require streaming prompt assembly"
+            ),
+            Self::IncompleteIclContinuation { available, required } => write!(
+                formatter, "streaming ICL needs {required} initial target tokens to fill its codec prefix; received {available}"
             ),
             Self::PositionOverflow => formatter.write_str("prompt position count overflowed"),
             Self::IclTextExceedsContext { positions } => write!(
@@ -223,6 +233,46 @@ pub fn prefill_positions(
     )
 }
 
+/// Minimum *unwrapped target* tokens needed before a still-open streaming ICL
+/// prompt can commit its KV. The reference codec stream begins with codec BOS.
+/// Missing text under these positions would be filled by EOS/pad on a fresh
+/// utterance and cannot be replaced by a later append.
+pub fn icl_continuation_min_target_tokens(
+    reference_text_tokens: usize,
+    reference_codec_frames: usize,
+) -> Result<usize, PromptError> {
+    Ok(reference_codec_frames
+        .checked_add(1)
+        .ok_or(PromptError::PositionOverflow)?
+        .saturating_sub(reference_text_tokens))
+}
+
+/// Maximum cumulative unwrapped target tokens for streaming ICL, reserving the
+/// common header, reference transcript and eventual terminal text EOS row.
+pub fn icl_max_target_tokens(
+    header_positions: usize,
+    reference_text_tokens: usize,
+) -> Result<usize, PromptError> {
+    let fixed = icl_text_positions(header_positions, reference_text_tokens, 0)?;
+    Ok(ftts_core::admission::MAX_CONTEXT_TOKENS as usize - fixed)
+}
+
+fn icl_text_positions(
+    header: usize,
+    reference: usize,
+    target: usize,
+) -> Result<usize, PromptError> {
+    let positions = header
+        .checked_add(reference)
+        .and_then(|n| n.checked_add(target))
+        .and_then(|n| n.checked_add(1))
+        .ok_or(PromptError::PositionOverflow)?;
+    if positions > ftts_core::admission::MAX_CONTEXT_TOKENS as usize {
+        return Err(PromptError::IclTextExceedsContext { positions });
+    }
+    Ok(positions)
+}
+
 /// Counts positions from the common header length before gathering any checkpoint rows.
 pub fn prefill_positions_for_header(
     mode: PromptMode,
@@ -232,7 +282,7 @@ pub fn prefill_positions_for_header(
     reference_codec_frames: Option<usize>,
     hold_tts_eos: bool,
 ) -> Result<usize, PromptError> {
-    if hold_tts_eos && (mode.clone_mode == CloneMode::Icl || !mode.streaming()) {
+    if hold_tts_eos && !mode.streaming() {
         return Err(PromptError::UnsupportedContinuation);
     }
     let terms = match (mode.clone_mode, mode.non_streaming_mode) {
@@ -260,15 +310,14 @@ pub fn prefill_positions_for_header(
             } else {
                 // These rows are projected even when a short reference-code prefix puts
                 // most of them in trailing text rather than the initial KV cache.
-                let text_positions = header_positions
-                    .checked_add(reference_text_tokens)
-                    .and_then(|sum| sum.checked_add(target_text_tokens))
-                    .and_then(|sum| sum.checked_add(1)) // terminal text EOS
-                    .ok_or(PromptError::PositionOverflow)?;
-                if text_positions as u64 > ftts_core::admission::MAX_CONTEXT_TOKENS {
-                    return Err(PromptError::IclTextExceedsContext {
-                        positions: text_positions,
-                    });
+                icl_text_positions(header_positions, reference_text_tokens, target_text_tokens)?;
+                if hold_tts_eos {
+                    let required = icl_continuation_min_target_tokens(reference_text_tokens, reference_codec_frames)?;
+                    if target_text_tokens < required {
+                        return Err(PromptError::IncompleteIclContinuation {
+                            available: target_text_tokens, required,
+                        });
+                    }
                 }
                 [header_positions, reference_codec_frames, 1, 0, 0]
             }
@@ -362,12 +411,14 @@ fn assemble_icl(
     width: usize,
     hold_tts_eos: bool,
 ) -> Result<PromptAssembly, PromptError> {
-    debug_assert!(!hold_tts_eos, "validated upstream; see validate_input");
+    debug_assert!(!hold_tts_eos || !non_streaming);
     // M:1978-1998: text is ref ++ target ++ eos; codec is bos ++ reference frames.
     let reference_text_len = reference_text.len();
     let mut text_stream = reference_text;
     text_stream.extend(target_text);
-    text_stream.push(tts_eos);
+    if !hold_tts_eos {
+        text_stream.push(tts_eos);
+    }
     let mut codec_stream = vec![codec_bos];
     codec_stream.extend(reference_codec);
     let prefix_len = header_len + reference_text_len;
@@ -392,7 +443,7 @@ fn assemble_icl(
         let text = text_stream.get(index).unwrap_or(&tts_pad);
         prefill.push(add(text, codec_state, width));
     }
-    let trailing_text_hidden = if text_len > codec_len {
+    let trailing_text_hidden = if hold_tts_eos || text_len > codec_len {
         text_stream.split_off(codec_len)
     } else {
         vec![tts_pad]
@@ -460,12 +511,14 @@ fn assemble_xvector(
 }
 
 fn validate_input(input: &PromptAssemblyInput) -> Result<(), PromptError> {
-    if input.hold_tts_eos && (input.mode.clone_mode == CloneMode::Icl || !input.mode.streaming()) {
-        return Err(PromptError::UnsupportedContinuation);
-    }
-    if input.header.role.len() != ROLE_PREFIX_IDS.len() || input.header.codec_prefill.len() < 2 {
-        return Err(PromptError::InvalidHeader);
-    }
+    prefill_positions(
+        input.mode,
+        &input.header,
+        input.target_text.len(),
+        input.reference_text.as_ref().map(Vec::len),
+        input.reference_codec.as_ref().map(Vec::len),
+        input.hold_tts_eos,
+    )?;
     let width = input.header.tts_pad.len();
     if width == 0 {
         return Err(PromptError::InvalidHeader);
@@ -676,7 +729,7 @@ mod tests {
                 Some(1),
                 true
             ),
-            Err(PromptError::UnsupportedContinuation)
+            Ok(11)
         );
         let target = [
             151_644, 77_091, 198, 7, 8, 151_645, 198, 151_644, 77_091, 198,
@@ -687,6 +740,55 @@ mod tests {
             Ok((2, Some(1)))
         );
         assert!(prompt_text_lengths(&target, Some(&target)).is_err());
+    }
+
+    #[test]
+    fn open_icl_prefill_is_immutable_at_threshold_and_preserves_reference_overhang() {
+        for (reference, codec_frames, initial, minimum) in [
+            (2, 4, 3, 3), // exact: 2 + 3 = BOS + four frames
+            (2, 4, 4, 3), // one target row already trails
+            (6, 2, 0, 0), // excess reference rows trail before any future target
+            (0, 0, 1, 1), // even an empty codec reference contributes its BOS
+        ] {
+            assert_eq!(
+                icl_continuation_min_target_tokens(reference, codec_frames),
+                Ok(minimum)
+            );
+            let mut partial = input(PromptMode::STREAMING_ICL);
+            partial.reference_text = Some((0..reference).map(|i| v(10.0 + i as f32)).collect());
+            partial.reference_codec = Some((0..codec_frames).map(|i| v(20.0 + i as f32)).collect());
+            partial.target_text = (0..initial).map(|i| v(30.0 + i as f32)).collect();
+            partial.hold_tts_eos = true;
+            let mut complete = partial.clone();
+            let more = v(100.0);
+            complete.target_text.push(more.clone());
+            complete.hold_tts_eos = false;
+            let eos = complete.tts_eos.clone();
+            let open = assemble_prompt(partial).unwrap();
+            let whole = assemble_prompt(complete).unwrap();
+            assert_eq!(open.prefill, whole.prefill);
+            assert_eq!(
+                open.target_independent_prefix_len,
+                whole.target_independent_prefix_len
+            );
+            let mut trailing = open.trailing_text_hidden;
+            trailing.extend([more, eos]);
+            assert_eq!(trailing, whole.trailing_text_hidden);
+        }
+        assert_eq!(
+            icl_continuation_min_target_tokens(0, usize::MAX),
+            Err(PromptError::PositionOverflow)
+        );
+        let mut short = input(PromptMode::STREAMING_ICL);
+        short.hold_tts_eos = true;
+        short.target_text.pop();
+        assert_eq!(
+            assemble_prompt(short),
+            Err(PromptError::IncompleteIclContinuation {
+                available: 2,
+                required: 3
+            })
+        );
     }
 
     #[test]
