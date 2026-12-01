@@ -54,7 +54,7 @@ use ftts_core::SynthesisLanguage;
 use ftts_kernels::int8::QuantizedMatrix;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Talker decoder layers in the pinned Base checkpoint.
 pub const TALKER_LAYER_COUNT: usize = 28;
@@ -403,11 +403,11 @@ fn artifact_element_count(
         .ok_or_else(|| artifact_tensor_error(path, name, "logical element count exceeds usize"))
 }
 
-fn artifact_f32_values(
-    artifact: &MappedFttsq,
+fn artifact_f32_chunks<'a>(
+    artifact: &'a MappedFttsq,
     path: &Path,
     name: &str,
-) -> Result<Vec<f32>, CheckpointError> {
+) -> Result<&'a [[u8; 4]], CheckpointError> {
     let entry = artifact
         .reader()
         .tensor(name)
@@ -426,20 +426,24 @@ fn artifact_f32_values(
     let bytes = artifact
         .tensor_bytes(name)
         .map_err(|error| artifact_tensor_error(path, name, error.to_string()))?;
-    if bytes.len() != elements.saturating_mul(std::mem::size_of::<f32>()) {
+    if elements.checked_mul(4) != Some(bytes.len()) {
         return Err(artifact_tensor_error(
             path,
             name,
             "f32 payload length does not match its logical element count",
         ));
     }
-    let mut values = Vec::with_capacity(elements);
-    for (index, chunk) in bytes
-        .as_chunks::<{ std::mem::size_of::<f32>() }>()
-        .0
-        .iter()
-        .enumerate()
-    {
+    Ok(bytes.as_chunks::<4>().0)
+}
+
+fn artifact_f32_values(
+    artifact: &MappedFttsq,
+    path: &Path,
+    name: &str,
+) -> Result<Vec<f32>, CheckpointError> {
+    let chunks = artifact_f32_chunks(artifact, path, name)?;
+    let mut values = Vec::with_capacity(chunks.len());
+    for (index, chunk) in chunks.iter().enumerate() {
         let value = f32::from_le_bytes(*chunk);
         if !value.is_finite() {
             return Err(artifact_tensor_error(
@@ -793,7 +797,11 @@ pub struct TextEmbeddingTable {
 
 enum TextEmbeddingSource {
     Safetensors,
-    Fttsq(Arc<MappedFttsq>),
+    Fttsq {
+        artifact: Arc<MappedFttsq>,
+        // A validation result belongs to this mapping's immutable cold scale table.
+        nonfinite_scale: OnceLock<Option<usize>>,
+    },
     /// The artifact was deliberately released; cold rows must be supplied by the caller.
     ///
     /// Not an error state. It is the browser's steady state: once the fused int8 tables exist,
@@ -802,6 +810,85 @@ enum TextEmbeddingSource {
     /// returning zeros, because a zero embedding row is a legitimate-looking vector downstream and
     /// would produce fluent wrong audio instead of an error.
     Released,
+}
+
+/// Validate IDs before allocating f32 rows, each of which is 8 KiB.
+fn gather_ids(ids: &[u32]) -> Result<Vec<u32>, CheckpointError> {
+    if let Some(&id) = ids.iter().find(|&&id| id as usize >= TEXT_VOCAB) {
+        return Err(CheckpointError::TensorShape {
+            tensor: "talker.model.text_embedding.weight".to_owned(),
+            expected: TEXT_VOCAB,
+            actual: (id as usize).saturating_add(1),
+        });
+    }
+    let mut gathered = ids.to_vec();
+    gathered.sort_unstable();
+    gathered.dedup();
+    Ok(gathered)
+}
+
+/// Borrow the mapped scale payload. A Q8 group-64 text table has 4,861,952
+/// scales, but a token uses only 32. Check the full table once per mapping, then
+/// decode little-endian floats only for the groups in each requested row.
+struct ColdQ8Scales<'a> {
+    chunks: &'a [[u8; 4]],
+    groups_per_row: usize,
+}
+
+impl<'a> ColdQ8Scales<'a> {
+    fn new(
+        chunks: &'a [[u8; 4]],
+        vocab: usize,
+        width: usize,
+        nonfinite_scale: &OnceLock<Option<usize>>,
+        path: &Path,
+        scales_name: &str,
+    ) -> Result<Self, CheckpointError> {
+        let groups_per_row = chunks.len() / vocab;
+        if groups_per_row == 0
+            || !chunks.len().is_multiple_of(vocab)
+            || !width.is_multiple_of(groups_per_row)
+        {
+            return Err(artifact_tensor_error(
+                path,
+                scales_name,
+                format!(
+                    "q8 cold embedding has {vocab} rows of width {width} but {} scales (neither per-row nor an integral per-group form)",
+                    chunks.len()
+                ),
+            ));
+        }
+        if let Some(index) = nonfinite_scale.get_or_init(|| {
+            chunks
+                .iter()
+                .position(|bytes| !f32::from_le_bytes(*bytes).is_finite())
+        }) {
+            return Err(artifact_tensor_error(
+                path,
+                scales_name,
+                format!("non-finite value at element {index}"),
+            ));
+        }
+        Ok(Self {
+            chunks,
+            groups_per_row,
+        })
+    }
+
+    fn widen_row(&self, row: usize, source: &[u8], output: &mut [f32]) {
+        let width = source.len() / self.groups_per_row;
+        let scales = &self.chunks[row * self.groups_per_row..(row + 1) * self.groups_per_row];
+        for ((dest, values), bytes) in output
+            .chunks_exact_mut(width)
+            .zip(source.chunks_exact(width))
+            .zip(scales)
+        {
+            let scale = f32::from_le_bytes(*bytes);
+            for (slot, &value) in dest.iter_mut().zip(values) {
+                *slot = f32::from(i8::from_ne_bytes([value])) * scale;
+            }
+        }
+    }
 }
 
 impl TextEmbeddingTable {
@@ -830,9 +917,7 @@ impl TextEmbeddingTable {
             });
         }
 
-        let mut gathered: Vec<u32> = ids.to_vec();
-        gathered.sort_unstable();
-        gathered.dedup();
+        let gathered = gather_ids(ids)?;
         // Compact storage: one materialized row per gathered id, located by binary search on
         // `gathered`. A full-vocab-stride table would be 1.24 GB of address space per gather —
         // free-ish under lazy native pages, but a hard allocation on wasm linear memory, where
@@ -840,13 +925,6 @@ impl TextEmbeddingTable {
         let mut rows = vec![0.0f32; gathered.len() * TEXT_EMBED_WIDTH];
         for (slot, id) in gathered.iter().enumerate() {
             let row = *id as usize;
-            if row >= TEXT_VOCAB {
-                return Err(CheckpointError::TensorShape {
-                    tensor: name.to_owned(),
-                    expected: TEXT_VOCAB,
-                    actual: row + 1,
-                });
-            }
             let start = slot * TEXT_EMBED_WIDTH;
             if !view.copy_row_f32(row, &mut rows[start..start + TEXT_EMBED_WIDTH]) {
                 // A refused copy would leave the row zero, which reads downstream as a legitimate
@@ -882,17 +960,8 @@ impl TextEmbeddingTable {
     /// embedding downstream and would yield confident wrong audio instead of an error.
     pub fn from_provided_rows(ids: &[u32], rows_bf16: &[u8]) -> Result<Self, CheckpointError> {
         let name = "talker.model.text_embedding.weight";
-        let mut gathered: Vec<u32> = ids.to_vec();
-        gathered.sort_unstable();
-        gathered.dedup();
+        let gathered = gather_ids(ids)?;
 
-        if let Some(over) = gathered.iter().find(|id| **id as usize >= TEXT_VOCAB) {
-            return Err(CheckpointError::TensorShape {
-                tensor: name.to_owned(),
-                expected: TEXT_VOCAB,
-                actual: *over as usize + 1,
-            });
-        }
         let expected_bytes = gathered.len() * TEXT_EMBED_WIDTH * 2;
         if rows_bf16.len() != expected_bytes {
             return Err(CheckpointError::TensorShape {
@@ -916,10 +985,12 @@ impl TextEmbeddingTable {
 
     fn gather_fttsq(
         artifact: &MappedFttsq,
+        nonfinite_scale: &OnceLock<Option<usize>>,
         path: &Path,
         ids: &[u32],
     ) -> Result<Self, CheckpointError> {
         let name = "talker.model.text_embedding.weight";
+        let gathered = gather_ids(ids)?;
         let entry =
             artifact
                 .reader()
@@ -970,44 +1041,22 @@ impl TextEmbeddingTable {
             let scales_name = scales_name.ok_or_else(|| {
                 artifact_tensor_error(path, name, "q8 cold embedding is missing its scales")
             })?;
-            let scales = artifact_f32_values(artifact, path, &scales_name)?;
-            if !scales.len().is_multiple_of(TEXT_VOCAB)
-                || scales.is_empty()
-                || !TEXT_EMBED_WIDTH.is_multiple_of(scales.len() / TEXT_VOCAB)
-            {
-                return Err(artifact_tensor_error(
-                    path,
-                    name,
-                    format!(
-                        "q8 cold embedding has {TEXT_VOCAB} rows of width {TEXT_EMBED_WIDTH} \
-                         but {} scales (neither per-row nor an integral per-group form)",
-                        scales.len()
-                    ),
-                ));
-            }
-            Some(scales)
+            Some(ColdQ8Scales::new(
+                artifact_f32_chunks(artifact, path, &scales_name)?,
+                TEXT_VOCAB,
+                TEXT_EMBED_WIDTH,
+                nonfinite_scale,
+                path,
+                &scales_name,
+            )?)
         } else {
             None
         };
-        let q8_groups_per_row = q8_scales
-            .as_ref()
-            .map_or(1, |scales| scales.len() / TEXT_VOCAB);
-        let q8_group_width = TEXT_EMBED_WIDTH / q8_groups_per_row;
 
-        let mut gathered: Vec<u32> = ids.to_vec();
-        gathered.sort_unstable();
-        gathered.dedup();
         // Compact storage, exactly as the safetensors gather: one row per gathered id.
         let mut rows = vec![0.0f32; gathered.len() * TEXT_EMBED_WIDTH];
         for (slot, id) in gathered.iter().enumerate() {
             let row = *id as usize;
-            if row >= TEXT_VOCAB {
-                return Err(CheckpointError::TensorShape {
-                    tensor: name.to_owned(),
-                    expected: TEXT_VOCAB,
-                    actual: row + 1,
-                });
-            }
             let source = &bytes[row * bytes_per_row..(row + 1) * bytes_per_row];
             let destination = &mut rows[slot * TEXT_EMBED_WIDTH..(slot + 1) * TEXT_EMBED_WIDTH];
             match dtype {
@@ -1023,28 +1072,8 @@ impl TextEmbeddingTable {
                     }
                 }
                 StoredDtype::Q8 => {
-                    let row_scales = q8_scales
-                        .as_ref()
-                        .and_then(|scales| {
-                            scales.get(row * q8_groups_per_row..(row + 1) * q8_groups_per_row)
-                        })
-                        .ok_or_else(|| {
-                            artifact_tensor_error(
-                                path,
-                                name,
-                                "q8 cold-embedding scale lookup failed",
-                            )
-                        })?;
-                    for (group_index, (slots, values)) in destination
-                        .chunks_mut(q8_group_width)
-                        .zip(source.chunks(q8_group_width))
-                        .enumerate()
-                    {
-                        let scale = row_scales[group_index];
-                        for (slot, value) in slots.iter_mut().zip(values) {
-                            *slot = f32::from(i8::from_ne_bytes([*value])) * scale;
-                        }
-                    }
+                    let scales = q8_scales.as_ref().expect("validated Q8 scale table");
+                    scales.widen_row(row, source, destination);
                 }
                 StoredDtype::Q4 => unreachable!("q4 cold embeddings returned above"),
             }
@@ -1232,7 +1261,10 @@ impl TalkerCheckpoint {
         elision: HotElision,
     ) -> Result<Self, CheckpointError> {
         let path = label;
-        let source = TextEmbeddingSource::Fttsq(Arc::clone(&artifact));
+        let source = TextEmbeddingSource::Fttsq {
+            artifact: Arc::clone(&artifact),
+            nonfinite_scale: OnceLock::new(),
+        };
         let q8_present = {
             let artifact = Arc::clone(&artifact);
             move |name: &str| crate::generate::q8_artifact_matrix_shape(&artifact, name).is_some()
@@ -1609,7 +1641,7 @@ impl TalkerCheckpoint {
     pub fn artifact(&self) -> Option<&Arc<MappedFttsq>> {
         match &self.text_embedding_source {
             TextEmbeddingSource::Safetensors | TextEmbeddingSource::Released => None,
-            TextEmbeddingSource::Fttsq(artifact) => Some(artifact),
+            TextEmbeddingSource::Fttsq { artifact, .. } => Some(artifact),
         }
     }
 
@@ -1630,7 +1662,7 @@ impl TalkerCheckpoint {
             TextEmbeddingSource::Released,
         );
         match previous {
-            TextEmbeddingSource::Fttsq(artifact) => {
+            TextEmbeddingSource::Fttsq { artifact, .. } => {
                 // One handle in hand means one handle total, so dropping it frees the payload.
                 let sole_owner = Arc::strong_count(&artifact) == 1;
                 drop(artifact);
@@ -1658,9 +1690,10 @@ impl TalkerCheckpoint {
                 let file = open(&self.path)?;
                 TextEmbeddingTable::gather(&file, &self.path, ids)
             }
-            TextEmbeddingSource::Fttsq(artifact) => {
-                TextEmbeddingTable::gather_fttsq(artifact, &self.path, ids)
-            }
+            TextEmbeddingSource::Fttsq {
+                artifact,
+                nonfinite_scale,
+            } => TextEmbeddingTable::gather_fttsq(artifact, nonfinite_scale, &self.path, ids),
             // Refused, not zero-filled: the caller that released the artifact took on the job of
             // supplying rows, and silently returning an empty table here would surface as fluent
             // wrong audio rather than as the contract violation it is.
@@ -3355,6 +3388,38 @@ mod tests {
                 "missing {language} capture"
             );
         }
+    }
+
+    #[test]
+    fn cold_scales_decode_only_the_selected_rows_after_validation() {
+        let path = Path::new("cold.fttsq");
+        let source = [255, 2, 3, 252];
+        for (scales, expected) in [
+            (vec![0.125_f32, 2.0], [-2.0, 4.0, 6.0, -8.0]),
+            (vec![0.125_f32, 0.25, 0.5, 2.0], [-0.5, 1.0, 6.0, -8.0]),
+        ] {
+            let bytes = scales.into_iter().map(f32::to_le_bytes).collect::<Vec<_>>();
+            let checked = OnceLock::new();
+            for _ in 0..2 {
+                let view = ColdQ8Scales::new(&bytes, 2, 4, &checked, path, "scales").unwrap();
+                assert_eq!(view.chunks.as_ptr(), bytes.as_ptr());
+                let mut widened = [0.0; 4];
+                view.widen_row(1, &source, &mut widened);
+                assert_eq!(widened, expected);
+            }
+            assert_eq!(checked.get(), Some(&None));
+        }
+
+        let mut bytes = [1.0_f32.to_le_bytes(); 4];
+        bytes[3] = f32::NAN.to_le_bytes();
+        let checked = OnceLock::new();
+        for _ in 0..2 {
+            assert!(ColdQ8Scales::new(&bytes, 2, 4, &checked, path, "scales").is_err());
+            assert_eq!(checked.get(), Some(&Some(3)));
+        }
+        assert!(ColdQ8Scales::new(&bytes[..3], 2, 4, &OnceLock::new(), path, "scales").is_err());
+        assert!(gather_ids(&[0, u32::MAX]).is_err());
+        assert_eq!(gather_ids(&[2, 0, 2]).unwrap(), [0, 2]);
     }
 
     #[test]
