@@ -1111,6 +1111,330 @@ pub(crate) fn forward_talker_q8_masked(
     talker_norm_and_head(config, weights, hidden, seq, logits);
 }
 
+/// One independent decode position for the shared Q8 talker execution.
+///
+/// Each row owns its hidden/logit destinations and its complete per-stream KV history.
+/// Rotary rows contain exactly one position; their positions need not agree across streams.
+#[derive(Debug)]
+pub struct TalkerBatchRow<'a> {
+    /// Cosine and sine rows for this stream's new position.
+    pub rotary: RotaryRows<'a>,
+    /// Input hidden row, replaced by the final-normalized output.
+    pub hidden: &'a mut [f32],
+    /// This stream's 28 independent layer caches.
+    pub cache: &'a mut TalkerKvCache,
+    /// Destination for this stream's primary-code logits.
+    pub logits: &'a mut [f32],
+}
+
+/// Reusable projection buffers for independent single-position talker rows.
+///
+/// Scratch grows with the cohort width, not with padded copies of its ragged KV histories.
+/// Attention visits each stream's existing cache directly and reuses one dense mask buffer.
+#[derive(Debug, Default)]
+pub struct TalkerBatchScratch {
+    hidden: Vec<f32>,
+    normed: Vec<f32>,
+    qkv: Vec<f32>,
+    query: Vec<f32>,
+    key: Vec<f32>,
+    head_norm: Vec<f32>,
+    context: Vec<f32>,
+    projected: Vec<f32>,
+    gate_up: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    mask: Vec<f32>,
+}
+
+impl TalkerBatchScratch {
+    fn step_layer(
+        &mut self,
+        layer_index: usize,
+        config: &TalkerConfig,
+        weights: &TalkerLayerWeights<'_>,
+        quant: &TalkerLayerQuant,
+        rows: &mut [TalkerBatchRow<'_>],
+        mode: QuantLinearMode,
+    ) {
+        let count = rows.len();
+        let hidden_size = config.hidden_size;
+        let head_dim = config.head_dim;
+        let query_width = config.query_width();
+        let kv_width = config.kv_width();
+        let fused_width = query_width + 2 * kv_width;
+        let intermediate = config.intermediate_size;
+
+        // Keep each row's norm call identical to singleton decode; only the weight-bearing
+        // projections combine requests. In particular, no reduction crosses a row boundary.
+        for (hidden, normed) in self
+            .hidden
+            .chunks_exact(hidden_size)
+            .zip(self.normed.chunks_exact_mut(hidden_size))
+        {
+            f32ref::rms_norm(
+                hidden,
+                weights.input_layernorm,
+                config.rms_norm_eps,
+                1,
+                hidden_size,
+                normed,
+            );
+        }
+        quant_linear(mode, &self.normed, &quant.qkv, None, count, &mut self.qkv);
+
+        for (index, row) in rows.iter_mut().enumerate() {
+            let fused = &self.qkv[index * fused_width..(index + 1) * fused_width];
+            self.query.copy_from_slice(&fused[..query_width]);
+            self.key
+                .copy_from_slice(&fused[query_width..query_width + kv_width]);
+            for query in self.query.chunks_exact_mut(head_dim) {
+                f32ref::rms_norm(
+                    query,
+                    weights.q_norm,
+                    config.qk_norm_eps,
+                    1,
+                    head_dim,
+                    &mut self.head_norm,
+                );
+                query.copy_from_slice(&self.head_norm);
+                f32ref::apply_rope_in_place(query, row.rotary.cos, row.rotary.sin);
+            }
+            for key in self.key.chunks_exact_mut(head_dim) {
+                f32ref::rms_norm(
+                    key,
+                    weights.k_norm,
+                    config.qk_norm_eps,
+                    1,
+                    head_dim,
+                    &mut self.head_norm,
+                );
+                key.copy_from_slice(&self.head_norm);
+                f32ref::apply_rope_in_place(key, row.rotary.cos, row.rotary.sin);
+            }
+
+            // The shared projection row is NOT a time position in another stream's cache.
+            // Append and attend only within this row's own layer and actual history length.
+            let cache = &mut row.cache.layers[layer_index];
+            cache.append(&self.key, &fused[query_width + kv_width..]);
+            self.mask.resize(cache.len(), 0.0);
+            f32ref::gqa_attention_masked(
+                &self.query,
+                &cache.keys,
+                &cache.values,
+                AttentionMask::Dense(&self.mask),
+                1,
+                cache.len(),
+                config.num_attention_heads,
+                config.num_key_value_heads,
+                head_dim,
+                &mut self.context[index * query_width..(index + 1) * query_width],
+            );
+        }
+
+        quant_linear(
+            mode,
+            &self.context,
+            &quant.o_proj,
+            None,
+            count,
+            &mut self.projected,
+        );
+        for (hidden, delta) in self.hidden.iter_mut().zip(&self.projected) {
+            *hidden += *delta;
+        }
+        for (hidden, normed) in self
+            .hidden
+            .chunks_exact(hidden_size)
+            .zip(self.normed.chunks_exact_mut(hidden_size))
+        {
+            f32ref::rms_norm(
+                hidden,
+                weights.post_attention_layernorm,
+                config.rms_norm_eps,
+                1,
+                hidden_size,
+                normed,
+            );
+        }
+        quant_linear(
+            mode,
+            &self.normed,
+            &quant.gate_up,
+            None,
+            count,
+            &mut self.gate_up,
+        );
+        let silu_arithmetic = if f32ref::canonical_norm_requested() {
+            F32SiluArithmetic::Canonical
+        } else {
+            F32SiluArithmetic::Divide
+        };
+        for ((fused, gate), up) in self
+            .gate_up
+            .chunks_exact(2 * intermediate)
+            .zip(self.gate.chunks_exact_mut(intermediate))
+            .zip(self.up.chunks_exact_mut(intermediate))
+        {
+            gate.copy_from_slice(&fused[..intermediate]);
+            up.copy_from_slice(&fused[intermediate..]);
+            f32ref::silu_mul_in_place_with_arithmetic(gate, up, silu_arithmetic);
+        }
+        quant_linear(
+            mode,
+            &self.gate,
+            &quant.down_proj,
+            None,
+            count,
+            &mut self.projected,
+        );
+        for (hidden, delta) in self.hidden.iter_mut().zip(&self.projected) {
+            *hidden += *delta;
+        }
+    }
+}
+
+/// Advances one decode position for each independent stream using shared Q8 projections.
+///
+/// Every layer dispatches QKV, output, gate/up, and down once over the whole cohort. Norms,
+/// rotary, attention and KV updates retain the singleton row arithmetic and each stream's
+/// own history. Final normalization and primary-code scoring also keep their singleton path.
+/// This is cross-stream decode, not a multi-position prefill: all existing keys in each
+/// stream's cache are visible, exactly as in the generator's normal next-frame step.
+///
+/// Empty cohorts are a no-op. The caller supplies rows from one compatible model/route and
+/// retains its ordinary per-stream sampling and cancellation ownership.
+///
+/// # Panics
+///
+/// Panics on inconsistent model, row, rotary, output, or cache geometry.
+pub fn forward_talker_batch_q8(
+    config: &TalkerConfig,
+    weights: &TalkerWeights<'_>,
+    quant: &[TalkerLayerQuant],
+    rows: &mut [TalkerBatchRow<'_>],
+    mode: QuantLinearMode,
+    scratch: &mut TalkerBatchScratch,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let hidden_size = config.hidden_size;
+    let head_dim = config.head_dim;
+    let query_width = config.query_width();
+    let kv_width = config.kv_width();
+    let intermediate = config.intermediate_size;
+    assert!(hidden_size > 0 && head_dim > 0 && intermediate > 0);
+    assert_eq!(
+        weights.layers.len(),
+        TALKER_LAYER_COUNT,
+        "talker layer count"
+    );
+    assert_eq!(
+        quant.len(),
+        TALKER_LAYER_COUNT,
+        "quantized talker layer count"
+    );
+    assert_eq!(weights.final_norm.len(), hidden_size, "final norm shape");
+    assert_eq!(
+        weights.codec_head.len(),
+        PRIMARY_CODE_VOCAB_SIZE * hidden_size,
+        "codec head shape",
+    );
+    for (layer, layer_quant) in weights.layers.iter().zip(quant) {
+        assert_eq!(layer.input_layernorm.len(), hidden_size, "input norm shape");
+        assert_eq!(
+            layer.post_attention_layernorm.len(),
+            hidden_size,
+            "post-attention norm shape"
+        );
+        assert_eq!(layer.q_norm.len(), head_dim, "query norm shape");
+        assert_eq!(layer.k_norm.len(), head_dim, "key norm shape");
+        assert_eq!(
+            (layer_quant.qkv.n, layer_quant.qkv.k),
+            (query_width + 2 * kv_width, hidden_size),
+            "QKV projection shape",
+        );
+        assert_eq!(
+            (layer_quant.o_proj.n, layer_quant.o_proj.k),
+            (hidden_size, query_width),
+            "output projection shape",
+        );
+        assert_eq!(
+            (layer_quant.gate_up.n, layer_quant.gate_up.k),
+            (2 * intermediate, hidden_size),
+            "gate/up projection shape",
+        );
+        assert_eq!(
+            (layer_quant.down_proj.n, layer_quant.down_proj.k),
+            (hidden_size, intermediate),
+            "down projection shape",
+        );
+    }
+    // Validate every request before appending any KV, including a malformed later row.
+    for row in rows.iter() {
+        assert_eq!(row.hidden.len(), hidden_size, "batch hidden row shape");
+        assert_eq!(
+            row.logits.len(),
+            PRIMARY_CODE_VOCAB_SIZE,
+            "batch logits row shape"
+        );
+        assert_eq!(row.rotary.cos.len(), head_dim, "batch cosine row shape");
+        assert_eq!(row.rotary.sin.len(), head_dim, "batch sine row shape");
+        assert_eq!(
+            row.cache.layers.len(),
+            TALKER_LAYER_COUNT,
+            "batch cache layer count"
+        );
+        let positions = row.cache.len();
+        for cache in &row.cache.layers {
+            assert_eq!(
+                cache.keys.len(),
+                positions * kv_width,
+                "batch cached key shape"
+            );
+            assert_eq!(
+                cache.values.len(),
+                positions * kv_width,
+                "batch cached value shape"
+            );
+        }
+    }
+
+    let count = rows.len();
+    scratch.hidden.resize(count * hidden_size, 0.0);
+    scratch.normed.resize(count * hidden_size, 0.0);
+    scratch
+        .qkv
+        .resize(count * (query_width + 2 * kv_width), 0.0);
+    scratch.query.resize(query_width, 0.0);
+    scratch.key.resize(kv_width, 0.0);
+    scratch.head_norm.resize(head_dim, 0.0);
+    scratch.context.resize(count * query_width, 0.0);
+    scratch.projected.resize(count * hidden_size, 0.0);
+    scratch.gate_up.resize(count * 2 * intermediate, 0.0);
+    scratch.gate.resize(count * intermediate, 0.0);
+    scratch.up.resize(count * intermediate, 0.0);
+    for (hidden, row) in scratch
+        .hidden
+        .chunks_exact_mut(hidden_size)
+        .zip(rows.iter())
+    {
+        hidden.copy_from_slice(row.hidden);
+    }
+    for (index, (layer, layer_quant)) in weights.layers.iter().zip(quant).enumerate() {
+        scratch.step_layer(index, config, layer, layer_quant, rows, mode);
+    }
+    for (hidden, row) in scratch
+        .hidden
+        .chunks_exact(hidden_size)
+        .zip(rows.iter_mut())
+    {
+        row.hidden.copy_from_slice(hidden);
+        talker_norm_and_head(config, weights, row.hidden, 1, row.logits);
+    }
+}
+
 /// The resolved OQ-4 left-padding position rule for one prompt.
 ///
 /// Real elements receive `cumsum(mask) - 1`; pads receive `1`. All three mRoPE axes carry each
@@ -1403,6 +1727,194 @@ mod tests {
                 gate_proj: &self.gate,
                 up_proj: &self.up,
                 down_proj: &self.down,
+            }
+        }
+    }
+
+    fn assert_cohort_bits(actual: &[f32], expected: &[f32], context: &str) {
+        assert_eq!(
+            actual
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            "{context}",
+        );
+    }
+
+    #[test]
+    fn q8_decode_cohort_matches_singletons_with_ragged_histories_and_positions() {
+        use ftts_kernels::int8::{Int8Tier, KernelPlanV0};
+
+        // Nonzero attention and MLPs, GQA, and ragged SIMD tails make a swapped cache,
+        // shared rotary row, or mispacked projection observable throughout all 28 layers.
+        let config = TalkerConfig {
+            hidden_size: 17,
+            intermediate_size: 23,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 6,
+            rms_norm_eps: 1e-6,
+            qk_norm_eps: 1e-6,
+        };
+        let probes: Vec<_> = (0..TALKER_LAYER_COUNT)
+            .map(|layer| {
+                let mut probe = QuantProbe::new(&config);
+                for value in &mut probe.q {
+                    *value *= 0.6 + layer as f32 / 50.0;
+                }
+                for (index, value) in probe.norm.iter_mut().enumerate() {
+                    *value = 0.75 + ((index + layer) % 5) as f32 * 0.075;
+                }
+                for (index, value) in probe.head_norm.iter_mut().enumerate() {
+                    *value = 0.8 + ((index + layer) % 3) as f32 * 0.1;
+                }
+                probe
+            })
+            .collect();
+        let final_norm = vec![1.0; config.hidden_size];
+        let head = probe_values(PRIMARY_CODE_VOCAB_SIZE * config.hidden_size, 271);
+        let weights = TalkerWeights {
+            layers: probes.iter().map(QuantProbe::borrow).collect(),
+            final_norm: &final_norm,
+            codec_head: &head,
+        };
+        let quant: Vec<_> = weights
+            .layers
+            .iter()
+            .map(|layer| TalkerLayerQuant::quantize(&config, layer))
+            .collect();
+        let available = Int8Tier::available();
+        let dispatched = available.last().copied().unwrap_or(Int8Tier::Scalar);
+        let modes = [
+            QuantLinearMode::W8A8(KernelPlanV0::pinned(Int8Tier::Scalar)),
+            QuantLinearMode::W8A8(KernelPlanV0::pinned(dispatched)),
+            QuantLinearMode::W8A16,
+        ];
+        let histories = [0, 3, 1, 4, 2, 5, 1];
+        for mode in modes {
+            let mut scratch = TalkerBatchScratch::default();
+            // Reusing scratch after shrinking 7 -> 2 catches stale row/tail state.
+            for count in [0, 1, 2, 4, 5, 7, 2] {
+                let mut solo_caches = vec![TalkerKvCache::new(); count];
+                for (row, cache) in solo_caches.iter_mut().enumerate() {
+                    for position in 0..histories[row] {
+                        let mut hidden =
+                            probe_values(config.hidden_size, (row * 31 + position + 1) as u32);
+                        let mut logits = vec![0.0; PRIMARY_CODE_VOCAB_SIZE];
+                        let (cos, sin) =
+                            mrope_rows(&[(row * 19 + position) as i64], config.head_dim, 1.0e6);
+                        let mask = vec![0.0; cache.len() + 1];
+                        forward_talker_q8(
+                            &config,
+                            &weights,
+                            &quant,
+                            RotaryRows {
+                                cos: &cos,
+                                sin: &sin,
+                            },
+                            &mask,
+                            &mut hidden,
+                            1,
+                            cache,
+                            &mut logits,
+                            mode,
+                        );
+                    }
+                }
+                let mut cohort_caches = solo_caches.clone();
+                for round in 0..2 {
+                    let mut solo_hidden: Vec<_> = (0..count)
+                        .map(|row| {
+                            probe_values(config.hidden_size, (500 + row * 17 + round) as u32)
+                        })
+                        .collect();
+                    let mut cohort_hidden = solo_hidden.clone();
+                    let mut solo_logits = vec![vec![0.0; PRIMARY_CODE_VOCAB_SIZE]; count];
+                    let mut cohort_logits = solo_logits.clone();
+                    let rotary: Vec<_> = solo_caches
+                        .iter()
+                        .enumerate()
+                        .map(|(row, cache)| {
+                            mrope_rows(&[(row * 19 + cache.len()) as i64], config.head_dim, 1.0e6)
+                        })
+                        .collect();
+                    for (row, cache) in solo_caches.iter_mut().enumerate() {
+                        let (cos, sin) = &rotary[row];
+                        let mask = vec![0.0; cache.len() + 1];
+                        forward_talker_q8(
+                            &config,
+                            &weights,
+                            &quant,
+                            RotaryRows { cos, sin },
+                            &mask,
+                            &mut solo_hidden[row],
+                            1,
+                            cache,
+                            &mut solo_logits[row],
+                            mode,
+                        );
+                    }
+                    let mut rows: Vec<_> = cohort_hidden
+                        .iter_mut()
+                        .zip(&mut cohort_logits)
+                        .zip(&mut cohort_caches)
+                        .zip(&rotary)
+                        .map(|(((hidden, logits), cache), (cos, sin))| TalkerBatchRow {
+                            rotary: RotaryRows { cos, sin },
+                            hidden,
+                            cache,
+                            logits,
+                        })
+                        .collect();
+                    if round == 1 {
+                        rows.reverse();
+                    }
+                    forward_talker_batch_q8(
+                        &config,
+                        &weights,
+                        &quant,
+                        &mut rows,
+                        mode,
+                        &mut scratch,
+                    );
+                    drop(rows);
+                    for (row, (cohort, solo)) in cohort_caches.iter().zip(&solo_caches).enumerate()
+                    {
+                        let case = format!(
+                            "{} cohort={count} round={round} stream={row}",
+                            mode.as_str(),
+                        );
+                        assert_cohort_bits(
+                            &cohort_hidden[row],
+                            &solo_hidden[row],
+                            &format!("{case} hidden"),
+                        );
+                        assert_cohort_bits(
+                            &cohort_logits[row],
+                            &solo_logits[row],
+                            &format!("{case} logits"),
+                        );
+                        assert_eq!(cohort.len(), histories[row] + round + 1, "{case} length");
+                        for (layer, (actual, expected)) in
+                            cohort.layers.iter().zip(&solo.layers).enumerate()
+                        {
+                            assert_cohort_bits(
+                                &actual.keys,
+                                &expected.keys,
+                                &format!("{case} layer={layer} keys"),
+                            );
+                            assert_cohort_bits(
+                                &actual.values,
+                                &expected.values,
+                                &format!("{case} layer={layer} values"),
+                            );
+                        }
+                    }
+                }
             }
         }
     }

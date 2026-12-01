@@ -1,6 +1,6 @@
-//! Integration tests and throughput measurements for Continuous Frame/Depth Batching (Phase 3D).
+//! Scheduling and per-stream equivalence contracts for continuous batching (Phase 3D).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ftts_core::{
     CodeFrame, FrameGenerator, FrameStep, GenerationError, NormalizationMode, NormalizationTrace,
@@ -137,14 +137,13 @@ fn continuous_batching_multi_stream_bit_exactness() {
 }
 
 #[test]
-fn continuous_batching_throughput_scaling_and_metrics() {
+fn continuous_batching_reports_cohort_metrics_with_serial_fallback() {
     let prepared = sample_prepared();
     let num_streams = 8;
     let frames_per_stream = 10;
     let work_cycles = 1000;
 
-    // Run isolated sequential baseline
-    let solo_start = Instant::now();
+    // Exercise the singleton baseline; this fake has no shared model operations.
     for s in 0..num_streams {
         let mut generator_inst = SyntheticWorkloadGenerator::new(s, frames_per_stream, work_cycles);
         generator_inst
@@ -152,7 +151,6 @@ fn continuous_batching_throughput_scaling_and_metrics() {
             .unwrap();
         while let FrameStep::Frame(_) = generator_inst.next_frame().unwrap() {}
     }
-    let solo_duration = solo_start.elapsed();
 
     // Run continuous batching scheduler
     let config = BatchSchedulerConfig {
@@ -165,7 +163,6 @@ fn continuous_batching_throughput_scaling_and_metrics() {
     };
     let mut scheduler = ContinuousBatchScheduler::new(config);
 
-    let batch_start = Instant::now();
     for s in 0..num_streams {
         let generator_inst = SyntheticWorkloadGenerator::new(s, frames_per_stream, work_cycles);
         scheduler
@@ -176,7 +173,6 @@ fn continuous_batching_throughput_scaling_and_metrics() {
     while scheduler.active_stream_count() > 0 {
         scheduler.step_quantum().unwrap();
     }
-    let batch_duration = batch_start.elapsed();
 
     let metrics = scheduler.metrics();
     assert_eq!(metrics.peak_batch_size, num_streams);
@@ -186,24 +182,21 @@ fn continuous_batching_throughput_scaling_and_metrics() {
     );
     assert!(metrics.mean_batch_size() >= 1.0);
 
-    let bandwidth_savings = metrics.estimated_bandwidth_savings();
-    // For batch size 8, estimated memory bandwidth savings = 1 - 1/8 = 87.5%
+    let ideal_weight_reuse = metrics.estimated_bandwidth_savings();
+    // The ideal full-reuse ceiling is 1 - 1/8. This serial-only fake does not
+    // realize that reuse; cohort statistics are not throughput measurements.
     assert!(
-        bandwidth_savings >= 0.70,
-        "bandwidth savings ({bandwidth_savings:.2}) should exceed 70% for batch 8"
+        ideal_weight_reuse >= 0.70,
+        "ideal full-reuse ceiling ({ideal_weight_reuse:.2}) should exceed 70% for batch 8"
     );
 
     println!(
-        "Throughput Measurement (N={num_streams} streams, {frames_per_stream} frames/stream):\n\
-         - Isolated Sequential Duration: {:?}\n\
-         - Continuous Batching Duration: {:?}\n\
+        "Scheduler Cohorts (N={num_streams} streams, {frames_per_stream} frames/stream):\n\
          - Mean Batch Size: {:.2}\n\
-         - Theoretical Weight Read Amortization: {:.1}%\n\
+         - Ideal Full-Weight Reuse Ceiling (not measured): {:.1}%\n\
          - Total Quanta: {}",
-        solo_duration,
-        batch_duration,
         metrics.mean_batch_size(),
-        bandwidth_savings * 100.0,
+        ideal_weight_reuse * 100.0,
         metrics.total_quanta,
     );
 }

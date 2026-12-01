@@ -7,13 +7,14 @@
 //!
 //! The continuous frame/depth batching scheduler provides a central coordination layer:
 //! 1. Collects all streams ready for their next frame in the current scheduling quantum.
-//! 2. Batches the talker step across all active streams (GEMV $\to$ GEMM; weights read once per quantum).
-//! 3. For residual depth $d \in 0..14$, batches that depth across all active streams.
-//!    (Valid because streams are independent: each stream's depth-$d$ token depends only on its own
-//!    depth-$(d-1)$ token and hidden state. Batching per depth preserves each stream's exact
-//!    autoregressive dependency chain while computing with batch dimension $M$ in a single weight pass.)
-//! 4. Batches/pipelines codec synthesis packets.
-//! 5. Returns each stream to its own sequential state.
+//! 2. Passes the cohort to [`FrameGenerator::next_frames`] in scheduling order.
+//!    A model backend can share talker and residual-depth matrix operations across independent
+//!    streams while keeping attention, KV state and sampling separate for each stream.
+//! 3. Records each stream's frame, completion, text stall or failure independently.
+//! 4. Exposes completed code frames for the caller's per-stream codec and packet state.
+//!
+//! The default generator hook executes singleton steps serially. Cohort size alone is not
+//! evidence of shared weight reads or higher throughput; those require a batched model backend.
 //!
 //! This scheduler **is** the engine's single parallel owner — multi-stream inside ONE fan-out,
 //! never $N$ concurrent fan-outs.
@@ -408,8 +409,12 @@ impl BatchSchedulerMetrics {
         }
     }
 
-    /// Theoretical memory bandwidth savings ratio over isolated engines:
+    /// Ideal weight-read savings ratio if a backend shares every matrix read across
+    /// every selected stream:
     /// $1 - \frac{1}{\text{mean batch size}}$
+    ///
+    /// This is a cohort-size upper bound, not a measurement of bandwidth or actual
+    /// model reuse. In particular, the default serial generator hook saves no reads.
     #[must_use]
     pub fn estimated_bandwidth_savings(&self) -> f64 {
         let mean = self.mean_batch_size();
@@ -654,8 +659,8 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     /// Executes one scheduling quantum across active streams.
     ///
     /// 1. Coalesces ready streams up to `max_batch_size`.
-    /// 2. For each stream in the cohort, steps the frame generator.
-    ///    (In a batched int8/f32 backend, this executes the batched GEMM across cohort size $M$).
+    /// 2. Invokes the generator's cohort hook once, allowing a model backend to share
+    ///    matrix operations across the selected streams.
     /// 3. Updates per-stream state (recording frames, advancing arrival times, handling EOS/stalls).
     /// 4. Updates batching telemetry.
     ///
@@ -682,19 +687,41 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         let mut completed_count = 0;
         let mut first_error = None;
 
-        // Step each stream in the cohort.
-        // In strict mode, each stream's generator step executes the exact autoregressive chain.
-        // Under weight-stationary continuous batching, the weights remain resident in cache/registers
-        // across the cohort step.
-        for &id in &cohort {
-            let stream = self
-                .streams
-                .get_mut(&id)
-                .expect("cohort stream must exist in streams map");
+        // Borrow the selected generators together without removing their map entries.
+        // Map order is not scheduling order after rotation or a late admission.
+        let mut selected: Vec<_> = self
+            .streams
+            .iter_mut()
+            .filter_map(|(id, stream)| {
+                cohort
+                    .iter()
+                    .position(|queued| queued == id)
+                    .map(|position| (position, stream))
+            })
+            .collect();
+        selected.sort_unstable_by_key(|(position, _)| *position);
+        assert_eq!(selected.len(), cohort_size, "cohort streams must exist");
 
-            self.metrics.total_stream_steps_evaluated += 1;
+        // An incomplete backend response must terminate the omitted row explicitly,
+        // rather than silently finish it or retry state that may already have advanced.
+        let mut outputs = vec![
+            Err(GenerationError::new(
+                "batch generator did not report a result"
+            ));
+            cohort_size
+        ];
+        {
+            let mut generators: Vec<_> = selected
+                .iter_mut()
+                .map(|(_, stream)| &mut stream.generator)
+                .collect();
+            G::next_frames(&mut generators, &mut outputs);
+        }
+        self.metrics.total_stream_steps_evaluated += cohort_size as u64;
 
-            match stream.generator.next_frame() {
+        for ((_, stream), output) in selected.into_iter().zip(outputs) {
+            let id = stream.id;
+            match output {
                 Ok(FrameStep::Frame(frame)) => {
                     if stream.first_frame_time.is_none() {
                         stream.first_frame_time = Some(Instant::now());
@@ -878,6 +905,84 @@ mod tests {
         }
     }
 
+    type CohortCalls = std::rc::Rc<std::cell::RefCell<Vec<Vec<usize>>>>;
+
+    /// A scheduler must use this generator's cohort hook, including for one row.
+    /// The inner fake supplies deterministic per-row state and injected failures.
+    struct CohortGenerator {
+        inner: MockGenerator,
+        calls: CohortCalls,
+        report_result: bool,
+    }
+
+    impl CohortGenerator {
+        fn new(inner: MockGenerator, calls: &CohortCalls) -> Self {
+            Self {
+                inner,
+                calls: std::rc::Rc::clone(calls),
+                report_result: true,
+            }
+        }
+    }
+
+    impl FrameGenerator for CohortGenerator {
+        fn prompt_geometry(
+            &self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<PromptGeometry, GenerationError> {
+            self.inner.prompt_geometry(prepared, mode)
+        }
+
+        fn begin_utterance(
+            &mut self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            self.inner.begin_utterance(prepared, mode)
+        }
+
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.inner.append_text(prepared)
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.inner.finish_text()
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            panic!("scheduler bypassed the generator's cohort hook");
+        }
+
+        fn next_frames(
+            generators: &mut [&mut Self],
+            outputs: &mut [Result<FrameStep, GenerationError>],
+        ) {
+            assert_eq!(generators.len(), outputs.len());
+            let ids = generators.iter().map(|g| g.inner.id).collect();
+            generators[0].calls.borrow_mut().push(ids);
+            for (generator, output) in generators.iter_mut().zip(outputs) {
+                if generator.report_result {
+                    *output = generator.inner.next_frame();
+                }
+            }
+        }
+    }
+
+    fn cohort_scheduler(
+        max_batch_size: usize,
+        max_admitted_streams: usize,
+    ) -> ContinuousBatchScheduler<CohortGenerator> {
+        ContinuousBatchScheduler::new(BatchSchedulerConfig {
+            policy: BatchingPolicy::Throughput {
+                max_batch_size,
+                queue_delay: Duration::ZERO,
+            },
+            max_admitted_streams,
+            ..Default::default()
+        })
+    }
+
     fn dummy_prepared() -> PreparedText {
         PreparedText::new(
             vec![1, 2, 3],
@@ -917,6 +1022,224 @@ mod tests {
         }
         assert_eq!(generator.next_frame().unwrap(), FrameStep::Finished);
         frames
+    }
+
+    #[test]
+    fn cohort_hook_preserves_rotation_cancellation_and_per_stream_frame_caps() {
+        let text = dummy_prepared();
+        let calls = CohortCalls::default();
+        let mut scheduler = ContinuousBatchScheduler::with_admission_policy(
+            BatchSchedulerConfig {
+                policy: BatchingPolicy::Throughput {
+                    max_batch_size: 2,
+                    queue_delay: Duration::ZERO,
+                },
+                max_admitted_streams: 3,
+                ..Default::default()
+            },
+            AdmissionPolicy {
+                max_new_tokens: 2,
+                heuristic_eos_backstop: false,
+                ..Default::default()
+            },
+        );
+        let mut ids = Vec::new();
+        for id in 1..=3 {
+            ids.push(
+                scheduler
+                    .admit(
+                        CohortGenerator::new(MockGenerator::new(id, 10), &calls),
+                        &text,
+                        UtteranceStart::Fresh,
+                    )
+                    .unwrap(),
+            );
+        }
+
+        scheduler.step_quantum().unwrap();
+        assert!(scheduler.cancel(ids[1]));
+        scheduler.step_quantum().unwrap();
+        scheduler.step_quantum().unwrap();
+        assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+
+        // The last-admitted row goes first in the second cohort; BTreeMap order
+        // would reverse it. A cancelled or capped row never reaches another hook.
+        assert_eq!(*calls.borrow(), vec![vec![1, 2], vec![3, 1], vec![3]]);
+        for index in [0, 2] {
+            assert_eq!(
+                scheduler.stream_status(ids[index]),
+                Some(StreamStatus::FrameCapReached),
+            );
+            assert_eq!(
+                scheduler.take_frames(ids[index]).unwrap(),
+                singleton_frames(index + 1, 2),
+            );
+        }
+        assert_eq!(
+            scheduler.stream_status(ids[1]),
+            Some(StreamStatus::Cancelled)
+        );
+        assert_eq!(
+            scheduler.take_frames(ids[1]).unwrap(),
+            singleton_frames(2, 1)
+        );
+        assert_eq!(scheduler.metrics().total_stream_steps_evaluated, 5);
+        assert_eq!(scheduler.metrics().total_frames_emitted, 5);
+    }
+
+    #[test]
+    fn cohort_hook_errors_at_every_row_preserve_peer_progress_and_queue_order() {
+        for failed_id in 1..=3 {
+            let text = dummy_prepared();
+            let calls = CohortCalls::default();
+            let mut scheduler = cohort_scheduler(3, 4);
+            let mut ids = Vec::new();
+            for id in 1..=4 {
+                let inner = if id == failed_id {
+                    MockGenerator::with_failure(id, 2, 0)
+                } else {
+                    MockGenerator::new(id, 2)
+                };
+                ids.push(
+                    scheduler
+                        .admit(
+                            CohortGenerator::new(inner, &calls),
+                            &text,
+                            UtteranceStart::Fresh,
+                        )
+                        .unwrap(),
+                );
+            }
+
+            let error = GenerationError::new(format!("stream {failed_id} failed at frame 0"));
+            assert_eq!(
+                scheduler.step_quantum(),
+                Err(EngineError::Generation(error.clone()))
+            );
+            assert_eq!(scheduler.stream_error(ids[failed_id - 1]), Some(&error));
+            for id in &ids[..3] {
+                assert_eq!(scheduler.streams[id].generator.inner.next_calls, 1);
+            }
+            assert_eq!(scheduler.streams[&ids[3]].generator.inner.next_calls, 0);
+            let expected_next: Vec<_> = std::iter::once(4)
+                .chain((1..=3).filter(|id| *id != failed_id))
+                .collect();
+            for _ in 0..4 {
+                scheduler.step_quantum().unwrap();
+            }
+            assert_eq!(calls.borrow()[0], vec![1, 2, 3]);
+            assert_eq!(calls.borrow()[1], expected_next);
+            assert_eq!(scheduler.active_stream_count(), 0);
+            for (index, &id) in ids.iter().enumerate() {
+                if index + 1 == failed_id {
+                    assert_eq!(scheduler.stream_status(id), Some(StreamStatus::Failed));
+                    assert_eq!(scheduler.streams[&id].generator.inner.next_calls, 1);
+                    assert!(scheduler.take_frames(id).unwrap().is_empty());
+                } else {
+                    assert_eq!(scheduler.stream_status(id), Some(StreamStatus::Finished));
+                    assert_eq!(
+                        scheduler.take_frames(id).unwrap(),
+                        singleton_frames(index + 1, 2)
+                    );
+                }
+            }
+            assert_eq!(scheduler.metrics().total_streams_failed, 1);
+            assert_eq!(scheduler.metrics().total_frames_emitted, 6);
+        }
+    }
+
+    #[test]
+    fn cohort_hook_records_finish_and_text_stall_even_when_a_peer_fails() {
+        let text = dummy_prepared();
+        let calls = CohortCalls::default();
+        let mut scheduler = cohort_scheduler(4, 4);
+        let mut ids = Vec::new();
+        for (inner, mode) in [
+            (MockGenerator::with_failure(1, 1, 0), UtteranceStart::Fresh),
+            (MockGenerator::new(2, 0), UtteranceStart::Fresh),
+            (
+                MockGenerator::with_stall(3, 1, 0),
+                UtteranceStart::Continuation,
+            ),
+            (MockGenerator::new(4, 1), UtteranceStart::Fresh),
+        ] {
+            ids.push(
+                scheduler
+                    .admit(CohortGenerator::new(inner, &calls), &text, mode)
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            scheduler.step_quantum(),
+            Err(EngineError::Generation(_))
+        ));
+        assert_eq!(scheduler.stream_status(ids[0]), Some(StreamStatus::Failed));
+        assert_eq!(
+            scheduler.stream_status(ids[1]),
+            Some(StreamStatus::Finished)
+        );
+        assert_eq!(
+            scheduler.stream_status(ids[2]),
+            Some(StreamStatus::AwaitingText)
+        );
+        assert_eq!(scheduler.stream_status(ids[3]), Some(StreamStatus::Active));
+        scheduler.step_quantum().unwrap();
+        assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+        assert_eq!(scheduler.streams[&ids[2]].generator.inner.next_calls, 1);
+
+        scheduler.append_text(ids[2], &text).unwrap();
+        scheduler.finish_text(ids[2]).unwrap();
+        scheduler.step_quantum().unwrap();
+        scheduler.step_quantum().unwrap();
+        assert_eq!(scheduler.step_quantum().unwrap(), QuantumOutcome::Idle);
+        assert_eq!(
+            *calls.borrow(),
+            vec![vec![1, 2, 3, 4], vec![4], vec![3], vec![3]]
+        );
+        assert_eq!(
+            scheduler.take_frames(ids[2]).unwrap(),
+            singleton_frames(3, 1)
+        );
+        assert_eq!(
+            scheduler.take_frames(ids[3]).unwrap(),
+            singleton_frames(4, 1)
+        );
+    }
+
+    #[test]
+    fn cohort_hook_missing_outcome_fails_only_the_unreported_stream() {
+        let text = dummy_prepared();
+        let calls = CohortCalls::default();
+        let mut scheduler = cohort_scheduler(2, 2);
+        let mut unreported = CohortGenerator::new(MockGenerator::new(1, 1), &calls);
+        unreported.report_result = false;
+        let missing = scheduler
+            .admit(unreported, &text, UtteranceStart::Fresh)
+            .unwrap();
+        let healthy = scheduler
+            .admit(
+                CohortGenerator::new(MockGenerator::new(2, 1), &calls),
+                &text,
+                UtteranceStart::Fresh,
+            )
+            .unwrap();
+        let error = GenerationError::new("batch generator did not report a result");
+        assert_eq!(
+            scheduler.step_quantum(),
+            Err(EngineError::Generation(error.clone()))
+        );
+        assert_eq!(scheduler.stream_error(missing), Some(&error));
+        assert_eq!(scheduler.stream_status(missing), Some(StreamStatus::Failed));
+        scheduler.step_quantum().unwrap();
+        assert_eq!(
+            scheduler.stream_status(healthy),
+            Some(StreamStatus::Finished)
+        );
+        assert_eq!(
+            scheduler.take_frames(healthy).unwrap(),
+            singleton_frames(2, 1)
+        );
+        assert_eq!(*calls.borrow(), vec![vec![1, 2], vec![2]]);
     }
 
     #[test]

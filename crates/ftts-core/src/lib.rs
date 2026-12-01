@@ -746,6 +746,36 @@ pub trait FrameGenerator {
     /// called again after an append must produce exactly the frames a never-stalled run
     /// would. The engine owns all waiting — implementations never block here.
     fn next_frame(&mut self) -> Result<FrameStep, GenerationError>;
+
+    /// Advances each member of a scheduling cohort by one independent frame step.
+    ///
+    /// `outputs` has exactly one slot per generator, in the same order. Implementations
+    /// must replace every slot, including rows that finish, await text, or fail. A row's
+    /// error must not prevent the other rows from advancing; there is no cohort-wide
+    /// early return. The scheduler records all outcomes before reporting an error.
+    ///
+    /// The default preserves sequential execution. Model backends may override this
+    /// hook to share matrix operations across compatible rows, while keeping each
+    /// stream's KV cache, positions, sampler history and RNG independent. Incompatible
+    /// rows must retain their ordinary singleton behavior. A row that awaits text
+    /// remains side-effect-free, exactly as in [`Self::next_frame`].
+    ///
+    /// The caller owns admission, frame limits, cancellation and queue order around
+    /// this call. Implementations use the existing shared parallel owner; they must
+    /// not create a worker pool or runtime for each stream. `Self: Sized` preserves
+    /// the single-stream trait-object interface used by the blocking engine.
+    ///
+    /// # Panics
+    /// The default implementation panics if the two slices have different lengths.
+    fn next_frames(generators: &mut [&mut Self], outputs: &mut [Result<FrameStep, GenerationError>])
+    where
+        Self: Sized,
+    {
+        assert_eq!(generators.len(), outputs.len());
+        for (generator, output) in generators.iter_mut().zip(outputs) {
+            *output = generator.next_frame();
+        }
+    }
 }
 
 /// A synchronous synthesis request.

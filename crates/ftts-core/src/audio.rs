@@ -614,9 +614,9 @@ mod tests {
             u32::from_le_bytes(wav[54..58].try_into().unwrap()) as usize,
             pcm.len() * 4
         );
-        for (encoded, original) in wav[58..].chunks_exact(4).zip(pcm) {
+        for (encoded, original) in wav[58..].as_chunks::<4>().0.iter().zip(pcm) {
             assert_eq!(
-                encoded,
+                *encoded,
                 original.to_le_bytes(),
                 "reference samples must not quantize"
             );

@@ -17,7 +17,8 @@ use ftts_core::{
 
 use crate::microdecoder::{
     self, FrankenMtpDrafter, FrankenMtpEProcessMonitor, MicroLayerQuant, MicrodecoderConfig,
-    MicrodecoderWeights, RESIDUAL_VOCAB, ResidualCodeScratch, RopeTable,
+    MicrodecoderWeights, RESIDUAL_VOCAB, ResidualBatchRow, ResidualBatchScratch,
+    ResidualCodeScratch, RopeTable,
 };
 use crate::prompt::{
     self, CloneMode, HiddenState, PromptAssemblyInput, PromptError, PromptHeader, PromptMode,
@@ -89,6 +90,8 @@ pub(crate) fn q8_scale_is_executable(scale: f32) -> bool {
 /// These durations are active CPU-stage times, not additive wall time: the codec runs on a
 /// separate thread and is measured by the caller. Keeping the model split here makes a physical
 /// iPhone profile name the stage worth optimizing instead of inheriting a desktop hotspot list.
+/// A shared cohort stage records its elapsed latency on each participating stream; those
+/// durations must not be summed across streams to estimate CPU work.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GenerationTimings {
     /// Text projection, prompt assembly, and talker prefill.
@@ -101,6 +104,16 @@ pub struct GenerationTimings {
     pub talker: Duration,
     /// Frames that reached the talker feedback step.
     pub frames: u64,
+    /// Emitted frames whose residual body shared matrix operations with another stream.
+    pub batched_microdecoder_frames: u64,
+}
+
+thread_local! {
+    // One matrix workspace per calling thread, not one copy per admitted stream.
+    // The synchronous cohort call retains the existing kernel team as its sole
+    // parallel owner. Sampling and KV state never enter this shared scratch.
+    static RESIDUAL_BATCH_SCRATCH: std::cell::RefCell<ResidualBatchScratch> =
+        const { std::cell::RefCell::new(ResidualBatchScratch::new()) };
 }
 
 /// Cross-target seam taps: the machinery lives in [`crate::taps`] so `talker.rs` can tap
@@ -533,6 +546,18 @@ struct UtteranceState {
     /// Unused projection budget after the ICL header, reference, target, and eventual EOS.
     /// Appended rows do not grow the original talker prefill, but do occupy this budget.
     icl_append_budget: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedFrame {
+    primary: u32,
+    frame_index: usize,
+    entry_logits_hash: u64,
+}
+
+enum FrameStart {
+    Ready(SelectedFrame),
+    Step(FrameStep),
 }
 
 /// Request-local talker KV for the causal prompt positions before an x-vector speaker slot.
@@ -1509,13 +1534,249 @@ impl FrameGenerator for QwenGenerator<'_> {
     }
 
     fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+        match self.prepare_next_frame()? {
+            FrameStart::Ready(selected) => self.decode_selected_frame(selected),
+            FrameStart::Step(step) => Ok(step),
+        }
+    }
+
+    fn next_frames(
+        generators: &mut [&mut Self],
+        outputs: &mut [Result<FrameStep, GenerationError>],
+    ) {
+        assert_eq!(generators.len(), outputs.len());
+        // Diagnostic lines and the shadow drafter have singleton ordering and
+        // no stream identifier. Keep their existing behavior when enabled.
+        if generators.len() < 2 || taps_active() || microdecoder::spec_probe_enabled() {
+            for (generator, output) in generators.iter_mut().zip(outputs) {
+                *output = generator.next_frame();
+            }
+            return;
+        }
+
+        let mut remaining: Vec<_> = generators
+            .iter_mut()
+            .enumerate()
+            .map(|(index, generator)| (index, &mut **generator))
+            .collect();
+        while !remaining.is_empty() {
+            let first = remaining.remove(0);
+            if !first.1.micro_batch_eligible() {
+                outputs[first.0] = first.1.next_frame();
+                continue;
+            }
+            let mut cohort = vec![first];
+            let mut index = 0;
+            while index < remaining.len() {
+                if remaining[index].1.micro_batch_eligible()
+                    && cohort[0].1.shares_batch_model(remaining[index].1)
+                {
+                    cohort.push(remaining.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            Self::next_compatible_frames(cohort, outputs);
+        }
+    }
+}
+
+impl QwenGenerator<'_> {
+    fn micro_batch_eligible(&self) -> bool {
+        self.int8
+            .as_ref()
+            .is_some_and(|route| !route.micro.is_empty())
+            && !(self.sampling_mode == SamplingMode::CanonicalGreedy
+                && microdecoder::spec_mtp_enabled()
+                && !self.mtp_monitor.is_demoted())
+    }
+
+    /// Shared quantized projections are necessary but insufficient: two callers
+    /// can lend the same route alongside different high-precision norms or heads.
+    /// Compare every other shared model input by identity before reusing it.
+    fn shares_batch_model(&self, other: &Self) -> bool {
+        let (Some(left_route), Some(right_route)) = (&self.int8, &other.int8) else {
+            return false;
+        };
+        if !std::sync::Arc::ptr_eq(left_route, right_route)
+            || self.microdecoder_config != other.microdecoder_config
+            || self.talker_config != other.talker_config
+        {
+            return false;
+        }
+        let left = &self.microdecoder_weights;
+        let right = &other.microdecoder_weights;
+        let same_rows = |left: &[&[f32]], right: &[&[f32]]| {
+            left.len() == right.len() && left.iter().zip(right).all(|(a, b)| std::ptr::eq(*a, *b))
+        };
+        let same_embeddings = match (&left.residual_embeddings, &right.residual_embeddings) {
+            (
+                microdecoder::ResidualEmbeddings::Widened(left),
+                microdecoder::ResidualEmbeddings::Widened(right),
+            ) => same_rows(left, right),
+            (
+                microdecoder::ResidualEmbeddings::Quantized(left),
+                microdecoder::ResidualEmbeddings::Quantized(right),
+            ) => std::ptr::eq(*left, *right),
+            _ => false,
+        };
+        let same_micro_norms = left.layers.len() == right.layers.len()
+            && left.layers.iter().zip(right.layers).all(|(a, b)| {
+                std::ptr::eq(a.input_norm, b.input_norm)
+                    && std::ptr::eq(a.q_norm, b.q_norm)
+                    && std::ptr::eq(a.k_norm, b.k_norm)
+                    && std::ptr::eq(a.post_attention_norm, b.post_attention_norm)
+            });
+        let talker_left = &self.talker_weights;
+        let talker_right = &other.talker_weights;
+        let same_talker_norms = talker_left.layers.len() == talker_right.layers.len()
+            && talker_left
+                .layers
+                .iter()
+                .zip(&talker_right.layers)
+                .all(|(a, b)| {
+                    std::ptr::eq(a.input_layernorm, b.input_layernorm)
+                        && std::ptr::eq(a.q_norm, b.q_norm)
+                        && std::ptr::eq(a.k_norm, b.k_norm)
+                        && std::ptr::eq(a.post_attention_layernorm, b.post_attention_layernorm)
+                });
+        same_embeddings
+            && same_micro_norms
+            && same_talker_norms
+            && same_rows(left.heads, right.heads)
+            && std::ptr::eq(left.talker_codec_embedding, right.talker_codec_embedding)
+            && std::ptr::eq(left.final_norm, right.final_norm)
+            && std::ptr::eq(talker_left.final_norm, talker_right.final_norm)
+            && std::ptr::eq(talker_left.codec_head, talker_right.codec_head)
+            // The table is captured at generator construction. A caller can
+            // change canonical arithmetic before constructing another generator,
+            // so equal geometry alone does not establish identical rotary rows.
+            && (0..microdecoder::FRAME_POSITIONS).all(|position| {
+                let (left_cos, left_sin) = self.microdecoder_rope.row(position);
+                let (right_cos, right_sin) = other.microdecoder_rope.row(position);
+                left_cos
+                    .iter()
+                    .chain(left_sin)
+                    .map(|value| value.to_bits())
+                    .eq(right_cos.iter().chain(right_sin).map(|value| value.to_bits()))
+            })
+    }
+
+    fn next_compatible_frames(
+        cohort: Vec<(usize, &mut Self)>,
+        outputs: &mut [Result<FrameStep, GenerationError>],
+    ) {
+        let mut selected = Vec::with_capacity(cohort.len());
+        for (index, generator) in cohort {
+            match generator.prepare_next_frame() {
+                Ok(FrameStart::Ready(frame)) => selected.push((index, generator, frame)),
+                Ok(FrameStart::Step(step)) => outputs[index] = Ok(step),
+                Err(error) => outputs[index] = Err(error),
+            }
+        }
+        if selected.len() < 2 {
+            for (index, generator, frame) in selected {
+                // Primary selection already happened; never draw it a second time
+                // when EOS or a text stall shrinks a cohort to one active row.
+                outputs[index] = generator.decode_selected_frame(frame);
+            }
+            return;
+        }
+
+        let count = selected.len();
+        let started = StageTimer::start();
+        let failures = {
+            let (first, peers) = selected.split_first_mut().expect("nonempty active cohort");
+            let first_generator = &mut *first.1;
+            let config = &first_generator.microdecoder_config;
+            let rope = &first_generator.microdecoder_rope;
+            let weights = &first_generator.microdecoder_weights;
+            let route = first_generator.int8.as_ref().expect("eligible Q8 route");
+            let quant = microdecoder::MicroQuantRoute {
+                layers: &route.micro,
+                heads: (!route.micro_heads.is_empty()).then_some(route.micro_heads.as_slice()),
+                mode: route.mode,
+            };
+            let mut rows = Vec::with_capacity(count);
+            let mut samplers = Vec::with_capacity(count);
+            rows.push(ResidualBatchRow {
+                scratch: &mut first_generator.microdecoder_scratch,
+                talker_hidden: &first_generator
+                    .utterance
+                    .as_ref()
+                    .expect("selected frame has an utterance")
+                    .pending_hidden,
+                primary_code: first.2.primary as usize,
+                codes_out: &mut first_generator.microdecoder_codes,
+            });
+            samplers.push((
+                &mut first_generator.sampler,
+                first_generator.sampling_mode,
+                None::<crate::sampler::SamplerError>,
+            ));
+            for (_, generator, frame) in peers {
+                rows.push(ResidualBatchRow {
+                    scratch: &mut generator.microdecoder_scratch,
+                    talker_hidden: &generator
+                        .utterance
+                        .as_ref()
+                        .expect("selected frame has an utterance")
+                        .pending_hidden,
+                    primary_code: frame.primary as usize,
+                    codes_out: &mut generator.microdecoder_codes,
+                });
+                samplers.push((&mut generator.sampler, generator.sampling_mode, None));
+            }
+            RESIDUAL_BATCH_SCRATCH.with_borrow_mut(|scratch| {
+                scratch.decode_frames_q8_into(
+                    config,
+                    rope,
+                    weights,
+                    &quant,
+                    &mut rows,
+                    |index, logits| {
+                        let (sampler, mode, failure) = &mut samplers[index];
+                        match *mode {
+                            SamplingMode::CanonicalGreedy => microdecoder::argmax(logits),
+                            SamplingMode::Production => {
+                                match sampler.select_microdecoder(logits, SamplingMode::Production)
+                                {
+                                    Ok(code) => code as usize,
+                                    Err(error) => {
+                                        failure.get_or_insert(error);
+                                        0
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            });
+            samplers
+                .into_iter()
+                .map(|(_, _, failure)| failure)
+                .collect::<Vec<_>>()
+        };
+        let elapsed = started.elapsed();
+        for ((index, generator, frame), failure) in selected.into_iter().zip(failures) {
+            if let Some(error) = failure {
+                outputs[index] = Err(generation_error(error));
+            } else {
+                generator.timings.microdecoder += elapsed;
+                generator.timings.batched_microdecoder_frames += 1;
+                outputs[index] = Ok(generator.finish_generated_frame(frame));
+            }
+        }
+    }
+
+    fn prepare_next_frame(&mut self) -> Result<FrameStart, GenerationError> {
         let Some(utterance) = self.utterance.as_mut() else {
             return Err(GenerationError::new(
                 "next_frame called before begin_utterance",
             ));
         };
         if utterance.finished {
-            return Ok(FrameStep::Finished);
+            return Ok(FrameStart::Step(FrameStep::Finished));
         }
         // ENTRY GATE, before anything stateful: this call's feedback step would consume
         // trailing text row `frames_emitted` (see the `.get(utterance.frames_emitted)`
@@ -1528,7 +1789,7 @@ impl FrameGenerator for QwenGenerator<'_> {
             && !utterance.text_finished
             && utterance.frames_emitted >= utterance.trailing_text_hidden.len()
         {
-            return Ok(FrameStep::AwaitingText);
+            return Ok(FrameStart::Step(FrameStep::AwaitingText));
         }
         let entry_logits_hash = tap_hash_f32(&utterance.pending_logits);
         let frame_index = utterance.frames_emitted;
@@ -1542,8 +1803,25 @@ impl FrameGenerator for QwenGenerator<'_> {
             .map_err(generation_error)?;
         if primary == CODEC_EOS_TOKEN_ID {
             utterance.finished = true;
-            return Ok(FrameStep::Finished);
+            return Ok(FrameStart::Step(FrameStep::Finished));
         }
+
+        Ok(FrameStart::Ready(SelectedFrame {
+            primary,
+            frame_index,
+            entry_logits_hash,
+        }))
+    }
+
+    fn decode_selected_frame(
+        &mut self,
+        selected: SelectedFrame,
+    ) -> Result<FrameStep, GenerationError> {
+        let primary = selected.primary;
+        let utterance = self
+            .utterance
+            .as_ref()
+            .expect("selected frame has an utterance");
 
         // The subtalker follows the run's decode mode: greedy conformance stays zero-RNG, while
         // production SAMPLES every residual depth exactly as upstream's subtalker_dosample=true
@@ -1610,6 +1888,19 @@ impl FrameGenerator for QwenGenerator<'_> {
             return Err(generation_error(error));
         }
         self.timings.microdecoder += microdecoder_started.elapsed();
+        Ok(self.finish_generated_frame(selected))
+    }
+
+    fn finish_generated_frame(&mut self, selected: SelectedFrame) -> FrameStep {
+        let SelectedFrame {
+            primary,
+            frame_index,
+            entry_logits_hash,
+        } = selected;
+        let utterance = self
+            .utterance
+            .as_mut()
+            .expect("selected frame has an utterance");
         let feedback_started = StageTimer::start();
         let mut codes = Vec::with_capacity(CODE_GROUP_COUNT);
         codes.push(primary);
@@ -1741,7 +2032,7 @@ impl FrameGenerator for QwenGenerator<'_> {
                 tap_hash_f32(&utterance.pending_logits),
             ));
         }
-        Ok(FrameStep::Frame(CodeFrame { codes }))
+        FrameStep::Frame(CodeFrame { codes })
     }
 }
 
@@ -2125,6 +2416,479 @@ mod tests {
             }
         }
         frames
+    }
+
+    fn shared_batch_weights() -> Box<TinyWeights> {
+        let mut weights = TinyWeights::new(0.0);
+        let mut state = 73_u32;
+        let mut fill = |values: &mut [f32], amplitude: f32| {
+            for value in values {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *value = ((state >> 8) as f32 / 16_777_216.0 - 0.5) * amplitude;
+            }
+        };
+        // Nonzero projections make independent KV histories observable, instead
+        // of testing batching only through identity layers and all-tied heads.
+        for matrix in [
+            &mut weights.talker_q,
+            &mut weights.talker_kv,
+            &mut weights.talker_o,
+            &mut weights.talker_mlp,
+            &mut weights.talker_down,
+            &mut weights.micro_q,
+            &mut weights.micro_kv,
+            &mut weights.micro_o,
+            &mut weights.micro_mlp,
+            &mut weights.micro_down,
+        ] {
+            fill(matrix, 0.1);
+        }
+        fill(&mut weights.talker_codec_embedding, 0.3);
+        fill(&mut weights.codec_head, 0.4);
+        for table in &mut weights.residual_feedback {
+            fill(table, 0.3);
+        }
+        for table in &mut weights.micro_residual_embeddings {
+            fill(table, 0.3);
+        }
+        for head in &mut weights.micro_heads {
+            fill(head, 0.4);
+        }
+        weights
+    }
+
+    fn shared_batch_route(weights: &TinyWeights) -> std::sync::Arc<Int8Route> {
+        let tiers = ftts_kernels::int8::Int8Tier::available();
+        std::sync::Arc::new(Int8Route {
+            talker: (0..TALKER_LAYER_COUNT)
+                .map(|_| TalkerLayerQuant::quantize(&talker_config(), &weights.talker_layer()))
+                .collect(),
+            micro: (0..microdecoder_config().num_layers)
+                .map(|_| MicroLayerQuant::quantize(&microdecoder_config(), &weights.micro_layer()))
+                .collect(),
+            micro_heads: weights
+                .micro_heads
+                .iter()
+                .map(|head| {
+                    ftts_kernels::int8::QuantizedMatrix::quantize(head, RESIDUAL_VOCAB, HIDDEN)
+                })
+                .collect(),
+            mode: QuantLinearMode::W8A8(ftts_kernels::int8::KernelPlanV0 {
+                decode_gemv: ftts_kernels::int8::Int8Tier::Scalar,
+                batch_gemm: *tiers.last().expect("scalar is available"),
+            }),
+        })
+    }
+
+    fn shared_batch_generator<'w>(
+        weights: &'w TinyWeights,
+        layers: &'w [LayerWeights<'w>],
+        residual: &'w [&'w [f32]],
+        heads: &'w [&'w [f32]],
+        route: &std::sync::Arc<Int8Route>,
+        seed: u64,
+        sampling: SamplingMode,
+    ) -> QwenGenerator<'w> {
+        let feedback = weights
+            .residual_feedback
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let mut generator = generator(weights, layers, residual, heads, feedback, seed, sampling);
+        // Explicit route ownership makes this test independent of FTTS_INT8 and
+        // ensures the cohort sees one actual shared weight pack.
+        generator.int8 = Some(std::sync::Arc::clone(route));
+        generator
+    }
+
+    fn drive_shared_batch(
+        generators: &mut [QwenGenerator<'_>],
+    ) -> Vec<Result<FrameStep, GenerationError>> {
+        let mut outputs =
+            vec![Err(GenerationError::new("test row was not replaced")); generators.len()];
+        let mut rows: Vec<_> = generators.iter_mut().collect();
+        QwenGenerator::next_frames(&mut rows, &mut outputs);
+        outputs
+    }
+
+    fn assert_shared_batch_state(
+        actual: &QwenGenerator<'_>,
+        expected: &QwenGenerator<'_>,
+        label: &str,
+    ) {
+        assert_eq!(actual.kv, expected.kv, "{label}: talker KV");
+        assert_eq!(
+            actual.microdecoder_codes, expected.microdecoder_codes,
+            "{label}: residual codes"
+        );
+        assert_eq!(
+            actual.timings.frames, expected.timings.frames,
+            "{label}: frames"
+        );
+        match (&actual.utterance, &expected.utterance) {
+            (None, None) => {}
+            (Some(actual), Some(expected)) => {
+                for (name, actual, expected) in [
+                    ("hidden", &actual.pending_hidden, &expected.pending_hidden),
+                    ("logits", &actual.pending_logits, &expected.pending_logits),
+                ] {
+                    assert_eq!(actual.len(), expected.len(), "{label}: {name} shape");
+                    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "{label}: {name} element {index}"
+                        );
+                    }
+                }
+                assert_eq!(actual.trailing_text_hidden, expected.trailing_text_hidden);
+                assert_eq!(actual.next_position, expected.next_position);
+                assert_eq!(actual.frames_emitted, expected.frames_emitted);
+                assert_eq!(actual.group_zero_history, expected.group_zero_history);
+                assert_eq!(actual.finished, expected.finished);
+                assert_eq!(actual.continuation, expected.continuation);
+                assert_eq!(actual.text_finished, expected.text_finished);
+                assert_eq!(actual.icl_append_budget, expected.icl_append_budget);
+            }
+            _ => panic!("{label}: utterance presence differs"),
+        }
+    }
+
+    #[test]
+    fn shared_model_batch_matches_singleton_tokens_and_state_with_ragged_positions() {
+        microdecoder::set_spec_mtp_override(Some(false));
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        for sampling in [SamplingMode::Production, SamplingMode::CanonicalGreedy] {
+            for count in [2, 5, 7] {
+                let make = || {
+                    (0..count)
+                        .map(|row| {
+                            let mut generator = shared_batch_generator(
+                                &weights,
+                                &layers,
+                                &residual,
+                                &heads,
+                                &route,
+                                100 + row as u64,
+                                sampling,
+                            );
+                            let positions = row + 1;
+                            generator
+                                .begin_with_prefill(
+                                    &vec![0.25 + row as f32 * 0.03; positions * HIDDEN],
+                                    positions,
+                                    vec![vec![0.5; HIDDEN]; 4],
+                                )
+                                .unwrap();
+                            generator
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let mut actual = make();
+                let mut expected = make();
+                for frame in 0..4 {
+                    if frame == 2 {
+                        actual.reverse();
+                        expected.reverse();
+                    }
+                    let singleton: Vec<_> = expected
+                        .iter_mut()
+                        .map(FrameGenerator::next_frame)
+                        .collect();
+                    assert_eq!(
+                        drive_shared_batch(&mut actual),
+                        singleton,
+                        "{sampling:?}, count {count}, frame {frame}"
+                    );
+                    for (row, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                        assert_shared_batch_state(
+                            actual,
+                            expected,
+                            &format!("{sampling:?}, count {count}, frame {frame}, row {row}"),
+                        );
+                    }
+                }
+                assert!(
+                    actual
+                        .iter()
+                        .all(|generator| { generator.timings.batched_microdecoder_frames > 0 }),
+                    "the test must execute shared residual projections"
+                );
+                // Compare the next draw as well as past tokens. Extra primary draws
+                // can otherwise hide until a later continuation.
+                let logits: Vec<_> = (0..RESIDUAL_VOCAB)
+                    .map(|token| (token % 17) as f32 * 0.01)
+                    .collect();
+                for (actual, expected) in actual.iter_mut().zip(&mut expected) {
+                    assert_eq!(
+                        actual
+                            .sampler
+                            .select_microdecoder(&logits, SamplingMode::Production),
+                        expected
+                            .sampler
+                            .select_microdecoder(&logits, SamplingMode::Production),
+                        "cohort execution must preserve each stream's RNG"
+                    );
+                }
+            }
+        }
+        microdecoder::set_spec_mtp_override(None);
+    }
+
+    #[test]
+    fn shared_model_batch_preserves_waiting_eos_and_shrinking_cohorts() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let make = || {
+            (0..3)
+                .map(|row| {
+                    let mut generator = shared_batch_generator(
+                        &weights,
+                        &layers,
+                        &residual,
+                        &heads,
+                        &route,
+                        70 + row as u64,
+                        SamplingMode::Production,
+                    );
+                    if row == 0 {
+                        generator
+                            .begin_utterance(&prepared(&[1]), UtteranceStart::Continuation)
+                            .unwrap();
+                    } else {
+                        generator
+                            .begin_utterance(&prepared(&[1, 2, 3]), UtteranceStart::Fresh)
+                            .unwrap();
+                    }
+                    generator
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut actual = make();
+        let mut expected = make();
+        let stalled_kv = actual[0].kv.clone();
+        for _ in 0..crate::sampler::TALKER_MIN_NEW_TOKENS {
+            let singleton: Vec<_> = expected
+                .iter_mut()
+                .map(FrameGenerator::next_frame)
+                .collect();
+            let batch = drive_shared_batch(&mut actual);
+            assert_eq!(batch[0], Ok(FrameStep::AwaitingText));
+            assert_eq!(batch, singleton);
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_shared_batch_state(actual, expected, "waiting peer");
+            }
+        }
+        assert_eq!(actual[0].kv, stalled_kv, "waiting must not grow KV");
+        assert_eq!(actual[0].timings.frames, 0);
+        assert!(actual[1].timings.batched_microdecoder_frames > 0);
+        let before = actual[2].timings.batched_microdecoder_frames;
+        for generator in [&mut actual[1], &mut expected[1]] {
+            let utterance = generator.utterance.as_mut().unwrap();
+            utterance.pending_logits.fill(f32::NEG_INFINITY);
+            utterance.pending_logits[CODEC_EOS_TOKEN_ID as usize] = 0.0;
+        }
+        let singleton: Vec<_> = expected
+            .iter_mut()
+            .map(FrameGenerator::next_frame)
+            .collect();
+        let batch = drive_shared_batch(&mut actual);
+        assert_eq!(batch[1], Ok(FrameStep::Finished));
+        assert_eq!(batch, singleton);
+        assert_eq!(
+            actual[2].timings.batched_microdecoder_frames, before,
+            "one remaining ready row uses the already-selected singleton continuation"
+        );
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_shared_batch_state(actual, expected, "EOS shrinks cohort");
+        }
+
+        // Retire the finished member and resume the previously waiting stream;
+        // both survivors retain their own positions, history, and seeded RNG.
+        actual.remove(1);
+        expected.remove(1);
+        for generator in [&mut actual[0], &mut expected[0]] {
+            generator.append_text(&prepared(&[2, 3])).unwrap();
+        }
+        for _ in 0..2 {
+            let singleton: Vec<_> = expected
+                .iter_mut()
+                .map(FrameGenerator::next_frame)
+                .collect();
+            assert_eq!(drive_shared_batch(&mut actual), singleton);
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_shared_batch_state(actual, expected, "resumed survivor");
+            }
+        }
+        assert!(actual[0].timings.batched_microdecoder_frames > 0);
+        for generator in [&mut actual[0], &mut expected[0]] {
+            generator.finish_text().unwrap();
+        }
+        let singleton: Vec<_> = expected
+            .iter_mut()
+            .map(FrameGenerator::next_frame)
+            .collect();
+        assert_eq!(drive_shared_batch(&mut actual), singleton);
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_shared_batch_state(actual, expected, "finished continuation text");
+        }
+    }
+
+    #[test]
+    fn shared_model_batch_falls_back_for_different_routes_norms_rotary_or_f32() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let other_route = shared_batch_route(&weights);
+        let other_norm = vec![0.75; HIDDEN];
+        for mismatch in 0..4 {
+            let make = || {
+                let mut generators: Vec<_> = (0..2)
+                    .map(|row| {
+                        shared_batch_generator(
+                            &weights,
+                            &layers,
+                            &residual,
+                            &heads,
+                            &route,
+                            200 + row as u64,
+                            SamplingMode::Production,
+                        )
+                    })
+                    .collect();
+                let peer = &mut generators[1];
+                match mismatch {
+                    0 => peer.int8 = Some(std::sync::Arc::clone(&other_route)),
+                    1 => peer.microdecoder_weights.final_norm = &other_norm,
+                    2 => {
+                        peer.microdecoder_rope = RopeTable::new(&MicrodecoderConfig {
+                            rope_theta: 97.0,
+                            ..microdecoder_config()
+                        })
+                    }
+                    _ => peer.int8 = None,
+                }
+                for generator in &mut generators {
+                    generator
+                        .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+                        .unwrap();
+                }
+                generators
+            };
+            let mut actual = make();
+            let mut expected = make();
+            assert!(
+                !actual[0].shares_batch_model(&actual[1]),
+                "mismatch {mismatch}"
+            );
+            for frame in 0..2 {
+                let singleton: Vec<_> = expected
+                    .iter_mut()
+                    .map(FrameGenerator::next_frame)
+                    .collect();
+                assert_eq!(
+                    drive_shared_batch(&mut actual),
+                    singleton,
+                    "mismatch {mismatch}, frame {frame}"
+                );
+                for (actual, expected) in actual.iter().zip(&expected) {
+                    assert_shared_batch_state(actual, expected, "incompatible cohort");
+                    assert_eq!(actual.timings.batched_microdecoder_frames, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_model_batch_reports_failed_rows_and_advances_healthy_peers() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let make = || {
+            (0..4)
+                .map(|row| {
+                    let mut generator = shared_batch_generator(
+                        &weights,
+                        &layers,
+                        &residual,
+                        &heads,
+                        &route,
+                        300 + row as u64,
+                        SamplingMode::Production,
+                    );
+                    if row != 1 {
+                        generator
+                            .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+                            .unwrap();
+                    }
+                    if row == 2 {
+                        generator.utterance.as_mut().unwrap().pending_logits[0] = f32::NAN;
+                    }
+                    generator
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut actual = make();
+        let mut expected = make();
+        let singleton: Vec<_> = expected
+            .iter_mut()
+            .map(FrameGenerator::next_frame)
+            .collect();
+        let batch = drive_shared_batch(&mut actual);
+        assert_eq!(batch, singleton);
+        assert!(batch[1].is_err());
+        assert!(batch[2].is_err());
+        for row in [0, 3] {
+            assert!(matches!(batch[row], Ok(FrameStep::Frame(_))));
+            assert_eq!(actual[row].timings.batched_microdecoder_frames, 1);
+        }
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_shared_batch_state(actual, expected, "failed neighbours");
+        }
+        // A scheduler retires failed rows. The healthy generators can immediately
+        // form another cohort without replaying a primary draw or losing history.
+        actual.remove(2);
+        actual.remove(1);
+        expected.remove(2);
+        expected.remove(1);
+        actual.reverse();
+        expected.reverse();
+        let singleton: Vec<_> = expected
+            .iter_mut()
+            .map(FrameGenerator::next_frame)
+            .collect();
+        assert_eq!(drive_shared_batch(&mut actual), singleton);
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_shared_batch_state(actual, expected, "healthy follow-up");
+            assert_eq!(actual.timings.batched_microdecoder_frames, 2);
+        }
     }
 
     #[test]

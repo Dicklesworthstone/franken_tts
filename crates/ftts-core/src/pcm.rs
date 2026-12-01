@@ -567,7 +567,7 @@ mod tests {
                 return Err(pcm_error("decoder failed"));
             }
             output.clear();
-            for row in codes.chunks_exact(2) {
+            for row in codes.as_chunks::<2>().0 {
                 self.history += row[0];
                 output.resize(
                     output.len() + SAMPLES_PER_FRAME,

@@ -2128,6 +2128,367 @@ pub struct ResidualCodeScratch {
     head_score: HeadScoreScratch,
 }
 
+/// One independent stream participating in a residual-code frame batch.
+///
+/// The caller keeps sampling state outside this view: the batch selector receives
+/// the row index and must draw only from that stream's sampler.
+pub struct ResidualBatchRow<'a> {
+    /// Retained per-stream KV and head-scoring storage.
+    pub scratch: &'a mut ResidualCodeScratch,
+    /// This stream's newest normalized talker hidden state.
+    pub talker_hidden: &'a [f32],
+    /// The primary code selected by this stream's talker.
+    pub primary_code: usize,
+    /// Receives this stream's fifteen residual codes; cleared at frame start.
+    pub codes_out: &'a mut Vec<usize>,
+}
+
+/// Reusable matrix storage for depth-synchronized residual-code decoding.
+///
+/// Each projection consumes one activation row per stream in a single shared
+/// matrix operation. Rotary, attention, KV, and token selection remain private
+/// to each stream. Buffers retain their largest cohort capacity across frames.
+pub struct ResidualBatchScratch {
+    layer: MicroStepScratch,
+}
+
+impl Default for ResidualBatchScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResidualBatchScratch {
+    /// Creates an empty workspace; its first cohort establishes buffer capacity.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            layer: MicroStepScratch::new(),
+        }
+    }
+
+    /// Decodes one residual frame for every independent row using shared Q8 body
+    /// projections at each layer and depth.
+    ///
+    /// This is the same authoritative sixteen-position walk as
+    /// [ResidualCodeScratch::decode_frame_into]. Each row's frame KV resets at
+    /// entry, and its previous sampled code alone supplies the next embedding.
+    /// The selector is called once per scored depth for each row, in row order.
+    /// Its first argument is the row index, never a position in a shared causal
+    /// sequence. Heads retain their existing f32 or Q8-plus-refinement route.
+    ///
+    /// An empty cohort performs no work. Speculative decoding and its diagnostic
+    /// drafter stay on the singleton path.
+    ///
+    /// # Panics
+    ///
+    /// Panics on model/scratch shape mismatches, an out-of-range primary code,
+    /// non-finite activations, or a selector returning an invalid residual code.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_frames_q8_into(
+        &mut self,
+        config: &MicrodecoderConfig,
+        rope: &RopeTable,
+        weights: &MicrodecoderWeights<'_>,
+        quant: &MicroQuantRoute<'_>,
+        rows: &mut [ResidualBatchRow<'_>],
+        mut select: impl FnMut(usize, &[f32]) -> usize,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        assert_eq!(
+            quant.layers.len(),
+            config.num_layers,
+            "the quantized route needs every microdecoder layer quantized"
+        );
+        if let Some(heads) = quant.heads {
+            assert_eq!(
+                heads.len(),
+                RESIDUAL_DEPTHS,
+                "the quantized head route needs every per-depth head quantized"
+            );
+        }
+        // Validate the entire cohort before clearing any stream's retained frame.
+        for row in rows.iter() {
+            assert_frame_shapes(config, weights, row.talker_hidden);
+            assert!(
+                row.primary_code < TALKER_CODEC_VOCAB,
+                "primary code is outside the talker codec vocabulary"
+            );
+            assert_eq!(
+                row.scratch.hidden_buf.len(),
+                config.hidden_size,
+                "batch scratch hidden width mismatch"
+            );
+            assert_eq!(
+                row.scratch.next_buf.len(),
+                config.hidden_size,
+                "batch scratch output width mismatch"
+            );
+            assert_eq!(
+                row.scratch.state.layers.len(),
+                config.num_layers,
+                "batch scratch layer count mismatch"
+            );
+            assert!(
+                row.scratch.state.layers.iter().all(|state| {
+                    state.num_kv_heads == config.num_kv_heads && state.head_dim == config.head_dim
+                }),
+                "batch scratch KV geometry mismatch"
+            );
+        }
+        for row in rows.iter_mut() {
+            row.scratch.state.reset();
+            row.codes_out.clear();
+        }
+
+        for position in 0..FRAME_POSITIONS {
+            let role = position_role(position);
+            for row in rows.iter_mut() {
+                match role {
+                    PositionRole::Conditioning => {
+                        row.scratch.hidden_buf.copy_from_slice(row.talker_hidden);
+                    }
+                    PositionRole::PrimaryCodeEmbedding { .. } => {
+                        embedding_row_into(
+                            weights.talker_codec_embedding,
+                            row.primary_code,
+                            config.hidden_size,
+                            &mut row.scratch.hidden_buf,
+                        );
+                    }
+                    PositionRole::ResidualEmbedding { table, .. } => {
+                        let previous = row.codes_out[position - 2];
+                        weights.residual_embeddings.row_into(
+                            table,
+                            previous,
+                            config.hidden_size,
+                            &mut row.scratch.hidden_buf,
+                        );
+                    }
+                }
+            }
+            for (index, layer) in weights.layers.iter().enumerate() {
+                self.step_layer_q8(
+                    config,
+                    layer,
+                    &quant.layers[index],
+                    rope.row(position),
+                    index,
+                    rows,
+                    quant.mode,
+                );
+            }
+            let head = match role {
+                PositionRole::Conditioning => continue,
+                PositionRole::PrimaryCodeEmbedding { head }
+                | PositionRole::ResidualEmbedding { head, .. } => head,
+            };
+            for (index, row) in rows.iter_mut().enumerate() {
+                let scratch = &mut *row.scratch;
+                ftts_kernels::f32ref::rms_norm(
+                    &scratch.hidden_buf,
+                    weights.final_norm,
+                    config.rms_eps,
+                    1,
+                    config.hidden_size,
+                    &mut scratch.normed_buf,
+                );
+                match quant.heads {
+                    Some(heads) => score_head_refined_with_scratch(
+                        &heads[head],
+                        weights
+                            .heads
+                            .get(head)
+                            .copied()
+                            .filter(|head| !head.is_empty()),
+                        &scratch.normed_buf,
+                        quant.mode,
+                        &mut scratch.logits_buf,
+                        &mut scratch.head_score,
+                    ),
+                    None => matvec(
+                        weights.heads[head],
+                        &scratch.normed_buf,
+                        &mut scratch.logits_buf,
+                    ),
+                }
+                let code = select(index, &scratch.logits_buf);
+                assert!(
+                    code < RESIDUAL_VOCAB,
+                    "selector returned {code}, outside the residual vocab"
+                );
+                row.codes_out.push(code);
+            }
+        }
+    }
+
+    /// One layer across independent request rows, sharing only its projection
+    /// matrices. Every reduction inside a row uses the singleton Q8 helper.
+    #[allow(clippy::too_many_arguments)]
+    fn step_layer_q8(
+        &mut self,
+        config: &MicrodecoderConfig,
+        weights: &LayerWeights<'_>,
+        quant: &MicroLayerQuant,
+        rotary: (&[f32], &[f32]),
+        layer: usize,
+        rows: &mut [ResidualBatchRow<'_>],
+        mode: QuantLinearMode,
+    ) {
+        let count = rows.len();
+        let hidden = config.hidden_size;
+        let q_width = config.q_width();
+        let kv_width = config.kv_width();
+        let fused_width = q_width + 2 * kv_width;
+        let intermediate = config.intermediate_size;
+        let (cos, sin) = rotary;
+        let scratch = &mut self.layer;
+
+        resize_filled(&mut scratch.normed, count * hidden);
+        for (row, normed) in rows.iter().zip(scratch.normed.chunks_exact_mut(hidden)) {
+            // Keep the Q8 singleton's reduction, including its behavior under
+            // the optional canonical-normalization switch.
+            rms_norm_into(
+                &row.scratch.hidden_buf,
+                weights.input_norm,
+                config.rms_eps,
+                normed,
+            );
+        }
+        resize_filled(&mut scratch.qkv, count * fused_width);
+        quant_linear(
+            mode,
+            &scratch.normed,
+            &quant.qkv,
+            None,
+            count,
+            &mut scratch.qkv,
+        );
+
+        resize_filled(&mut scratch.context, count * q_width);
+        resize_filled(&mut scratch.q, q_width);
+        resize_filled(&mut scratch.k, kv_width);
+        resize_filled(&mut scratch.scores, config.head_dim);
+        for (index, row) in rows.iter_mut().enumerate() {
+            let fused = &scratch.qkv[index * fused_width..(index + 1) * fused_width];
+            scratch.q.copy_from_slice(&fused[..q_width]);
+            scratch
+                .k
+                .copy_from_slice(&fused[q_width..q_width + kv_width]);
+            for head in 0..config.num_q_heads {
+                let span = head * config.head_dim..(head + 1) * config.head_dim;
+                rms_norm_into(
+                    &scratch.q[span.clone()],
+                    weights.q_norm,
+                    config.rms_eps,
+                    &mut scratch.scores,
+                );
+                scratch.q[span.clone()].copy_from_slice(&scratch.scores);
+                apply_rope_row(&mut scratch.q[span], cos, sin);
+            }
+            for head in 0..config.num_kv_heads {
+                let span = head * config.head_dim..(head + 1) * config.head_dim;
+                rms_norm_into(
+                    &scratch.k[span.clone()],
+                    weights.k_norm,
+                    config.rms_eps,
+                    &mut scratch.scores,
+                );
+                scratch.k[span.clone()].copy_from_slice(&scratch.scores);
+                apply_rope_row(&mut scratch.k[span], cos, sin);
+            }
+            let state = &mut row.scratch.state.layers[layer];
+            state.push(&scratch.k, &fused[q_width + kv_width..]);
+            attend_one_position(
+                config,
+                &scratch.q,
+                state,
+                &mut scratch.context[index * q_width..(index + 1) * q_width],
+                &mut scratch.attn_scores,
+            );
+        }
+
+        resize_filled(&mut scratch.attn_out, count * hidden);
+        quant_linear(
+            mode,
+            &scratch.context,
+            &quant.o_proj,
+            None,
+            count,
+            &mut scratch.attn_out,
+        );
+        resize_filled(&mut scratch.residual, count * hidden);
+        for ((row, attention), residual) in rows
+            .iter()
+            .zip(scratch.attn_out.chunks_exact(hidden))
+            .zip(scratch.residual.chunks_exact_mut(hidden))
+        {
+            for ((out, &value), &delta) in residual
+                .iter_mut()
+                .zip(&row.scratch.hidden_buf)
+                .zip(attention)
+            {
+                *out = value + delta;
+            }
+        }
+        for (residual, normed) in scratch
+            .residual
+            .chunks_exact(hidden)
+            .zip(scratch.normed.chunks_exact_mut(hidden))
+        {
+            rms_norm_into(
+                residual,
+                weights.post_attention_norm,
+                config.rms_eps,
+                normed,
+            );
+        }
+        resize_filled(&mut scratch.gate_up, count * 2 * intermediate);
+        quant_linear(
+            mode,
+            &scratch.normed,
+            &quant.gate_up,
+            None,
+            count,
+            &mut scratch.gate_up,
+        );
+        // QKV is dead after attention; reuse its storage for the compact
+        // [stream, intermediate] activation matrix consumed by down_proj.
+        resize_filled(&mut scratch.qkv, count * intermediate);
+        for (gate_up, output) in scratch
+            .gate_up
+            .chunks_exact(2 * intermediate)
+            .zip(scratch.qkv.chunks_exact_mut(intermediate))
+        {
+            let (gate, up) = gate_up.split_at(intermediate);
+            for ((out, &g), &u) in output.iter_mut().zip(gate).zip(up) {
+                *out = silu(g) * u;
+            }
+        }
+        resize_filled(&mut scratch.mlp_out, count * hidden);
+        quant_linear(
+            mode,
+            &scratch.qkv,
+            &quant.down_proj,
+            None,
+            count,
+            &mut scratch.mlp_out,
+        );
+        for ((row, residual), mlp) in rows
+            .iter_mut()
+            .zip(scratch.residual.chunks_exact(hidden))
+            .zip(scratch.mlp_out.chunks_exact(hidden))
+        {
+            for ((out, &r), &m) in row.scratch.next_buf.iter_mut().zip(residual).zip(mlp) {
+                *out = r + m;
+            }
+            core::mem::swap(&mut row.scratch.hidden_buf, &mut row.scratch.next_buf);
+        }
+    }
+}
+
 impl ResidualCodeScratch {
     /// Allocates the fixed outer-loop buffers once. Layer-internal scratch has
     /// a separate allocation gate, so this deliberately makes no whole-call
@@ -4091,6 +4452,350 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn assert_batch_f32_exact(actual: &[f32], expected: &[f32], label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: shape");
+        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{label}: element {index}, actual {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    fn assert_batch_scratch_exact(
+        actual: &ResidualCodeScratch,
+        expected: &ResidualCodeScratch,
+        label: &str,
+    ) {
+        assert_batch_f32_exact(&actual.hidden_buf, &expected.hidden_buf, label);
+        assert_batch_f32_exact(&actual.next_buf, &expected.next_buf, label);
+        assert_batch_f32_exact(&actual.normed_buf, &expected.normed_buf, label);
+        assert_batch_f32_exact(&actual.logits_buf, &expected.logits_buf, label);
+        for (layer, (actual, expected)) in actual
+            .state
+            .layers
+            .iter()
+            .zip(&expected.state.layers)
+            .enumerate()
+        {
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "{label}: layer {layer} length"
+            );
+            for (head, (actual, expected)) in actual.keys.iter().zip(&expected.keys).enumerate() {
+                assert_batch_f32_exact(
+                    actual,
+                    expected,
+                    &format!("{label}: layer {layer}, key head {head}"),
+                );
+            }
+            for (head, (actual, expected)) in actual.values.iter().zip(&expected.values).enumerate()
+            {
+                assert_batch_f32_exact(
+                    actual,
+                    expected,
+                    &format!("{label}: layer {layer}, value head {head}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cross_stream_q8_layer_matches_singletons_with_private_ragged_kv() {
+        let config = tiny();
+        let rope = RopeTable::new(&config);
+        let owned = TestLayer::new(&config);
+        let weights = owned.borrow();
+        let quant = MicroLayerQuant::quantize(&config, &weights);
+        let tiers = ftts_kernels::int8::Int8Tier::available();
+        let mut modes: Vec<_> = tiers
+            .iter()
+            .map(|&tier| QuantLinearMode::W8A8(KernelPlanV0::pinned(tier)))
+            .collect();
+        // Cross the real m > 4 dispatch boundary, not only pinned-tier plans.
+        modes.push(QuantLinearMode::W8A8(KernelPlanV0 {
+            decode_gemv: ftts_kernels::int8::Int8Tier::Scalar,
+            batch_gemm: *tiers.last().expect("scalar is available"),
+        }));
+        modes.push(QuantLinearMode::W8A16);
+
+        let mut workspace = ResidualBatchScratch::new();
+        for mode in modes {
+            // End with a smaller cohort to expose stale workspace rows.
+            for count in [1, 2, 4, 5, 7, 2] {
+                let mut actual: Vec<_> = (0..count)
+                    .map(|_| ResidualCodeScratch::new(&config))
+                    .collect();
+                let mut expected: Vec<_> = (0..count)
+                    .map(|_| ResidualCodeScratch::new(&config))
+                    .collect();
+                let mut codes = vec![Vec::new(); count];
+                let inputs: Vec<Vec<f32>> = (0..count)
+                    .map(|row| {
+                        let magnitude = [0.0, 1e-5, 1.0, 1e3, -1e-3, 64.0, -32.0][row];
+                        weights_of(config.hidden_size, 700 + row as u32)
+                            .iter()
+                            .map(|value| value * magnitude)
+                            .collect()
+                    })
+                    .collect();
+                for (index, (actual, expected)) in actual.iter_mut().zip(&mut expected).enumerate()
+                {
+                    // Histories differ in both length and contents. A shared cache
+                    // or a padded mask that exposes a neighbour cannot pass.
+                    for position in 0..index % 4 {
+                        let prior =
+                            weights_of(config.hidden_size, 2_000 + (index * 11 + position) as u32);
+                        let (cos, sin) = rope.row(position);
+                        let _ = layer_step_q8(
+                            &config,
+                            &weights,
+                            &quant,
+                            cos,
+                            sin,
+                            &prior,
+                            &mut expected.state.layers[0],
+                            mode,
+                        );
+                    }
+                    actual.state.layers[0] = expected.state.layers[0].clone();
+                    actual.hidden_buf.copy_from_slice(&inputs[index]);
+                    expected.hidden_buf.copy_from_slice(&inputs[index]);
+                }
+                for step in 0..3 {
+                    if step == 1 {
+                        actual.reverse();
+                        expected.reverse();
+                    }
+                    let rotary = rope.row(7 + step);
+                    for row in &mut expected {
+                        layer_step_q8_into(
+                            &config,
+                            &weights,
+                            &quant,
+                            rotary.0,
+                            rotary.1,
+                            &row.hidden_buf,
+                            &mut row.state.layers[0],
+                            mode,
+                            &mut row.next_buf,
+                        );
+                        core::mem::swap(&mut row.hidden_buf, &mut row.next_buf);
+                    }
+                    {
+                        let mut rows: Vec<_> = actual
+                            .iter_mut()
+                            .zip(&inputs)
+                            .zip(&mut codes)
+                            .map(|((scratch, input), codes_out)| ResidualBatchRow {
+                                scratch,
+                                talker_hidden: input,
+                                primary_code: 0,
+                                codes_out,
+                            })
+                            .collect();
+                        workspace
+                            .step_layer_q8(&config, &weights, &quant, rotary, 0, &mut rows, mode);
+                    }
+                    for (row, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                        assert_batch_scratch_exact(
+                            actual,
+                            expected,
+                            &format!("{mode:?}, count {count}, step {step}, row {row}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_stream_residual_frames_match_singletons_for_both_samplers_and_head_routes() {
+        use crate::sampler::{QwenSampler, SamplingMode};
+
+        let config = tiny();
+        let rope = RopeTable::new(&config);
+        let bundle = TestBundle::new(&config);
+        let (layers, embeddings, heads) = bundle.views();
+        let native_heads = vec![&[][..]; RESIDUAL_DEPTHS];
+        let quant: Vec<_> = layers
+            .iter()
+            .map(|layer| MicroLayerQuant::quantize(&config, layer))
+            .collect();
+        let quant_heads: Vec<_> = heads
+            .iter()
+            .map(|head| QuantizedMatrix::quantize(head, RESIDUAL_VOCAB, config.hidden_size))
+            .collect();
+        let quant_embeddings: Vec<_> = embeddings
+            .iter()
+            .map(|table| QuantizedMatrix::quantize(table, RESIDUAL_VOCAB, config.hidden_size))
+            .collect();
+        let tiers = ftts_kernels::int8::Int8Tier::available();
+        let modes = [
+            QuantLinearMode::W8A8(KernelPlanV0 {
+                decode_gemv: ftts_kernels::int8::Int8Tier::Scalar,
+                batch_gemm: *tiers.last().expect("scalar is available"),
+            }),
+            QuantLinearMode::W8A16,
+        ];
+        let mut workspace = ResidualBatchScratch::new();
+        for mode in modes {
+            for head_route in 0..3 {
+                let weights = MicrodecoderWeights {
+                    layers: &layers,
+                    talker_codec_embedding: &bundle.talker_codec_embedding,
+                    residual_embeddings: if head_route == 2 {
+                        ResidualEmbeddings::Quantized(&quant_embeddings)
+                    } else {
+                        ResidualEmbeddings::Widened(embeddings.clone())
+                    },
+                    heads: if head_route == 2 {
+                        &native_heads
+                    } else {
+                        &heads
+                    },
+                    final_norm: &bundle.final_norm,
+                };
+                let route = MicroQuantRoute {
+                    layers: &quant,
+                    heads: (head_route != 0).then_some(quant_heads.as_slice()),
+                    mode,
+                };
+                for sampling in [SamplingMode::CanonicalGreedy, SamplingMode::Production] {
+                    for count in [7, 1, 5, 2, 4] {
+                        let mut actual: Vec<_> = (0..count)
+                            .map(|_| ResidualCodeScratch::new(&config))
+                            .collect();
+                        let mut expected: Vec<_> = (0..count)
+                            .map(|_| ResidualCodeScratch::new(&config))
+                            .collect();
+                        let mut actual_codes = vec![Vec::new(); count];
+                        let mut expected_codes = vec![Vec::new(); count];
+                        let mut actual_samplers: Vec<_> = (0..count)
+                            .map(|row| QwenSampler::seeded(900 + row as u64))
+                            .collect();
+                        let mut expected_samplers: Vec<_> = (0..count)
+                            .map(|row| QwenSampler::seeded(900 + row as u64))
+                            .collect();
+                        // Retain state and RNG across frames: the batch must reset
+                        // each KV without resetting or sharing a stream's sampler.
+                        for frame in 0..2 {
+                            let inputs: Vec<_> = (0..count)
+                                .map(|row| {
+                                    weights_of(
+                                        config.hidden_size,
+                                        3_000 + (frame * 101 + row) as u32,
+                                    )
+                                })
+                                .collect();
+                            let primaries: Vec<_> =
+                                (0..count).map(|row| row * 29 + frame * 11).collect();
+                            let mut expected_logits = vec![Vec::new(); count];
+                            let mut actual_logits = vec![Vec::new(); count];
+                            for row in 0..count {
+                                expected[row].decode_frame_into(
+                                    &config,
+                                    &rope,
+                                    &weights,
+                                    Some(&route),
+                                    &inputs[row],
+                                    primaries[row],
+                                    |logits| {
+                                        expected_logits[row].push(
+                                            logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                        );
+                                        expected_samplers[row]
+                                            .select_microdecoder(logits, sampling)
+                                            .expect("finite fixture logits")
+                                            as usize
+                                    },
+                                    &mut expected_codes[row],
+                                );
+                            }
+                            {
+                                let mut rows: Vec<_> = actual
+                                    .iter_mut()
+                                    .zip(&inputs)
+                                    .zip(&primaries)
+                                    .zip(&mut actual_codes)
+                                    .map(|(((scratch, input), &primary_code), codes_out)| {
+                                        ResidualBatchRow {
+                                            scratch,
+                                            talker_hidden: input,
+                                            primary_code,
+                                            codes_out,
+                                        }
+                                    })
+                                    .collect();
+                                workspace.decode_frames_q8_into(
+                                    &config,
+                                    &rope,
+                                    &weights,
+                                    &route,
+                                    &mut rows,
+                                    |row, logits| {
+                                        actual_logits[row].push(
+                                            logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                        );
+                                        actual_samplers[row]
+                                            .select_microdecoder(logits, sampling)
+                                            .expect("finite fixture logits")
+                                            as usize
+                                    },
+                                );
+                            }
+                            let label = format!(
+                                "{mode:?}, head route {head_route}, {sampling:?}, \
+                                 count {count}, frame {frame}"
+                            );
+                            assert_eq!(actual_codes, expected_codes, "{label}: residual codes");
+                            for row in 0..count {
+                                assert_eq!(
+                                    actual_logits[row].len(),
+                                    RESIDUAL_DEPTHS,
+                                    "{label}: row {row} selector count"
+                                );
+                                assert_eq!(
+                                    actual_logits[row], expected_logits[row],
+                                    "{label}: row {row} head logits"
+                                );
+                                assert_batch_scratch_exact(
+                                    &actual[row],
+                                    &expected[row],
+                                    &format!("{label}: row {row}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_stream_empty_residual_cohort_does_not_sample() {
+        let config = tiny();
+        let rope = RopeTable::new(&config);
+        let bundle = TestBundle::new(&config);
+        let (layers, embeddings, heads) = bundle.views();
+        let weights = bundle.weights(&layers, &embeddings, &heads);
+        let route = MicroQuantRoute {
+            layers: &[],
+            heads: None,
+            mode: QuantLinearMode::W8A8(KernelPlanV0::pinned(ftts_kernels::int8::Int8Tier::Scalar)),
+        };
+        ResidualBatchScratch::new().decode_frames_q8_into(
+            &config,
+            &rope,
+            &weights,
+            &route,
+            &mut [],
+            |_, _| panic!("empty cohort must not sample"),
+        );
     }
 
     /// The done-when's steady-state zero-allocation gate: after a warm-up
