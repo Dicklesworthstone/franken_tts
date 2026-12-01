@@ -2442,6 +2442,12 @@ pub struct CodecStreamingState {
     final_conv: CausalConvStream,
 }
 
+fn tap_block(tag: &str, buf: &[f32]) {
+    if taps_active() {
+        tap_emit(&format!("ftts-tapC b={tag} h={:016x}", tap_hash_f32(buf)));
+    }
+}
+
 impl CodecStreamingState {
     /// Allocate persistent state for one decoder instance, retaining no checkpoint data.
     #[must_use]
@@ -2613,6 +2619,41 @@ impl CodecStreamingState {
         Ok(discarded.len())
     }
 
+    /// Count the full input packets needed to replace every downstream convolution history.
+    /// Once a layer has received its whole history in exact inputs, its *next* packet sees
+    /// the same operands and GEMM shape as continuous decode. Rounding each layer's warmup
+    /// to whole codec frames also covers backends that select arithmetic by packet shape.
+    fn waveform_warmup(&self) -> Result<(usize, usize), CodecError> {
+        let mut warmup = 0usize;
+        let mut rate = 1usize;
+        let transposed = |layer: &CausalTransposeConvStream,
+                          warmup: &mut usize,
+                          rate: &mut usize|
+         -> Result<(), CodecError> {
+            let history = (layer.kernel - 1) / layer.stride;
+            *warmup = warmup.saturating_add(history.div_ceil(*rate));
+            *rate = rate
+                .checked_mul(layer.stride)
+                .ok_or(CodecError::CodeLayout)?;
+            Ok(())
+        };
+        let history = |layer: &CausalConvStream| (layer.kernel - 1).saturating_mul(layer.dilation);
+        for stage in &self.latent_upsample {
+            transposed(&stage.transposed, &mut warmup, &mut rate)?;
+            warmup = warmup.saturating_add((stage.convnext.depthwise.kernel - 1).div_ceil(rate));
+        }
+        warmup = warmup.saturating_add(history(&self.decoder_input).div_ceil(rate));
+        for block in &self.decoder_blocks {
+            transposed(&block.transposed, &mut warmup, &mut rate)?;
+            for unit in &block.residual_units {
+                warmup = warmup.saturating_add(history(&unit.first_conv).div_ceil(rate));
+                warmup = warmup.saturating_add(history(&unit.second_conv).div_ceil(rate));
+            }
+        }
+        warmup = warmup.saturating_add(history(&self.final_conv).div_ceil(rate));
+        Ok((warmup, rate))
+    }
+
     /// Prime a reference one frame at a time, checking for interruption at every boundary.
     ///
     /// The streaming codec's packet-invariance contract makes a completed prime identical to
@@ -2642,10 +2683,30 @@ impl CodecStreamingState {
             return Err(CodecError::CodeLayout);
         }
 
+        let Some((warmup, discarded_samples)) = self
+            .waveform_warmup()
+            .ok()
+            .and_then(|(warmup, rate)| frames.checked_mul(rate).map(|samples| (warmup, samples)))
+        else {
+            self.clear();
+            return Err(CodecError::CodeLayout);
+        };
+        // Every reference code still reaches the RVQ and transformer, including its
+        // absolute rotary position. Only the finite-history waveform network can skip
+        // earlier packets. Diagnostic taps request the complete intermediate trace.
+        let skip_waveform = if taps_active() {
+            0
+        } else {
+            frames.saturating_sub(warmup)
+        };
         let mut discarded = Vec::new();
-        let mut discarded_samples = 0_usize;
         for (frame, row) in codes.chunks_exact(self.config.groups).enumerate() {
-            if let Err(error) = self.push(quantizer, weights, row, 1, &mut discarded) {
+            let step = if frame < skip_waveform {
+                self.decode_latents(quantizer, weights, row, 1).map(drop)
+            } else {
+                self.push(quantizer, weights, row, 1, &mut discarded)
+            };
+            if let Err(error) = step {
                 self.clear();
                 return Err(match error {
                     CodecError::InvalidCode { group, code, .. } => {
@@ -2654,11 +2715,6 @@ impl CodecStreamingState {
                     error => error,
                 });
             }
-            let Some(total) = discarded_samples.checked_add(discarded.len()) else {
-                self.clear();
-                return Err(CodecError::CodeLayout);
-            };
-            discarded_samples = total;
             if checkpoint().is_break() {
                 self.clear();
                 return Ok(ControlFlow::Break(()));
@@ -2676,42 +2732,8 @@ impl CodecStreamingState {
         frames: usize,
         output: &mut Vec<f32>,
     ) -> Result<(), CodecError> {
-        assert!(frames > 0, "streaming codec packets must contain a frame");
-        let mut hidden = vec![0.0f32; frames * self.config.codec_latent_dim];
-        quantizer.decode(self.config, codes, frames, &mut hidden)?;
-        let tap_block = |tag: &str, buf: &[f32]| {
-            if taps_active() {
-                tap_emit(&format!("ftts-tapC b={tag} h={:016x}", tap_hash_f32(buf),));
-            }
-        };
-        tap_block("quant", &hidden);
-
+        let mut hidden = self.decode_latents(quantizer, weights, codes, frames)?;
         let mut next = Vec::new();
-        self.pre_conv.push(
-            &hidden,
-            frames,
-            weights.pre_conv.weight,
-            Some(weights.pre_conv.bias),
-            weights.pre_conv.output_channels,
-            &mut next,
-        );
-        hidden = next;
-        tap_block("preconv", &hidden);
-        next = vec![0.0f32; frames * self.config.transformer_latent_dim];
-        forward_codec_pre_transformer(
-            self.config,
-            &weights.pre_transformer,
-            self.frames_seen,
-            &hidden,
-            frames,
-            &mut self.transformer_caches,
-            &mut next,
-        );
-        self.frames_seen += frames;
-        hidden = next;
-        tap_block("pretrans", &hidden);
-        next = Vec::new();
-
         let mut current_frames = frames;
         for (stage_index, (stage_state, stage_weights)) in self
             .latent_upsample
@@ -2770,6 +2792,44 @@ impl CodecStreamingState {
             *sample = sample.clamp(-1.0, 1.0);
         }
         Ok(())
+    }
+
+    fn decode_latents(
+        &mut self,
+        quantizer: SplitResidualVectorQuantizer<'_>,
+        weights: &CodecDecoderWeights<'_>,
+        codes: &[i32],
+        frames: usize,
+    ) -> Result<Vec<f32>, CodecError> {
+        assert!(frames > 0, "streaming codec packets must contain a frame");
+        let mut hidden = vec![0.0f32; frames * self.config.codec_latent_dim];
+        quantizer.decode(self.config, codes, frames, &mut hidden)?;
+        tap_block("quant", &hidden);
+
+        let mut next = Vec::new();
+        self.pre_conv.push(
+            &hidden,
+            frames,
+            weights.pre_conv.weight,
+            Some(weights.pre_conv.bias),
+            weights.pre_conv.output_channels,
+            &mut next,
+        );
+        hidden = next;
+        tap_block("preconv", &hidden);
+        next = vec![0.0f32; frames * self.config.transformer_latent_dim];
+        forward_codec_pre_transformer(
+            self.config,
+            &weights.pre_transformer,
+            self.frames_seen,
+            &hidden,
+            frames,
+            &mut self.transformer_caches,
+            &mut next,
+        );
+        self.frames_seen += frames;
+        tap_block("pretrans", &next);
+        Ok(next)
     }
 }
 
@@ -3404,6 +3464,82 @@ mod tests {
                 assert_eq!(
                     from_target, from_fresh,
                     "a refused restore must leave a clear state"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn long_reference_skips_only_waveform_packets_outside_retained_histories() {
+        with_small_decoder(|config, quantizer, mut weights| {
+            // Exercise delayed taps and the residual branches, including both ends
+            // of a dilated kernel. A memoryless waveform fixture can hide an early cut.
+            const FIRST: [f32; 7] = [0.015, -0.010, 0.012, 0.009, 0.014, 0.010, 0.011];
+            const SECOND: [f32; 1] = [0.08];
+            const IDENTITY: &[f32] = &[1.0, 0.0, 0.0, 1.0];
+            const LAYERS: &[CodecTransformerLayerWeights<'static>] =
+                &[CodecTransformerLayerWeights {
+                    input_layernorm: &[1.0; 2],
+                    q_proj: IDENTITY,
+                    k_proj: IDENTITY,
+                    v_proj: IDENTITY,
+                    o_proj: IDENTITY,
+                    self_attn_layer_scale: &[0.1; 2],
+                    post_attention_layernorm: &[1.0; 2],
+                    gate_proj: IDENTITY,
+                    up_proj: IDENTITY,
+                    down_proj: IDENTITY,
+                    mlp_layer_scale: &[0.1; 2],
+                }];
+            weights.pre_transformer.layers = LAYERS;
+            for block in &mut weights.decoder_blocks {
+                for unit in &mut block.residual_units {
+                    unit.first_conv.weight = &FIRST;
+                    unit.second_conv.weight = &SECOND;
+                }
+            }
+            let mut exact = CodecStreamingState::new(config, &weights);
+            let (warmup, samples_per_frame) = exact.waveform_warmup().unwrap();
+            assert_eq!(samples_per_frame, 1920);
+            assert!(warmup > 0 && warmup < 40);
+            let mut pcm = Vec::new();
+            exact
+                .push(quantizer, &weights, &[1, 0], 1, &mut pcm)
+                .unwrap();
+            for frames in [warmup - 1, warmup, warmup + 1, 3 * warmup] {
+                // Start with live history to cover priming an existing stream.
+                let mut fast = exact.clone();
+                let codes: Vec<i32> = (0..frames * config.groups)
+                    .map(|i| ((i * 17 + i / 5) % 7 < 3) as i32)
+                    .collect();
+                for row in codes.chunks_exact(config.groups) {
+                    exact.push(quantizer, &weights, row, 1, &mut pcm).unwrap();
+                }
+                let mut checks = 0;
+                let outcome = fast
+                    .prime_reference_interruptible(quantizer, &weights, &codes, frames, || {
+                        checks += 1;
+                        ControlFlow::Continue(())
+                    })
+                    .unwrap();
+                assert_eq!(checks, frames + 1);
+                assert_eq!(outcome, ControlFlow::Continue(frames * samples_per_frame));
+                assert_eq!(
+                    fast.save(),
+                    exact.save(),
+                    "state at {frames} reference frames"
+                );
+                let mut continued = Vec::new();
+                fast.push(quantizer, &weights, &[0, 0], 1, &mut continued)
+                    .unwrap();
+                exact
+                    .push(quantizer, &weights, &[0, 0], 1, &mut pcm)
+                    .unwrap();
+                assert!(
+                    continued
+                        .iter()
+                        .zip(&pcm)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
                 );
             }
         });
