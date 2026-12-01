@@ -371,6 +371,19 @@ QUICK. The verifier receives bounded, versioned JSON and has a 30-second deadlin
 for the interface and an adapter for independent ASR sidecars. No recognizer is bundled, and
 `--force` cannot override a transcript mismatch.
 
+To obtain the reference words from your local recognizer, use `--transcribe` with the same
+companion interface. Its request carries an empty transcript, and its recognized words must
+pass the confidence, duration and text checks before AUTO selects QUALITY. The accepted words
+are stored verbatim in the pack. An explicit QUALITY request refuses failed recognition.
+
+```bash
+ftts enroll reference.wav -o me.ftvoice --transcribe \
+  --transcript-verifier /path/to/local-recognizer --language english
+```
+
+The supplied sidecar adapter also supports this command when an independent ASR result already
+exists at `reference.wav.asr.json`. Transcription requires a private or portable pack.
+
 A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). Both buffered and raw `ftts say` requests can reuse the resident model with quality packs. Requests larger than the resident protocol’s 1 MiB limit synthesize in-process. A listening-based comparison of ICL against x-vector cloning is still open.
 
 ### Compare reference excerpts by listening

@@ -16,6 +16,8 @@ hash binds the sidecar to the recording; it does not authenticate who produced t
 or establish its accuracy. FrankenTTS performs the text comparison and enrollment-mode decision.
 
 Use the executable script with `ftts enroll ... --transcript-verifier /path/to/this/script`.
+Add `--transcribe` to adopt the independently recognized words: an empty request transcript
+asks for transcription, while the source hash is still checked before returning any words.
 For a differently named sidecar, an executable wrapper may run this script with
 `--recognition-json PATH`. One v1 JSON request arrives on stdin, one v1 JSON response goes to
 stdout; errors go only to stderr with a nonzero exit. All work is offline and uses Python's
@@ -116,7 +118,8 @@ def verify_request(request: dict, recognition_json: Path | None = None) -> dict:
         "request",
     )
     _version(request["schema_version"], "request")
-    _transcript(request["transcript"], "reference transcript")
+    if request["transcript"] != "":
+        _transcript(request["transcript"], "reference transcript")
     for field, maximum in [("sample_rate_hz", 2**32 - 1), ("sample_count", 2**64 - 1)]:
         value = request[field]
         if type(value) is not int or not 0 < value <= maximum:
@@ -204,6 +207,14 @@ def _self_test() -> int:
 
         def test_changed_source_fails_hash_binding(self):
             self.audio.write_bytes(b"a different recording at the same path")
+            with self.assertRaisesRegex(VerificationError, "does not match"):
+                verify_request(self.request)
+
+        def test_empty_request_uses_the_same_source_bound_recognition(self):
+            self.request["transcript"] = ""
+            result = verify_request(self.request)
+            self.assertEqual(result["recognized_transcript"], self.evidence["recognized_transcript"])
+            self.audio.write_bytes(b"changed audio")
             with self.assertRaisesRegex(VerificationError, "does not match"):
                 verify_request(self.request)
 

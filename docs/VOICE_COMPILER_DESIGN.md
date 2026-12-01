@@ -85,8 +85,9 @@ QUALITY / QUICK / AUTO are never presented as interchangeable equals:
   warning that local checks cannot confirm spoken words. Missing or rejected text refuses QUALITY;
   it never silently changes the requested conditioning mode.
 - **QUICK** — x-vector only; upstream documents possible quality reduction and the CLI says so.
-- **AUTO** — ICL only when independent recognition supports the transcript, else x-vector WITH A
-  LOUD WARNING. Plausible text alone is not recognition evidence.
+- **AUTO** — ICL when independent recognition supports supplied text, or explicitly requested
+  transcription passes the local and confidence checks; otherwise x-vector WITH A LOUD WARNING.
+  Plausible manually supplied text alone is not recognition evidence.
 
 Warnings are loud because continuation-style cloners reproduce prompt-recording defects — the user
 is told before they hear it. Transcript refusal uses exit 8 and asks the caller to correct the text
@@ -100,6 +101,19 @@ missing text, gross duration mismatch against VAD speech time, and repeated long
 are input screening, not proof of what a recording says. Comparison-only normalization uses Unicode
 NFKC, case and punctuation folding, and character units for unspaced CJK; ICL retains the original
 transcript unchanged.
+
+`ftts enroll --transcribe --transcript-verifier /path/to/recognizer` obtains the words from the
+selected local recognizer. This supports AUTO and QUALITY with private or portable packs. It
+conflicts with supplied transcript text/files and automatic excerpt selection, so the recognizer
+always sees the entire recording that supplies the voice. The returned words are kept verbatim
+in an accepted QUALITY pack, including case, punctuation and whitespace.
+
+Transcription uses the same size, duration, repetition and confidence limits. The assessment
+records `external_transcription` and leaves its comparison field empty. A supplied transcript
+checked against recognition records `external_recognition` and includes the comparison. Failed
+transcription makes AUTO warn and choose QUICK; explicit QUALITY refuses before encoder work.
+`--force` cannot bypass a failed transcription. The recognizer is responsible for obtaining its
+response from the source audio.
 
 An explicitly selected `--transcript-verifier /path/to/executable` receives **one JSON object plus
 newline on stdin**, returns **one JSON object on stdout**, then exits. The executable is launched
@@ -120,8 +134,12 @@ Request version 1:
 ```
 
 The path names the original container; rate/count describe its decoded mono enrollment audio before
-cleanup. The helper opens the original container itself. `language` permits a library caller's hint;
-the current enrollment CLI sends null.
+cleanup. The helper opens the original container itself. `language` carries the enrollment's
+language hint, or null when automatic detection is selected.
+
+With `--transcribe`, the v1 request carries `"transcript": ""`. The companion recognizes the source
+without a supplied transcript to compare. The response uses the same schema below. Existing
+verification requests continue to carry the manually supplied text.
 
 Response version 1:
 
@@ -165,6 +183,10 @@ and emits the response. `--self-test` exercises the protocol without neural weig
 ```bash
 ftts enroll reference.wav -o voice.ftvoice --mode auto \
   --transcript-file reference.txt \
+  --transcript-verifier ./scripts/transcript_verifier.py
+
+# Adopt independently recognized words from the source-bound ASR sidecar.
+ftts enroll reference.wav -o voice.ftvoice --mode auto --transcribe \
   --transcript-verifier ./scripts/transcript_verifier.py
 ```
 

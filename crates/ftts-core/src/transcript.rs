@@ -49,6 +49,8 @@ pub struct VerifierRequest {
     pub audio_path: String,
     pub sample_rate_hz: u32,
     pub sample_count: u64,
+    /// Supplied words to verify. An empty string explicitly requests transcription
+    /// from the audio, with the response supplying the words used for enrollment.
     pub transcript: String,
     #[serde(default)]
     pub language: Option<String>,
@@ -77,6 +79,9 @@ pub enum TranscriptEvidence {
     LocalChecks,
     /// A recognizer response was considered. Inspect `accepted` before trusting it.
     ExternalRecognition,
+    /// The recognizer supplied the enrollment text. No independent text comparison
+    /// was performed; confidence and local input screening still apply.
+    ExternalTranscription,
 }
 
 /// Stable reasons a transcript cannot currently support trustworthy ICL conditioning.
@@ -145,6 +150,16 @@ impl TranscriptReport {
     #[must_use]
     pub fn is_recognition_verified(&self) -> bool {
         self.accepted && self.evidence == TranscriptEvidence::ExternalRecognition
+    }
+
+    /// Accepted text either checked against recognition or supplied by a recognizer.
+    #[must_use]
+    pub fn is_recognition_backed(&self) -> bool {
+        self.accepted
+            && matches!(
+                self.evidence,
+                TranscriptEvidence::ExternalRecognition | TranscriptEvidence::ExternalTranscription
+            )
     }
 
     fn issue(&mut self, code: TranscriptIssueCode, message: impl Into<String>) {
@@ -222,31 +237,7 @@ pub fn assess_transcript(
     let mut recognition_exact = false;
     if let Some(response) = response {
         let issue_count = report.issues.len();
-        if response.schema_version != VERIFIER_SCHEMA_VERSION {
-            report.issue(
-                TranscriptIssueCode::UnsupportedVerifierVersion,
-                format!(
-                    "verifier schema version {} is unsupported; expected {VERIFIER_SCHEMA_VERSION}",
-                    response.schema_version
-                ),
-            );
-        }
-        check_confidence(
-            &mut report,
-            response.confidence,
-            MIN_RECOGNITION_CONFIDENCE,
-            "recognition",
-            TranscriptIssueCode::LowConfidence,
-        );
-        if let Some(confidence) = response.alignment_confidence {
-            check_confidence(
-                &mut report,
-                confidence,
-                MIN_ALIGNMENT_CONFIDENCE,
-                "alignment",
-                TranscriptIssueCode::LowAlignmentConfidence,
-            );
-        }
+        check_response_metadata(&mut report, response);
         match comparison_units(&response.recognized_transcript) {
             None => report.issue(
                 TranscriptIssueCode::RecognitionTooLong,
@@ -310,6 +301,51 @@ pub fn assess_transcript(
     }
     report.accepted = report.issues.is_empty();
     report
+}
+
+/// Screen a recognizer's own transcript for explicit audio-only enrollment.
+///
+/// There is no supplied transcript to compare against. Local duration, size and
+/// repetition screening plus the recognizer's confidence determine acceptance.
+/// The response's exact text remains caller-owned and is never normalized here.
+#[must_use]
+pub fn assess_transcription(
+    response: &VerifierResponse,
+    speech_duration_s: f64,
+) -> TranscriptReport {
+    let mut report = assess_transcript(&response.recognized_transcript, speech_duration_s, None);
+    report.evidence = TranscriptEvidence::ExternalTranscription;
+    check_response_metadata(&mut report, response);
+    report.accepted = report.issues.is_empty();
+    report
+}
+
+fn check_response_metadata(report: &mut TranscriptReport, response: &VerifierResponse) {
+    if response.schema_version != VERIFIER_SCHEMA_VERSION {
+        report.issue(
+            TranscriptIssueCode::UnsupportedVerifierVersion,
+            format!(
+                "verifier schema version {} is unsupported; expected {VERIFIER_SCHEMA_VERSION}",
+                response.schema_version
+            ),
+        );
+    }
+    check_confidence(
+        report,
+        response.confidence,
+        MIN_RECOGNITION_CONFIDENCE,
+        "recognition",
+        TranscriptIssueCode::LowConfidence,
+    );
+    if let Some(confidence) = response.alignment_confidence {
+        check_confidence(
+            report,
+            confidence,
+            MIN_ALIGNMENT_CONFIDENCE,
+            "alignment",
+            TranscriptIssueCode::LowAlignmentConfidence,
+        );
+    }
 }
 
 fn check_confidence(
@@ -659,6 +695,48 @@ mod tests {
         let report = assess_transcript(SPOKEN, 12.0, Some(&recognition(&too_many)));
         assert!(has_issue(&report, TranscriptIssueCode::RecognitionTooLong));
         assert!(report.comparison.is_none());
+    }
+
+    #[test]
+    fn transcribed_text_requires_confidence_and_has_no_self_comparison() {
+        let response = recognition("Bonjour, café! こんにちは。");
+        let report = assess_transcription(&response, 3.0);
+        assert!(report.is_recognition_backed(), "{report:?}");
+        assert!(!report.is_recognition_verified());
+        assert_eq!(report.evidence, TranscriptEvidence::ExternalTranscription);
+        assert!(report.comparison.is_none());
+        for confidence in [0.0, 0.79, 1.1, f64::NAN, f64::INFINITY] {
+            let mut invalid = response.clone();
+            invalid.confidence = confidence;
+            assert!(!assess_transcription(&invalid, 3.0).accepted);
+        }
+        let mut invalid = response.clone();
+        invalid.alignment_confidence = Some(0.2);
+        assert!(has_issue(
+            &assess_transcription(&invalid, 3.0),
+            TranscriptIssueCode::LowAlignmentConfidence
+        ));
+        invalid = response.clone();
+        invalid.schema_version += 1;
+        assert!(has_issue(
+            &assess_transcription(&invalid, 3.0),
+            TranscriptIssueCode::UnsupportedVerifierVersion
+        ));
+        for text in [
+            "".to_owned(),
+            "字".repeat(MAX_TRANSCRIPT_UNITS + 1),
+            "a".repeat(MAX_TRANSCRIPT_BYTES + 1),
+        ] {
+            let invalid = recognition(&text);
+            assert!(!assess_transcription(&invalid, 3.0).accepted);
+        }
+        assert!(!assess_transcription(&response, 0.0).accepted);
+        assert!(!assess_transcription(&response, 0.01).accepted);
+        let repeated = format!("{SPOKEN} {SPOKEN}");
+        assert!(has_issue(
+            &assess_transcription(&recognition(&repeated), 24.0),
+            TranscriptIssueCode::RepeatedPassage
+        ));
     }
 
     #[test]
