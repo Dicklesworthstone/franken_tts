@@ -431,9 +431,9 @@ enum Command {
     Convert(ConvertArgs),
     /// Install the native microdecoder execution pack for a canonical .fttsq model.
     Pack {
-        /// Path to the portable model artifact produced by pull or convert.
-        #[arg(value_name = "MODEL.fttsq")]
-        model: PathBuf,
+        /// Canonical .fttsq or its directory. Defaults to the model selected by `ftts say`.
+        #[arg(value_name = "MODEL")]
+        model: Option<PathBuf>,
     },
     /// Download and verify the pinned model files into the model directory.
     Pull(PullArgs),
@@ -1413,7 +1413,23 @@ fn dispatch(
         }
         Command::Card(args) => run_card(args, stdout),
         Command::Convert(args) => run_convert(&cli, args, environment, stdout, stderr),
-        Command::Pack { model } => write_json_line(stdout, &micro_pack::install(model)?),
+        Command::Pack { model } => {
+            let selected = match model {
+                Some(path) => path.clone(),
+                None => PathBuf::from(resolve_model(None, environment)?),
+            };
+            let artifact = if selected.is_dir() {
+                synth::ModelBundle::resolve_for_enrollment(&selected)?
+                    .canonical_main
+                    .ok_or_else(|| FttsError::ArtifactFormat(format!(
+                        "{} contains raw weights; run `ftts convert` and pass its .fttsq to `ftts pack`",
+                        selected.display()
+                    )))?
+            } else {
+                selected
+            };
+            write_json_line(stdout, &micro_pack::install(&artifact)?)
+        }
         Command::Pull(args) => run_pull(args, environment, stdout),
         // Talk is dispatched in `cli_main` BEFORE the stdio locks exist (see there); by
         // this point it has already run and returned.
@@ -5819,7 +5835,7 @@ mod tests {
     // updating this snapshot. The snapshot exists to make CLI-surface changes deliberate rather
     // than accidental, so it is re-baselined only alongside a real, intended command — never
     // widened to stop failing.
-    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,make-video,enroll,voice,voices,card,convert,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=language,pronounce,file,model,voice,output,stream,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
+    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=language,pronounce,file,model,voice,output,stream,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
 
     #[test]
     fn clap_surface_matches_snapshot() {

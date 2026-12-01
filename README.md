@@ -136,7 +136,7 @@ What the default route does not promise yet: sampled outputs are *different vali
 
 ### Prepare a native microdecoder pack
 
-Run `ftts pack /path/to/model.fttsq` once on the machine that will synthesize speech. It writes a `.fttspack` in the user cache and prints its path, source-model SHA-256 and weight counts. This prepares the fused Q8 projections for all five residual-code layers and the fifteen coarse-scoring heads. The checkpoint still supplies its original embedding tables and high-precision weights used for score refinement.
+After `ftts pull`, run `ftts pack` once on the machine that will synthesize speech. It follows the usual model search order, including `FTTS_MODEL_DIR`. To select a particular artifact, pass its directory or use `ftts pack /path/to/model.fttsq`. It writes a `.fttspack` in the user cache and prints its path, source-model SHA-256 and weight counts. This prepares the fused Q8 projections for all five residual-code layers and the fifteen coarse-scoring heads. The checkpoint still supplies its original embedding tables and high-precision weights used for score refinement.
 
 On its next model load, native `ftts say` or `ftts talk` checks the installed pack against the mapped model bytes, CPU, available kernel tiers, quantization mode and selected kernel plan. Missing or invalid caches fall back to ordinary hydration. Set `FTTS_MICRO_PACK=0` before starting the process to compare the ordinary route. To try it with a fresh `say` process, pass `--no-resident`. Hardware cache residency and end-to-end speed still require measurement on each target CPU.
 
