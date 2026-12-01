@@ -333,15 +333,26 @@
               <span id="voice-character" class="pg-status"></span>
             </div>
             <div class="flex flex-wrap items-center gap-3 mb-2">
-              <input id="clone-name" type="text" class="pg-input" style="max-width: 160px" placeholder="name your voice" maxlength="40" />
+              <input id="clone-name" type="text" class="pg-input" style="max-width: 160px" placeholder="name your voice" maxlength="40" aria-label="Name for a cloned or saved voice" />
               <button id="record" class="pg-btn" disabled title="Load the model before recording your voice.">🎙 Record &amp; clone my voice</button>
               <button id="clone-recording" type="button" class="pg-btn" disabled>Clone from WAV</button>
               <input id="recording-file" type="file" accept=".wav,audio/wav,audio/x-wav" hidden />
               <button id="import-voice" type="button" class="pg-btn">Import .spk voice</button>
               <input id="voice-file" type="file" accept=".spk" hidden />
-              <button id="export-voice" type="button" class="pg-btn" disabled>Save .spk voice</button>
+              <button id="export-voice" type="button" class="pg-btn" disabled>Export .spk voice</button>
               <span id="record-status" class="pg-status"></span>
             </div>
+            <div class="flex flex-wrap items-center gap-3 mb-2" role="group" aria-label="Saved voices">
+              <label for="saved-voices" class="pg-status">Saved voices</label>
+              <select id="saved-voices" class="pg-input" style="max-width: 220px" disabled>
+                <option value="">No saved voices yet</option>
+              </select>
+              <button id="save-voice" type="button" class="pg-btn" disabled>Keep this voice</button>
+              <button id="rename-saved-voice" type="button" class="pg-btn" disabled title="Edit the voice name above, then Rename">Rename</button>
+              <button id="delete-saved-voice" type="button" class="pg-btn danger" disabled>Delete</button>
+            </div>
+            <p id="saved-voice-status" class="pg-status mb-2" role="status" aria-live="polite"></p>
+            <p class="pg-note mb-3">Keep this voice saves its 4 KB voiceprint on this browser, without the recording. Export .spk for a portable backup. Clearing the model cache keeps your saved voices. To rename, edit the name above and press Rename.</p>
             <div id="script-wrap" class="hidden mb-2 rounded-xl border border-emerald-500/20 bg-black/50 p-4">
               <div class="pg-label mb-2">Read this aloud; the first few sentences are enough</div>
               <p id="script" class="pg-note" style="white-space: pre-wrap; color: #cbd5e1"></p>

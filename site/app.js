@@ -5,6 +5,7 @@ import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { READING_TEXT_LIMIT, readSections } from "./reading.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
+import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
 import {
   PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readSpeakerFile,
 } from "./voices.js?v=@SITEV@";
@@ -41,6 +42,11 @@ const ui = Object.fromEntries(
     "import-voice",
     "voice-file",
     "export-voice",
+    "save-voice",
+    "saved-voices",
+    "rename-saved-voice",
+    "delete-saved-voice",
+    "saved-voice-status",
     "text",
     "language",
     "language-note",
@@ -71,6 +77,10 @@ let engineBusy = false;
 let modelLoading = false;
 let cacheClearing = false;
 let recordingState = "idle";
+const voiceLibrary = createVoiceLibrary();
+let voiceLibraryReady = false;
+let voiceLibraryBusy = false;
+let activeSavedVoiceId = null;
 const RECORDING_NEEDS_MODEL = "Load the model before recording your voice.";
 
 function engineOccupied() {
@@ -86,6 +96,7 @@ function updateEngineControls() {
   ui.loadModel.disabled = occupied;
   ui.clearCache.disabled = occupied;
   ui.consentYes.disabled = occupied;
+  updateSavedVoiceControls();
   ui.record.title = !engineReady ? RECORDING_NEEDS_MODEL : "Record a reference for your cloned voice";
   if (recordingState === "idle") {
     if (!engineReady && !occupied) ui.recordStatus.textContent = RECORDING_NEEDS_MODEL;
@@ -601,6 +612,7 @@ buildVoiceCards(PRESETS);
 applySharedFragment();
 updateVoiceCharacter();
 updateCharCount();
+void loadSavedVoices({ restore: !location.hash.startsWith("#v=") });
 
 /// Partitions the engine actually armed, reported by the worker after hydration.
 ///
@@ -825,20 +837,156 @@ function updateVoiceCharacter() {
   // (which also refreshes it), otherwise just refresh it.
   if (activePreview?.button === ui.voicePreview) stopPreview();
   else updatePreviewControl();
+  updateSavedVoiceControls();
 }
-ui.voice.addEventListener("change", updateVoiceCharacter);
+ui.voice.addEventListener("change", () => {
+  updateVoiceCharacter();
+  rememberSavedSelection(ui.voice.value === "__cloned__" ? activeSavedVoiceId : null);
+});
 
-function selectClonedVoice(vector, name) {
+function selectClonedVoice(vector, name, { savedId = null, remember = true } = {}) {
   if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
   clonedPreview = null;
   clonedVector = vector;
-  clonedName = name.trim().slice(0, 40) || "my voice";
+  clonedName = [...name.trim()].slice(0, 40).join("") || "my voice";
+  activeSavedVoiceId = savedId;
+  ui.cloneName.value = clonedName;
   const option = [...ui.voice.options].find((entry) => entry.value === "__cloned__");
   option.disabled = false;
   option.textContent = clonedName;
   ui.voice.value = "__cloned__";
   updateVoiceCharacter();
+  if (remember) rememberSavedSelection(savedId);
 }
+
+function updateSavedVoiceControls() {
+  const blocked = !voiceLibraryReady || voiceLibraryBusy || engineOccupied();
+  // Called during initial page setup, before the in-memory voice declarations run.
+  const hasClone = voiceLibraryReady && ui.voice.value === "__cloned__" && Boolean(clonedVector);
+  ui.saveVoice.disabled = blocked || !hasClone;
+  ui.savedVoices.disabled = blocked || ui.savedVoices.options.length < 2;
+  ui.renameSavedVoice.disabled = blocked || !hasClone || !activeSavedVoiceId;
+  ui.deleteSavedVoice.disabled = blocked || !hasClone || !activeSavedVoiceId;
+  ui.savedVoices.value = hasClone && activeSavedVoiceId ? activeSavedVoiceId : "";
+}
+
+function showVoiceLibraryError(error) {
+  ui.savedVoiceStatus.textContent = `${error.message ?? error} Your current voice can still be exported as .spk.`;
+}
+
+function renderSavedVoices(snapshot) {
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = snapshot.voices.length ? "Choose a saved voice…" : "No saved voices yet";
+  ui.savedVoices.replaceChildren(placeholder);
+  for (const voice of snapshot.voices) {
+    const option = document.createElement("option");
+    option.value = voice.id;
+    option.textContent = voice.name;
+    ui.savedVoices.appendChild(option);
+  }
+  if (activeSavedVoiceId && !snapshot.voices.some((voice) => voice.id === activeSavedVoiceId)) {
+    activeSavedVoiceId = null;
+  }
+  updateSavedVoiceControls();
+}
+
+function rememberSavedSelection(id) {
+  if (!voiceLibraryReady) return;
+  void voiceLibrary.select(id).catch(showVoiceLibraryError);
+}
+
+async function loadSavedVoices({ restore = false } = {}) {
+  const revision = voiceSelectionRevision;
+  try {
+    const snapshot = await voiceLibrary.list();
+    voiceLibraryReady = true;
+    renderSavedVoices(snapshot);
+    const selected = snapshot.voices.find((voice) => voice.id === snapshot.selectedId);
+    // A late database open must never replace a voice the user or a shared URL selected.
+    if (restore && revision === voiceSelectionRevision && selected) {
+      selectClonedVoice(selected.vector, selected.name, { savedId: selected.id, remember: false });
+      ui.savedVoiceStatus.textContent = `Restored “${selected.name}” from this browser.`;
+    } else if (restore && revision !== voiceSelectionRevision) {
+      rememberSavedSelection(ui.voice.value === "__cloned__" ? activeSavedVoiceId : null);
+    }
+  } catch (error) {
+    showVoiceLibraryError(error);
+  } finally {
+    updateSavedVoiceControls();
+  }
+}
+
+async function changeSavedVoice(operation, apply, message) {
+  if (!voiceLibraryReady || voiceLibraryBusy || engineOccupied()) return;
+  const revision = voiceSelectionRevision;
+  voiceLibraryBusy = true;
+  updateSavedVoiceControls();
+  try {
+    const result = await operation();
+    if (revision === voiceSelectionRevision) apply(result);
+    renderSavedVoices(result);
+    ui.savedVoiceStatus.textContent = message(result);
+  } catch (error) {
+    showVoiceLibraryError(error);
+  } finally {
+    voiceLibraryBusy = false;
+    updateSavedVoiceControls();
+  }
+}
+
+const useSavedVoice = ({ voice }) => {
+  selectClonedVoice(voice.vector, voice.name, { savedId: voice.id, remember: false });
+};
+ui.saveVoice.addEventListener("click", () => {
+  if (ui.voice.value !== "__cloned__" || !clonedVector) return;
+  const vector = new Float32Array(clonedVector);
+  const name = ui.cloneName.value.trim() || clonedName;
+  void changeSavedVoice(
+    () => voiceLibrary.save(name, vector), useSavedVoice,
+    ({ voice, created }) => created ? `Saved “${voice.name}” in this browser.` : `This voice was already saved as “${voice.name}”.`,
+  );
+});
+ui.savedVoices.addEventListener("change", () => {
+  const id = ui.savedVoices.value;
+  if (!id) return;
+  void changeSavedVoice(
+    () => voiceLibrary.select(id), useSavedVoice,
+    ({ voice }) => `Selected “${voice.name}”.`,
+  );
+});
+ui.renameSavedVoice.addEventListener("click", () => {
+  const id = activeSavedVoiceId;
+  if (!id) return;
+  const name = ui.cloneName.value;
+  void changeSavedVoice(
+    () => voiceLibrary.rename(id, name), useSavedVoice,
+    ({ voice }) => `Renamed to “${voice.name}”.`,
+  );
+});
+ui.deleteSavedVoice.addEventListener("click", () => {
+  const id = activeSavedVoiceId;
+  if (!id || !confirm(`Delete “${clonedName}” from this browser's saved voices? Export a .spk file first if you want a backup.`)) return;
+  void changeSavedVoice(
+    () => voiceLibrary.remove(id),
+    () => {
+      if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
+      clonedPreview = null;
+      clonedVector = null;
+      activeSavedVoiceId = null;
+      ui.cloneName.value = "";
+      const option = [...ui.voice.options].find((entry) => entry.value === "__cloned__");
+      option.disabled = true;
+      option.textContent = "my cloned voice";
+      ui.voice.value = PRESETS[0].name;
+      updateVoiceCharacter();
+    },
+    () => "Deleted the saved voice from this browser.",
+  );
+});
+window.addEventListener("focus", () => {
+  if (voiceLibraryReady && !voiceLibraryBusy) void loadSavedVoices();
+});
 
 ui.importVoice.addEventListener("click", () => ui.voiceFile.click());
 ui.voiceFile.addEventListener("change", async () => {
