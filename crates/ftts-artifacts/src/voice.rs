@@ -40,11 +40,17 @@
 //! digest-verified sections, capped counts and directory sizes, unknown values refused rather than
 //! defaulted, and every refusal names the offending field or offset. A malformed pack is a named
 //! error, never a partial load that resurfaces as a wrong-sounding clone.
+//!
+//! Section `sha256` fields contain lowercase SHA-256 of the payload bytes. Earlier v1 writers
+//! accidentally stored SHA-256 of the raw SHA-256 digest instead. Readers verify either exact
+//! representation against the actual payload so existing voices and caches remain readable;
+//! writers always emit the standard single digest. Recipe and cache-key identities retain their
+//! established hashing rules independently of this section-checksum compatibility case.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::sha256::{digest, hex_digest};
+use crate::sha256::{digest, hex_digest, to_hex};
 
 /// File magic for a portable `.ftvoice` pack.
 pub const VOICE_MAGIC: &[u8; 8] = b"FTVCE\0\0\0";
@@ -804,6 +810,27 @@ impl fmt::Display for FtVoiceError {
 
 impl std::error::Error for FtVoiceError {}
 
+/// Verify a standard section checksum or the exact representation emitted by older v1 writers.
+///
+/// `hex_digest` hashes its input; historical writers passed an already-computed raw digest to
+/// it. Keep that narrowly defined legacy case readable without accepting any unchecked payload.
+fn verify_section_digest(
+    section: &str,
+    payload: &[u8],
+    expected: &str,
+) -> Result<(), FtVoiceError> {
+    let raw = digest(payload);
+    let actual = to_hex(&raw);
+    if expected != actual && expected != hex_digest(&raw) {
+        return Err(FtVoiceError::DigestMismatch {
+            section: section.to_owned(),
+            expected: expected.to_owned(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
 /// Parses and fully verifies a `.ftvoice` pack from its complete bytes.
 ///
 /// Verification order: header, directory bounds, JSON structure, profile/privacy consistency,
@@ -1101,14 +1128,7 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
     let mut section_digests = BTreeMap::new();
     for (name, (offset, length, sha256)) in &sections {
         let payload = &bytes[*offset as usize..(offset + length) as usize];
-        let actual = hex_digest(&digest(payload));
-        if &actual != sha256 {
-            return Err(FtVoiceError::DigestMismatch {
-                section: name.clone(),
-                expected: sha256.clone(),
-                actual,
-            });
-        }
+        verify_section_digest(name, payload, sha256)?;
         section_digests.insert(name.clone(), sha256.clone());
     }
 
@@ -1268,7 +1288,7 @@ pub fn serialize_voice_pack(pack: &VoicePack) -> Result<Vec<u8>, FtVoiceError> {
                     "length": bytes.len() as u64,
                     "name": name,
                     "offset": offset,
-                    "sha256": hex_digest(&digest(bytes)),
+                    "sha256": hex_digest(bytes),
                 })
             })
             .collect();
@@ -1449,7 +1469,7 @@ pub fn serialize_ftvoice_cache(
                     "length": bytes.len() as u64,
                     "name": name,
                     "offset": offset,
-                    "sha256": hex_digest(&digest(bytes)),
+                    "sha256": hex_digest(bytes),
                 })
             })
             .collect();
@@ -1685,14 +1705,7 @@ pub fn parse_ftvoice_cache(bytes: &[u8]) -> Result<FtVoiceCache, FtVoiceError> {
                 });
             }
             let payload_bytes = &bytes[offset as usize..end as usize];
-            let actual = hex_digest(&digest(payload_bytes));
-            if actual != sha256 {
-                return Err(FtVoiceError::DigestMismatch {
-                    section: name.to_owned(),
-                    expected: sha256.to_owned(),
-                    actual,
-                });
-            }
+            verify_section_digest(name, payload_bytes, sha256)?;
             if blobs
                 .insert(name.to_owned(), payload_bytes.to_vec())
                 .is_some()
@@ -1823,6 +1836,61 @@ mod tests {
     }
 
     #[test]
+    fn voice_section_checksums_match_independent_sha256_known_answers() {
+        let mut pack = sample_pack(VoiceProfile::Private);
+        pack.embedding = vec![0.25; SPEAKER_EMBEDDING_LEN];
+        pack.codec_codes = Some((0..32).collect());
+        let bytes = serialize_voice_pack(&pack).unwrap();
+        let (_, directory, _) = container_parts(&bytes);
+        let sections = directory["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 2);
+        // Independently computed with Node's crypto and Python's hashlib over the little-endian
+        // payloads. A writer/reader roundtrip alone cannot detect a shared double-hashing bug.
+        for section in sections {
+            let expected = match section["name"].as_str().unwrap() {
+                "speaker_embedding" => {
+                    "e72bf0fc4428836d51d35ca01b7490e47d33879194b5790ec5c94c6d57001123"
+                }
+                "reference_codec_codes" => {
+                    "afbc67011b6f94a508935ad8edcbdd3c9b56c4db336f8d3847a8a1815183828f"
+                }
+                other => panic!("unexpected section {other}"),
+            };
+            assert_eq!(section["sha256"].as_str().unwrap(), expected);
+        }
+        let parsed = parse_voice_pack(&bytes).unwrap();
+        assert_eq!(parsed.embedding, pack.embedding);
+        assert_eq!(parsed.codec_codes, pack.codec_codes);
+    }
+
+    #[test]
+    fn legacy_voice_checksums_remain_readable_but_corrupt_payloads_are_rejected() {
+        let pack = sample_pack(VoiceProfile::Portable);
+        let canonical = serialize_voice_pack(&pack).unwrap();
+        let legacy = with_historical_section_digests(VOICE_MAGIC, &canonical);
+        let parsed = parse_voice_pack(&legacy).unwrap();
+        assert_eq!(parsed.recipe_hash().unwrap(), pack.recipe_hash().unwrap());
+        assert_eq!(parsed.embedding, pack.embedding);
+        assert_eq!(parsed.codec_codes, pack.codec_codes);
+        assert_eq!(parsed.reference_audio, pack.reference_audio);
+        assert_eq!(serialize_voice_pack(&parsed).unwrap(), canonical);
+
+        for bytes in [&canonical, &legacy] {
+            let (_, directory, _) = container_parts(bytes);
+            for section in directory["sections"].as_array().unwrap() {
+                let name = section["name"].as_str().unwrap();
+                let offset = section["offset"].as_u64().unwrap() as usize;
+                let mut corrupt = bytes.clone();
+                corrupt[offset] ^= 1;
+                assert!(matches!(
+                    parse_voice_pack(&corrupt),
+                    Err(FtVoiceError::DigestMismatch { section, .. }) if section == name
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn recipe_hash_is_stable_and_content_sensitive() {
         let pack = sample_pack(VoiceProfile::Private);
         let hash_a = pack.recipe_hash().expect("hash");
@@ -1898,6 +1966,23 @@ mod tests {
         out
     }
 
+    /// Reproduce the old v1 section checksum representation without changing any payload bytes.
+    fn with_historical_section_digests(magic: &[u8; 8], bytes: &[u8]) -> Vec<u8> {
+        let (version, mut directory, payload) = container_parts(bytes);
+        for section in directory["sections"].as_array_mut().unwrap() {
+            let offset = section["offset"].as_u64().unwrap() as usize;
+            let length = section["length"].as_u64().unwrap() as usize;
+            section["sha256"] = hex_digest(&digest(&bytes[offset..offset + length])).into();
+        }
+        let legacy = assemble(magic, version, &directory, &payload);
+        assert_eq!(
+            legacy.len(),
+            bytes.len(),
+            "fixed-width digests retain offsets"
+        );
+        legacy
+    }
+
     #[test]
     fn truncation_at_every_boundary_is_refused() {
         let bytes = serialize_voice_pack(&sample_pack(VoiceProfile::Portable)).expect("bytes");
@@ -1964,6 +2049,7 @@ mod tests {
         let sections = directory["sections"]
             .as_array_mut()
             .expect("sections array");
+        // Historical checksum compatibility must still enforce every payload semantic check.
         sections[0]["sha256"] = crate::sha256::hex_digest(&crate::sha256::digest(&payload)).into();
         let rebuilt = assemble(VOICE_MAGIC, version, &directory, &payload);
         let last_index = SPEAKER_EMBEDDING_LEN - 1;
@@ -2063,6 +2149,37 @@ mod tests {
         let parsed = parse_ftvoice_cache(&bytes).expect("parse");
         assert_eq!(parsed.key, key);
         assert_eq!(parsed.blobs, blobs);
+
+        // Independent SHA-256 known answers for 37 bytes of 9 and 11 bytes of 7.
+        let (_, directory, _) = container_parts(&bytes);
+        for section in directory["sections"].as_array().unwrap() {
+            let expected = match section["name"].as_str().unwrap() {
+                "header_kv" => "309128ec7840d2e9da1c8c44f126de432322de649e2a7cc8ed47eec0277352cd",
+                "codec_state" => "c1c12d3c59a499c51380e179c361417820a2f1e247731339cf34684fb77f8cf1",
+                other => panic!("unexpected blob {other}"),
+            };
+            assert_eq!(section["sha256"].as_str().unwrap(), expected);
+        }
+        let legacy = with_historical_section_digests(CACHE_MAGIC, &bytes);
+        let legacy_parsed = parse_ftvoice_cache(&legacy).unwrap();
+        assert_eq!(legacy_parsed.key, key, "cache identity remains unchanged");
+        assert_eq!(legacy_parsed.blobs, blobs);
+        assert_eq!(
+            serialize_ftvoice_cache(&legacy_parsed.key, &legacy_parsed.blobs).unwrap(),
+            bytes
+        );
+        for encoded in [&bytes, &legacy] {
+            for section in directory["sections"].as_array().unwrap() {
+                let name = section["name"].as_str().unwrap();
+                let offset = section["offset"].as_u64().unwrap() as usize;
+                let mut corrupt = encoded.clone();
+                corrupt[offset] ^= 1;
+                assert!(matches!(
+                    parse_ftvoice_cache(&corrupt),
+                    Err(FtVoiceError::DigestMismatch { section, .. }) if section == name
+                ));
+            }
+        }
 
         // Tamper with a COMPONENT (not the stored digest): recomputation must catch it.
         let mut corrupt = bytes.clone();
