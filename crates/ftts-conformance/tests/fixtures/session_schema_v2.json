@@ -184,6 +184,12 @@
           "type": "string"
         },
         {
+          "name": "conditioning",
+          "required": false,
+          "summary": "xvector accepts live text appends; icl accepts complete text turns",
+          "type": "string"
+        },
+        {
           "name": "seed",
           "required": true,
           "summary": "the context seed in force; per-utterance seeds derive from it",
@@ -522,7 +528,7 @@
         {
           "name": "text_spoken_tokens",
           "required": true,
-          "summary": "UPPER BOUND: target tokens the model had consumed by the delivered frames. Consumption (one token per frame INTO the model) runs ahead of speech, so the audio may end mid-way through this prefix",
+          "summary": "UPPER BOUND: target tokens available to the model at the delivered frames, including target tokens supplied during ICL prefill. The audio may end mid-way through this prefix",
           "type": "u64"
         },
         {
@@ -830,7 +836,7 @@
         {
           "name": "voice",
           "required": false,
-          "summary": "preset name, .spk path, or voice-card image path; default voice when absent",
+          "summary": "preset name, .spk or .ftvoice path, or voice-card image path; default voice when absent",
           "type": "string"
         },
         {

@@ -109,12 +109,91 @@ enum PcmJob {
 
 /// Everything the router tracks per open context.
 struct ContextState {
-    speaker: Vec<f32>,
+    voice: Arc<synth::VoiceConditioning>,
+    reference: Option<ReferenceGeometry>,
     seed: u64,
     utterances_started: u64,
     /// Withheld tail of the last `continue:true` chunk — never ends mid-word, so BPE
     /// cannot merge across a chunk seam (the producer half of the chunked==whole gate).
     tail: String,
+}
+
+#[derive(Clone, Copy)]
+struct ReferenceGeometry {
+    text_tokens: usize,
+    codec_frames: usize,
+}
+
+impl ReferenceGeometry {
+    fn from_voice(
+        voice: &synth::VoiceConditioning,
+        tokenizer: &QwenTokenizer,
+    ) -> Result<Option<Self>, FttsError> {
+        let synth::VoiceConditioning::Icl {
+            transcript,
+            codec_codes,
+            ..
+        } = voice
+        else {
+            return Ok(None);
+        };
+        let groups = ftts_model_qwen::codec::CODEC_GROUPS;
+        if transcript.len() > ftts_core::transcript::MAX_TRANSCRIPT_BYTES
+            || codec_codes.is_empty()
+            || !codec_codes.len().is_multiple_of(groups)
+            || (codec_codes.len() / groups) as u64 >= ftts_core::admission::MAX_CONTEXT_TOKENS
+        {
+            return Err(FttsError::Input(
+                "ICL reference exceeds the session limits or has incomplete codec frames".into(),
+            ));
+        }
+        let (ids, codec_frames) = voice
+            .wrapped_reference(tokenizer)?
+            .expect("ICL voice has a reference");
+        let text_tokens = ftts_model_qwen::prompt::reference_text_ids(&ids)
+            .map_err(|error| FttsError::Input(error.to_string()))?
+            .len();
+        Ok(Some(Self {
+            text_tokens,
+            codec_frames,
+        }))
+    }
+
+    fn prompt_geometry(
+        self,
+        language: ftts_core::SynthesisLanguage,
+        target_tokens: usize,
+    ) -> Result<ftts_core::PromptGeometry, FttsError> {
+        use ftts_model_qwen::prompt::{CloneMode, PromptMode, prefill_positions_for_header};
+        let positions = prefill_positions_for_header(
+            PromptMode {
+                clone_mode: CloneMode::Icl,
+                non_streaming_mode: false,
+            },
+            ftts_model_qwen::checkpoint::clone_header_positions(language),
+            target_tokens,
+            Some(self.text_tokens),
+            Some(self.codec_frames),
+            false,
+        )
+        .map_err(|error| FttsError::Input(error.to_string()))?;
+        Ok(ftts_core::PromptGeometry {
+            prefill_positions: positions as u64,
+            kv_dtype: Some(ftts_core::admission::KvDtype::F32),
+            continuation_prefills_text: false,
+        })
+    }
+
+    // The first generated frame sees the text aligned with BOS and every reference
+    // codec frame. Later generated frames consume at most one more target token each.
+    fn consumed_at(self, delivered: u64) -> u64 {
+        if delivered == 0 {
+            return 0;
+        }
+        delivered
+            .saturating_add(self.codec_frames as u64)
+            .saturating_sub(self.text_tokens as u64)
+    }
 }
 
 /// The one in-flight utterance.
@@ -126,6 +205,7 @@ struct ActiveUtterance {
     /// Queued ids reserve space; only engine-accepted ids enter cancellation receipts.
     text_ledger: Arc<Mutex<SessionTextLedger>>,
     geometry: ftts_core::PromptGeometry,
+    reference: Option<ReferenceGeometry>,
     /// Whether the client has finished the stream; later appends are refused.
     text_finished: bool,
     /// A finish accepted by the router but not yet enqueued behind existing text.
@@ -332,7 +412,7 @@ struct SpeakJob {
     text: String,
     normalization: ftts_core::NormalizationOptions,
     effective_seed: u64,
-    speaker: Vec<f32>,
+    voice: Arc<synth::VoiceConditioning>,
     feed_rx: ftts_core::BoundedReceiver<TextControl>,
     cancellation: CancellationToken,
     text_ledger: Arc<Mutex<SessionTextLedger>>,
@@ -778,6 +858,26 @@ pub fn run_talk(
     default_context_seed: u64,
     language: ftts_core::SynthesisLanguage,
 ) -> Result<(), FttsError> {
+    run_talk_with_conditioning(
+        bundle,
+        pcm_out,
+        &|name| voices(name).map(synth::VoiceConditioning::XVector),
+        normalization,
+        default_context_seed,
+        language,
+        false,
+    )
+}
+
+pub(crate) fn run_talk_with_conditioning(
+    bundle: &synth::ModelBundle,
+    pcm_out: Option<&PathBuf>,
+    voices: &(dyn Fn(&str) -> Result<synth::VoiceConditioning, FttsError> + Sync),
+    normalization: ftts_core::NormalizationOptions,
+    default_context_seed: u64,
+    language: ftts_core::SynthesisLanguage,
+    report_conditioning: bool,
+) -> Result<(), FttsError> {
     talk_transport::claim_stdio(&TALK_STDIO_CLAIMED).map_err(transport_error)?;
     let transport = Transport::new(talk_transport::STALL_TIMEOUT);
     let stdin = std::io::stdin();
@@ -947,15 +1047,12 @@ pub fn run_talk(
                     loaded_ref,
                     engine_ref,
                     &request,
-                    // Talk continuations require streaming x-vector assembly; ICL packs
-                    // would be rejected by the generator mid-session, so talk stays on the
-                    // embedding path until a continuation-capable ICL design lands.
-                    &crate::synth::VoiceConditioning::XVector(job.speaker.clone()),
+                    &job.voice,
                     job.effective_seed,
                     &job.cancellation,
                     &observer,
                     PACKET_FRAMES,
-                    Some(&job.feed_rx),
+                    job.voice.is_xvector().then_some(&job.feed_rx),
                     Some(&mut sink),
                 );
                 // No engine consumes further controls after synthesis returns. Close
@@ -1018,6 +1115,7 @@ pub fn run_talk(
             loaded.shared_tokenizer(),
             &normalization,
             language,
+            report_conditioning,
             voices,
             default_context_seed,
             &router_rx,
@@ -1121,7 +1219,8 @@ fn route(
     tokenizer: &QwenTokenizer,
     normalization: &ftts_core::NormalizationOptions,
     language: ftts_core::SynthesisLanguage,
-    voices: &dyn Fn(&str) -> Result<Vec<f32>, FttsError>,
+    report_conditioning: bool,
+    voices: &dyn Fn(&str) -> Result<synth::VoiceConditioning, FttsError>,
     default_context_seed: u64,
     inbox: &Receiver<RouterIn>,
     events: &EventSender,
@@ -1356,12 +1455,21 @@ fn route(
                             .get("seed")
                             .and_then(Value::as_u64)
                             .unwrap_or(default_context_seed);
-                        match voices(&voice) {
-                            Ok(speaker) => {
+                        let resolved = voices(&voice).and_then(|conditioning| {
+                            let reference = ReferenceGeometry::from_voice(&conditioning, tokenizer)?;
+                            if let Some(reference) = reference {
+                                engine.admit_prompt(reference.prompt_geometry(language, 0)?, 0)
+                                    .map_err(|error| FttsError::Input(format!("ICL reference was not accepted: {error}")))?;
+                            }
+                            Ok((Arc::new(conditioning), reference))
+                        });
+                        match resolved {
+                            Ok((conditioning, reference)) => {
                                 contexts.insert(
                                     context_name.clone(),
                                     ContextState {
-                                        speaker,
+                                        voice: conditioning,
+                                        reference,
                                         seed,
                                         utterances_started: 0,
                                         tail: String::new(),
@@ -1373,6 +1481,9 @@ fn route(
                                 let mut object = SessionEvent::ContextOpen.object(sid, next_seq());
                                 object.insert("context".to_owned(), json!(context_name));
                                 object.insert("voice".to_owned(), json!(voice));
+                                if report_conditioning {
+                                    object.insert("conditioning".to_owned(), json!(if reference.is_some() { "icl" } else { "xvector" }));
+                                }
                                 object.insert("seed".to_owned(), json!(seed));
                                 emit(events, object, false)?;
                             }
@@ -1381,7 +1492,7 @@ fn route(
                                 error_event(
                                     "voice",
                                     error.to_string(),
-                                    "name a preset, a .spk file, or a voice card image",
+                                    "name a preset, a .spk or .ftvoice file, or a voice card image",
                                     next_seq(),
                                 ),
                                 false,
@@ -1525,6 +1636,14 @@ fn route(
                             )?;
                             continue;
                         };
+                        if keep_open && state.reference.is_some() {
+                            emit(events, error_event(
+                                "input", "ICL conditioning requires a complete text turn".into(),
+                                "send the complete sentence with continue:false; PCM streams as it is generated",
+                                next_seq(),
+                            ), false)?;
+                            continue;
+                        }
                         match &mut active {
                             Some(utterance) if utterance.context == context_name => {
                                 if utterance.cancellation.is_cancelled() {
@@ -1678,7 +1797,10 @@ fn route(
                                     normalization,
                                 )
                                 .and_then(|(raw, wrapped)| {
-                                    let geometry = talk_prompt_geometry(language, !raw.is_empty());
+                                    let geometry = match state.reference {
+                                        Some(reference) => reference.prompt_geometry(language, raw.len())?,
+                                        None => talk_prompt_geometry(language, !raw.is_empty()),
+                                    };
                                     engine
                                         .admit_prompt(
                                             geometry,
@@ -1731,7 +1853,8 @@ fn route(
                                     cancellation: cancellation.clone(),
                                     text_ledger: Arc::clone(&text_ledger),
                                     geometry,
-                                    text_finished: false,
+                                    reference: state.reference,
+                                    text_finished: state.reference.is_some(),
                                     finish_pending: false,
                                 };
                                 if !keep_open {
@@ -1745,7 +1868,7 @@ fn route(
                                     text: head_owned,
                                     normalization: normalization.clone(),
                                     effective_seed,
-                                    speaker: state.speaker.clone(),
+                                    voice: Arc::clone(&state.voice),
                                     feed_rx,
                                     cancellation,
                                     text_ledger,
@@ -1951,7 +2074,10 @@ fn spoken_prefix(
             .map_err(|message| FttsError::SessionTransport(message.to_owned()))?;
         // Raw ids exclude prompt scaffolding. Queued or rejected appends cannot
         // inflate this consumed-text upper bound, even if older audio is delivered.
-        let tokens = frames_delivered.min(u64::try_from(ids.len()).unwrap_or(u64::MAX));
+        let consumed = active.reference.map_or(frames_delivered, |reference| {
+            reference.consumed_at(frames_delivered)
+        });
+        let tokens = consumed.min(u64::try_from(ids.len()).unwrap_or(u64::MAX));
         let take = usize::try_from(tokens).unwrap_or(usize::MAX);
         (tokens, ids.iter().copied().take(take).collect::<Vec<u32>>())
     };
@@ -2032,6 +2158,7 @@ mod tests {
                 cancellation: CancellationToken::new(),
                 text_ledger: Arc::new(Mutex::new(SessionTextLedger::new(vec![10], 9).unwrap())),
                 geometry: talk_prompt_geometry(ftts_core::SynthesisLanguage::Auto, true),
+                reference: None,
                 text_finished: false,
                 finish_pending: false,
             },
@@ -2648,9 +2775,9 @@ mod tests {
     fn test_tokenizer() -> QwenTokenizer {
         QwenTokenizer::from_files(
             ftts_model_qwen::tokenizer::TokenizerFiles {
-                vocab_json: r#"{"a":0,"b":1,"Ġ":2,"ä":3,"¸":4,"Ń":5}"#,
+                vocab_json: r#"{"a":0,"b":1,"Ġ":2,"ä":3,"¸":4,"Ń":5,"Ċ":198}"#,
                 merges_txt: "#version: 0.2\n",
-                tokenizer_config_json: r#"{"added_tokens_decoder":{}}"#,
+                tokenizer_config_json: r#"{"added_tokens_decoder":{"151644":{"content":"<|im_start|>"},"151645":{"content":"<|im_end|>"},"77091":{"content":"assistant"}}}"#,
             },
             ftts_model_qwen::tokenizer::TokenizerRegex::Official,
         )
@@ -2737,7 +2864,14 @@ mod tests {
             let voice_calls = std::cell::Cell::new(0_usize);
             let voices = |_voice: &str| {
                 voice_calls.set(voice_calls.get() + 1);
-                Ok(vec![0.0; 1024])
+                if _voice == "test-icl" {
+                    Ok(synth::VoiceConditioning::Icl {
+                        transcript: "a".into(), codec_codes: vec![0; ftts_model_qwen::codec::CODEC_GROUPS * 2],
+                        embedding: vec![0.0; 1024],
+                    })
+                } else {
+                    Ok(synth::VoiceConditioning::XVector(vec![0.0; 1024]))
+                }
             };
             let seq = std::cell::Cell::new(0_u64);
             let next_seq = || {
@@ -2752,6 +2886,7 @@ mod tests {
                 &tokenizer,
                 &normalization,
                 ftts_core::SynthesisLanguage::English,
+                true,
                 &voices,
                 0,
                 &router_rx,
@@ -2773,6 +2908,113 @@ mod tests {
             .expect("rejected input must leave cancel and shutdown responsive");
         worker.join().unwrap();
         result
+    }
+
+    #[test]
+    fn icl_context_refuses_partial_text_then_accepts_a_complete_turn() {
+        let (events, jobs, _) = run_router_script(vec![
+            json!({"op":"open", "context":"c", "voice":"test-icl"}),
+            json!({"op":"say", "context":"c", "text":"a", "continue":true, "id":"partial"}),
+            json!({"op":"say", "context":"c", "text":"b", "id":"whole"}),
+            json!({"op":"flush", "context":"c", "id":"complete"}),
+            json!({"op":"close", "context":"c", "id":"busy-close"}),
+            json!({"op":"cancel", "context":"c"}),
+            json!({"op":"shutdown"}),
+        ]);
+        assert_eq!(jobs, [("b".to_owned(), 0, 9)]);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "context_open" && e["conditioning"] == "icl")
+        );
+        assert!(events.iter().any(|e| {
+            e["event"] == "session_error"
+                && e["remediation"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("continue:false")
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["event"] == "ack" && e["id"] == "partial")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "ack" && e["id"] == "whole")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "ack" && e["id"] == "complete")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["event"] == "ack" && e["id"] == "busy-close")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "speak_cancelled" && e["text_spoken_tokens"] == 0)
+        );
+    }
+
+    #[test]
+    fn icl_open_enforces_reference_cost_and_preserves_a_previous_context() {
+        let language = ftts_core::SynthesisLanguage::English;
+        let mut config = test_config();
+        config.admission.budget_bytes = test_engine()
+            .admit_prompt(talk_prompt_geometry(language, true), 9)
+            .unwrap()
+            .predicted_peak_bytes;
+        let (events, jobs, _) = run_router_script_with(
+            vec![
+                json!({"op":"open", "context":"c", "voice":"embedding"}),
+                json!({"op":"open", "context":"c", "voice":"test-icl", "id":"too-large"}),
+                json!({"op":"say", "context":"c", "text":"b ", "continue":true, "id":"live"}),
+                json!({"op":"cancel", "context":"c"}),
+                json!({"op":"shutdown"}),
+            ],
+            config,
+            None,
+        );
+        assert_eq!(jobs, [("b".to_owned(), 0, 9)]);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "context_open" && e["conditioning"] == "xvector")
+        );
+        assert!(events.iter().any(|e| {
+            e["event"] == "session_error"
+                && e["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("ICL reference was not accepted")
+        }));
+        assert!(!events.iter().any(|e| e["id"] == "too-large"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "ack" && e["id"] == "live")
+        );
+    }
+
+    #[test]
+    fn icl_consumed_prefix_accounts_for_reference_alignment() {
+        let long_audio = ReferenceGeometry {
+            codec_frames: 7,
+            text_tokens: 3,
+        };
+        let long_text = ReferenceGeometry {
+            codec_frames: 3,
+            text_tokens: 7,
+        };
+        assert_eq!(long_audio.consumed_at(0), 0);
+        assert_eq!(long_audio.consumed_at(1), 5);
+        assert_eq!(long_text.consumed_at(4), 0);
+        assert_eq!(long_text.consumed_at(5), 1);
     }
 
     #[test]

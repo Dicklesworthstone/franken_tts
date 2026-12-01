@@ -1436,11 +1436,14 @@ fn run_talk_command(
     install_talk_signal_handler();
     let model = resolve_model(args.model.as_deref(), environment)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
-    let voices = |name: &str| -> Result<Vec<f32>, FttsError> {
+    let voices = |name: &str| -> Result<synth::VoiceConditioning, FttsError> {
         let path = match materialize_preset_voice(name) {
             Some(result) => result?,
             None => PathBuf::from(name),
         };
+        if args.icl {
+            return synth::say_voice_conditioning(&bundle, &path, None);
+        }
         synth::speaker_from_voice(
             &bundle,
             &path,
@@ -1448,20 +1451,27 @@ fn run_talk_command(
                 denoise: None,
                 dereverb: None,
             },
-        )
+        ).map(synth::VoiceConditioning::XVector)
     };
-    talk::run_talk(
+    talk::run_talk_with_conditioning(
         &bundle,
         args.pcm_out.as_ref(),
         &voices,
         normalization,
         cli.seed.unwrap_or(0),
         args.language,
+        args.icl,
     )
 }
 
 #[derive(Debug, clap::Args)]
 struct TalkArgs {
+    /// Use transcript and codec conditioning from QUALITY .ftvoice packs. Send a
+    /// complete sentence with continue:false for these voices. PCM still streams
+    /// and cancel remains available. Other voices support incremental text as usual.
+    #[arg(long)]
+    icl: bool,
+
     /// Target speech language for this session, as a supported name, ISO code, or auto.
     #[arg(long, value_name = "LANGUAGE", default_value = "english")]
     language: SynthesisLanguage,

@@ -469,6 +469,12 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 summary: "resolved voice descriptor: preset name or file path",
             },
             FieldSpec {
+                name: "conditioning",
+                ty: "string",
+                required: false,
+                summary: "xvector accepts live text appends; icl accepts complete text turns",
+            },
+            FieldSpec {
                 name: "seed",
                 ty: "u64",
                 required: true,
@@ -636,9 +642,9 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 name: "text_spoken_tokens",
                 ty: "u64",
                 required: true,
-                summary: "UPPER BOUND: target tokens the model had consumed by the delivered \
-                          frames. Consumption (one token per frame INTO the model) runs ahead \
-                          of speech, so the audio may end mid-way through this prefix",
+                summary: "UPPER BOUND: target tokens available to the model at the delivered \
+                          frames, including target tokens supplied during ICL prefill. The \
+                          audio may end mid-way through this prefix",
             },
             FieldSpec {
                 name: "spoken_text",
@@ -800,7 +806,7 @@ pub const SESSION_OPS: &[EventSpec] = &[
                 name: "voice",
                 ty: "string",
                 required: false,
-                summary: "preset name, .spk path, or voice-card image path; default voice when \
+                summary: "preset name, .spk or .ftvoice path, or voice-card image path; default voice when \
                           absent",
             },
             FieldSpec {

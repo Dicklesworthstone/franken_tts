@@ -261,10 +261,17 @@ selecting a mode alone does not certify cross-platform audio identity.
 
 `ftts talk` keeps a warm model and accepts NDJSON operations on stdin. A first
 `say` chunk with `continue:true` can hold an unfinished word until more text
-arrives. Chinese and Japanese clauses can start synthesis as soon as a clause
-mark such as `。`, `，`, or `、` follows the text. The tokenizer keeps the mark with
-the following chunk. `flush` releases the last phrase, including unpunctuated
-text without spaces. `cancel` discards pending text even before synthesis starts.
+arrives. `flush` also starts speech when the entire first chunk is withheld,
+including CJK text without spaces; `cancel` discards that pending text even
+before synthesis starts.
+
+Use `ftts talk --icl` to use the transcript and reference codec tokens in a
+QUALITY `.ftvoice` pack. Open that pack by path and send a complete sentence
+in one `say` operation with `continue:false` (the default). PCM streams during
+generation, and `cancel` produces a delivery receipt. An ICL context refuses
+`continue:true` before it accepts text or consumes an utterance seed. Embedding-only
+voices keep live text appends. With the flag enabled, `context_open.conditioning` reports
+`icl` or `xvector`. Without `--icl`, talk uses the speaker embedding from every pack.
 
 The session retains at most **64 contexts**. Context and correlation identifiers
 are limited to **256 UTF-8 bytes**, voice names or paths to **4096 bytes**, and a

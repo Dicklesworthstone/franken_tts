@@ -491,6 +491,31 @@ pub enum VoiceConditioning {
 }
 
 impl VoiceConditioning {
+    /// Tokenize the same reference wrapper for admission and synthesis.
+    pub(crate) fn wrapped_reference(
+        &self,
+        tokenizer: &QwenTokenizer,
+    ) -> Result<Option<(Vec<u32>, usize)>, FttsError> {
+        let Self::Icl {
+            transcript,
+            codec_codes,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        let text = ftts_model_qwen::prompt::wrap_reference_transcript(transcript);
+        let ids = tokenizer.encode(&text).map_err(|error| {
+            FttsError::Input(format!(
+                "cannot tokenize pack transcript for ICL conditioning: {error}"
+            ))
+        })?;
+        Ok(Some((
+            ids,
+            codec_codes.len() / ftts_model_qwen::codec::CODEC_GROUPS,
+        )))
+    }
+
     /// True when the voice uses only a speaker embedding.
     #[must_use]
     pub fn is_xvector(&self) -> bool {
@@ -2391,25 +2416,7 @@ fn synthesize_inner(
             raw.normalization_trace,
         )
     };
-    let wrapped_reference = match voice {
-        VoiceConditioning::Icl {
-            transcript,
-            codec_codes,
-            ..
-        } => {
-            let text = ftts_model_qwen::prompt::wrap_reference_transcript(transcript);
-            let ids = model.tokenizer.encode(&text).map_err(|error| {
-                FttsError::Input(format!(
-                    "cannot tokenize pack transcript for ICL conditioning: {error}"
-                ))
-            })?;
-            Some((
-                ids,
-                codec_codes.len() / ftts_model_qwen::codec::CODEC_GROUPS,
-            ))
-        }
-        VoiceConditioning::XVector(_) => None,
-    };
+    let wrapped_reference = voice.wrapped_reference(&model.tokenizer)?;
     admit_synthesis_prompt(
         engine.admission_policy(),
         &prepared.token_ids,
