@@ -16,7 +16,7 @@ rsync -a --exclude deploy.sh ./ "$STAGE/"
 # Every file that CONTAINS the token must be listed, not just the entry points: kernel-worker.js
 # imports ./pkg/ftts_wasm.js?v=@SITEV@ and would otherwise ship the literal placeholder, quietly
 # opting the partition workers out of cache-busting while everything else rotated.
-for f in "$STAGE"/index.html "$STAGE"/app.js "$STAGE"/loader.js "$STAGE"/engine-worker.js "$STAGE"/kernel-worker.js; do
+for f in "$STAGE"/index.html "$STAGE"/reset.html "$STAGE"/app.js "$STAGE"/loader.js "$STAGE"/engine-worker.js "$STAGE"/kernel-worker.js; do
   perl -pi -e "s/\@SITEV\@/$VERSION/g" "$f"
 done
 
