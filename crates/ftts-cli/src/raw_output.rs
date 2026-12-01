@@ -1,26 +1,25 @@
-//! Unix pipe and socket output for a one-shot raw synthesis request. Write directly to
-//! the descriptor so the byte count describes accepted PCM and flushing cannot park
-//! inside the standard library's buffered stdout writer.
-use std::io::{self, Write};
+//! Interruptible Unix stdio for a one-shot raw synthesis request. Direct descriptor
+//! writes count accepted bytes, and idle text input remains interruptible before EOF.
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
-use rustix::io::{Errno, write};
+use rustix::io::{Errno, read, write};
 
 const CANCEL_POLL: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 25_000_000,
 };
 
-pub(super) struct RawOutput<F: AsFd> {
+pub(super) struct RawStream<F: AsFd> {
     fd: F,
     restore_blocking: bool,
     abandoned: bool,
     cancelled: fn() -> bool,
 }
 
-impl<F: AsFd> RawOutput<F> {
+impl<F: AsFd> RawStream<F> {
     pub(super) fn new(fd: F, cancelled: fn() -> bool) -> io::Result<Self> {
         let kind = FileType::from_raw_mode(fstat(&fd)?.st_mode);
         let mut restore_blocking = false;
@@ -40,7 +39,32 @@ impl<F: AsFd> RawOutput<F> {
     }
 }
 
-impl<F: AsFd> Write for RawOutput<F> {
+impl<F: AsFd> Read for RawStream<F> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if (self.cancelled)() {
+                // read_to_end retries Interrupted; a cancelled request must return.
+                return Err(io::Error::other("cancelled while waiting for text input"));
+            }
+            let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
+            match poll(&mut fds, Some(&CANCEL_POLL)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            match read(&self.fd, &mut *bytes) {
+                Ok(count) => return Ok(count),
+                Err(Errno::AGAIN | Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+impl<F: AsFd> Write for RawStream<F> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         loop {
             if self.abandoned {
@@ -72,7 +96,7 @@ impl<F: AsFd> Write for RawOutput<F> {
     }
 }
 
-impl<F: AsFd> Drop for RawOutput<F> {
+impl<F: AsFd> Drop for RawStream<F> {
     fn drop(&mut self) {
         if self.restore_blocking
             && let Ok(flags) = fcntl_getfl(&self.fd)
@@ -94,7 +118,7 @@ mod tests {
         static CANCEL: AtomicBool = AtomicBool::new(false);
         let (reader, writer) = io::pipe().unwrap();
         let flags = fcntl_getfl(&writer).unwrap();
-        let mut output = RawOutput::new(&writer, || CANCEL.load(Ordering::Acquire)).unwrap();
+        let mut output = RawStream::new(&writer, || CANCEL.load(Ordering::Acquire)).unwrap();
         // Fill the pipe without consuming any of its bytes. Leave both ends open.
         loop {
             match write(&writer, &[0; 4096]) {

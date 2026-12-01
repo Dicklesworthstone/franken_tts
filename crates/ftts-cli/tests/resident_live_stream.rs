@@ -443,16 +443,10 @@ fn cancel_and_reap(child: &mut std::process::Child) {
 }
 
 #[cfg(unix)]
-#[test]
-fn first_signal_survives_an_unread_inline_event_pipe() {
-    let (reader, writer) = std::io::pipe().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
-        .args(["say", "--stream", "raw", "--no-resident", "--check", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(writer.try_clone().unwrap())
-        .spawn()
-        .unwrap();
+fn read_run_start(
+    reader: std::io::PipeReader,
+    child: &mut std::process::Child,
+) -> BufReader<std::io::PipeReader> {
     let deadline = rustix::event::Timespec::try_from(DEADLINE).unwrap();
     let ready = rustix::event::poll(
         &mut [rustix::event::PollFd::new(
@@ -474,6 +468,56 @@ fn first_signal_survives_an_unread_inline_event_pipe() {
         serde_json::from_str::<Value>(&line).unwrap()["event"],
         "run_start"
     );
+    reader
+}
+
+#[cfg(unix)]
+#[test]
+fn first_signal_cancels_unfinished_raw_stdin_before_model_lookup() {
+    for text_args in [vec!["-"], vec!["--file", "-"]] {
+        let (reader, events) = std::io::pipe().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+            .args(["say", "--stream", "raw", "--no-resident"])
+            .args(text_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(events)
+            .spawn()
+            .unwrap();
+        let events = read_run_start(reader, &mut child);
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"partial text")
+            .unwrap();
+        // Keep the input pipe OPEN across the first SIGINT. EOF would mask a stuck reader.
+        cancel_and_reap(&mut child);
+        let records: Vec<Value> = events
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert!(
+            records
+                .iter()
+                .all(|record| record["event"] != "run_complete")
+        );
+        assert_eq!(records.last().unwrap()["kind"], "cancelled");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn first_signal_survives_an_unread_inline_event_pipe() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args(["say", "--stream", "raw", "--no-resident", "--check", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(writer.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let reader = read_run_start(reader, &mut child);
     fill_pipe(&writer);
     // The child has registered the signal handler and cannot get past its next event.
     child.stdin.take().unwrap().write_all(b"hello").unwrap();

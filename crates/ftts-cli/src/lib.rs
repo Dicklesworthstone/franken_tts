@@ -318,20 +318,32 @@ fn dispatch_process(cli: Cli, capabilities: IoCapabilities) -> Result<(), FttsEr
     // Both descriptors belong to the command's delivery protocol in raw mode:
     // PCM on stdout, ordered lifecycle receipts on stderr. Either pipe can fill.
     #[cfg(unix)]
-    if matches!(&cli.command, Command::Say(args) if args.stream == Some(StreamMode::Raw)) {
+    if let Command::Say(args) = &cli.command
+        && args.stream == Some(StreamMode::Raw)
+    {
         let cancelled = || {
             ACTIVE_CANCEL
                 .lock()
                 .ok()
                 .is_some_and(|state| state.as_ref().is_some_and(|state| state.was_tripped()))
         };
-        let mut pcm = raw_output::RawOutput::new(io::stdout(), cancelled).map_err(output_error)?;
+        let mut pcm = raw_output::RawStream::new(io::stdout(), cancelled).map_err(output_error)?;
         let mut events =
-            raw_output::RawOutput::new(io::stderr(), cancelled).map_err(output_error)?;
+            raw_output::RawStream::new(io::stderr(), cancelled).map_err(output_error)?;
+        // A producer can keep stdin open indefinitely without sending another byte.
+        let mut input;
+        let reader: &mut dyn Read =
+            if args.text.as_deref() == Some("-") || args.file.as_deref() == Some(Path::new("-")) {
+                input = raw_output::RawStream::new(&stdin, cancelled)
+                    .map_err(|error| FttsError::Input(format!("cannot open stdin: {error}")))?;
+                &mut input
+            } else {
+                &mut stdin
+            };
         return dispatch(
             cli,
             environment(),
-            &mut stdin,
+            reader,
             &mut pcm,
             &mut events,
             capabilities,
