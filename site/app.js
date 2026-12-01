@@ -1043,6 +1043,7 @@ function buildVoiceCards(presets) {
     use.addEventListener("click", () => {
       ui.voice.value = preset.name;
       updateVoiceCharacter();
+      rememberSavedSelection(null);
       jumpToPlayground(ui.text);
     });
     // The clip plays right here, before the model exists: comparing eighteen voices must not
