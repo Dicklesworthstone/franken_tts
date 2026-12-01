@@ -606,6 +606,28 @@ pub fn prepare_int8_route(
     microdecoder_weights: &MicrodecoderWeights<'_>,
     artifact: Option<&MappedFttsq>,
 ) -> Option<Int8Route> {
+    prepare_int8_route_with_micro_pack(
+        talker_config,
+        talker_weights,
+        microdecoder_config,
+        microdecoder_weights,
+        artifact,
+        None,
+    )
+}
+
+/// Prepare the route with optional pre-fused microdecoder tables from this exact artifact.
+/// The caller must verify the execution-cache key before handing over the bound tables.
+/// The process arithmetic policy and checkpoint-backed high-precision surfaces are unchanged.
+#[must_use]
+pub fn prepare_int8_route_with_micro_pack(
+    talker_config: &TalkerConfig,
+    talker_weights: &TalkerWeights<'_>,
+    microdecoder_config: &MicrodecoderConfig,
+    microdecoder_weights: &MicrodecoderWeights<'_>,
+    artifact: Option<&MappedFttsq>,
+    prepared: Option<crate::hot_pack::PreparedMicrodecoder>,
+) -> Option<Int8Route> {
     let configuration = int8_process_configuration();
     configuration.route_enabled.then(|| {
         // FTTS_INT8_SCOPE narrows the lever for sensitivity attribution: `talker` or
@@ -613,6 +635,16 @@ pub fn prepare_int8_route(
         // table below means "this stack stays f32" at the branch sites.
         let (arm_talker, arm_micro) = configuration.scope.armed_stacks();
         let artifact = artifact.filter(|_| configuration.artifact_q8_enabled);
+        let (packed_layers, packed_heads) = prepared
+            .filter(|_| {
+                arm_micro
+                    && artifact.is_some()
+                    && *microdecoder_config == MicrodecoderConfig::default()
+                    && microdecoder_weights.layers.len() == microdecoder_config.num_layers
+                    && microdecoder_weights.heads.len() == microdecoder::RESIDUAL_DEPTHS
+            })
+            .map(|pack| (pack.layers, pack.heads))
+            .unzip();
         Int8Route {
             talker: if arm_talker {
                 talker_weights
@@ -644,7 +676,9 @@ pub fn prepare_int8_route(
             } else {
                 Vec::new()
             },
-            micro: if arm_micro {
+            micro: if let Some(layers) = packed_layers {
+                layers
+            } else if arm_micro {
                 microdecoder_weights
                     .layers
                     .iter()
@@ -676,7 +710,9 @@ pub fn prepare_int8_route(
             } else {
                 Vec::new()
             },
-            micro_heads: if arm_micro {
+            micro_heads: if let Some(heads) = packed_heads {
+                heads
+            } else if arm_micro {
                 (0..microdecoder_weights.heads.len())
                     .map(|head| {
                         // A --micro-q8 artifact carries the head verbatim as per-row Q8

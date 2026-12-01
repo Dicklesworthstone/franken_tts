@@ -9,6 +9,7 @@ pub mod codec;
 pub mod drafter_ladder;
 pub mod enrollment;
 pub mod generate;
+pub mod hot_pack;
 pub mod microdecoder;
 pub mod prompt;
 mod pronunciation;
