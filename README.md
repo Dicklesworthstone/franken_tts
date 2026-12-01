@@ -266,12 +266,15 @@ including CJK text without spaces; `cancel` discards that pending text even
 before synthesis starts.
 
 Use `ftts talk --icl` to use the transcript and reference codec tokens in a
-QUALITY `.ftvoice` pack. Open that pack by path and send a complete sentence
-in one `say` operation with `continue:false` (the default). PCM streams during
-generation, and `cancel` produces a delivery receipt. An ICL context refuses
-`continue:true` before it accepts text or consumes an utterance seed. Embedding-only
-voices keep live text appends. With the flag enabled, `context_open.conditioning` reports
-`icl` or `xvector`. Without `--icl`, talk uses the speaker embedding from every pack.
+QUALITY `.ftvoice` pack. Open the pack by path and send `say` chunks with
+`continue:true`. Talk holds the first stable target tokens until the reference
+transcript and target together cover the reference codec frames and their start
+token. It then starts synthesis and accepts appends on the same utterance.
+A short sentence can start immediately on `flush` or a final `say`.
+The first explicit seed in a buffered prefix applies when it starts. A final
+`say` can override it before synthesis starts. A refused operation preserves
+the accepted text and seed. `cancel` discards pending text or stops further audio delivery.
+With the flag enabled, `context_open.conditioning` reports `icl` or `xvector`. Without `--icl`, talk uses the speaker embedding from every pack.
 
 The session retains at most **64 contexts**. Context and correlation identifiers
 are limited to **256 UTF-8 bytes**, voice names or paths to **4096 bytes**, and a

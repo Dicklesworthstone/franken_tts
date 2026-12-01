@@ -186,7 +186,7 @@
         {
           "name": "conditioning",
           "required": false,
-          "summary": "xvector accepts live text appends; icl accepts complete text turns",
+          "summary": "xvector accepts live appends; icl buffers its alignment prefix, then accepts live appends",
           "type": "string"
         },
         {
@@ -880,7 +880,7 @@
         {
           "name": "seed",
           "required": false,
-          "summary": "per-utterance seed override",
+          "summary": "per-utterance seed override; the first buffered seed applies unless final say overrides it before synthesis starts",
           "type": "u64"
         },
         {
@@ -913,7 +913,7 @@
       "kind": "stream",
       "name": "flush",
       "stream": "events",
-      "summary": "release any withheld partial word and finish the open utterance"
+      "summary": "commit buffered text or finish the active text stream"
     },
     {
       "fields": [
@@ -933,7 +933,7 @@
       "kind": "stream",
       "name": "cancel",
       "stream": "events",
-      "summary": "stop the speaking utterance at the next frame boundary"
+      "summary": "discard buffered text or stop the speaking utterance at the next frame boundary"
     },
     {
       "fields": [

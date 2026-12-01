@@ -1466,9 +1466,9 @@ fn run_talk_command(
 
 #[derive(Debug, clap::Args)]
 struct TalkArgs {
-    /// Use transcript and codec conditioning from QUALITY .ftvoice packs. Send a
-    /// complete sentence with continue:false for these voices. PCM still streams
-    /// and cancel remains available. Other voices support incremental text as usual.
+    /// Use the transcript and codec frames from QUALITY .ftvoice packs. With
+    /// continue:true, synthesis starts once enough target text has arrived to align
+    /// with the reference. A final say or flush also starts a shorter turn.
     #[arg(long)]
     icl: bool,
 

@@ -113,9 +113,17 @@ struct ContextState {
     reference: Option<ReferenceGeometry>,
     seed: u64,
     utterances_started: u64,
-    /// Withheld tail of the last `continue:true` chunk — never ends mid-word, so BPE
-    /// cannot merge across a chunk seam (the producer half of the chunked==whole gate).
+    /// Uncommitted text. Live x-vector turns withhold an unstable suffix, while
+    /// ICL turns retain their complete input until sufficient target text is available for reference alignment.
     tail: String,
+    pending_icl_seed: Option<u64>,
+}
+
+impl ContextState {
+    fn discard_pending(&mut self) {
+        self.tail.clear();
+        self.pending_icl_seed = None;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +213,8 @@ struct ActiveUtterance {
     /// Queued ids reserve space; only engine-accepted ids enter cancellation receipts.
     text_ledger: Arc<Mutex<SessionTextLedger>>,
     geometry: ftts_core::PromptGeometry,
+    // Includes the initial target wrapper, matching the ledger’s rolling token count.
+    max_requested_tokens: u64,
     reference: Option<ReferenceGeometry>,
     /// Whether the client has finished the stream; later appends are refused.
     text_finished: bool,
@@ -239,6 +249,11 @@ impl ActiveUtterance {
             let requested = receipt
                 .requested_tokens(raw.len())
                 .map_err(|message| FttsError::Input(message.to_owned()))?;
+            if requested > self.max_requested_tokens {
+                return Err(FttsError::Input(
+                    "the combined reference and target text exceeds the ICL context limit".into(),
+                ));
+            }
             engine
                 .admit_prompt(self.geometry, requested)
                 .map_err(|error| {
@@ -412,6 +427,7 @@ struct SpeakJob {
     text: String,
     normalization: ftts_core::NormalizationOptions,
     effective_seed: u64,
+    live_text: bool,
     voice: Arc<synth::VoiceConditioning>,
     feed_rx: ftts_core::BoundedReceiver<TextControl>,
     cancellation: CancellationToken,
@@ -1052,7 +1068,7 @@ pub(crate) fn run_talk_with_conditioning(
                     &job.cancellation,
                     &observer,
                     PACKET_FRAMES,
-                    job.voice.is_xvector().then_some(&job.feed_rx),
+                    job.live_text.then_some(&job.feed_rx),
                     Some(&mut sink),
                 );
                 // No engine consumes further controls after synthesis returns. Close
@@ -1335,7 +1351,7 @@ fn route(
                 );
                 emit(events, receipt, false)?;
                 if interrupted && let Some(context) = contexts.get_mut(&context) {
-                    context.tail.clear();
+                    context.discard_pending();
                 }
             }
             RouterIn::Line(line) => {
@@ -1473,6 +1489,7 @@ fn route(
                                         seed,
                                         utterances_started: 0,
                                         tail: String::new(),
+                                        pending_icl_seed: None,
                                     },
                                 );
                                 if let Some(ack) = maybe_ack(&next_seq) {
@@ -1532,7 +1549,7 @@ fn route(
                                 // killed; leaking it into the NEXT say would prepend a
                                 // fragment of the interrupted turn to the new reply.
                                 if let Some(state) = contexts.get_mut(&context_name) {
-                                    state.tail.clear();
+                                    state.discard_pending();
                                 }
                                 if let Some(ack) = maybe_ack(&next_seq) {
                                     emit(events, ack, false)?;
@@ -1546,7 +1563,7 @@ fn route(
                                 // A wholly withheld first chunk is accepted session text
                                 // even though no synthesis job exists yet.
                                 if let Some(state) = contexts.get_mut(&context_name) {
-                                    state.tail.clear();
+                                    state.discard_pending();
                                 }
                                 if let Some(ack) = maybe_ack(&next_seq) {
                                     emit(events, ack, false)?;
@@ -1593,11 +1610,17 @@ fn route(
                                     )?;
                                     continue;
                                 }
-                                state.tail.clear();
+                                state.discard_pending();
                                 utterance.request_finish();
                                 if let Some(ack) = maybe_ack(&next_seq) {
                                     emit(events, ack, false)?;
                                 }
+                            }
+                            (Some(other), Some(state)) if state.reference.is_some() && !state.tail.is_empty() => {
+                                emit(events, error_event(
+                                    "busy", format!("context {} is speaking", other.context),
+                                    "retry the flush after the active utterance's receipt", next_seq(),
+                                ), false)?;
                             }
                             _ => emit(
                                 events,
@@ -1636,14 +1659,6 @@ fn route(
                             )?;
                             continue;
                         };
-                        if keep_open && state.reference.is_some() {
-                            emit(events, error_event(
-                                "input", "ICL conditioning requires a complete text turn".into(),
-                                "send the complete sentence with continue:false; PCM streams as it is generated",
-                                next_seq(),
-                            ), false)?;
-                            continue;
-                        }
                         match &mut active {
                             Some(utterance) if utterance.context == context_name => {
                                 if utterance.cancellation.is_cancelled() {
@@ -1759,83 +1774,58 @@ fn route(
                                         continue;
                                     }
                                 };
-                                let (head_owned, tail) = if keep_open {
-                                    let (head, tail) =
-                                        match split_pronunciation_tail(&combined, tokenizer, normalization) {
-                                            Ok(parts) => parts,
-                                            Err(error) => {
-                                                emit(
-                                                    events,
-                                                    error_event(
-                                                        "input",
-                                                        error.to_string(),
-                                                        "fix the text; the saved tail is unchanged",
-                                                        next_seq(),
-                                                    ),
-                                                    false,
-                                                )?;
-                                                continue;
-                                            }
-                                        };
-                                    (head.to_owned(), tail.to_owned())
-                                } else {
-                                    (combined.clone(), String::new())
-                                };
-                                if head_owned.trim().is_empty() {
-                                    // Nothing speakable yet: hold everything.
-                                    state.tail = combined;
-                                    if let Some(ack) = maybe_ack(&next_seq) {
-                                        emit(events, ack, false)?;
+                                let seed = value.get("seed").and_then(Value::as_u64);
+                                let (head, tail) = if keep_open {
+                                    match split_pronunciation_tail(&combined, tokenizer, normalization) {
+                                        Ok(parts) => parts,
+                                        Err(error) => {
+                                            emit(
+                                                events,
+                                                error_event(
+                                                    "input",
+                                                    error.to_string(),
+                                                    "fix the text; the saved tail is unchanged",
+                                                    next_seq(),
+                                                ),
+                                                false,
+                                            )?;
+                                            continue;
+                                        }
                                     }
-                                    continue;
-                                }
-                                // Tokenize FIRST: a refused text must not burn an
-                                // utterance index or kill the session (kind "input").
-                                let (text_ledger, geometry) = match chunk_target_ids(
-                                    tokenizer,
-                                    &head_owned,
-                                    normalization,
-                                )
-                                .and_then(|(raw, wrapped)| {
-                                    let geometry = match state.reference {
-                                        Some(reference) => reference.prompt_geometry(language, raw.len())?,
-                                        None => talk_prompt_geometry(language, !raw.is_empty()),
-                                    };
-                                    engine
-                                        .admit_prompt(
-                                            geometry,
-                                            u64::try_from(wrapped.len()).unwrap_or(u64::MAX),
-                                        )
-                                        .map_err(|error| {
-                                            FttsError::Input(format!(
-                                                "text was not accepted: {error}"
-                                            ))
-                                        })?;
-                                    SessionTextLedger::new(raw, wrapped.len())
-                                        .map(|receipt| (Arc::new(Mutex::new(receipt)), geometry))
-                                        .map_err(|message| FttsError::Input(message.to_owned()))
-                                }) {
-                                    Ok(admitted) => admitted,
+                                } else {
+                                    (combined.as_str(), "")
+                                };
+                                let start = match admit_talk_start(
+                                    engine, tokenizer, normalization, language, state.reference,
+                                    head, keep_open,
+                                ) {
+                                    Ok(Some(start)) => start,
+                                    Ok(None) => {
+                                        if state.reference.is_some() && keep_open && !combined.is_empty() {
+                                            state.pending_icl_seed = state.pending_icl_seed.or(seed);
+                                        }
+                                        state.tail = combined;
+                                        if let Some(ack) = maybe_ack(&next_seq) {
+                                            emit(events, ack, false)?;
+                                        }
+                                        continue;
+                                    }
                                     Err(error) => {
-                                        emit(
-                                            events,
-                                            error_event(
-                                                "input",
-                                                error.to_string(),
-                                                "fix the text; the context and its saved tail are unchanged",
-                                                next_seq(),
-                                            ),
-                                            false,
-                                        )?;
+                                        emit(events, error_event(
+                                            "input", error.to_string(),
+                                            "fix the text; the context and its saved tail are unchanged",
+                                            next_seq(),
+                                        ), false)?;
                                         continue;
                                     }
                                 };
-                                state.tail = tail;
+                                let live_text = state.reference.is_none() || keep_open;
+                                let text_ledger = Arc::new(Mutex::new(start.ledger));
+                                state.tail = tail.to_owned();
                                 let utterance_index = state.utterances_started;
                                 state.utterances_started += 1;
-                                let effective_seed = value
-                                    .get("seed")
-                                    .and_then(Value::as_u64)
+                                let pending_seed = state.pending_icl_seed.take();
+                                let effective_seed = if keep_open { pending_seed.or(seed) } else { seed.or(pending_seed) }
                                     .unwrap_or_else(|| utterance_seed(state.seed, utterance_index));
                                 let (feed_tx, feed_rx) = text_control_queue(
                                     SESSION_TEXT_FEED_CAPACITY,
@@ -1852,9 +1842,10 @@ fn route(
                                     feed: feed_tx,
                                     cancellation: cancellation.clone(),
                                     text_ledger: Arc::clone(&text_ledger),
-                                    geometry,
+                                    geometry: start.geometry,
+                                    max_requested_tokens: start.max_requested_tokens,
                                     reference: state.reference,
-                                    text_finished: state.reference.is_some(),
+                                    text_finished: !live_text,
                                     finish_pending: false,
                                 };
                                 if !keep_open {
@@ -1865,9 +1856,10 @@ fn route(
                                 jobs.send(SpeakJob {
                                     context: context_name.clone(),
                                     utterance: utterance_index,
-                                    text: head_owned,
+                                    text: head.to_owned(),
                                     normalization: normalization.clone(),
                                     effective_seed,
+                                    live_text,
                                     voice: Arc::clone(&state.voice),
                                     feed_rx,
                                     cancellation,
@@ -1933,6 +1925,61 @@ fn chunk_target_ids(
     let wrapped =
         ftts_model_qwen::checkpoint::TalkerCheckpoint::wrap_target_ids(&prepared.token_ids);
     Ok((prepared.token_ids, wrapped))
+}
+
+struct AdmittedStart {
+    ledger: SessionTextLedger,
+    geometry: ftts_core::PromptGeometry,
+    max_requested_tokens: u64,
+}
+
+fn admit_talk_start(
+    engine: &TtsEngine,
+    tokenizer: &QwenTokenizer,
+    normalization: &ftts_core::NormalizationOptions,
+    language: ftts_core::SynthesisLanguage,
+    reference: Option<ReferenceGeometry>,
+    head: &str,
+    keep_open: bool,
+) -> Result<Option<AdmittedStart>, FttsError> {
+    if head.trim().is_empty() {
+        return Ok(None);
+    }
+    let (ids, wrapped) = chunk_target_ids(tokenizer, head, normalization)?;
+    let geometry = match reference {
+        Some(reference) => reference.prompt_geometry(language, ids.len())?,
+        None => talk_prompt_geometry(language, !ids.is_empty()),
+    };
+    engine
+        .admit_prompt(geometry, wrapped.len() as u64)
+        .map_err(|error| FttsError::Input(format!("text was not accepted: {error}")))?;
+
+    let max_requested_tokens = if let Some(reference) = reference {
+        use ftts_model_qwen::prompt::{icl_continuation_min_target_tokens, icl_max_target_tokens};
+        let minimum =
+            icl_continuation_min_target_tokens(reference.text_tokens, reference.codec_frames)
+                .map_err(|error| FttsError::Input(error.to_string()))?;
+        if keep_open && ids.len() < minimum {
+            // The first codec frames align with target rows whose text is still unknown.
+            // Keep the exact input until another append supplies them, or the client flushes.
+            return Ok(None);
+        }
+        let maximum = icl_max_target_tokens(
+            ftts_model_qwen::checkpoint::clone_header_positions(language),
+            reference.text_tokens,
+        )
+        .map_err(|error| FttsError::Input(error.to_string()))?;
+        (maximum + (wrapped.len() - ids.len())) as u64
+    } else {
+        u64::MAX
+    };
+    let ledger = SessionTextLedger::new(ids, wrapped.len())
+        .map_err(|message| FttsError::Input(message.to_owned()))?;
+    Ok(Some(AdmittedStart {
+        ledger,
+        geometry,
+        max_requested_tokens,
+    }))
 }
 
 /// Try one already-hygienic chunk without parking the control router.
@@ -2159,6 +2206,7 @@ mod tests {
                 text_ledger: Arc::new(Mutex::new(SessionTextLedger::new(vec![10], 9).unwrap())),
                 geometry: talk_prompt_geometry(ftts_core::SynthesisLanguage::Auto, true),
                 reference: None,
+                max_requested_tokens: u64::MAX,
                 text_finished: false,
                 finish_pending: false,
             },
@@ -2811,6 +2859,16 @@ mod tests {
         failure_followup: Option<Vec<Value>>,
         normalization: ftts_core::NormalizationOptions,
     ) -> RouterScriptResult {
+        record_router_script(operations, config, failure_followup, normalization).0
+    }
+
+    // Also expose the actual issued job seeds to tests of delayed utterance startup.
+    fn record_router_script(
+        operations: Vec<Value>,
+        config: ftts_core::EngineConfig,
+        failure_followup: Option<Vec<Value>>,
+        normalization: ftts_core::NormalizationOptions,
+    ) -> (RouterScriptResult, Vec<u64>) {
         let (done_tx, done_rx) = sync_channel(1);
         let worker = std::thread::spawn(move || {
             let engine = TtsEngine::new(config).unwrap();
@@ -2827,6 +2885,7 @@ mod tests {
             let (pcm, _pcm_rx) = sync_channel(PCM_QUEUE_PACKETS);
             let synthesis = std::thread::spawn(move || {
                 let mut seen = Vec::new();
+                let mut seeds = Vec::new();
                 let mut failure_followup = failure_followup;
                 while let Ok(job) = job_rx.recv() {
                     let failed = failure_followup.take();
@@ -2835,6 +2894,7 @@ mod tests {
                             std::thread::sleep(Duration::from_millis(1));
                         }
                     }
+                    seeds.push(job.effective_seed);
                     seen.push((
                         job.text,
                         job.utterance,
@@ -2859,7 +2919,7 @@ mod tests {
                         }
                     }
                 }
-                seen
+                (seen, seeds)
             });
             let voice_calls = std::cell::Cell::new(0_usize);
             let voices = |_voice: &str| {
@@ -2899,9 +2959,9 @@ mod tests {
             .expect("rejected input preserves the session");
             drop(jobs);
             drop(events);
-            let seen = synthesis.join().unwrap();
+            let (seen, seeds) = synthesis.join().unwrap();
             let emitted = event_rx.into_iter().map(Value::Object).collect();
-            done_tx.send((emitted, seen, voice_calls.get())).unwrap();
+            done_tx.send(((emitted, seen, voice_calls.get()), seeds)).unwrap();
         });
         let result = done_rx
             .recv_timeout(Duration::from_secs(5))
@@ -2911,53 +2971,160 @@ mod tests {
     }
 
     #[test]
-    fn icl_context_refuses_partial_text_then_accepts_a_complete_turn() {
-        let (events, jobs, _) = run_router_script(vec![
-            json!({"op":"open", "context":"c", "voice":"test-icl"}),
-            json!({"op":"say", "context":"c", "text":"a", "continue":true, "id":"partial"}),
-            json!({"op":"say", "context":"c", "text":"b", "id":"whole"}),
-            json!({"op":"flush", "context":"c", "id":"complete"}),
-            json!({"op":"close", "context":"c", "id":"busy-close"}),
-            json!({"op":"cancel", "context":"c"}),
-            json!({"op":"shutdown"}),
-        ]);
-        assert_eq!(jobs, [("b".to_owned(), 0, 9)]);
+    fn icl_starts_at_the_aligned_prefix_and_accepts_later_target_ids() {
+        let ((events, jobs, _), seeds) = record_router_script(
+            vec![
+                json!({"op":"open", "context":"c", "voice":"test-icl"}),
+                json!({"op":"say", "context":"c", "text":"a ", "continue":true, "seed":47}),
+                json!({"op":"say", "context":"c", "text":"b ", "continue":true, "seed":89}),
+                json!({"op":"say", "context":"c", "text":"a", "id":"end"}),
+                json!({"op":"cancel", "context":"c"}),
+                json!({"op":"shutdown"}),
+            ],
+            test_config(),
+            None,
+            Default::default(),
+        );
+        // Two reference frames and one reference text token require two stable target
+        // IDs. "a" alone waits, "a b" starts, and " a" joins the same utterance.
+        assert_eq!(jobs, [("a b".to_owned(), 0, 13)]);
+        assert_eq!(seeds, [47]);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "ack" && e["id"] == "end")
+        );
+        assert!(!events.iter().any(|e| e["event"] == "session_error"));
+    }
+
+    #[test]
+    fn queued_appends_cannot_exceed_the_reference_adjusted_text_limit() {
+        let (mut active, _feed) = active_with_feed();
+        active.max_requested_tokens = 10;
+        let engine = test_engine();
+        let single = ftts_model_qwen::checkpoint::TalkerCheckpoint::wrap_target_ids(&[10]);
+        assert!(
+            active
+                .try_append(&engine, vec![10], single.clone())
+                .unwrap()
+        );
+        assert!(matches!(active.try_append(&engine, vec![10], single),
+            Err(FttsError::Input(message)) if message.contains("ICL context")));
+        assert_eq!(
+            active.text_ledger.lock().unwrap().requested_tokens(0),
+            Ok(10)
+        );
+    }
+
+    #[test]
+    fn buffered_icl_flush_preserves_chunks_and_seed_across_refusals() {
+        let ((events, jobs, _), seeds) = record_router_script(
+            vec![
+                json!({"op":"open", "context":"c", "voice":"test-icl"}),
+                json!({"op":"say", "context":"c", "text":"a ", "continue":true, "id":"first", "seed":47}),
+                json!({"op":"say", "context":"c", "text":"b", "continue":true, "id":"second", "seed":89}),
+                json!({"op":"say", "context":"c", "text":"a".repeat(crate::session_protocol::MAX_SESSION_TEXT_BYTES), "continue":true, "id":"too-large"}),
+                json!({"op":"say", "context":"c", "text":"z", "seed":71, "id":"invalid-commit"}),
+                json!({"op":"flush", "context":"c", "id":"commit"}),
+                json!({"op":"flush", "context":"c", "id":"complete"}),
+                json!({"op":"close", "context":"c", "id":"busy-close"}),
+                json!({"op":"cancel", "context":"c"}),
+                json!({"op":"shutdown"}),
+            ],
+            test_config(),
+            None,
+            pronunciation_options(&[("a b", "b")]),
+        );
+        // The cross-chunk pronunciation is one token plus the eight wrapper IDs.
+        assert_eq!(jobs, [("a b".to_owned(), 0, 9)]);
+        assert_eq!(seeds, [47]);
         assert!(
             events
                 .iter()
                 .any(|e| e["event"] == "context_open" && e["conditioning"] == "icl")
         );
-        assert!(events.iter().any(|e| {
-            e["event"] == "session_error"
-                && e["remediation"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("continue:false")
-        }));
-        assert!(
-            !events
-                .iter()
-                .any(|e| e["event"] == "ack" && e["id"] == "partial")
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| e["event"] == "ack" && e["id"] == "whole")
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| e["event"] == "ack" && e["id"] == "complete")
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|e| e["event"] == "ack" && e["id"] == "busy-close")
-        );
+        for id in ["first", "second", "commit", "complete"] {
+            assert!(events.iter().any(|e| e["event"] == "ack" && e["id"] == id));
+        }
+        for id in ["too-large", "invalid-commit", "busy-close"] {
+            assert!(!events.iter().any(|e| e["event"] == "ack" && e["id"] == id));
+        }
+        assert_eq!(events.iter().filter(|e| e["kind"] == "input").count(), 2);
         assert!(
             events
                 .iter()
                 .any(|e| e["event"] == "speak_cancelled" && e["text_spoken_tokens"] == 0)
+        );
+    }
+
+    #[test]
+    fn buffered_icl_cancel_discards_text_and_seed_and_final_say_can_choose_seed() {
+        for final_seed in [None, Some(23_u64)] {
+            let mut commit = json!({"op":"say","context":"c","text":"b","continue":false});
+            if let Some(seed) = final_seed {
+                commit["seed"] = json!(seed);
+            }
+            let mut buffered = json!({"op":"say","context":"c","text":"b ","continue":true});
+            if final_seed.is_some() {
+                buffered["seed"] = json!(11);
+            }
+            let ((events, jobs, _), seeds) = record_router_script(
+                vec![
+                    json!({"op":"open","context":"c","voice":"test-icl","seed":17}),
+                    json!({"op":"say","context":"c","text":"a ","continue":true,"seed":99}),
+                    json!({"op":"cancel","context":"c","id":"clear"}),
+                    buffered,
+                    commit,
+                    json!({"op":"cancel","context":"c"}),
+                    json!({"op":"shutdown"}),
+                ],
+                test_config(),
+                None,
+                Default::default(),
+            );
+            assert_eq!(jobs, [("b b".to_owned(), 0, 11)]);
+            assert_eq!(seeds, [final_seed.unwrap_or_else(|| utterance_seed(17, 0))]);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["event"] == "ack" && e["id"] == "clear")
+            );
+            assert!(!events.iter().any(|e| e["event"] == "session_error"));
+        }
+    }
+
+    #[test]
+    fn another_speaking_context_cannot_modify_or_consume_a_buffered_icl_turn() {
+        let ((events, jobs, _), seeds) = record_router_script(
+            vec![
+                json!({"op":"open","context":"c","voice":"test-icl"}),
+                json!({"op":"say","context":"c","text":"b","continue":true,"seed":33}),
+                json!({"op":"open","context":"other"}),
+                json!({"op":"say","context":"other","text":"a","seed":22}),
+                json!({"op":"say","context":"c","text":"a","continue":true,"id":"busy-append"}),
+                json!({"op":"flush","context":"c","id":"busy-flush"}),
+            ],
+            test_config(),
+            Some(vec![
+                json!({"op":"flush","context":"c","id":"retry"}),
+                json!({"op":"cancel","context":"c"}),
+                json!({"op":"shutdown"}),
+            ]),
+            Default::default(),
+        );
+        assert_eq!(jobs, [("a".to_owned(), 0, 9), ("b".to_owned(), 0, 9)]);
+        assert_eq!(seeds, [22, 33]);
+        assert_eq!(events.iter().filter(|e| e["kind"] == "busy").count(), 2);
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["event"] == "ack"
+                    && (e["id"] == "busy-append" || e["id"] == "busy-flush"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "ack" && e["id"] == "retry")
         );
     }
 
@@ -2993,7 +3160,11 @@ mod tests {
                     .unwrap_or("")
                     .contains("ICL reference was not accepted")
         }));
-        assert!(!events.iter().any(|e| e["id"] == "too-large"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["event"] == "ack" && e["id"] == "too-large")
+        );
         assert!(
             events
                 .iter()
