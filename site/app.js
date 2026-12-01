@@ -2,7 +2,7 @@
 
 import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
-import { READING_TEXT_LIMIT, readSections } from "./reading.js?v=@SITEV@";
+import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readSections } from "./reading.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
 import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
@@ -62,6 +62,7 @@ const ui = Object.fromEntries(
     "clear-cache",
     "char-count",
     "read-sections",
+    "play-while-generating",
     "dice",
     "wave-canvas",
     "voice-cards",
@@ -73,6 +74,7 @@ const ui = Object.fromEntries(
 // Keep readiness separate from button state: asynchronous completions must not
 // re-enable a model whose cold embedding cache has just been removed.
 let engineReady = false;
+let engineStreaming = false;
 let engineBusy = false;
 let modelLoading = false;
 let cacheClearing = false;
@@ -90,6 +92,7 @@ function engineOccupied() {
 function updateEngineControls() {
   const occupied = engineOccupied();
   ui.speak.disabled = !engineReady || occupied;
+  ui.playWhileGenerating.disabled = !engineReady || !engineStreaming || occupied;
   ui.record.disabled = recordingState === "recording" ? false : !engineReady || occupied;
   ui.cloneRecording.disabled = !engineReady || occupied;
   ui.importVoice.disabled = occupied;
@@ -132,25 +135,73 @@ function call(type, payload = {}, transfer = [], onProgress) {
           retireWorker(new Error(`The engine stopped responding to "${type}". Load the model to retry.`));
         }, ceiling)
       : null;
-    pending.set(key, {
+    const entry = {
       onProgress,
+      streaming: type === "synthesize" && engineStreaming,
+      requestId,
+      packetCount: 0,
+      sampleCount: 0,
+      chunks: onProgress ? null : [],
+      cancelTimer: null,
       resolve: (value) => {
         if (timer) clearTimeout(timer);
+        clearTimeout(entry.cancelTimer);
         resolve(value);
       },
       reject: (error) => {
         if (timer) clearTimeout(timer);
+        clearTimeout(entry.cancelTimer);
         reject(error);
       },
-    });
+    };
+    pending.set(key, entry);
     try {
-      worker.postMessage({ type, requestId, ...payload }, transfer);
+      worker.postMessage({ type, requestId, ...payload, stream: entry.streaming }, transfer);
     } catch (error) {
       const entry = pending.get(key);
       pending.delete(key);
       entry.reject(error);
     }
   });
+}
+
+async function receiveSynthesisChunk(data) {
+  const entry = pending.get(`synthesize:${data.requestId}`);
+  if (!entry?.streaming) return;
+  const owner = worker;
+  try {
+    if (entry.abortReason) throw entry.abortReason;
+    if (entry.packetError) throw entry.packetError;
+    if (entry.processing || data.packetIndex !== entry.packetCount) {
+      throw new Error("Speech packets arrived out of order.");
+    }
+    if (!(data.pcm instanceof ArrayBuffer) || data.pcm.byteLength % 4 ||
+        data.sampleRate !== 24000 || data.pcm.byteLength === 0) {
+      throw new Error("The engine returned invalid speech audio.");
+    }
+    const samples = new Float32Array(data.pcm);
+    if (samples.length > SPEECH_SAMPLE_LIMIT - entry.sampleCount) {
+      throw new Error("Recording exceeds five minutes. Read a shorter passage.");
+    }
+    entry.processing = true;
+    entry.sampleCount += samples.length;
+    entry.packetCount++;
+    if (entry.onProgress) await entry.onProgress(data);
+    else entry.chunks.push(samples);
+    if (entry.abortReason) throw entry.abortReason;
+    if (entry.packetError) throw entry.packetError;
+    if (worker === owner) owner.postMessage({
+      type: "synthesisAck", requestId: data.requestId, packetIndex: data.packetIndex, ok: true,
+    });
+  } catch (error) {
+    entry.packetError ??= error;
+    if (worker === owner) owner.postMessage({
+      type: "synthesisAck", requestId: data.requestId, packetIndex: data.packetIndex,
+      ok: false, error: String(error),
+    });
+  } finally {
+    entry.processing = false;
+  }
 }
 
 // ── crash breadcrumbs ────────────────────────────────────────────────────────────────────────
@@ -224,6 +275,10 @@ export function reportPreviousCrash() {
 }
 
 function handleWorkerMessage({ data }) {
+  if (data.type === "synthesisChunk") {
+    void receiveSynthesisChunk(data);
+    return;
+  }
   // Stage pings are telemetry, not request replies: they carry no requestId and must not be
   // matched against the pending map or they would resolve someone else's promise.
   if (data.type === "downloadProgress") {
@@ -280,13 +335,25 @@ function handleWorkerMessage({ data }) {
   const entry = matched === undefined ? undefined : pending.get(matched);
   if (!entry) return;
   pending.delete(matched);
-  if (data.ok) {
+  if (entry.abortReason || entry.packetError) {
+    entry.reject(entry.abortReason || entry.packetError);
+  } else if (data.ok) {
     // The last recorded stage completed without killing the tab; clearing here is what
     // makes the crash-breadcrumb contract true — a stage still marked "entered" on the
     // next visit is one that genuinely never finished.
     clearStage();
-    entry.resolve(data);
-  } else entry.reject(new Error(data.error));
+    try {
+      if (entry.streaming) {
+        if (!data.streamed || data.packetCount !== entry.packetCount || !entry.sampleCount) {
+          throw new Error("The speech stream ended without a complete recording.");
+        }
+        if (entry.chunks) data.pcm = joinSpeech(entry.chunks, entry.sampleCount);
+      }
+      entry.resolve(data);
+    } catch (error) { entry.reject(error); }
+  } else entry.reject(data.cancelled
+    ? new DOMException("Synthesis stopped.", "AbortError")
+    : new Error(data.error));
 }
 
 // A worker that dies before (or instead of) replying must fail the calls, not strand them:
@@ -296,6 +363,7 @@ function retireWorker(reason) {
   const previous = worker;
   worker = null;
   workerInitialization = null;
+  engineStreaming = false;
   previous?.terminate();
   engineReady = false;
   ui.loadModel.classList.remove("hidden");
@@ -306,9 +374,8 @@ function retireWorker(reason) {
   pending.clear();
 }
 
-// A synchronous Wasm call cannot service a cancel message. Retiring its owning
-// worker also retires its nested kernel workers. A retry creates fresh Wasm
-// memory and initializes the selected serial/threaded build before hydration.
+// Retiring an unresponsive engine also retires its nested kernel workers. A
+// retry initializes fresh serial/threaded Wasm memory before hydration.
 function initializeWorker() {
   if (workerInitialization) return workerInitialization;
   const current = new Worker("./engine-worker.js?v=@SITEV@", { type: "module" });
@@ -326,6 +393,7 @@ function initializeWorker() {
   current.onmessageerror = () => failed("Engine worker reply could not be read.");
   workerInitialization = call("init").then((initialized) => {
     engineRoute = initialized?.route ?? "";
+    engineStreaming = initialized?.streaming === true;
     updateLanguageChoices(initialized?.languages);
   }).catch((error) => {
     if (worker === current) retireWorker(error);
@@ -335,15 +403,30 @@ function initializeWorker() {
 }
 
 function stopSynthesis() {
-  const generating = [...pending.keys()].some((key) => key.startsWith("synthesize:"));
+  const requests = [...pending.entries()].filter(([key]) => key.startsWith("synthesize:"));
+  const generating = requests.length > 0;
   if (!readingController && !generating) return;
   const reason = new DOMException("Synthesis stopped.", "AbortError");
   readingController?.abort(reason);
-  if (generating) retireWorker(reason);
+  let retired = false;
+  for (const [key, entry] of requests) {
+    if (!entry.streaming) {
+      retireWorker(reason);
+      retired = true;
+      break;
+    }
+    entry.abortReason = reason;
+    worker.postMessage({ type: "cancelSynthesis", requestId: entry.requestId });
+    // A dead kernel worker can still wedge synchronous frame computation.
+    // Preserve the original hard-stop escape after a bounded cooperative wait.
+    entry.cancelTimer ??= setTimeout(() => {
+      if (pending.has(key)) retireWorker(reason);
+    }, 10_000);
+  }
   clearStage();
   ui.synthBar.style.width = "0%";
   ui.synthStatus.textContent = "Synthesis stopped.";
-  if (generating) ui.dlStatus.textContent = "Model unloaded. Load it from the cache to speak again.";
+  if (retired) ui.dlStatus.textContent = "Model unloaded. Load it from the cache to speak again.";
 }
 ui.stopSynthesis.addEventListener("click", stopSynthesis);
 
@@ -1236,7 +1319,10 @@ ui.speak.addEventListener("click", async () => {
   ui.synthBar.style.width = "10%";
   const startedAt = performance.now();
   const reading = ui.readSections.checked;
-  if (reading) {
+  const streaming = engineStreaming;
+  const livePlayback = streaming && ui.playWhileGenerating.checked;
+  let generatedSeconds = 0;
+  if (reading || livePlayback) {
     stopPreview();
     ui.player.pause();
     readingController = new AbortController();
@@ -1247,7 +1333,9 @@ ui.speak.addEventListener("click", async () => {
     // rather than a figure baked in at authoring time, which is how the previous copy ended up
     // claiming "single-thread ... a couple of minutes" on a six-partition build ~6x faster.
     const how = engineThreads > 1 ? `${engineThreads} threads` : "single thread";
-    ui.synthStatus.textContent = `synthesizing… ${seconds}s (${how}, ~0.3× real time)`;
+    ui.synthStatus.textContent = livePlayback
+      ? `synthesizing… ${seconds}s · ${generatedSeconds.toFixed(1)}s of audio generated (${how})`
+      : `synthesizing… ${seconds}s (${how})`;
     // Progress paced to the measured rate: roughly 3.2 s of compute per second of speech.
     ui.synthBar.style.width = `${Math.min(90, 10 + seconds * 8)}%`;
   }, 500);
@@ -1275,13 +1363,19 @@ ui.speak.addEventListener("click", async () => {
       payload.canonicalNorm = true;
     }
     if (payload.text.length > ui.text.maxLength) throw new Error(`This mode accepts up to ${ui.text.maxLength} characters.`);
-    const result = reading
+    const result = reading || livePlayback
       ? await readSections({
           text: payload.text,
+          split: reading,
+          playWhileGenerating: livePlayback,
           signal: readingController.signal,
-          synthesize: (text) => call("synthesize", { ...payload, text }),
+          synthesize: (text, onPacket) => call("synthesize", { ...payload, text }, [], onPacket),
+          onAudio: (seconds) => { generatedSeconds = seconds; },
           onProgress: (done, total) => {
-            ui.synthStatus.textContent = done === total ? "Finishing playback…" : `Generating section ${done + 1} of ${total}…`;
+            if (done === total) clearInterval(ticker);
+            ui.synthStatus.textContent = done === total ? "Finishing playback…" : reading
+              ? `Generating section ${done + 1} of ${total}…`
+              : "Generating speech…";
             ui.synthBar.style.width = `${100 * done / total}%`;
           },
         })
@@ -1402,7 +1496,7 @@ ui.recordingFile.addEventListener("change", () => {
 // A permission prompt can resolve after navigation. Dispose owns that late
 // stream too; a page restored from the back/forward cache gets a fresh controller.
 window.addEventListener("pagehide", () => {
-  if (readingController) stopSynthesis();
+  stopSynthesis();
   void voiceRecorder.dispose();
 });
 window.addEventListener("pageshow", () => {

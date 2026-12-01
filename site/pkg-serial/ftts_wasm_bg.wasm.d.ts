@@ -30,11 +30,17 @@ export const wasmengine_new: (a: number, b: number, c: number, d: number, e: num
 export const wasmengine_set_canonical_norm: (a: number, b: number) => void;
 export const wasmengine_set_debug_taps: (a: number, b: number) => void;
 export const wasmengine_synthesize: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number) => [number, number, number, number];
+export const wasmengine_synthesize_stream: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number, k: number, l: number, m: any) => any;
 export const wasmengine_synthesize_with_text_rows: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
 export const wasmengine_text_row_ids: (a: number, b: number, c: number) => [number, number, number, number];
 export const worker_loop_entry: (a: number) => [number, number];
 export const worker_team_width: () => number;
+export const wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+export const wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___wasm_bindgen_3af334217bd4bcc6___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_3af334217bd4bcc6___JsError___true_: (a: number, b: number, c: any) => [number, number];
+export const __wbindgen_exn_store: (a: number) => void;
+export const __externref_table_alloc: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
+export const __wbindgen_destroy_closure: (a: number, b: number) => void;
 export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __externref_table_dealloc: (a: number) => void;
 export const __wbindgen_malloc: (a: number, b: number) => number;

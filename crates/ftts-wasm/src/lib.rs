@@ -1215,6 +1215,48 @@ impl WasmEngine {
         self.synthesize_inner(text, speaker, Some(rows_bf16), options)
     }
 
+    /// Stream mono 24 kHz PCM while retaining the loaded engine for later calls.
+    ///
+    /// `on_frame` runs after each generated frame. Its `Float32Array` is empty
+    /// until a codec packet is ready. Awaiting its returned Promise lets a worker
+    /// process cancellation and apply playback backpressure on serial builds too.
+    /// Reject the Promise to stop generation. Each nonempty array is an owned
+    /// copy that JavaScript may transfer without retaining Wasm memory.
+    /// The final partial packet is delivered before this Promise resolves.
+    /// The engine stays exclusively borrowed until the Promise settles. Call
+    /// other engine methods after that point; callbacks use the supplied samples
+    /// and external JavaScript state while generation is active.
+    ///
+    /// # Errors
+    ///
+    /// Uses the same admission, language, frame-limit and codec checks as
+    /// [`WasmEngine::synthesize_with_text_rows`]. A callback rejection or engine
+    /// error rejects the utterance, even when earlier packets were delivered.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn synthesize_stream(
+        &mut self,
+        text: String,
+        speaker: Vec<f32>,
+        seed: u64,
+        max_frames: u32,
+        rows_bf16: Vec<u8>,
+        packet_frames: u32,
+        language: Option<String>,
+        on_frame: js_sys::Function,
+    ) -> Result<(), JsValue> {
+        let options = SynthesisOptions::new(seed, max_frames, packet_frames, language.as_deref())
+            .map_err(|error| js_error("synthesis request rejected", error))?;
+        self.synthesize_into(&text, &speaker, Some(&rows_bf16), options, |samples| {
+            let result = on_frame.call1(&JsValue::UNDEFINED, &js_sys::Float32Array::from(samples));
+            async move {
+                let result = result?;
+                wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result)).await?;
+                Ok(())
+            }
+        })
+        .await
+    }
+
     fn synthesize_inner(
         &self,
         text: &str,
@@ -1222,6 +1264,42 @@ impl WasmEngine {
         provided_rows: Option<&[u8]>,
         options: SynthesisOptions,
     ) -> Result<Vec<f32>, JsValue> {
+        let mut pcm = Vec::new();
+        {
+            // This sink is always ready, so the shared generator finishes in one
+            // poll. The existing buffered API remains synchronous and never
+            // needs an executor or an event loop.
+            let synthesis = self.synthesize_into(text, speaker, provided_rows, options, |packet| {
+                pcm.extend_from_slice(packet);
+                std::future::ready(Ok(()))
+            });
+            let mut synthesis = std::pin::pin!(synthesis);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(synthesis.as_mut(), &mut context) {
+                std::task::Poll::Ready(result) => result?,
+                std::task::Poll::Pending => {
+                    return Err(js_error(
+                        "buffered synthesis paused",
+                        "its sink must be synchronous",
+                    ));
+                }
+            }
+        }
+        Ok(pcm)
+    }
+
+    async fn synthesize_into<F, R>(
+        &self,
+        text: &str,
+        speaker: &[f32],
+        provided_rows: Option<&[u8]>,
+        options: SynthesisOptions,
+        mut on_frame: F,
+    ) -> Result<(), JsValue>
+    where
+        F: FnMut(&[f32]) -> R,
+        R: std::future::Future<Output = Result<(), JsValue>>,
+    {
         // Validate the packet dial before tokenization, cold-row expansion, or model work.
         let packet_target = options
             .packet_target()
@@ -1337,10 +1415,10 @@ impl WasmEngine {
         // gate holds under every packet schedule — so this is purely a speed/memory dial, and
         // `0` keeps the long-standing default rather than silently moving it.
         let mut state = self.codec.stream_state();
-        let mut pcm: Vec<f32> = Vec::new();
         let mut packet_pcm: Vec<f32> = Vec::new();
         let mut packet: Vec<i32> = Vec::with_capacity(packet_code_capacity);
         let mut emitted_in_packet = 0usize;
+        let mut samples_emitted = 0usize;
         let mut flush = |state: &mut _,
                          packet: &mut Vec<i32>,
                          frames: &mut usize,
@@ -1351,10 +1429,10 @@ impl WasmEngine {
             }
             let codec_started = js_sys::Date::now();
             self.codec
-                .stream_push(state, packet, *frames, &mut packet_pcm)
+                .stream_push(state, packet, *frames, pcm)
                 .map_err(|error| js_error("codec decode failed", error))?;
             codec_ms += js_sys::Date::now() - codec_started;
-            pcm.extend_from_slice(&packet_pcm);
+            samples_emitted += pcm.len();
             packet.clear();
             *frames = 0;
             Ok(())
@@ -1383,7 +1461,17 @@ impl WasmEngine {
                     }
                     emitted_in_packet += 1;
                     if emitted_in_packet == packet_target {
-                        flush(&mut state, &mut packet, &mut emitted_in_packet, &mut pcm)?;
+                        flush(
+                            &mut state,
+                            &mut packet,
+                            &mut emitted_in_packet,
+                            &mut packet_pcm,
+                        )?;
+                        on_frame(&packet_pcm).await?;
+                    } else {
+                        // An event-loop turn at every frame keeps cancellation
+                        // responsive even when callers choose larger packets.
+                        on_frame(&[]).await?;
                     }
                 }
                 FrameStep::Finished => break,
@@ -1399,11 +1487,19 @@ impl WasmEngine {
                 }
             }
         }
-        flush(&mut state, &mut packet, &mut emitted_in_packet, &mut pcm)?;
+        if emitted_in_packet != 0 {
+            flush(
+                &mut state,
+                &mut packet,
+                &mut emitted_in_packet,
+                &mut packet_pcm,
+            )?;
+            on_frame(&packet_pcm).await?;
+        }
         // Stage split to the console: the number that says WHERE wasm time goes.
         console_error(&format!(
             "ftts-wasm timing: prefill {prefill_ms:.0}ms, talker+micro {frames_ms:.0}ms, codec {codec_ms:.0}ms, {} samples",
-            pcm.len()
+            samples_emitted
         ));
         // Where synthesis's memory actually goes, measured inside the call that spends it.
         console_error(&format!(
@@ -1413,7 +1509,7 @@ impl WasmEngine {
             mem_after_prefill / 1e9,
             linear_memory_bytes() / 1e9,
         ));
-        Ok(pcm)
+        Ok(())
     }
 
     /// Enroll a voice from mono 24 kHz PCM in `[-1, 1]`; returns the 1,024-float x-vector.

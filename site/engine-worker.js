@@ -84,6 +84,7 @@ const INGEST_SLICE = 8 * 1024 * 1024;
 
 let engine = null;
 let supportedLanguages = ["english"];
+let activeSynthesis = null;
 // The in-flight load's staging handle, held here so the error path can free its wasm-side
 // buffers (~2 GB) immediately instead of waiting on the FinalizationRegistry.
 let loadStaging = null;
@@ -536,6 +537,22 @@ async function readColdRows(root, layout, ids) {
 // `handleMessage` reports its own errors, so swallowing here only keeps the chain alive.
 let queue = Promise.resolve();
 deliver = (event) => {
+  // Control replies must reach the suspended synthesis directly. Putting an
+  // acknowledgement behind its producer in the request queue deadlocks it.
+  if (event.data.type === "synthesisAck" || event.data.type === "cancelSynthesis") {
+    const current = activeSynthesis;
+    if (!current || event.data.requestId !== current.requestId) return;
+    if (event.data.type === "cancelSynthesis") {
+      current.cancelled = true;
+      const reason = new DOMException("Synthesis stopped.", "AbortError");
+      current.cacheWait?.abort(reason);
+      current.ack?.reject(reason);
+    } else if (event.data.packetIndex === current.packetIndex) {
+      if (event.data.ok) current.ack?.resolve();
+      else current.ack?.reject(new Error(event.data.error || "Audio consumer stopped."));
+    }
+    return;
+  }
   queue = queue.then(() => handleMessage(event)).catch(() => {});
 };
 // Drain whatever arrived while the module was still evaluating, in the order it arrived.
@@ -545,10 +562,46 @@ for (const event of inbox.splice(0)) deliver(event);
 // Hold it across hydration so another tab cannot replace/remove a file between
 // metadata and payload reads or collide with an exclusive OPFS sync handle.
 // Older browsers without Web Locks retain the existing single-worker behavior.
-function withModelCacheLock(operation) {
-  return navigator.locks
-    ? navigator.locks.request("ftts-model-cache", operation)
-    : operation();
+function withModelCacheLock(operation, signal) {
+  if (!navigator.locks) return operation();
+  return signal
+    ? navigator.locks.request("ftts-model-cache", { signal }, operation)
+    : navigator.locks.request("ftts-model-cache", operation);
+}
+
+async function emitSynthesisFrame(current, pcm) {
+  const checkCancellation = () => {
+    if (current.cancelled) throw new DOMException("Synthesis stopped.", "AbortError");
+  };
+  checkCancellation();
+  if (pcm.length === 0) {
+    // Promise.resolve alone yields only microtasks. A task turn is necessary
+    // for worker messages, including Stop, on unshared-memory iOS builds.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    checkCancellation();
+    return;
+  }
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      current.ack = { resolve, reject };
+      // One transferred packet at a time, with a finite consumer-stall budget.
+      // The extra duration accommodates explicitly requested large packets.
+      timer = setTimeout(() => reject(new Error("Audio playback stopped responding.")),
+        60_000 + Math.ceil(pcm.length / 24));
+      reply("synthesisChunk", {
+        requestId: current.requestId,
+        packetIndex: current.packetIndex,
+        pcm: pcm.buffer,
+        sampleRate: 24000,
+      }, [pcm.buffer]);
+    });
+  } finally {
+    clearTimeout(timer);
+    current.ack = null;
+  }
+  current.packetIndex++;
+  checkCancellation();
 }
 
 async function handleMessage({ data }) {
@@ -609,6 +662,7 @@ async function handleMessage({ data }) {
           threads: 1,
           route: int8_route(),
           languages: supportedLanguages,
+          streaming: typeof WasmEngine?.prototype?.synthesize_stream === "function",
           requestId: data.requestId,
         });
         break;
@@ -860,6 +914,14 @@ async function handleMessage({ data }) {
         // Validate before tokenization and OPFS reads, and capture the choice once
         // before any await. It belongs to this utterance, never the shared engine.
         const language = requireSynthesisLanguage(data.language, supportedLanguages);
+        if (data.stream && typeof engine.synthesize_stream !== "function") {
+          throw new Error("This engine does not support streaming. Reload the page to update it.");
+        }
+        const current = {
+          requestId: data.requestId, packetIndex: 0, ack: null, cancelled: false,
+          cacheWait: data.stream ? new AbortController() : null,
+        };
+        activeSynthesis = current;
         const voice =
           data.voiceVector ?? Float32Array.from(preset_vector(data.voiceName ?? "matt"));
         // The cold embedding rows this utterance needs, read on demand from OPFS. The ids come
@@ -873,7 +935,8 @@ async function handleMessage({ data }) {
           await navigator.storage.getDirectory(),
           coldLayout,
           rowIds,
-        ));
+        ), current.cacheWait?.signal);
+        if (current.cancelled) throw new DOMException("Synthesis stopped.", "AbortError");
         // Synthesis has its own high-water mark, separate from hydration's, and it is now the one
         // that matters: a phone that reaches "ready to speak" and dies on the first press is being
         // killed by what THIS allocates, not by the model. Recorded before and after so a crash
@@ -892,7 +955,7 @@ async function handleMessage({ data }) {
         // Packet size is a pure speed/memory dial: the streaming==batch gate makes output
         // bit-identical under every schedule, so 0 (the engine's default of 4) and any override
         // produce the same samples. Bigger packets mean a larger `m` in every codec GEMM.
-        const pcm = engine.synthesize_with_text_rows(
+        const args = [
           data.text,
           voice,
           BigInt(data.seed ?? 0),
@@ -900,17 +963,30 @@ async function handleMessage({ data }) {
           rows,
           data.packetFrames ?? 0,
           language,
-        );
-        const elapsedMs = performance.now() - started;
+        ];
+        let pcm;
+        let consumerMs = 0;
+        if (data.stream) {
+          await engine.synthesize_stream(...args, async (packet) => {
+            const waiting = performance.now();
+            try { await emitSynthesisFrame(current, packet); }
+            finally { consumerMs += performance.now() - waiting; }
+          });
+        } else {
+          pcm = engine.synthesize_with_text_rows(...args);
+        }
+        // Playback backpressure is user pacing, so exclude it from the same
+        // generation-time metric reported by the buffered path.
+        const elapsedMs = performance.now() - started - consumerMs;
         stage(
           "synthesized",
           `mem ${(memoryBytes() / 1e9).toFixed(2)} GB (+${((memoryBytes() - memBefore) / 1e9).toFixed(2)} GB)`,
         );
-        reply(
-          "synthesize",
-          { ok: true, pcm: pcm.buffer, sampleRate: 24000, elapsedMs, language, requestId: data.requestId },
-          [pcm.buffer],
-        );
+        activeSynthesis = null;
+        reply("synthesize", {
+          ok: true, pcm: pcm?.buffer, sampleRate: 24000, elapsedMs, language,
+          streamed: Boolean(data.stream), packetCount: current.packetIndex, requestId: data.requestId,
+        }, pcm ? [pcm.buffer] : []);
         break;
       }
       case "enroll": {
@@ -937,6 +1013,9 @@ async function handleMessage({ data }) {
       }
       loadStaging = null;
     }
-    reply(data.type, { ok: false, error: String(error), requestId: data.requestId });
+    const cancelled = data.type === "synthesize" && activeSynthesis?.requestId === data.requestId &&
+      activeSynthesis.cancelled;
+    if (data.type === "synthesize") activeSynthesis = null;
+    reply(data.type, { ok: false, error: String(error), cancelled, requestId: data.requestId });
   }
 }

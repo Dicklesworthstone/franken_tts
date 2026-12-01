@@ -263,6 +263,26 @@ export class WasmEngine {
      */
     synthesize(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, language?: string | null): Float32Array;
     /**
+     * Stream mono 24 kHz PCM while retaining the loaded engine for later calls.
+     *
+     * `on_frame` runs after each generated frame. Its `Float32Array` is empty
+     * until a codec packet is ready. Awaiting its returned Promise lets a worker
+     * process cancellation and apply playback backpressure on serial builds too.
+     * Reject the Promise to stop generation. Each nonempty array is an owned
+     * copy that JavaScript may transfer without retaining Wasm memory.
+     * The final partial packet is delivered before this Promise resolves.
+     * The engine stays exclusively borrowed until the Promise settles. Call
+     * other engine methods after that point; callbacks use the supplied samples
+     * and external JavaScript state while generation is active.
+     *
+     * # Errors
+     *
+     * Uses the same admission, language, frame-limit and codec checks as
+     * [`WasmEngine::synthesize_with_text_rows`]. A callback rejection or engine
+     * error rejects the utterance, even when earlier packets were delivered.
+     */
+    synthesize_stream(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language: string | null | undefined, on_frame: Function): Promise<void>;
+    /**
      * [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
      *
      * `rows_bf16` is one bf16 row per id from [`WasmEngine::text_row_ids`], in that order,
@@ -442,11 +462,17 @@ export interface InitOutput {
     readonly wasmengine_set_canonical_norm: (a: number, b: number) => void;
     readonly wasmengine_set_debug_taps: (a: number, b: number) => void;
     readonly wasmengine_synthesize: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number) => [number, number, number, number];
+    readonly wasmengine_synthesize_stream: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number, k: number, l: number, m: any) => any;
     readonly wasmengine_synthesize_with_text_rows: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly wasmengine_text_row_ids: (a: number, b: number, c: number) => [number, number, number, number];
     readonly worker_loop_entry: (a: number) => [number, number];
     readonly worker_team_width: () => number;
+    readonly wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___wasm_bindgen_3af334217bd4bcc6___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_3af334217bd4bcc6___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

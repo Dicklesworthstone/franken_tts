@@ -22,6 +22,8 @@ for (const [variant, sharedMemory] of [["pkg", true], ["pkg-serial", false]]) {
     assert.deepEqual(engineSynthesisLanguages(bindings.synthesis_languages), expectedLanguages);
     assert.equal(bindings.WasmEngine.prototype.synthesize.length, 5);
     assert.equal(bindings.WasmEngine.prototype.synthesize_with_text_rows.length, 7);
+    assert.equal(bindings.WasmEngine.prototype.synthesize_stream.length, 8);
+    assert.equal(typeof wasm.wasmengine_synthesize_stream, "function", "rebuild the streaming Wasm binary");
 
     const declarations = await readFile(new URL("ftts_wasm.d.ts", directory), "utf8");
     assert.match(declarations, /export function synthesis_languages\(\): string/);
@@ -32,5 +34,6 @@ for (const [variant, sharedMemory] of [["pkg", true], ["pkg-serial", false]]) {
         `${method} must declare its optional language argument`,
       );
     }
+    assert.match(declarations, /synthesize_stream\([^;]+on_frame: Function\): Promise<void>/);
   });
 }

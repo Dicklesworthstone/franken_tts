@@ -1,10 +1,20 @@
-// Each call uses the shipped whole-utterance Wasm ABI. Play one completed
-// section while the worker generates the next. Keep a single playback buffer
-// and retain bounded original PCM for the complete replay and exports.
+// Own playback and bounded original PCM for one utterance or a sectioned reading.
+// Streamed calls deliver packets before completion; buffered callers can also
+// overlap playback of a completed section with generation of the next.
 export const READING_TEXT_LIMIT = 6000;
 const SECTION_LIMIT = 600;
 const SAMPLE_RATE = 24000;
-const SAMPLE_LIMIT = SAMPLE_RATE * 60 * 5;
+export const SPEECH_SAMPLE_LIMIT = SAMPLE_RATE * 60 * 5;
+
+export function joinSpeech(chunks, total) {
+  const joined = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return joined.buffer;
+}
 
 export function readingSections(text) {
   if (text.length > READING_TEXT_LIMIT) throw new Error(`Reading mode accepts up to ${READING_TEXT_LIMIT} characters.`);
@@ -29,77 +39,98 @@ export function readingSections(text) {
   return sections;
 }
 
-export async function readSections({ text, signal, synthesize, onProgress, createContext = () => new AudioContext() }) {
-  const sections = readingSections(text);
+export async function readSections({
+  text, signal, synthesize, onProgress, split = true, playWhileGenerating = false, onAudio = () => {},
+  createContext = () => new AudioContext(),
+}) {
+  const sections = split ? readingSections(text) : [text];
   signal.throwIfAborted();
   let context;
   let live = true;
   let played = false;
-  let finishPlayback;
+  const sources = [];
+  let nextStart = 0;
   const chunks = [];
   let total = 0;
   let elapsedMs = 0;
-  let playing = Promise.resolve();
   // A suspended device or a denied autoplay request must still produce a
   // downloadable recording. Never wait for a resume or ended event on it.
   function releasePlayback() {
     live = false;
-    finishPlayback?.();
+    for (const entry of [...sources]) entry.finish(true);
+  }
+  async function receive(packet, streamed) {
+    signal.throwIfAborted();
+    const pcm = new Float32Array(packet.pcm);
+    if (packet.sampleRate !== SAMPLE_RATE || !pcm.length) throw new Error("The engine returned invalid reading audio.");
+    if (pcm.length > SPEECH_SAMPLE_LIMIT - total) throw new Error("Recording exceeds five minutes. Read a shorter passage.");
+    chunks.push(pcm);
+    total += pcm.length;
+    onAudio(total / SAMPLE_RATE);
+    // Streamed packets schedule at most two one-second buffers ahead. The
+    // acknowledgement waits here when playback lags, bounding both workers'
+    // queues. Buffered section callers retain their single-source overlap.
+    const chunkSize = streamed ? SAMPLE_RATE : pcm.length;
+    const queueLimit = streamed ? 2 : 1;
+    for (let offset = 0; offset < pcm.length; offset += chunkSize) {
+      while (sources.length >= queueLimit) await sources[0].done;
+      signal.throwIfAborted();
+      if (context?.state !== "running") live = false;
+      if (!live) return;
+      try {
+        const samples = pcm.subarray(offset, offset + chunkSize);
+        const buffer = context.createBuffer(1, samples.length, SAMPLE_RATE);
+        buffer.copyToChannel(samples, 0);
+        const source = context.createBufferSource();
+        source.buffer = buffer;
+        source.connect(context.destination);
+        const entry = { source };
+        entry.done = new Promise((resolve) => {
+          entry.finish = (stop = false) => {
+            source.onended = null;
+            if (stop) {
+              try { source.stop(); } catch { /* already ended */ }
+            }
+            source.disconnect();
+            const index = sources.indexOf(entry);
+            if (index !== -1) sources.splice(index, 1);
+            resolve();
+          };
+          source.onended = () => entry.finish();
+        });
+        sources.push(entry);
+        const start = Math.max(context.currentTime || 0, nextStart);
+        source.start(start);
+        nextStart = start + samples.length / SAMPLE_RATE;
+        played = true;
+      } catch { releasePlayback(); }
+    }
   }
   try {
     try {
       context = createContext();
       if (context.state !== "running") void context.resume().catch(releasePlayback);
       context.onstatechange = () => {
-        if (context.state !== "running" && finishPlayback) releasePlayback();
+        if (context.state !== "running" && sources.length) releasePlayback();
       };
     } catch { live = false; }
     signal.addEventListener("abort", releasePlayback, { once: true });
     for (const [index, section] of sections.entries()) {
       signal.throwIfAborted();
       onProgress(index, sections.length);
-      const result = await synthesize(section);
+      let streamed = false;
+      const result = await synthesize(section, playWhileGenerating ? async (packet) => {
+        streamed = true;
+        await receive(packet, true);
+      } : undefined);
       signal.throwIfAborted();
-      const pcm = new Float32Array(result.pcm);
-      if (result.sampleRate !== SAMPLE_RATE || !pcm.length) throw new Error("The engine returned invalid reading audio.");
-      if (pcm.length > SAMPLE_LIMIT - total) throw new Error("Recording exceeds five minutes. Read a shorter passage.");
-      chunks.push(pcm);
-      total += pcm.length;
       elapsedMs += result.elapsedMs;
-      await playing;
-      signal.throwIfAborted();
-      if (context?.state !== "running") live = false;
-      if (live) {
-        try {
-          const buffer = context.createBuffer(1, pcm.length, SAMPLE_RATE);
-          buffer.copyToChannel(pcm, 0);
-          const source = context.createBufferSource();
-          source.buffer = buffer;
-          source.connect(context.destination);
-          playing = new Promise((resolve) => {
-            finishPlayback = () => {
-              source.onended = null;
-              source.disconnect();
-              finishPlayback = null;
-              resolve();
-            };
-            source.onended = finishPlayback;
-          });
-          source.start();
-          played = true;
-        } catch { releasePlayback(); }
-      }
+      if (!streamed) await receive(result, false);
     }
     onProgress(sections.length, sections.length);
-    await playing;
+    await Promise.all(sources.map((entry) => entry.done));
     signal.throwIfAborted();
-    const joined = new Float32Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      joined.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return { pcm: joined.buffer, sampleRate: SAMPLE_RATE, elapsedMs, played };
+    return { pcm: joinSpeech(chunks, total), sampleRate: SAMPLE_RATE, elapsedMs, played };
   } finally {
     signal.removeEventListener("abort", releasePlayback);
     releasePlayback();

@@ -1,0 +1,135 @@
+// Real page, Worker, OPFS and WebAudio. Only checkpoint construction and neural
+// inference are replaced with deterministic packets, so this needs no model.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import { serve } from "./serve.mjs";
+
+const siteDir = fileURLToPath(new URL("../", import.meta.url));
+const original = readFileSync(new URL("../engine-worker.js", import.meta.url), "utf8");
+const bindings = `} = {
+  default: async () => ({memory: new WebAssembly.Memory({initial: 1})}),
+  presets: () => "[]", preset_vector: () => new Float32Array(1024),
+  int8_route: () => "test", synthesis_languages: () => '["english"]',
+  WasmEngine: class {
+    text_row_ids() { return [0]; }
+    async synthesize_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
+      stage("fixture-start-" + text);
+      const cancelledByTest = text.startsWith("cancel");
+      for (let i = 0; i < (cancelledByTest ? 2 : 3); i++) {
+        await emit(new Float32Array());
+        await emit(new Float32Array(1920).fill((i % 3 + 1) / 8));
+      }
+      // Keep the requested cancellation race open until the actual Stop control
+      // arrives, without accumulating fake PCM or depending on browser speed.
+      while (cancelledByTest) await emit(new Float32Array());
+      stage("fixture-complete-" + text);
+    }
+  }
+};`;
+const modelBoundary = `async function handleMessage({ data }) {
+  if (data.type === "download") {
+    reply("download", {ok: true, requestId: data.requestId, files: {fttsq: {bytes: 32}, codec: {bytes: 4}}});
+    return;
+  }
+  if (data.type === "load") {
+    const root = await navigator.storage.getDirectory();
+    const handle = await root.getFileHandle("stream-fixture.bin", {create: true});
+    const access = await handle.createSyncAccessHandle();
+    access.write(new Uint8Array(32));
+    access.close();
+    coldLayout = {asset: "stream-fixture.bin", rowBase: 0, rowBytes: 4, rowCount: 8};
+    engine = new WasmEngine();
+    reply("load", {ok: true, requestId: data.requestId, threads: 1});
+    return;
+  }
+`;
+assert.equal(original.split("} = await import(PKG);").length, 2);
+assert.equal(original.split("async function handleMessage({ data }) {").length, 2);
+const workerBody = original.replace("} = await import(PKG);", bindings)
+  .replace("async function handleMessage({ data }) {", modelBoundary);
+
+const { server, port } = await serve({ siteDir, modelFiles: {} });
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+try {
+  for (const userAgent of [undefined, "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Version/18 Safari/604.1"]) {
+    const context = await browser.newContext(userAgent ? { userAgent } : {});
+    let workers = 0;
+    await context.route("**/engine-worker.js*", async (route) => {
+      workers++;
+      const response = await route.fetch();
+      await route.fulfill({ response, contentType: "text/javascript", body: workerBody });
+    });
+    await context.route("**/ftts_wasm_bg.wasm*", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, contentType: "application/wasm", body: Buffer.from([0,97,115,109,1,0,0,0]) });
+    });
+    await context.addInitScript(() => {
+      window.__testPlayback = [];
+      const start = AudioBufferSourceNode.prototype.start;
+      AudioBufferSourceNode.prototype.start = function (...args) {
+        window.__testPlayback.push(this.buffer.length);
+        return start.apply(this, args);
+      };
+    });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(`http://127.0.0.1:${port}/`);
+    await page.locator("#load-model").click();
+    await page.locator("#consent-yes").click();
+    try {
+      await page.waitForFunction(() => !document.getElementById("speak").disabled);
+    } catch (error) {
+      const state = await page.evaluate(() => ({
+        error: document.getElementById("error").textContent,
+        status: document.getElementById("dl-status").textContent,
+        stages: window.__fttsStages,
+      }));
+      throw new Error(JSON.stringify({ ...state, pageErrors: errors }), { cause: error });
+    }
+    const speak = async (text) => {
+      await page.locator("#text").fill(text);
+      await page.locator("#speak").click();
+    };
+    assert.equal(await page.locator("#play-while-generating").isChecked(), false);
+    await speak("first");
+    await page.waitForFunction(() => window.__fttsLastPcm?.length === 5760);
+    const previous = await page.locator("#player").getAttribute("src");
+    assert.equal(await page.evaluate(() => window.__testPlayback.length), 0,
+      "default playback waits for the completed recording");
+    await speak("cancel-buffered");
+    await page.waitForFunction(() => window.__fttsStages.includes("fixture-start-cancel-buffered"));
+    assert.equal(await page.evaluate(() => window.__testPlayback.length), 0);
+    await page.locator("#stop-synthesis").click();
+    await page.waitForFunction(() => !document.getElementById("speak").disabled &&
+      document.getElementById("stop-synthesis").classList.contains("hidden"));
+    assert.equal(await page.locator("#player").getAttribute("src"), previous);
+    assert.equal(await page.locator("#synth-status").textContent(), "Synthesis stopped.");
+    await page.locator("#play-while-generating").check();
+    await speak("cancel-live");
+    await page.waitForFunction(() => window.__testPlayback.length > 0);
+    assert.equal(await page.evaluate(() => window.__fttsStages.includes("fixture-complete-cancel-live")), false);
+    await page.locator("#stop-synthesis").click();
+    await page.waitForFunction(() => !document.getElementById("speak").disabled &&
+      document.getElementById("stop-synthesis").classList.contains("hidden"));
+    assert.equal(await page.locator("#player").getAttribute("src"), previous);
+    assert.equal(await page.locator("#load-model").isVisible(), false);
+    assert.equal(await page.locator("#synth-status").textContent(), "Synthesis stopped.");
+    await speak("after");
+    await page.waitForFunction((previous) => document.getElementById("player").src !== previous, previous);
+    assert.equal(workers, 1, "Stop must preserve the initialized worker and loaded model");
+    const samples = await page.evaluate(() => [
+      window.__fttsLastPcm.length, window.__fttsLastPcm[0],
+      window.__fttsLastPcm[1920], window.__fttsLastPcm[3840],
+    ]);
+    assert.deepEqual(samples, [5760, 0.125, 0.25, 0.375]);
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  console.log("ok: buffered default, live packet playback, Stop in both modes, and warm engine reuse through desktop and serial browser routes");
+} finally {
+  await browser.close();
+  server.close();
+}

@@ -12,6 +12,7 @@ function deferred() {
 function playback() {
   const buffers = [];
   const sources = [];
+  const startTimes = [];
   const started = [deferred(), deferred(), deferred()];
   const context = {
     state: "running", destination: {}, closed: false,
@@ -24,7 +25,9 @@ function playback() {
     createBufferSource() {
       const source = {
         connect() {}, disconnect() {},
-        start() {
+        stop() { source.stopped = true; },
+        start(at) {
+          startTimes.push(at);
           buffers.push([...source.buffer.samples]);
           sources.push(source);
           started[sources.length - 1]?.resolve();
@@ -34,7 +37,7 @@ function playback() {
     },
     async close() { this.closed = true; },
   };
-  return { context, buffers, sources, started };
+  return { context, buffers, sources, started, startTimes };
 }
 
 const packet = (...values) => ({ pcm: Float32Array.from(values).buffer, sampleRate: 24000, elapsedMs: 2 });
@@ -61,7 +64,8 @@ test("plays the first section before the second resolves and joins the exact sam
     text: "First. Second. Third.", signal: new AbortController().signal,
     createContext: () => audio.context,
     onProgress: (done, total) => progress.push([done, total]),
-    synthesize: (text) => {
+    synthesize: (text, emit) => {
+      assert.equal(emit, undefined, "default reading plays completed sentences even with streaming transport");
       requested.push(text);
       if (text === "Second.") { secondRequested.resolve(); return second.promise; }
       return text === "First." ? packet(0.25, 0.125) : packet(0.5);
@@ -128,13 +132,109 @@ test("a failed or oversized section stops playback and cannot publish a partial 
   }
 });
 
+test("live packets play before synthesis completes, bound queued audio, and preserve the final tail", async () => {
+  const audio = playback();
+  const secondQueued = deferred();
+  let completed = false;
+  const reading = readSections({
+    text: "One whole utterance.", split: false, playWhileGenerating: true, signal: new AbortController().signal,
+    createContext: () => audio.context, onProgress: noop,
+    synthesize: async (text, emit) => {
+      assert.equal(text, "One whole utterance.");
+      await emit(packet(0.25, -0.5));
+      await emit(packet(0.125));
+      secondQueued.resolve();
+      await emit(packet(-0.25));
+      completed = true;
+      return { sampleRate: 24000, elapsedMs: 7, streamed: true };
+    },
+  });
+  await secondQueued.promise;
+  assert.equal(completed, false);
+  assert.deepEqual(audio.buffers, [[0.25, -0.5], [0.125]]);
+  audio.sources[0].onended();
+  await audio.started[2].promise;
+  assert.deepEqual(audio.buffers, [[0.25, -0.5], [0.125], [-0.25]]);
+  assert.deepEqual(audio.startTimes, [0, 2 / 24000, 3 / 24000]);
+  audio.sources[1].onended();
+  audio.sources[2].onended();
+  const result = await reading;
+  assert.equal(completed, true);
+  assert.equal(result.played, true);
+  assert.equal(result.elapsedMs, 7);
+  assert.deepEqual([...new Float32Array(result.pcm)], [0.25, -0.5, 0.125, -0.25]);
+  assert.equal(audio.context.closed, true);
+});
+
+test("large live packets queue at most two seconds and Stop releases producer backpressure", async () => {
+  const audio = playback();
+  const stop = new AbortController();
+  let accepted = false;
+  const reading = readSections({
+    text: "Read.", split: false, playWhileGenerating: true, signal: stop.signal,
+    createContext: () => audio.context, onProgress: noop,
+    synthesize: async (text, emit) => {
+      await emit({ pcm: new Float32Array(24000 * 5).buffer, sampleRate: 24000 });
+      accepted = true;
+      return { elapsedMs: 1, streamed: true };
+    },
+  });
+  await audio.started[1].promise;
+  assert.equal(accepted, false);
+  assert.equal(audio.sources.length, 2);
+  assert.ok(audio.buffers.every((samples) => samples.length === 24000));
+  stop.abort();
+  await assert.rejects(reading, { name: "AbortError" });
+  assert.equal(accepted, false);
+  assert.ok(audio.sources.every((source) => source.stopped && source.onended === null));
+  assert.equal(audio.context.closed, true);
+});
+
+test("an interrupted audio device releases live backpressure and keeps the complete download", async () => {
+  const audio = playback();
+  const secondQueued = deferred();
+  const reading = readSections({
+    text: "Read.", split: false, playWhileGenerating: true, signal: new AbortController().signal,
+    createContext: () => audio.context, onProgress: noop,
+    synthesize: async (text, emit) => {
+      await emit(packet(0.25));
+      await emit(packet(0.5));
+      secondQueued.resolve();
+      await emit(packet(0.75));
+      return { elapsedMs: 1, streamed: true };
+    },
+  });
+  await secondQueued.promise;
+  audio.context.state = "suspended";
+  audio.context.onstatechange();
+  const result = await reading;
+  assert.deepEqual([...new Float32Array(result.pcm)], [0.25, 0.5, 0.75]);
+  assert.equal(audio.sources.length, 2);
+  assert.ok(audio.sources.every((source) => source.stopped));
+});
+
+test("an engine error after live audio never publishes a successful partial recording", async () => {
+  const audio = playback();
+  const reading = readSections({
+    text: "Read.", split: false, playWhileGenerating: true, signal: new AbortController().signal,
+    createContext: () => audio.context, onProgress: noop,
+    synthesize: async (text, emit) => {
+      await emit(packet(0.25));
+      throw new Error("frame cap reached");
+    },
+  });
+  await assert.rejects(reading, /frame cap reached/);
+  assert.equal(audio.sources[0].stopped, true);
+  assert.equal(audio.context.closed, true);
+});
+
 test("the page snapshots voice, language and seed across sections and publishes one complete replay", async () => {
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
   assert.ok(start >= 0 && end > start);
   const ui = {};
-  for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "player", "text",
+  for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = {
       style: {}, classList: { add: noop, remove: noop },
@@ -155,7 +255,7 @@ test("the page snapshots voice, language and seed across sections and publishes 
   const samples = [];
   const errors = [];
   const run = new Function("ui", "readSections", "call", "showError", "setWavBlob", "noop", "globalThis",
-    `const engineReady = true, engineOccupied = () => false, engineThreads = 1,
+    `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = false,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["french"], wavObjectUrl = () => "blob:final",
       pcmToWavBlob = (s) => [...s];
@@ -180,6 +280,47 @@ test("the page snapshots voice, language and seed across sections and publishes 
   ]);
   assert.deepEqual(samples, [[0.25, 0.5]]);
   assert.equal(replays, 0);
+});
+
+test("default single-utterance playback waits for complete audio even when the engine can stream", async () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf('ui.speak.addEventListener("click"');
+  const end = app.indexOf("// The enrollment script", start);
+  const ui = {};
+  for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
+    "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
+    ui[id] = {
+      style: {}, classList: { add: noop, remove: noop }, checked: false,
+      addEventListener: (type, fn) => { ui[id][type] = fn; },
+    };
+  }
+  Object.assign(ui.text, { value: "One whole utterance.", maxLength: 600 });
+  ui.language.value = "english";
+  ui.voice.value = "matt";
+  ui.seed.value = "0";
+  let plays = 0;
+  ui.player.play = async () => { plays++; };
+  const completion = deferred();
+  const published = [];
+  const run = new Function("ui", "call", "noop", "setWavBlob", "readSections", "showError", "globalThis",
+    `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
+      clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
+      requireSynthesisLanguage = (v) => v, supportedLanguages = ["english"], wavObjectUrl = () => "blob:final",
+      pcmToWavBlob = (s) => [...s];
+    let readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob, clonedVector;` + app.slice(start, end));
+  run(ui, (type, payload, transfer, emit) => {
+    assert.equal(type, "synthesize");
+    assert.equal(payload.text, "One whole utterance.");
+    assert.equal(emit, undefined);
+    return completion.promise;
+  }, noop, (samples) => published.push(samples), assert.fail, assert.fail, {});
+  const speech = ui.speak.click();
+  assert.equal(plays, 0);
+  assert.deepEqual(published, []);
+  completion.resolve(packet(0.25, 0.5));
+  await speech;
+  assert.equal(plays, 1);
+  assert.deepEqual(published, [[0.25, 0.5]]);
 });
 
 test("stopping a reading retires a generating worker and keeps a warm worker during playback alone", () => {

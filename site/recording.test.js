@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { createVoiceLibrary } from "./voice-library.js";
 import {
   createVoiceRecorder,
   RECORDING_SAMPLE_RATE,
@@ -428,7 +429,8 @@ function appSection(startMarker, endMarker) {
   return appSource.slice(start, end);
 }
 
-const controlsSource = appSection("// Keep readiness separate", "let worker = null;");
+const controlsSource = appSection("// Keep readiness separate", "let worker = null;") + "\n" +
+  appSection("function updateSavedVoiceControls()", "function showVoiceLibraryError(");
 const workerState = appSection("let worker = null;", "// The last line of defense");
 const retireSource = appSection("function retireWorker(", "function initializeWorker(");
 const clearSource = appSection('ui.clearCache.addEventListener("click"', "function pcmToWavBlob(");
@@ -437,7 +439,7 @@ const previewSource = appSection("async function clonedPreviewUrl(", "/// The pr
 function element() {
   const hidden = new Set(["hidden"]);
   return {
-    disabled: false, textContent: "", title: "", style: {}, click: null,
+    disabled: false, textContent: "", title: "", value: "", options: [], style: {}, click: null,
     addEventListener(type, fn) { this[type] = fn; },
     classList: {
       remove: (value) => hidden.delete(value),
@@ -449,11 +451,13 @@ function element() {
 
 function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
-    "speak", "record", "cloneRecording", "importVoice", "loadModel", "clearCache", "consentYes",
+    "speak", "playWhileGenerating", "record", "cloneRecording", "importVoice", "loadModel", "clearCache", "consentYes",
     "recordStatus", "dlStatus", "dlBar", "synthStatus",
+    "voice", "saveVoice", "savedVoices", "renameSavedVoice", "deleteSavedVoice",
   ].map((key) => [key, element()]));
   const errors = [];
-  const api = new Function("ui", "clearCache", "clearError", "showError",
+  const api = new Function("ui", "clearCache", "clearError", "showError", "createVoiceLibrary",
+    "let clonedVector = null;\n" +
     [controlsSource, workerState, retireSource, clearSource].join("\n") + "\n" +
     "return {" +
     "setReady(value) { engineReady = value; updateEngineControls(); }," +
@@ -462,7 +466,7 @@ function appFixture(clearCache = async () => {}) {
     "setRecording(value) { recordingState = value; updateEngineControls(); }," +
     "ready() { return engineReady; }" +
     "};",
-  )(ui, clearCache, () => {}, (error) => errors.push(error));
+  )(ui, clearCache, () => {}, (error) => errors.push(error), createVoiceLibrary);
   return { ui, errors, ...api };
 }
 
@@ -539,7 +543,7 @@ test("a preview reply cannot be cached under a replacement clone or revive readi
   const f = appFixture();
   let submitted, urlCalls = 0;
   const api = new Function("ui", "call", "URL", "pcmToWavBlob",
-    "PREVIEW_SENTENCE", "DEFAULT_SYNTHESIS_LANGUAGE",
+    "PREVIEW_SENTENCE", "DEFAULT_SYNTHESIS_LANGUAGE", "createVoiceLibrary",
     controlsSource + "\n" +
     "let clonedVector = new Float32Array([1]), clonedPreview = null, clonedName = 'one';\n" +
     "const activePreview = { synthesizing: false };\n" + previewSource + "\n" +
@@ -552,7 +556,7 @@ test("a preview reply cannot be cached under a replacement clone or revive readi
     "};",
   )(f.ui, (type, payload) => { submitted = payload; return response.promise; },
     { createObjectURL: () => { urlCalls += 1; return "blob:test"; }, revokeObjectURL() {} },
-    () => ({}), "preview", "english");
+    () => ({}), "preview", "english", createVoiceLibrary);
   api.setReady(true);
   const preview = api.preview();
   assert.equal(submitted.voiceVector[0], 1);
@@ -582,8 +586,9 @@ test("a worker watchdog invalidates readiness and late replies cannot revive rec
     reply(message) { this.onmessage({ data: { ...message, ok: true } }); }
   }
   const api = new Function("ui", "Worker", "setTimeout", "clearTimeout",
-    "recordStage", "clearStage", "updateLanguageChoices", "showError",
+    "recordStage", "clearStage", "updateLanguageChoices", "showError", "createVoiceLibrary",
     [
+      "let clonedVector = null;",
       controlsSource,
       appSection("let worker = null;", "// ── crash breadcrumbs"),
       appSection("function handleWorkerMessage(", "// A worker that dies"),
@@ -596,7 +601,7 @@ test("a worker watchdog invalidates readiness and late replies cannot revive rec
       };`,
     ].join("\n"),
   )(f.ui, TestWorker, (fn) => { timers.push(fn); return timers.length; },
-    () => {}, () => {}, () => {}, () => {}, assert.fail);
+    () => {}, () => {}, () => {}, () => {}, assert.fail, createVoiceLibrary);
   async function loadWorker() {
     const initialized = api.initializeWorker();
     const worker = workers.at(-1);

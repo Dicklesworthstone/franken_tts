@@ -1,0 +1,295 @@
+// Exercise the production worker and page protocol without model weights.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js";
+import { joinSpeech } from "./reading.js";
+
+const workerSource = readFileSync(new URL("./engine-worker.js", import.meta.url), "utf8")
+  .replace('import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";', "")
+  .replace("} = await import(PKG);", "} = dependencies;")
+  .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((yes) => { resolve = yes; });
+  return { promise, resolve };
+}
+
+async function workerFixture(generate, locks) {
+  const replies = [], waiting = [], timers = [];
+  let calls = 0;
+  const self = {
+    crossOriginIsolated: false,
+    postMessage(message, transfer) {
+      replies.push(message);
+      if (message.type === "synthesisChunk") assert.deepEqual(transfer, [message.pcm]);
+      for (const waiter of waiting) {
+        if (waiter.matches(message)) waiter.resolve(message);
+      }
+    },
+  };
+  class Engine {
+    text_row_ids() { return [7]; }
+    async synthesize_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
+      calls++;
+      assert.equal(rows.length, 4);
+      assert.equal(language, "english");
+      return generate(text, emit);
+    }
+  }
+  const navigator = {
+    userAgent: "serial-worker-test",
+    locks,
+    storage: { async getDirectory() {
+      return { async getFileHandle() {
+        return { async createSyncAccessHandle() {
+          return { getSize: () => 32, read: (view) => view.length, close() {} };
+        } };
+      } };
+    } },
+  };
+  const evaluate = new AsyncFunction(
+    "dependencies", "self", "navigator", "WebAssembly", "fetch", "URL", "performance", "console",
+    "engineSynthesisLanguages", "requireSynthesisLanguage", "setTimeout", "clearTimeout",
+    workerSource + `
+      engine = new WasmEngine();
+      coldLayout = { asset: "test.fttsq", rowBase: 0, rowBytes: 4, rowCount: 8 };
+      return {
+        request(data) { self.onmessage({ data }); return queue; },
+        send(data) { self.onmessage({ data }); },
+      };`,
+  );
+  const worker = await evaluate({
+    WasmEngine: Engine,
+    default: async () => ({ memory: { buffer: new ArrayBuffer(8) } }),
+    presets: () => "[]", preset_vector: () => new Float32Array(1024),
+    int8_route: () => "test", synthesis_languages: () => '["english"]',
+  }, self, navigator, { compileStreaming: async () => ({}) }, async () => ({}), URL,
+  performance, { error() {} }, engineSynthesisLanguages, requireSynthesisLanguage,
+  (fn, ms) => {
+    if (ms < 60_000) return setTimeout(fn, ms);
+    const timer = { fn, ms, active: true };
+    timers.push(timer);
+    return timer;
+  }, (timer) => {
+    if (typeof timer?.fn === "function") timer.active = false;
+    else clearTimeout(timer);
+  });
+  await worker.request({ type: "init", requestId: 0 });
+  assert.equal(replies.find((reply) => reply.type === "init").streaming, true);
+  return {
+    ...worker, replies, timers, get calls() { return calls; },
+    waitFor(matches) {
+      const received = replies.find(matches);
+      if (received) return Promise.resolve(received);
+      return new Promise((resolve) => waiting.push({ matches, resolve }));
+    },
+  };
+}
+
+const request = (id, text = "test") => ({ type: "synthesize", requestId: id, text, stream: true });
+const ack = (id, index, ok = true) => ({ type: "synthesisAck", requestId: id, packetIndex: index, ok });
+const packetFor = (id, index) => (reply) => reply.type === "synthesisChunk" &&
+  reply.requestId === id && reply.packetIndex === index;
+const resultFor = (worker, id) => worker.replies.find((reply) => reply.type === "synthesize" && reply.requestId === id);
+
+test("worker delivers the first packet early and waits for each exact acknowledgement including the tail", async () => {
+  let reached = 0;
+  const worker = await workerFixture(async (text, emit) => {
+    for (const samples of [[0.25, -0.5], [0.125], [-0.25]]) {
+      reached++;
+      await emit(Float32Array.from(samples));
+    }
+  });
+  const finished = worker.request(request(1));
+  const first = await worker.waitFor(packetFor(1, 0));
+  assert.deepEqual([...new Float32Array(first.pcm)], [0.25, -0.5]);
+  assert.equal(resultFor(worker, 1), undefined);
+  worker.send(ack(99, 0));
+  worker.send(ack(1, 1));
+  await tick();
+  assert.equal(reached, 1);
+  worker.send(ack(1, 0));
+  await worker.waitFor(packetFor(1, 1));
+  assert.equal(reached, 2);
+  worker.send(ack(1, 1));
+  await worker.waitFor(packetFor(1, 2));
+  worker.send(ack(1, 2));
+  await finished;
+  assert.equal(resultFor(worker, 1).ok, true);
+  assert.equal(resultFor(worker, 1).packetCount, 3);
+  assert.equal(resultFor(worker, 1).pcm, undefined);
+  assert.ok(worker.timers.every((timer) => !timer.active));
+});
+
+test("cancellation releases a waiting packet and the same engine accepts the next utterance", async () => {
+  const worker = await workerFixture(async (text, emit) => {
+    await emit(Float32Array.of(0.25));
+    if (text === "cancel") assert.fail("a cancelled packet must not resume generation");
+  });
+  const stopped = worker.request(request(1, "cancel"));
+  await worker.waitFor(packetFor(1, 0));
+  worker.send({ type: "cancelSynthesis", requestId: 1 });
+  await stopped;
+  assert.equal(resultFor(worker, 1).cancelled, true);
+  assert.equal(resultFor(worker, 1).ok, false);
+  const next = worker.request(request(2));
+  await worker.waitFor(packetFor(2, 0));
+  worker.send(ack(1, 0));
+  worker.send({ type: "cancelSynthesis", requestId: 1 });
+  await tick();
+  assert.equal(resultFor(worker, 2), undefined);
+  worker.send(ack(2, 0));
+  await next;
+  assert.equal(resultFor(worker, 2).ok, true);
+  assert.equal(worker.calls, 2);
+});
+
+test("an empty frame update yields a task so serial builds cancel before the first PCM packet", async () => {
+  let continued = false;
+  const worker = await workerFixture(async (text, emit) => {
+    await emit(new Float32Array());
+    continued = true;
+  });
+  const stopped = worker.request(request(1));
+  setTimeout(() => worker.send({ type: "cancelSynthesis", requestId: 1 }), 0);
+  await stopped;
+  assert.equal(continued, false);
+  assert.equal(resultFor(worker, 1).cancelled, true);
+  assert.equal(worker.replies.some((reply) => reply.type === "synthesisChunk"), false);
+});
+
+test("Stop aborts a cold-row cache lock wait without discarding the warm engine", async () => {
+  const waiting = deferred();
+  let blocked = true;
+  const locks = {
+    request(name, { signal }, operation) {
+      assert.equal(name, "ftts-model-cache");
+      if (!blocked) return operation();
+      waiting.resolve();
+      return new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    },
+  };
+  const worker = await workerFixture(async (text, emit) => emit(Float32Array.of(0.25)), locks);
+  const cancelled = worker.request(request(1));
+  await waiting.promise;
+  worker.send({ type: "cancelSynthesis", requestId: 1 });
+  await cancelled;
+  assert.equal(worker.calls, 0);
+  assert.equal(resultFor(worker, 1).cancelled, true);
+  blocked = false;
+  const recovered = worker.request(request(2));
+  await worker.waitFor(packetFor(2, 0));
+  worker.send(ack(2, 0));
+  await recovered;
+  assert.equal(worker.calls, 1);
+  assert.equal(resultFor(worker, 2).ok, true);
+});
+
+test("consumer refusal and abandoned-consumer timeout fail the utterance and release the worker queue", async () => {
+  const worker = await workerFixture(async (text, emit) => emit(Float32Array.of(0.25)));
+  const refused = worker.request(request(1));
+  await worker.waitFor(packetFor(1, 0));
+  worker.send({ ...ack(1, 0, false), error: "audio output failed" });
+  await refused;
+  assert.match(resultFor(worker, 1).error, /audio output failed/);
+  const abandoned = worker.request(request(2));
+  await worker.waitFor(packetFor(2, 0));
+  const timer = worker.timers.at(-1);
+  assert.ok(timer.ms >= 60_000);
+  timer.fn();
+  await abandoned;
+  assert.match(resultFor(worker, 2).error, /stopped responding/);
+  assert.equal(timer.active, false);
+  const recovered = worker.request(request(3));
+  await worker.waitFor(packetFor(3, 0));
+  worker.send(ack(3, 0));
+  await recovered;
+  assert.equal(resultFor(worker, 3).ok, true);
+});
+
+const appSource = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+function section(begin, end) {
+  const first = appSource.indexOf(begin), last = appSource.indexOf(end, first);
+  assert.ok(first >= 0 && last > first, begin);
+  return appSource.slice(first, last);
+}
+
+function pageFixture(onPacket, sampleLimit = 16) {
+  const messages = [], retired = [];
+  const worker = { postMessage: (message) => messages.push(message) };
+  const evaluate = new Function("worker", "SPEECH_SAMPLE_LIMIT", "joinSpeech", "onPacket", "retired", `
+    const pending = new Map(), CALL_CEILINGS_MS = {}, engineStreaming = true;
+    let requestCounter = 0, readingController = null;
+    const ui = { synthBar: { style: {} }, synthStatus: {}, dlStatus: {} };
+    const recordStage = () => {}, clearStage = () => {}, retireWorker = error => retired.push(error);
+    ${section("function call(", "// ── crash breadcrumbs")}
+    ${section("function handleWorkerMessage(", "// A worker that dies")}
+    ${section("function stopSynthesis()", "ui.stopSynthesis.addEventListener")}
+    return {
+      speak: () => call("synthesize", {}, [], onPacket),
+      receive: receiveSynthesisChunk, reply: data => handleWorkerMessage({data}),
+      stop: stopSynthesis, pending,
+    };`);
+  return { ...evaluate(worker, sampleLimit, joinSpeech, onPacket, retired), messages, retired };
+}
+
+const chunk = (id, index, samples) => ({
+  type: "synthesisChunk", requestId: id, packetIndex: index,
+  pcm: Float32Array.from(samples).buffer, sampleRate: 24000,
+});
+const complete = (id, count) => ({ type: "synthesize", requestId: id, ok: true, streamed: true, packetCount: count });
+
+test("page withholds the acknowledgement until playback accepts the packet and refuses duplicate audio", async () => {
+  const ready = deferred();
+  const played = [];
+  const page = pageFixture(async (packet) => { played.push(packet); await ready.promise; });
+  const output = page.speak();
+  const receiving = page.receive(chunk(1, 0, [0.25]));
+  assert.equal(page.messages.length, 1);
+  ready.resolve();
+  await receiving;
+  assert.deepEqual(page.messages.at(-1), ack(1, 0));
+  await page.receive(chunk(1, 0, [0.5]));
+  assert.equal(page.messages.at(-1).ok, false);
+  page.reply(complete(1, 1));
+  await assert.rejects(output, /out of order/);
+  assert.equal(played.length, 1);
+});
+
+test("page collects exact PCM for previews, bounds retained samples, and ignores stale utterances", async () => {
+  const page = pageFixture(undefined, 3);
+  const first = page.speak();
+  await page.receive(chunk(1, 0, [0.25, -0.5]));
+  await page.receive(chunk(1, 1, [0.125]));
+  page.reply(complete(1, 2));
+  assert.deepEqual([...new Float32Array((await first).pcm)], [0.25, -0.5, 0.125]);
+  const second = page.speak();
+  await page.receive(chunk(1, 2, [0.75]));
+  await page.receive(chunk(2, 0, [0.5, 0.25]));
+  await page.receive(chunk(2, 1, [0.125, -0.5]));
+  assert.equal(page.messages.at(-1).ok, false);
+  page.reply(complete(2, 2));
+  await assert.rejects(second, /exceeds five minutes/);
+});
+
+test("page cancellation stops playback immediately and rejects a racing success without retiring the warm engine", async () => {
+  const ready = deferred();
+  const page = pageFixture(() => ready.promise);
+  const output = page.speak();
+  const receiving = page.receive(chunk(1, 0, [0.25]));
+  page.stop();
+  assert.deepEqual(page.messages.at(-1), { type: "cancelSynthesis", requestId: 1 });
+  ready.resolve();
+  await receiving;
+  assert.equal(page.messages.at(-1).ok, false);
+  page.reply(complete(1, 1));
+  await assert.rejects(output, { name: "AbortError" });
+  assert.equal(page.retired.length, 0);
+  assert.equal(page.pending.size, 0);
+});
