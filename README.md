@@ -255,9 +255,10 @@ selecting a mode alone does not certify cross-platform audio identity.
 
 `ftts talk` keeps a warm model and accepts NDJSON operations on stdin. A first
 `say` chunk with `continue:true` can hold an unfinished word until more text
-arrives. `flush` also starts speech when the entire first chunk is withheld,
-including CJK text without spaces; `cancel` discards that pending text even
-before synthesis starts.
+arrives. Chinese and Japanese clauses can start synthesis as soon as a clause
+mark such as `。`, `，`, or `、` follows the text. The tokenizer keeps the mark with
+the following chunk. `flush` releases the last phrase, including unpunctuated
+text without spaces. `cancel` discards pending text even before synthesis starts.
 
 The session retains at most **64 contexts**. Context and correlation identifiers
 are limited to **256 UTF-8 bytes**, voice names or paths to **4096 bytes**, and a

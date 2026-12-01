@@ -558,56 +558,59 @@ fn open_audio_channel(pcm_out: Option<&PathBuf>) -> Result<AudioChannel, FttsErr
     }
 }
 
-/// Emit only at a boundary shared by the official and native Qwen pre-tokenizers.
-fn split_tail(text: &str) -> (&str, &str) {
-    let mut characters = text.char_indices().rev().peekable();
-    while let Some((offset, character)) = characters.next() {
-        let Some(&(_, previous)) = characters.peek() else {
-            break;
-        };
-        let stable = match character {
-            // Punctuation can prefix the NEXT word or merge with more punctuation.
-            // A newline can join preceding punctuation. Before either, cut only
-            // after a character known to finish a letter or digit piece in both regexes.
-            '\r' | '\n' | '。' | '、' | '，' | '！' | '？' | '；' | '：' => {
-                previous.is_ascii_alphanumeric()
-                    || matches!(
-                        previous,
-                        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' // Han
-                            | '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' // Kana
-                            | '\u{ac00}'..='\u{d7a3}' // Hangul syllables
-                    )
-            }
-            // Retain the whole separator run: Qwen can merge spaces, tabs and
-            // line endings, and a leading separator can belong to the next word.
-            _ => character.is_whitespace() && !previous.is_whitespace(),
-        };
-        if stable {
-            return text.split_at(offset);
+/// Both Qwen regexes end a letter/number piece before these clause marks, but can
+/// attach the mark to the *next* word. Keep the mark with the withheld suffix.
+fn cjk_clause_mark(character: char) -> bool {
+    matches!(character, '。' | '、' | '，' | '！' | '？' | '；' | '：')
+}
+
+/// Common Han, kana and Hangul letters, or an ASCII word/number in mixed text.
+/// A punctuation run must stay together. Combining marks are conservative here
+/// because the official and native Qwen regexes classify them differently.
+fn clause_word_end(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+            | '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{ac00}'..='\u{d7a3}')
+}
+
+fn split_tail<'a>(text: &'a str, tokenizer: &QwenTokenizer) -> (&'a str, &'a str) {
+    let cut = text.char_indices().rev().find_map(|(at, character)| {
+        if !(character.is_whitespace() || cjk_clause_mark(character)) {
+            return None;
         }
-    }
-    ("", text)
+        let previous = text[..at].chars().next_back()?;
+        let safe = if cjk_clause_mark(character) || matches!(character, '\r' | '\n') {
+            clause_word_end(previous)
+        } else {
+            !previous.is_whitespace()
+        };
+        // Keep an entire whitespace run with the following text. Splitting a
+        // multi-space BPE token also changes IDs at the next append.
+        (safe && !tokenizer.added_token_spans_separator(character)).then_some(at)
+    });
+    text.split_at(cut.unwrap_or(0))
 }
 
 /// Keep literal pronunciation matches intact across incremental input. The final
 /// word is still provisional (including NFC composition with a later combining
-/// mark), so scan only through its preceding whitespace. A possible longer rule
+/// mark), so scan only through its latest separator. A possible longer rule
 /// holds its entire prefix; a selected rule is consumed atomically and its spoken
 /// replacement is never scanned again.
 ///
-/// A safe cut is an unchanged ASCII space after non-whitespace *spoken* text.
+/// Cut before a literal space or East Asian clause mark after stable *spoken* text.
 /// This keeps the complete separator with the next word, including when a rule
 /// consumes spaces or inserts trailing spaces. Other whitespace stays buffered
 /// until such a boundary or an explicit flush. The original bytes are retained
 /// for the tokenizer's normalization trace and for retryable input refusals.
 fn split_pronunciation_tail<'a>(
     text: &'a str,
+    tokenizer: &QwenTokenizer,
     normalization: &ftts_core::NormalizationOptions,
 ) -> Result<(&'a str, &'a str), FttsError> {
     if normalization.mode != ftts_core::NormalizationMode::LocaleAware
         || normalization.pronunciation_lexicon.is_empty()
     {
-        return Ok(split_tail(text));
+        return Ok(split_tail(text, tokenizer));
     }
     let baseline = ftts_core::NormalizationOptions::default();
     let nfc = ftts_model_qwen::tokenizer::normalize_text_bounded(
@@ -620,12 +623,12 @@ fn split_pronunciation_tail<'a>(
     let stable_end = nfc
         .char_indices()
         .rev()
-        .find(|(_, character)| character.is_whitespace())
+        .find(|(_, character)| character.is_whitespace() || cjk_clause_mark(*character))
         .map_or(0, |(at, character)| at + character.len_utf8());
     let stable = &nfc[..stable_end];
     let mut cursor = 0;
     let mut cut = 0;
-    let mut spoken_ends_in_word = false;
+    let mut last_spoken = None;
     while cursor < stable.len() {
         let remainder = &stable[cursor..];
         let mut selected: Option<&ftts_core::PronunciationEntry> = None;
@@ -650,22 +653,24 @@ fn split_pronunciation_tail<'a>(
         }
         if let Some(entry) = selected {
             if let Some(last) = entry.spoken.chars().last() {
-                spoken_ends_in_word = !last.is_whitespace();
+                last_spoken = Some(last);
             }
             cursor += entry.surface.len();
         } else {
             let character = remainder.chars().next().expect("nonempty remainder");
-            if character == ' ' && spoken_ends_in_word {
+            let safe = (character == ' ' && last_spoken.is_some_and(|c| !c.is_whitespace()))
+                || (cjk_clause_mark(character) && last_spoken.is_some_and(clause_word_end));
+            if safe && !tokenizer.added_token_spans_separator(character) {
                 cut = cursor;
             }
-            spoken_ends_in_word = !character.is_whitespace();
+            last_spoken = Some(character);
             cursor += character.len_utf8();
         }
     }
     original_pronunciation_split(text, &nfc, cut, &baseline)
 }
 
-/// NFC can change byte offsets before a separator. Map the unchanged space by
+/// NFC can change byte offsets before a separator. Map the unchanged mark or space by
 /// ordinal and verify the exact prefix instead of applying a normalized offset
 /// to the original UTF-8 text. A nonmatching map conservatively withholds it all.
 fn original_pronunciation_split<'a>(
@@ -677,8 +682,9 @@ fn original_pronunciation_split<'a>(
     if cut == 0 {
         return Ok(("", text));
     }
-    let spaces_before_cut = nfc[..cut].bytes().filter(|byte| *byte == b' ').count();
-    let Some((original_cut, _)) = text.match_indices(' ').nth(spaces_before_cut) else {
+    let separator = nfc[cut..].chars().next().expect("cut precedes a separator");
+    let ordinal = nfc[..cut].matches(separator).count();
+    let Some((original_cut, _)) = text.match_indices(separator).nth(ordinal) else {
         return Ok(("", text));
     };
     let prefix = ftts_model_qwen::tokenizer::normalize_text_bounded(
@@ -1561,7 +1567,7 @@ fn route(
                                     }
                                 };
                                 let (head, tail) = if keep_open {
-                                    match split_pronunciation_tail(&combined, normalization) {
+                                    match split_pronunciation_tail(&combined, tokenizer, normalization) {
                                         Ok(parts) => parts,
                                         Err(error) => {
                                             emit(
@@ -1636,7 +1642,7 @@ fn route(
                                 };
                                 let (head_owned, tail) = if keep_open {
                                     let (head, tail) =
-                                        match split_pronunciation_tail(&combined, normalization) {
+                                        match split_pronunciation_tail(&combined, tokenizer, normalization) {
                                             Ok(parts) => parts,
                                             Err(error) => {
                                                 emit(
@@ -2062,11 +2068,15 @@ mod tests {
     /// cross-character merges. In particular, splitting `tony` or a space from its
     /// following word must change these IDs and fail the equality gate below.
     fn pronunciation_tokenizer() -> QwenTokenizer {
-        merge_sensitive_tokenizer(ftts_model_qwen::tokenizer::TokenizerRegex::Official)
+        continuation_tokenizer(
+            ftts_model_qwen::tokenizer::TokenizerRegex::Official,
+            r#"{"added_tokens_decoder":{}}"#,
+        )
     }
 
-    fn merge_sensitive_tokenizer(
-        mode: ftts_model_qwen::tokenizer::TokenizerRegex,
+    fn continuation_tokenizer(
+        regex: ftts_model_qwen::tokenizer::TokenizerRegex,
+        config: &str,
     ) -> QwenTokenizer {
         let mut vocab: serde_json::Map<String, Value> = (0..512)
             .filter_map(|value| char::from_u32(value).map(|character| (character, value)))
@@ -2079,15 +2089,18 @@ mod tests {
             ("to", "n"),
             ("ton", "y"),
             ("Ġ", "Ġ"),
-            ("ĠĠ", "Ġ"),
-            ("!", "!"),
-            ("!!", "Ċ"),
-            ("ã", "Ģ"),
-            ("ãĢ", "Ĥ"), // UTF-8 bytes of U+3002 IDEOGRAPHIC FULL STOP
-            ("ãĢĤ", "ä"),
             ("a", "b"),
             ("ab", "c"),
             ("g", "o"),
+            ("ã", "Ģ"),
+            ("ãĢ", "Ĥ"),        // 。
+            ("æ", "Ĺ"),
+            ("æĹ", "¥"),         // 日
+            ("ãĢĤ", "æĹ¥"),    // 。日 must stay in one regex piece
+            ("ĠĠ", "Ġ"),
+            ("!", "!"),
+            ("!!", "Ċ"),
+            ("ãĢĤ", "ä"),
         ];
         let mut merges = String::from("#version: 0.2\n");
         for (index, (left, right)) in pairs.iter().enumerate() {
@@ -2098,9 +2111,9 @@ mod tests {
             ftts_model_qwen::tokenizer::TokenizerFiles {
                 vocab_json: &Value::Object(vocab).to_string(),
                 merges_txt: &merges,
-                tokenizer_config_json: r#"{"added_tokens_decoder":{}}"#,
+                tokenizer_config_json: config,
             },
-            mode,
+            regex,
         )
         .expect("real tokenizer with merge-sensitive byte fixtures")
     }
@@ -2118,7 +2131,7 @@ mod tests {
             let (head, next_tail) = if index + 1 == chunks.len() {
                 (combined.as_str(), "")
             } else {
-                split_pronunciation_tail(&combined, options).unwrap()
+                split_pronunciation_tail(&combined, tokenizer, options).unwrap()
             };
             if !head.is_empty() {
                 spoken.push_str(
@@ -2142,7 +2155,7 @@ mod tests {
         use ftts_model_qwen::tokenizer::TokenizerRegex;
         let options = ftts_core::NormalizationOptions::default();
         for mode in [TokenizerRegex::Official, TokenizerRegex::Native] {
-            let tokenizer = merge_sensitive_tokenizer(mode);
+            let tokenizer = continuation_tokenizer(mode, r#"{"added_tokens_decoder":{}}"#);
             for text in [
                 "Hello   world!!\nNext\r\nline",
                 "go。中。你好，世界！真的？",
@@ -2229,19 +2242,69 @@ mod tests {
     }
 
     #[test]
+    fn cjk_clauses_start_before_flush_and_match_whole_tokenization() {
+        use ftts_model_qwen::tokenizer::TokenizerRegex;
+        for mode in [TokenizerRegex::Official, TokenizerRegex::Native] {
+            let tokenizer = continuation_tokenizer(mode, r#"{"added_tokens_decoder":{}}"#);
+            let plain = ftts_core::NormalizationOptions::default();
+            assert_eq!(split_tail("你好。", &tokenizer), ("你好", "。"));
+            assert_eq!(split_tail("中。日本、", &tokenizer), ("中。日本", "、"));
+            assert_eq!(split_tail("まだ", &tokenizer), ("", "まだ"));
+            // The fixture has a cross-character 。日 merge. Releasing 。 early
+            // changes a real BPE ID even though the decoded text is identical.
+            assert_ne!(
+                tokenizer.encode("。日").unwrap(),
+                [tokenizer.encode("。").unwrap(), tokenizer.encode("日").unwrap()].concat(),
+            );
+            for options in [&plain, &pronunciation_options(&[("中国。日本", "両国")])] {
+                for text in [
+                    "你好。日本、東京です！",
+                    "中国。日本，明天？好的。",
+                    "한글。日本語！？続き",
+                    "先頭。。日本：説明；完了",
+                    "東京  日本。日本",
+                ] {
+                    let chunks: Vec<_> = text.char_indices()
+                        .map(|(index, c)| &text[index..index + c.len_utf8()])
+                        .collect();
+                    let (spoken, ids) = chunked_pronunciation(&tokenizer, options, &chunks);
+                    let (whole, _) = tokenizer.encode_with_normalization(text, options).unwrap();
+                    assert_eq!(ids, whole, "{mode}: {text}, {spoken}");
+                    for (split, _) in text.char_indices() {
+                        let (_, ids) = chunked_pronunciation(
+                            &tokenizer, options, &[&text[..split], &text[split..]],
+                        );
+                        assert_eq!(ids, whole, "{mode}: {text} at {split}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tokenizer_added_token_can_span_a_clause_separator() {
+        let tokenizer = continuation_tokenizer(
+            ftts_model_qwen::tokenizer::TokenizerRegex::Official,
+            r#"{"added_tokens_decoder":{"700":{"content":"中。日","special":true}}}"#,
+        );
+        assert_eq!(split_tail("中。", &tokenizer), ("", "中。"));
+        assert_eq!(tokenizer.encode("中。日").unwrap(), [700]);
+    }
+
+    #[test]
     fn pronunciation_holds_ambiguous_phrases_but_releases_a_stable_prefix() {
         let options = pronunciation_options(&[("New", "old"), ("New York", "NY")]);
         assert_eq!(
-            split_pronunciation_tail("go New ", &options).unwrap(),
+            split_pronunciation_tail("go New ", &pronunciation_tokenizer(), &options).unwrap(),
             ("go", " New ")
         );
         assert_eq!(
-            split_pronunciation_tail(" New York now ", &options).unwrap(),
+            split_pronunciation_tail(" New York now ", &pronunciation_tokenizer(), &options).unwrap(),
             (" New York now", " ")
         );
         let options = pronunciation_options(&[(" New York", "NY")]);
         assert_eq!(
-            split_pronunciation_tail("to New ", &options).unwrap(),
+            split_pronunciation_tail("to New ", &pronunciation_tokenizer(), &options).unwrap(),
             ("", "to New "),
             "a source space consumed by a pronunciation cannot be a BPE seam"
         );
@@ -2251,7 +2314,7 @@ mod tests {
     fn pronunciation_split_preserves_raw_unicode_and_noncascading_trace() {
         let options = pronunciation_options(&[("Café au lait", "GPU"), ("GPU", "gee")]);
         let raw = "Cafe\u{301} au lait now ";
-        let (head, tail) = split_pronunciation_tail(raw, &options).unwrap();
+        let (head, tail) = split_pronunciation_tail(raw, &pronunciation_tokenizer(), &options).unwrap();
         assert_eq!(head, "Cafe\u{301} au lait now");
         assert_eq!(tail, " ");
         let normalized = ftts_model_qwen::tokenizer::normalize_text(head, &options).unwrap();
@@ -2276,8 +2339,8 @@ mod tests {
             Err(FttsError::Input(message)) if message.contains("65536-byte limit")
         ));
         assert_eq!(
-            split_pronunciation_tail("a b", &ftts_core::NormalizationOptions::default()).unwrap(),
-            split_tail("a b"),
+            split_pronunciation_tail("a b", &tokenizer, &ftts_core::NormalizationOptions::default()).unwrap(),
+            split_tail("a b", &tokenizer),
             "sessions without rules retain their existing chunk schedule"
         );
     }
@@ -2285,7 +2348,7 @@ mod tests {
     #[test]
     fn flush_releases_an_idle_partial_word_and_preserves_the_client_operation() {
         // A boundary-free first chunk has not started inference yet.
-        let (head, saved_tail) = split_tail("Hello");
+        let (head, saved_tail) = split_tail("Hello", &pronunciation_tokenizer());
         assert!(head.is_empty());
         assert_eq!(saved_tail, "Hello");
         let flush = json!({"op": "flush", "context": "c", "id": "flush-1"});
@@ -2792,6 +2855,19 @@ mod tests {
                 .iter()
                 .any(|event| event["event"] == "ack" && event["id"] == "clear")
         );
+    }
+
+    #[test]
+    fn live_cjk_clause_starts_synthesis_before_flush() {
+        let (events, jobs, _) = run_router_script(vec![
+            json!({"op":"open", "context":"c"}),
+            json!({"op":"say", "context":"c", "text":"中", "continue":true}),
+            json!({"op":"say", "context":"c", "text":"。", "continue":true}),
+            json!({"op":"cancel", "context":"c"}),
+            json!({"op":"shutdown"}),
+        ]);
+        assert_eq!(jobs, [("中".to_owned(), 0, 11)]);
+        assert!(!events.iter().any(|event| event["event"] == "session_error"));
     }
 
     #[test]
