@@ -21,6 +21,22 @@ The share sheet offers **Share the complete voice pack** for imported packs. Thi
 exports the original bytes, including any reference speech, transcript, and
 enrollment metadata. The picture card remains an embedding-only export.
 
+## Listen while generating
+
+Enable **Listen while generating** before synthesis to hear decoded audio as soon as the
+first packet arrives. The player holds at most two seconds of queued audio and applies
+backpressure when generation is faster than playback. Long utterances retain their pauses,
+selected language, and complete imported voice conditioning across text chunks.
+
+Live mode plays raw engine output and skips the final denoising and mastering pass. The
+completed recording uses those same samples, so replay and exports match the live speech.
+The app waits for playback to finish before adding the completed recording to history;
+Stop cancels generation and playback without saving an incomplete recording. Interrupted
+or stalled audio output releases the generator and reports an error.
+
+Completed-audio synthesis remains the default. Live delivery timings do not recalibrate
+its synthesis-time estimates because audio-device backpressure changes the elapsed time.
+
 ## Building
 
 ```bash

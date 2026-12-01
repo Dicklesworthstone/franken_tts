@@ -455,6 +455,10 @@ final class LabModel {
     var utteranceExternalRevision = 0
     var seed: UInt64 = 0
     var synthesisLanguage: SynthesisLanguage = .english
+    var listenWhileGenerating = false
+    var isLivePlaybackActive = false
+    var livePlaybackStarted = false
+    var livePlaybackDraining = false
 
     var isSynthesizing = false
     /// True while Voice Lab owns the engine for an all-voice comparison run.
@@ -481,6 +485,7 @@ final class LabModel {
     /// describe the audio the user actually hears, not whichever tile they tapped later.
     var lastAudioVoiceLabel: String?
     var lastRealTimeFactor: Double?
+    var lastAudioWasLive = false
     var lastProfile: SynthesisProfile?
     var synthesisChunkIndex = 1
     var synthesisChunkCount = 1
@@ -501,6 +506,7 @@ final class LabModel {
     private var cancellationRequested = false
     private var synthesisTask: Task<Void, Never>?
     private var playbackPreparation: Task<Void, Error>?
+    @ObservationIgnored private var livePlayback: LiveSpeechPlayer?
     private var completedSynthesisFrames: UInt64 = 0
     private var engineWarmTask: Task<Void, Error>?
     private var backgroundEvictionTask: Task<Void, Never>?
@@ -589,6 +595,7 @@ final class LabModel {
         guard canSynthesizeFromCommand else { return }
         let text = self.text
         let language = synthesisLanguage
+        let listenLive = listenWhileGenerating
         let chunks = UtteranceChunker.split(text)
         guard !chunks.isEmpty else { return }
         let speaker: [Float]
@@ -611,6 +618,9 @@ final class LabModel {
         if warmTask == nil { progressGeneration &+= 1 }
         let progressRun = progressGeneration
         cancellationRequested = false
+        isLivePlaybackActive = listenLive
+        livePlaybackStarted = false
+        livePlaybackDraining = false
         completedSynthesisFrames = 0
         synthesisChunkIndex = 1
         synthesisChunkCount = chunks.count
@@ -633,15 +643,18 @@ final class LabModel {
                 guard let self else { return }
                 self.synthesisSeconds = max(
                     0, ProcessInfo.processInfo.systemUptime - runStartedAt)
-                self.estimatedRemainingSeconds = self.eta.remainingSeconds(
-                    at: self.synthesisSeconds
-                )
+                self.estimatedRemainingSeconds = listenLive ? nil
+                    : self.eta.remainingSeconds(at: self.synthesisSeconds)
             }
         }
         // The screen must not sleep mid-run: suspension kills a minutes-long synthesis.
         UIApplication.shared.isIdleTimerDisabled = true
         synthesisTask = Task {
             defer {
+                livePlayback?.cancel()
+                livePlayback = nil
+                isLivePlaybackActive = false
+                livePlaybackDraining = false
                 synthesisTask = nil
                 ticker.invalidate()
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -663,6 +676,14 @@ final class LabModel {
                 }
                 isEngineWarm = true
                 isLoadingModel = false
+                let live: LiveSpeechPlayer?
+                if listenLive {
+                    live = try LiveSpeechPlayer()
+                } else {
+                    live = nil
+                }
+                livePlayback = live
+                isLivePlaybackActive = live != nil
                 let denoiseAvailable = await engine.denoiseAvailable
                 var pcm: [Float] = []
                 var aggregateProfile: SynthesisProfile?
@@ -676,13 +697,7 @@ final class LabModel {
                     synthesisChunkIndex = index + 1
                     let frameOffset = completedSynthesisFrames
                     let started = ProcessInfo.processInfo.systemUptime
-                    let output = try await engine.synthesize(
-                        text: chunk.text,
-                        speaker: speaker,
-                        seed: seed &+ UInt64(index),
-                        language: language,
-                        voicePack: voicePack
-                    ) { [weak self] event in
+                    let progress: @Sendable (EngineProgress) -> Void = { [weak self] event in
                         DispatchQueue.main.async {
                             self?.receive(
                                 event,
@@ -691,6 +706,28 @@ final class LabModel {
                                 generation: progressRun
                             )
                         }
+                    }
+                    let output: SynthesisOutput
+                    if let live {
+                        output = try await engine.synthesizeLive(
+                            text: chunk.text,
+                            speaker: speaker,
+                            seed: seed &+ UInt64(index),
+                            language: language,
+                            voicePack: voicePack,
+                            onPacket: { try live.enqueue($0) },
+                            onCancel: { live.cancel() },
+                            onProgress: progress
+                        )
+                    } else {
+                        output = try await engine.synthesize(
+                            text: chunk.text,
+                            speaker: speaker,
+                            seed: seed &+ UInt64(index),
+                            language: language,
+                            voicePack: voicePack,
+                            onProgress: progress
+                        )
                     }
                     synthesisElapsed += max(
                         0, ProcessInfo.processInfo.systemUptime - started)
@@ -708,7 +745,7 @@ final class LabModel {
                     generatedSampleCount += output.pcm.count
 
                     var chunkPCM = output.pcm
-                    if denoiseAvailable {
+                    if denoiseAvailable && !listenLive {
                         forge.phase = .denoising
                         if index == chunks.count - 1 {
                             eta.beginDenoise(
@@ -719,15 +756,24 @@ final class LabModel {
                     }
                     guard !cancellationRequested else { throw EngineError.cancelled }
 
-                    chunkPCM = await Task.detached(priority: .userInitiated) {
-                        SpeechMastering.process(chunkPCM)
-                    }.value
+                    if !listenLive {
+                        chunkPCM = await Task.detached(priority: .userInitiated) {
+                            SpeechMastering.process(chunkPCM)
+                        }.value
+                    }
                     pcm.append(contentsOf: chunkPCM)
                     if index < chunks.count - 1 {
                         let pauseSamples = Int(
                             chunk.trailingPauseSeconds * Double(WavWriter.sampleRate)
                         )
-                        pcm.append(contentsOf: repeatElement(Float.zero, count: pauseSamples))
+                        let pause = [Float](repeating: 0, count: pauseSamples)
+                        if let live {
+                            // Backpressure may wait for the sound device. Never park the UI.
+                            try await Task.detached(priority: .userInitiated) {
+                                try live.enqueue(pause)
+                            }.value
+                        }
+                        pcm.append(contentsOf: pause)
                     }
 
                     completedCharacters += chunk.text.count
@@ -746,15 +792,24 @@ final class LabModel {
                     / max(0.000_001, synthesisElapsed)
                 synthesisSeconds = max(
                     0, ProcessInfo.processInfo.systemUptime - runStartedAt)
-                eta.finish(
-                    elapsed: synthesisSeconds,
-                    frames: completedSynthesisFrames
-                )
+                if !listenLive {
+                    // Playback backpressure measures delivery pace, not engine speed.
+                    eta.finish(elapsed: synthesisSeconds, frames: completedSynthesisFrames)
+                }
                 estimatedRemainingSeconds = nil
-                try await startPlayback(of: pcm, voiceLabel: voiceLabel)
+                if let live {
+                    livePlaybackDraining = true
+                    estimatedRemainingSeconds = nil
+                    try await live.finish()
+                }
+                guard !cancellationRequested else { throw EngineError.cancelled }
+                try await startPlayback(of: pcm, voiceLabel: voiceLabel, autoplay: !listenLive)
+                lastAudioWasLive = listenLive
                 lastProfile = completedProfile
                 lastRealTimeFactor = factor
-                UserDefaults.standard.set(factor, forKey: "measuredRealTimeFactor")
+                if !listenLive {
+                    UserDefaults.standard.set(factor, forKey: "measuredRealTimeFactor")
+                }
                 progressGeneration &+= 1
                 forge.phase = .complete
                 activity.finish(
@@ -769,7 +824,9 @@ final class LabModel {
                 activity.finish(
                     status: .cancelled,
                     headline: "Forge stopped",
-                    detail: "No partial audio was published"
+                    detail: listenLive
+                        ? "Live playback stopped; no incomplete recording was saved"
+                        : "No partial audio was published"
                 )
             } catch {
                 progressGeneration &+= 1
@@ -1034,6 +1091,7 @@ final class LabModel {
         guard isSynthesizing else { return }
         cancellationRequested = true
         forge.phase = .cancelling
+        livePlayback?.cancel()
         synthesisTask?.cancel()
         playbackPreparation?.cancel()
         engineWarmTask?.cancel()
@@ -1050,6 +1108,9 @@ final class LabModel {
               !(isSynthesizing && cancellationRequested)
         else { return }
         if let chunkOrdinal, chunkOrdinal != synthesisChunkIndex { return }
+        if isLivePlaybackActive, event.kind == .unit, event.stage == .codec, event.detail > 0 {
+            livePlaybackStarted = true
+        }
         forge.apply(event)
         if synthesisChunkCount > 1, chunkOrdinal != nil {
             if event.kind == .unit, event.stage == .frames {
@@ -1063,7 +1124,8 @@ final class LabModel {
         } else {
             eta.observe(event, elapsed: synthesisSeconds)
         }
-        estimatedRemainingSeconds = eta.remainingSeconds(at: synthesisSeconds)
+        estimatedRemainingSeconds = isLivePlaybackActive ? nil
+            : eta.remainingSeconds(at: synthesisSeconds)
         activity.update(from: forge, elapsed: synthesisSeconds)
         nativeProgressEvents.append(event)
         if nativeProgressEvents.count > 160 {
@@ -1071,7 +1133,7 @@ final class LabModel {
         }
     }
 
-    private func startPlayback(of pcm: [Float], voiceLabel: String) async throws {
+    private func startPlayback(of pcm: [Float], voiceLabel: String, autoplay: Bool = true) async throws {
         // Unique per synthesis: an in-flight video export reads the previous WAV for its
         // audio track, and overwriting it mid-read would mux corrupt audio.
         let url = FileManager.default.temporaryDirectory
@@ -1114,7 +1176,7 @@ final class LabModel {
         lastAudio = pcm
         player = preparedPlayer
         lastAudioVoiceLabel = voiceLabel
-        player?.play()
+        if autoplay { player?.play() }
         committed = true
         // History is deliberately best-effort: a storage failure must never turn a
         // completed, playable synthesis into a failed run. Its manifest contains no
@@ -1132,6 +1194,7 @@ final class LabModel {
     }
 
     func togglePlayback() {
+        guard !isLivePlaybackActive else { return }
         guard let player else { return }
         if player.isPlaying {
             player.pause()
@@ -1144,6 +1207,7 @@ final class LabModel {
     }
 
     func seekPlayback(to progress: Double) {
+        guard !isLivePlaybackActive else { return }
         guard let player, player.duration > 0 else { return }
         player.currentTime = player.duration * min(1, max(0, progress))
     }
@@ -2840,6 +2904,18 @@ struct LabView: View {
                     .accessibilityValue(model.synthesisLanguage.displayName)
                     .accessibilityHint("Choose the language of the text, or Automatic to let the model infer it")
                 }
+                Toggle(isOn: $model.listenWhileGenerating) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Listen while generating")
+                            .font(.system(size: Lab.typeSize(13), weight: .medium))
+                        Text("Start listening sooner. Skips final voice cleanup; the saved recording matches live playback.")
+                            .font(.system(size: Lab.typeSize(11)))
+                            .foregroundStyle(Lab.textSecondary)
+                    }
+                }
+                .tint(Lab.emerald)
+                .disabled(model.isSynthesizing)
+                .accessibilityIdentifier("listen-while-generating")
                 HStack {
                     Text("\(model.text.count) / 50k")
                         .font(.system(size: Lab.typeSize(11), design: .monospaced))
@@ -2916,7 +2992,7 @@ struct LabView: View {
                             }
                             Text(
                                 model.isSynthesizing
-                                    ? "Synthesizing"
+                                    ? (model.livePlaybackDraining ? "Finishing playback" : "Synthesizing")
                                     : "⚡ Synthesize"
                             )
                             .lineLimit(1)
@@ -2939,6 +3015,17 @@ struct LabView: View {
                     .accessibilityHint("Speaks the same excerpt with every available voice")
                 }
                 if model.isSynthesizing {
+                    if model.isLivePlaybackActive {
+                        Label(
+                            model.livePlaybackDraining ? "Finishing live playback"
+                                : (model.livePlaybackStarted
+                                    ? "Listening while speech is generated" : "Preparing live audio"),
+                            systemImage: "speaker.wave.2.fill"
+                        )
+                        .font(.system(size: Lab.typeSize(12)))
+                        .foregroundStyle(Lab.emerald)
+                        .accessibilityIdentifier("live-playback-status")
+                    }
                     GalvanicVoiceForge(
                         telemetry: model.forge,
                         elapsed: model.synthesisSeconds,
@@ -3019,6 +3106,7 @@ struct LabView: View {
             }
             .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
             .accessibilityLabel(model.player?.isPlaying == true ? "Pause" : "Play")
+            .disabled(model.isLivePlaybackActive)
             .onReceive(
                 Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
             ) { _ in
@@ -3054,12 +3142,14 @@ struct LabView: View {
     private var playbackPerformanceSummary: some View {
         if let factor = model.lastRealTimeFactor {
             Text(
-                factor >= 1
-                    ? String(format: "%.2f× real-time speed", factor)
-                    : String(
-                        format: "%.2f× speed · %.1fs per 1s audio",
-                        factor, 1 / max(factor, 0.001)
-                    )
+                model.lastAudioWasLive
+                    ? String(format: "Live delivery %.2f× real time", factor)
+                    : (factor >= 1
+                        ? String(format: "%.2f× real-time speed", factor)
+                        : String(
+                            format: "%.2f× speed · %.1fs per 1s audio",
+                            factor, 1 / max(factor, 0.001)
+                        ))
             )
             .font(.system(size: Lab.typeSize(11), design: .monospaced))
             .foregroundStyle(factor >= 1 ? Lab.emerald : Lab.textSecondary)

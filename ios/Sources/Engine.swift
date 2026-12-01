@@ -239,6 +239,18 @@ struct EngineProgress: Sendable, Equatable {
     var hasEstimatedTotal: Bool { flags & Self.totalIsUpperBound != 0 }
     var outputInvalid: Bool { flags & Self.invalidatesOutput != 0 }
 
+    /// The packet callback reports the real codec cursor before this packet. Its total is
+    /// unknown; do not infer generated frame counts from a possibly shortened tail packet.
+    init(codecFrame: UInt64, packetSamples: Int, elapsedMilliseconds: Double) {
+        kind = .unit
+        stage = .codec
+        flags = 0
+        current = codecFrame
+        total = 0
+        detail = UInt64(packetSamples)
+        self.elapsedMilliseconds = elapsedMilliseconds
+    }
+
     init?(_ native: FttsProgressEvent) {
         guard native.abi_version == UInt32(FTTS_PROGRESS_ABI_VERSION),
               let kind = Kind(rawValue: native.kind),
@@ -362,35 +374,93 @@ private final class MultiVoiceCallbackBox: EngineCancellationTarget, @unchecked 
     }
 }
 
-/// Streaming packet accumulation for first-audio measurement. The native packet
-/// callback runs on the engine's decode thread; it copies each borrowed packet out
-/// under a lock and records the monotonic timestamp of the first arrival.
+/// Owns copies of borrowed native packets and forwards them synchronously to a sink.
+/// Cancellation must never wait for the sink: it can be blocked on playback capacity.
 private final class StreamingPacketBox: EngineCancellationTarget, @unchecked Sendable {
     private let lock = NSLock()
     private var packets: [[Float]] = []
     private var firstPacketUptimeNanos: UInt64 = 0
+    private var cancellationRequested = false
+    private var failure: Error?
+    private let started = DispatchTime.now().uptimeNanoseconds
+    private let onPacket: @Sendable ([Float]) throws -> Void
+    private let onCancel: @Sendable () -> Void
+    private let onProgress: @Sendable (EngineProgress) -> Void
     let cancellation: OpaquePointer
 
-    init() throws {
+    init(
+        onPacket: @escaping @Sendable ([Float]) throws -> Void = { _ in },
+        onCancel: @escaping @Sendable () -> Void = {},
+        onProgress: @escaping @Sendable (EngineProgress) -> Void = { _ in }
+    ) throws {
         guard let handle = ftts_cancellation_new() else {
             throw EngineError.lastFromNative()
         }
         cancellation = handle
+        self.onPacket = onPacket
+        self.onCancel = onCancel
+        self.onProgress = onProgress
     }
 
     deinit { ftts_cancellation_free(cancellation) }
 
-    func accept(_ samples: UnsafeBufferPointer<Float>) {
+    func accept(_ samples: UnsafeBufferPointer<Float>, frameIndex: UInt64) -> Int32 {
         let copy = Array(samples)
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
+        guard !cancellationRequested else {
+            lock.unlock()
+            return 1
+        }
         if firstPacketUptimeNanos == 0 { firstPacketUptimeNanos = now }
+        lock.unlock()
+
+        do {
+            // The sink may wait for a bounded playback slot. Keep the cancellation
+            // lock free so Cancel can release that wait from another thread.
+            try onPacket(copy)
+        } catch {
+            lock.lock()
+            if !(error is CancellationError), failure == nil { failure = error }
+            lock.unlock()
+            requestCancellation()
+            return 1
+        }
+
+        lock.lock()
+        guard !cancellationRequested else {
+            lock.unlock()
+            return 1
+        }
         packets.append(copy)
         lock.unlock()
+        onProgress(EngineProgress(
+            codecFrame: frameIndex,
+            packetSamples: copy.count,
+            elapsedMilliseconds: Double(now - started) / 1_000_000
+        ))
+        return 0
     }
 
     func requestCancellation() {
+        lock.lock()
+        let firstRequest = !cancellationRequested
+        cancellationRequested = true
+        lock.unlock()
         ftts_cancellation_request(cancellation)
+        if firstRequest { onCancel() }
+    }
+
+    func wasCancelled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancellationRequested
+    }
+
+    func callbackFailure() -> Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failure
     }
 
     /// Joined PCM and the first packet's monotonic uptime (0 when none arrived).
@@ -443,11 +513,10 @@ private let nativeMultiVoiceResultCallback: @convention(c) (
 
 private let nativeStreamingPacketCallback: @convention(c) (
     UnsafeMutableRawPointer?, UnsafePointer<Float>?, Int, UInt64
-) -> Int32 = { context, samples, length, _ in
+) -> Int32 = { context, samples, length, frameIndex in
     guard let context, let samples, length > 0 else { return 1 }
     let box = Unmanaged<StreamingPacketBox>.fromOpaque(context).takeUnretainedValue()
-    box.accept(UnsafeBufferPointer(start: samples, count: length))
-    return 0
+    return box.accept(UnsafeBufferPointer(start: samples, count: length), frameIndex: frameIndex)
 }
 
 enum EngineError: LocalizedError {
@@ -621,17 +690,20 @@ actor Engine {
         )
     }
 
-    /// Streaming synthesis for first-audio measurement: every decoded packet is
-    /// copied out the moment it exists. Returns the joined PCM and the elapsed
-    /// monotonic time to the first packet. Profile instrumentation only — the
-    /// product UI still plays whole-buffer results.
+    /// Copies each decoded packet before returning its borrowed native storage.
+    /// The synchronous sink runs on the decode thread and may apply backpressure;
+    /// onCancel must promptly wake it. Returns the same PCM accepted by that sink
+    /// and the measured monotonic time to the first native packet.
     func synthesizeStreaming(
         text: String,
         speaker: [Float],
         seed: UInt64,
         packetFrames: Int,
         language: SynthesisLanguage = .english,
-        voicePack: PackedVoice? = nil
+        voicePack: PackedVoice? = nil,
+        onPacket: @escaping @Sendable ([Float]) throws -> Void = { _ in },
+        onCancel: @escaping @Sendable () -> Void = {},
+        onProgress: @escaping @Sendable (EngineProgress) -> Void = { _ in }
     ) throws -> (pcm: [Float], firstAudioNanos: UInt64) {
         guard !Task.isCancelled else { throw EngineError.cancelled }
         guard !text.utf8.contains(0) else {
@@ -644,7 +716,9 @@ actor Engine {
         guard ftts_engine_set_language(handle, language.rawValue) == 0 else {
             throw EngineError.lastFromNative()
         }
-        let box = try StreamingPacketBox()
+        let box = try StreamingPacketBox(
+            onPacket: onPacket, onCancel: onCancel, onProgress: onProgress
+        )
         try cancellationController.begin(box)
         defer { cancellationController.end(box) }
         let startUptime = DispatchTime.now().uptimeNanoseconds
@@ -665,16 +739,59 @@ actor Engine {
                 )
             }
         }
-        if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
-        guard code == 0 else { throw EngineError.lastFromNative() }
+        if let failure = box.callbackFailure() { throw failure }
+        if code == FTTS_SYNTH_CANCELLED || box.wasCancelled() || Task.isCancelled {
+            box.requestCancellation()
+            throw EngineError.cancelled
+        }
+        guard code == 0 else {
+            let error = EngineError.lastFromNative()
+            box.requestCancellation()
+            throw error
+        }
         let receipt = box.receipt()
         guard receipt.firstPacketUptimeNanos > 0 else {
+            box.requestCancellation()
             throw EngineError.native("streaming synthesis delivered no packets")
         }
         return (
             pcm: receipt.pcm,
             firstAudioNanos: receipt.firstPacketUptimeNanos - startUptime
         )
+    }
+
+    /// Live playback uses one-frame packets and preserves the chosen target language
+    /// and complete imported voice conditioning. The result is exactly the streamed
+    /// raw PCM; final mastering/denoising would change audio already heard.
+    func synthesizeLive(
+        text: String,
+        speaker: [Float],
+        seed: UInt64,
+        language: SynthesisLanguage = .english,
+        voicePack: PackedVoice? = nil,
+        onPacket: @escaping @Sendable ([Float]) throws -> Void,
+        onCancel: @escaping @Sendable () -> Void,
+        onProgress: @escaping @Sendable (EngineProgress) -> Void = { _ in }
+    ) throws -> SynthesisOutput {
+        do {
+            let output = try synthesizeStreaming(
+                text: text, speaker: speaker, seed: seed, packetFrames: 1,
+                language: language, voicePack: voicePack,
+                onPacket: onPacket, onCancel: onCancel, onProgress: onProgress
+            )
+            guard let handle else { throw EngineError.native("engine not loaded") }
+            let profileJSON = String(cString: ftts_last_synthesis_profile_json(handle))
+            let profile = try? JSONDecoder().decode(
+                SynthesisProfile.self,
+                from: Data(profileJSON.utf8)
+            )
+            return SynthesisOutput(pcm: output.pcm, profile: profile)
+        } catch {
+            // Early input/native failures also release a sink created before this call.
+            // Cancellation hooks are deliberately idempotent.
+            onCancel()
+            throw error
+        }
     }
 
     /// Compare the same utterance and seed across every supplied voice. Vector-only

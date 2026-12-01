@@ -138,7 +138,7 @@ struct VoiceForgeTelemetry: Sendable, Equatable {
         case .cancelling:
             "Stopping cooperatively at the next safe frame boundary"
         case .cancelled:
-            "No partial audio was published"
+            "Synthesis stopped; no incomplete recording was saved"
         case .complete:
             generatedFrames > 0 ? "\(generatedFrames) frames forged on this device" : "Finished on this device"
         case .failed:
