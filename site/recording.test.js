@@ -403,7 +403,7 @@ function element() {
 
 function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
-    "speak", "record", "loadModel", "clearCache", "consentYes",
+    "speak", "record", "importVoice", "loadModel", "clearCache", "consentYes",
     "recordStatus", "dlStatus", "dlBar", "synthStatus",
   ].map((key) => [key, element()]));
   const errors = [];

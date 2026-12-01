@@ -3,7 +3,9 @@
 import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
-import { PRESETS, PREVIEW_SENTENCE, previewClipUrl } from "./voices.js?v=@SITEV@";
+import {
+  PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readSpeakerFile,
+} from "./voices.js?v=@SITEV@";
 import {
   SYNTHESIS_LANGUAGES,
   DEFAULT_SYNTHESIS_LANGUAGE,
@@ -32,6 +34,9 @@ const ui = Object.fromEntries(
     "script",
     "script-wrap",
     "clone-name",
+    "import-voice",
+    "voice-file",
+    "export-voice",
     "text",
     "language",
     "language-note",
@@ -71,6 +76,7 @@ function updateEngineControls() {
   const occupied = engineOccupied();
   ui.speak.disabled = !engineReady || occupied;
   ui.record.disabled = recordingState === "recording" ? false : !engineReady || occupied;
+  ui.importVoice.disabled = occupied;
   ui.loadModel.disabled = occupied;
   ui.clearCache.disabled = occupied;
   ui.consentYes.disabled = occupied;
@@ -336,6 +342,7 @@ const gigabytes = (bytes) => (bytes / 1024 ** 3).toFixed(2);
 
 let clonedVector = null;
 let clonedName = "my voice";
+let voiceSelectionRevision = 0;
 let lastWavBlob = null;
 let lastWavUrl = null;
 let lastSamples = null; // Float32Array of the latest synthesis, for MP3 encoding
@@ -795,15 +802,61 @@ async function loadFromStore() {
 }
 
 function updateVoiceCharacter() {
+  voiceSelectionRevision++;
+  ui.exportVoice.disabled = ui.voice.value !== "__cloned__" || !clonedVector;
   const preset = PRESETS.find((p) => p.name === ui.voice.value);
   ui.voiceCharacter.textContent =
-    ui.voice.value === "__cloned__" ? `“${clonedName}”, locally cloned` : (preset?.character ?? "");
+    ui.voice.value === "__cloned__" ? clonedName : (preset?.character ?? "");
   // A different voice means a different preview: stop the picker's control if it is live
   // (which also refreshes it), otherwise just refresh it.
   if (activePreview?.button === ui.voicePreview) stopPreview();
   else updatePreviewControl();
 }
 ui.voice.addEventListener("change", updateVoiceCharacter);
+
+function selectClonedVoice(vector, name) {
+  if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
+  clonedPreview = null;
+  clonedVector = vector;
+  clonedName = name.trim().slice(0, 40) || "my voice";
+  const option = [...ui.voice.options].find((entry) => entry.value === "__cloned__");
+  option.disabled = false;
+  option.textContent = clonedName;
+  ui.voice.value = "__cloned__";
+  updateVoiceCharacter();
+}
+
+ui.importVoice.addEventListener("click", () => ui.voiceFile.click());
+ui.voiceFile.addEventListener("change", async () => {
+  const file = ui.voiceFile.files[0];
+  ui.voiceFile.value = ""; // A failed or previously imported file can be selected again.
+  if (!file || engineOccupied()) return;
+  clearError();
+  const request = ++voiceSelectionRevision;
+  try {
+    const vector = await readSpeakerFile(file);
+    if (request !== voiceSelectionRevision || engineOccupied()) return;
+    selectClonedVoice(vector, file.name.replace(/\.spk$/i, ""));
+    ui.recordStatus.textContent = `Imported “${clonedName}”.`;
+  } catch (error) {
+    if (request === voiceSelectionRevision) showError(error);
+  }
+});
+
+ui.exportVoice.addEventListener("click", () => {
+  if (ui.voice.value !== "__cloned__" || !clonedVector) return;
+  try {
+    const blob = new Blob([encodeSpeakerVector(clonedVector)], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = (clonedName.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "voice") + ".spk";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  } catch (error) {
+    showError(error);
+  }
+});
 
 // The voices section: one card per preset, plus a card for cloning your own. Picking a
 // card selects that voice in the playground and jumps there.
@@ -1131,15 +1184,7 @@ function makeVoiceRecorder() {
         `recording… ${Math.floor(seconds)}s / 60s. Read the script aloud, then press Stop.`;
     },
     onComplete: ({ vector }) => {
-      if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
-      clonedPreview = null;
-      clonedVector = new Float32Array(vector);
-      clonedName = (ui.cloneName.value || "my voice").trim().slice(0, 40);
-      const clonedOption = [...ui.voice.options].find((o) => o.value === "__cloned__");
-      clonedOption.disabled = false;
-      clonedOption.textContent = clonedName;
-      ui.voice.value = "__cloned__";
-      updateVoiceCharacter();
+      selectClonedVoice(new Float32Array(vector), ui.cloneName.value);
       ui.recordStatus.textContent = `cloned: “${clonedName}” is selected.`;
     },
     onError: (error) => {
@@ -1256,7 +1301,7 @@ function buildShareUrl() {
   params.set("s", String(Number.parseInt(ui.seed.value, 10) || 0));
   params.set("lang", normalizeSynthesisLanguage(ui.language.value));
   if (ui.voice.value === "__cloned__" && clonedVector) {
-    params.set("vec", base64UrlEncode(new Uint8Array(clonedVector.buffer)));
+    params.set("vec", base64UrlEncode(encodeSpeakerVector(clonedVector)));
     params.set("name", encodeURIComponent(clonedName));
   } else {
     params.set("voice", ui.voice.value);
@@ -1281,21 +1326,15 @@ function applySharedFragment() {
     // Old links retain English. Reject invalid language values before applying any
     // part of a shared utterance, rather than silently speaking it in English.
     const language = normalizeSynthesisLanguage(params.get("lang"));
+    const vec = params.get("vec");
+    const sharedVector = vec === null ? null : decodeSpeakerVector(base64UrlDecode(vec));
+    const sharedName = sharedVector ? decodeURIComponent(params.get("name") ?? "shared voice") : "";
     const text = params.get("t");
     if (text) ui.text.value = new TextDecoder().decode(base64UrlDecode(text));
     if (params.get("s")) ui.seed.value = params.get("s");
     ui.language.value = language;
-    const vec = params.get("vec");
-    if (vec) {
-      const bytes = base64UrlDecode(vec);
-      if (bytes.length === 1024 * 4) {
-        clonedVector = new Float32Array(bytes.buffer);
-        clonedName = decodeURIComponent(params.get("name") ?? "shared voice").slice(0, 40);
-        const clonedOption = [...ui.voice.options].find((o) => o.value === "__cloned__");
-        clonedOption.disabled = false;
-        clonedOption.textContent = clonedName;
-        ui.voice.value = "__cloned__";
-      }
+    if (sharedVector) {
+      selectClonedVoice(sharedVector, sharedName);
     } else if (params.get("voice")) {
       ui.voice.value = params.get("voice");
     }

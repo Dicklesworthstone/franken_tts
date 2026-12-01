@@ -27,6 +27,43 @@ export const PRESETS = [
   { name: "denzel", character: "commanding, charismatic, masculine" },
 ];
 
+// Native `ftts say --voice file.spk` reads exactly 1,024 little-endian f32s.
+export const SPEAKER_VECTOR_BYTES = 1024 * Float32Array.BYTES_PER_ELEMENT;
+
+export function decodeSpeakerVector(bytes) {
+  if (bytes.byteLength !== SPEAKER_VECTOR_BYTES) {
+    throw new Error("A .spk voice must contain exactly 4,096 bytes.");
+  }
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const vector = new Float32Array(1024);
+  for (let i = 0; i < vector.length; i++) {
+    const value = data.getFloat32(4 * i, true);
+    if (!Number.isFinite(value)) throw new Error(`Non-finite speaker value at index ${i}.`);
+    vector[i] = value;
+  }
+  return vector;
+}
+
+export function encodeSpeakerVector(vector) {
+  if (!(vector instanceof Float32Array) || vector.byteLength !== SPEAKER_VECTOR_BYTES) {
+    throw new Error("A speaker vector must contain exactly 1,024 floats.");
+  }
+  const bytes = new Uint8Array(SPEAKER_VECTOR_BYTES);
+  const data = new DataView(bytes.buffer);
+  for (let i = 0; i < vector.length; i++) {
+    if (!Number.isFinite(vector[i])) throw new Error(`Non-finite speaker value at index ${i}.`);
+    data.setFloat32(4 * i, vector[i], true);
+  }
+  return bytes;
+}
+
+export async function readSpeakerFile(file) {
+  if (file.size !== SPEAKER_VECTOR_BYTES) {
+    throw new Error("Choose a 4,096-byte .spk speaker vector exported by ftts.");
+  }
+  return decodeSpeakerVector(new Uint8Array(await file.arrayBuffer()));
+}
+
 // The one sentence every voice preview speaks: the pre-rendered preset clips, a cloned
 // voice's live preview, and `ftts voices --preview`. It is also the first one-click sample
 // text, so pressing Synthesize right after a preview reproduces what was just heard.

@@ -12,6 +12,7 @@
 // releases after there were eighteen.
 
 import fs from "node:fs";
+import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -21,11 +22,34 @@ import {
   PREVIEW_CLIP_MAX_BYTES,
   isPresetName,
   previewClipUrl,
+  decodeSpeakerVector,
+  encodeSpeakerVector,
+  readSpeakerFile,
 } from "./voices.js";
 
 const siteDir = path.dirname(fileURLToPath(import.meta.url));
 const repoDir = path.resolve(siteDir, "..");
 const read = (relative) => fs.readFileSync(path.join(repoDir, relative), "utf8");
+
+// Use a shipped CLI voice as the byte-level oracle, including unaligned input views.
+const nativeVoice = fs.readFileSync(path.join(repoDir, "crates/ftts-cli/presets/aria.spk"));
+const padded = Buffer.concat([Buffer.of(0xff), nativeVoice, Buffer.of(0xff)]);
+const vector = decodeSpeakerVector(padded.subarray(1, -1));
+assert.equal(vector.length, 1024);
+for (let i = 0; i < vector.length; i++) assert.equal(vector[i], nativeVoice.readFloatLE(4 * i));
+assert.deepEqual(Buffer.from(encodeSpeakerVector(vector)), nativeVoice);
+assert.deepEqual(await readSpeakerFile(new Blob([nativeVoice])), vector);
+for (const size of [0, 4095, 4097]) {
+  await assert.rejects(readSpeakerFile({ size, arrayBuffer: () => assert.fail("unexpected read") }), /4,096/);
+}
+for (const value of [NaN, Infinity, -Infinity]) {
+  const invalid = Buffer.from(nativeVoice);
+  invalid.writeFloatLE(value, 4 * 1023);
+  assert.throws(() => decodeSpeakerVector(invalid), /1023/);
+  const invalidVector = vector.slice();
+  invalidVector[1023] = value;
+  assert.throws(() => encodeSpeakerVector(invalidVector), /1023/);
+}
 
 let failures = 0;
 function check(condition, message) {
