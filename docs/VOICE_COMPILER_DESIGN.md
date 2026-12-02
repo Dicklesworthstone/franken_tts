@@ -227,8 +227,21 @@ ftts enroll recording.wav --select-segment --transcribe --mode quality \
 
 The recognizer hears exactly the excerpt whose cleaned PCM supplies the speaker embedding and
 codec tokens. A QUALITY request refuses failed recognition before encoder work; AUTO warns and
-falls back to QUICK. Selection without `--transcribe` remains transcript-free. Manually supplied
-transcripts require preparing an exact audio/text pair before enrollment.
+falls back to QUICK. To pair manually checked or corrected words with a particular
+excerpt, choose its one-based position from `ftts voice segments` on the same source:
+
+```bash
+ftts voice segments recording.wav
+ftts enroll recording.wav --segment-rank 2 --mode quality \
+  --transcript-file second-excerpt.txt -o speaker.ftvoice
+```
+
+The text must cover exactly that excerpt. An optional `--transcript-verifier` receives
+a private WAV containing only the selected interval. AUTO applies the ordinary recognition
+requirement. Explicit QUALITY accepts locally screened manual text with the usual warning.
+Private and portable packs record the chosen interval on the original source timeline.
+An unavailable rank fails before encoder work. Omit the selection flags to enroll a
+whole-file reference with its matching transcript.
 
 The selector scans six-second windows on a three-second hop and includes the final
 window at the end of the file. If none qualifies in a recording longer than six seconds,

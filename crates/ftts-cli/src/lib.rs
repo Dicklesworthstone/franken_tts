@@ -719,6 +719,7 @@ fn assess_enrollment_transcript(
     text: &str,
     sample_count: usize,
     speech_duration_s: f64,
+    selected_pcm: Option<&[f32]>,
 ) -> TranscriptReport {
     let mut report = assess_transcript(text, speech_duration_s, None);
     if args.transcript_verifier.is_none() {
@@ -729,7 +730,7 @@ fn assess_enrollment_transcript(
     if report.unit_count == 0 {
         return report;
     }
-    match request_enrollment_recognition(args, text, sample_count, None) {
+    match request_enrollment_recognition(args, text, sample_count, selected_pcm) {
         Ok(response) => assess_transcript(text, speech_duration_s, Some(&response)),
         Err(message) => {
             report.accepted = false;
@@ -800,9 +801,9 @@ fn prepare_enrollment_transcript(
     selected_pcm: Option<&[f32]>,
 ) -> (Option<String>, Option<TranscriptReport>) {
     if !args.transcribe {
-        let assessment = supplied
-            .as_deref()
-            .map(|text| assess_enrollment_transcript(args, text, sample_count, speech_duration_s));
+        let assessment = supplied.as_deref().map(|text| {
+            assess_enrollment_transcript(args, text, sample_count, speech_duration_s, selected_pcm)
+        });
         return (supplied, assessment);
     }
     match request_enrollment_recognition(args, "", sample_count, selected_pcm) {
@@ -898,6 +899,13 @@ struct EnrollArgs {
     /// Preview the candidates with `ftts voice segments REFERENCE_AUDIO`.
     #[arg(long, conflicts_with_all = ["transcript_text", "transcript_file"])]
     select_segment: bool,
+
+    /// Enroll one specific excerpt from the ordered `ftts voice segments` list (1–3).
+    /// Supply the words of this excerpt with --transcript-text or --transcript-file,
+    /// or use --transcribe. An unavailable rank is an error.
+    #[arg(long, conflicts_with = "select_segment", value_name = "RANK",
+          value_parser = clap::value_parser!(u8).range(1..=3))]
+    segment_rank: Option<u8>,
 
     /// Reference transcript text, verbatim (quality path / AUTO input). The ICL prompt
     /// conditions on exactly these words, so they must match the recording word for word.
@@ -3726,6 +3734,29 @@ fn resolve_requested_voice(
         .map(|path| path.map(|path| path.display().to_string()))
 }
 
+fn enrollment_segments(
+    args: &EnrollArgs,
+    pcm: &[f32],
+) -> Result<Vec<ftts_artifacts::voice::ReferenceSegment>, FttsError> {
+    if !args.select_segment && args.segment_rank.is_none() {
+        return Ok(Vec::new());
+    }
+    let candidates = segments::ranked(pcm);
+    let Some(rank) = args.segment_rank else {
+        return Ok(candidates);
+    };
+    // Only the requested clip belongs in this recipe: its first interval is the
+    // one encoded, and the pack format requires descending scores.
+    candidates
+        .get(usize::from(rank) - 1)
+        .copied()
+        .map(|clip| vec![clip])
+        .ok_or_else(|| FttsError::Input(format!(
+            "reference segment rank {rank} is unavailable ({} ranked excerpts); preview this file with `ftts voice segments`",
+            candidates.len()
+        )))
+}
+
 fn run_enroll(
     args: &EnrollArgs,
     privacy: VoicePackProfile,
@@ -3782,11 +3813,7 @@ fn run_enroll(
     // with exit 8 unless --force says otherwise.
     let source = reference_source::ReferenceSource::capture(&args.reference_audio)?;
     let raw_pcm = synth::decode_reference_audio_any(&args.reference_audio)?;
-    let candidates = if args.select_segment {
-        segments::ranked(&raw_pcm)
-    } else {
-        Vec::new()
-    };
+    let candidates = enrollment_segments(args, &raw_pcm)?;
     let raw_pcm = if let Some(chosen) = candidates.first() {
         let rate = f64::from(ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ);
         style::info(
@@ -7519,6 +7546,31 @@ mod tests {
     }
 
     #[test]
+    fn explicit_rank_selects_exactly_one_previewed_interval_or_refuses() {
+        let parse = |rank: &str| {
+            let cli = Cli::try_parse_from([
+                "ftts", "enroll", "reference.wav", "--segment-rank", rank,
+                "--mode", "quality", "--transcript-text", "Words from the second clip.",
+            ])?;
+            let Command::Enroll(args) = cli.command else { unreachable!() };
+            Ok::<_, clap::Error>(args)
+        };
+        assert!(parse("0").is_err());
+        assert!(parse("4").is_err());
+        assert!(Cli::try_parse_from([
+            "ftts", "enroll", "reference.wav", "--segment-rank", "1", "--select-segment"
+        ]).is_err());
+        let pcm: Vec<_> = (0..18 * 24_000)
+            .map(|i| if i % 24_000 < 16_000 { (i as f32 * 0.04).sin() * 0.3 } else { 0.0 })
+            .collect();
+        let preview = segments::ranked(&pcm);
+        assert!(preview.len() >= 2);
+        let args = parse("2").unwrap();
+        assert_eq!(enrollment_segments(&args, &pcm).unwrap(), [preview[1]]);
+        assert!(matches!(enrollment_segments(&args, &pcm[..24_000]), Err(FttsError::Input(_))));
+    }
+
+    #[test]
     fn selection_keeps_transcripts_aligned() {
         for transcript in ["--transcript-text", "--transcript-file"] {
             assert!(
@@ -7839,7 +7891,7 @@ mod tests {
             let text = read_enrollment_transcript(&args, VoicePackProfile::Private)
                 .unwrap()
                 .unwrap();
-            let report = assess_enrollment_transcript(&args, &text, 48_000, 2.0);
+            let report = assess_enrollment_transcript(&args, &text, 48_000, 2.0, None);
             assert_eq!(report.is_recognition_verified(), expected_quality);
             assert_eq!(
                 matches!(
@@ -7870,7 +7922,7 @@ mod tests {
         let Command::Enroll(args) = cli.command else {
             panic!("enroll args")
         };
-        let report = assess_enrollment_transcript(&args, "Please call Stella.", 48_000, 2.0);
+        let report = assess_enrollment_transcript(&args, "Please call Stella.", 48_000, 2.0, None);
         assert!(!report.accepted);
         assert!(
             report
@@ -8094,6 +8146,34 @@ mod tests {
             ftts_artifacts::sha256::hex_digest(&original)
         );
         assert_eq!(std::fs::read(&recording).unwrap(), original);
+
+        // A corrected, user-supplied transcript is independently compared against
+        // recognition of the chosen interval. Preserve the caller's verbatim spelling.
+        let corrected = "  Bonjour, voici les mots du passage choisi!  ";
+        let manual = Cli::parse_from([
+            "ftts", "enroll", recording.to_str().unwrap(), "--segment-rank", "1",
+            "--transcript-text", corrected, "--transcript-verifier", verifier.to_str().unwrap(),
+        ]);
+        let Command::Enroll(manual) = manual.command else { unreachable!() };
+        let (saved, report) = prepare_enrollment_transcript(
+            &manual, Some(corrected.into()), excerpt.len(), 4.0, Some(excerpt),
+        );
+        assert_eq!(saved.as_deref(), Some(corrected));
+        assert!(report.unwrap().is_recognition_verified());
+        let request: VerifierRequest =
+            serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
+        assert_eq!(request.transcript, corrected);
+        assert_eq!(request.sample_count, excerpt.len() as u64);
+        assert_ne!(Path::new(&request.audio_path), recording.canonicalize().unwrap());
+        assert!(!Path::new(&request.audio_path).exists());
+        assert_eq!(synth::decode_reference_audio(&dir.join("observed.wav")).unwrap(), excerpt);
+        let (_, mismatch) = prepare_enrollment_transcript(
+            &manual, Some("Other words from a different passage".into()),
+            excerpt.len(), 4.0, Some(excerpt),
+        );
+        let mismatch = mismatch.unwrap();
+        assert!(!mismatch.accepted);
+        assert!(resolve_enroll_mode(EnrollMode::Quality, Some(&mismatch)).is_err());
 
         // When discovery keeps the whole recording, the existing original-path protocol stays
         // intact, including source-bound ASR sidecars. No selected WAV is needed.
