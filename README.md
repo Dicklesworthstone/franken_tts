@@ -558,6 +558,55 @@ text ──► 28-layer talker (runs once per 80 ms frame)
 
 Workspace crates: `ftts-core` (engine), `ftts-model-qwen` (model graph), `ftts-kernels` (compute kernels), `ftts-artifacts` (weight/artifact handling), `ftts-conformance` (oracle parity suites), `ftts-cli` (the `ftts` binary).
 
+### Streaming several requests from Rust
+
+`TtsEngine::synthesize_prepared_pcm_batch_to` connects shared model generation to
+independent streaming audio decoders. Prepare each request's text and generator,
+then pair its `PreparedBatchRequest` with a `QwenStreamingDecoder` in a
+`PreparedPcmBatchRequest`. Reuse the same resident model so compatible generators
+can share execution; each decoder borrows the codec weights but keeps its own
+causal history. For an
+ICL voice, configure the generator and decoder with the same reference codes.
+
+```rust
+use ftts_core::{
+    EngineError, FrameGenerator, GenerationError, PcmSynthesisResult,
+    PreparedPcmBatchRequest, TtsEngine,
+    audio::WavWriter, batching::BatchSchedulerConfig,
+};
+
+fn render_batch<G: FrameGenerator>(
+    engine: &TtsEngine,
+    requests: Vec<PreparedPcmBatchRequest<'_, G>>,
+    outputs: &mut [WavWriter<std::fs::File>],
+) -> Result<Vec<Result<PcmSynthesisResult, EngineError>>, EngineError> {
+    engine.synthesize_prepared_pcm_batch_to(
+        requests,
+        BatchSchedulerConfig::default(),
+        |index, samples, _frames| {
+            let output = outputs.get_mut(index)
+                .ok_or_else(|| GenerationError::new("missing output for request"))?;
+            output.write_samples(samples)
+                .map_err(|error| GenerationError::new(error.to_string()))
+        },
+    )
+}
+```
+
+Create each WAV writer at 24,000 Hz and finish it after the batch returns,
+including writers with partial audio. Callbacks and results use the original
+request index. Each row chooses its own packet size and cancellation token;
+EOS or the frame cap flushes its final partial packet. A failed decoder, failed
+output, cancelled request, or expired budget ends that row while healthy rows
+continue. Check every returned result: reaching a frame cap is distinct from EOS.
+
+The engine admits the aggregate memory reservation before prefill or decoder
+initialization and retains at most one codec packet per request. Callbacks provide
+blocking backpressure for the batch, so use a bounded transport that cooperates
+with cancellation. The API shares generator cohorts; codec packets are decoded
+serially. Throughput still depends on the model backend, hardware, and workload.
+For a single request, use `TtsEngine::synthesize_pcm_to` with the same decoder.
+
 ### Voice enrollment from Rust
 
 With the default `ftts-core` runtime feature, `TtsEngine::enroll` returns a speaker

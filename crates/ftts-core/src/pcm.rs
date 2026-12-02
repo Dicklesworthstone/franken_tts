@@ -40,6 +40,7 @@ use crate::{
     SynthesisEvent, SynthesisObserver, SynthesisRequest, SynthesisResult, TextControl,
     TextPreparer, TtsEngine,
     audio::{MAX_CODEC_PACKET_FRAMES, SAMPLES_PER_FRAME},
+    batching::{BatchSchedulerConfig, PreparedBatchRequest},
 };
 
 /// Model-specific stateful decoding of complete code frames to native-rate PCM.
@@ -97,48 +98,88 @@ pub struct PcmSynthesisResult {
     pub sample_count: u64,
 }
 
-/// A prepared generator paired with its own decoder and bounded packet schedule.
-/// For ICL synthesis the generator and decoder must use the same reference codes.
+/// One prepared batch request and its independent, caller-owned codec state.
+///
+/// Generators may share immutable model weights; decoders must retain independent
+/// causal histories. An ICL request's generator and decoder must use the same
+/// reference codes, just as for [`TtsEngine::synthesize_pcm_to`].
 pub struct PreparedPcmBatchRequest<'a, G: FrameGenerator> {
-    pub request: crate::PreparedBatchRequest<G>,
+    /// Prepared text, generator, and cancellation for this row.
+    pub request: PreparedBatchRequest<G>,
+    /// Decoder borrowed exclusively until this blocking batch call returns.
     pub decoder: &'a mut dyn CodecDecoder,
+    /// Independent packet schedule in `1..=MAX_CODEC_PACKET_FRAMES`.
     pub packet_frames: usize,
 }
 
 impl TtsEngine {
-    /// Decode a prepared generator cohort to independent streams of mono 24 kHz PCM.
+    /// Stream a prepared multi-request batch directly to native-rate PCM.
     ///
-    /// The callback receives the original request index, borrowed samples, and the
-    /// number of codec frames in the packet. Its backpressure applies to the batch.
-    /// Each request has its own decoder history and packet size. EOS and frame caps
-    /// flush its partial packet. Errors and cancellation discard its pending packet.
-    /// Successful rows report only samples acknowledged by the callback.
+    /// Uses the same cohort hook and exclusive engine lease as
+    /// [`Self::synthesize_prepared_batch_to`], with one bounded codec packet per
+    /// request. `consume_pcm` receives the original request index, finite 24 kHz
+    /// mono samples, and the number of generated frames in that packet. The
+    /// callback supplies backpressure for the whole batch and must return or
+    /// cooperate with cancellation. No whole-utterance audio is retained.
     ///
-    /// Admission includes each row's packet storage and declared decoder scratch
-    /// before any prefill or codec initialization. Configure persistent codec
-    /// state and shared weights through the engine's admission policy. See
-    /// [`Self::synthesize_prepared_batch_to`] for deadlines and resource bounds.
+    /// Every decoder's declared scratch and code/PCM packet buffers count toward
+    /// aggregate admission before any decoder initialization or model prefill.
+    /// Shared weight and persistent ring reservations still come from the
+    /// engine's admission policy; this is a modeled payload bound, not an RSS
+    /// guarantee. Codec work runs serially between generator cohorts; this API
+    /// does not claim shared codec matrix operations or a measured speedup.
+    ///
+    /// EOS and frame caps flush the request's final partial packet. A decoder,
+    /// model, or callback failure, cancellation, or expired budget ends only that
+    /// row and discards its undelivered partial packet; healthy peers continue.
+    /// All begun decoder states are ended before the engine lease is released,
+    /// including on unwind. Results retain request order and count only successful
+    /// PCM callbacks in `packet_count` and `sample_count`; `synthesis.generated_frames`
+    /// retains the model's generated-frame count. Previously delivered audio remains
+    /// the caller's partial recording when a row fails. A callback may cancel its
+    /// own or a peer's token.
+    ///
+    /// # Errors
+    /// Outer errors follow [`Self::synthesize_prepared_batch_to`]. Invalid packet
+    /// geometry, overflowed packet scratch, and runtime failures are per-request:
+    /// an unusable codec cannot prevent healthy peer requests from running.
     ///
     /// ```no_run
-    /// use ftts_core::{CodecDecoder, EngineError, FrameGenerator, GenerationError,
-    ///     PcmSynthesisResult, PreparedBatchRequest, PreparedPcmBatchRequest, TtsEngine};
+    /// use ftts_core::{
+    ///     CancellationToken, CodecDecoder, FrameGenerator, GenerationError,
+    ///     PreparedBatchRequest, PreparedPcmBatchRequest, PreparedText, TtsEngine,
+    ///     batching::BatchSchedulerConfig,
+    /// };
     ///
-    /// fn render_pair<G: FrameGenerator>(
+    /// fn render<G: FrameGenerator>(
     ///     engine: &TtsEngine,
-    ///     requests: [PreparedBatchRequest<G>; 2],
-    ///     decoders: [&mut dyn CodecDecoder; 2],
-    ///     write: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
-    /// ) -> Result<Vec<Result<PcmSynthesisResult, EngineError>>, EngineError> {
-    ///     let rows = requests.into_iter().zip(decoders).map(|(request, decoder)| {
-    ///         PreparedPcmBatchRequest { request, decoder, packet_frames: 2 }
+    ///     rows: Vec<(PreparedText, G, &mut dyn CodecDecoder)>,
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let requests = rows.into_iter().map(|(prepared, generator, decoder)| {
+    ///         PreparedPcmBatchRequest {
+    ///             request: PreparedBatchRequest {
+    ///                 prepared, generator, cancellation: CancellationToken::new(),
+    ///             },
+    ///             decoder,
+    ///             packet_frames: 4,
+    ///         }
     ///     }).collect();
-    ///     engine.synthesize_prepared_pcm_batch_to(rows, Default::default(), write)
+    ///     let results = engine.synthesize_prepared_pcm_batch_to(
+    ///         requests, BatchSchedulerConfig::default(),
+    ///         |request_index, samples, frames| {
+    ///             // Route this packet to that request's file or bounded transport.
+    ///             let _ = (request_index, samples, frames);
+    ///             Ok::<(), GenerationError>(())
+    ///         },
+    ///     )?;
+    ///     for result in results { result?; }
+    ///     Ok(())
     /// }
     /// ```
     pub fn synthesize_prepared_pcm_batch_to<G: FrameGenerator>(
         &self,
         requests: Vec<PreparedPcmBatchRequest<'_, G>>,
-        config: crate::batching::BatchSchedulerConfig,
+        config: BatchSchedulerConfig,
         consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
     ) -> Result<Vec<Result<PcmSynthesisResult, EngineError>>, EngineError> {
         let callback = std::cell::RefCell::new(consume_pcm);
@@ -533,6 +574,8 @@ mod tests {
         code_groups: usize,
         continuation: bool,
         finished: bool,
+        fail_begin: bool,
+        begin_calls: Option<Arc<AtomicUsize>>,
     }
 
     impl Generator {
@@ -547,6 +590,8 @@ mod tests {
                 code_groups: 2,
                 continuation: false,
                 finished: false,
+                fail_begin: false,
+                begin_calls: None,
             }
         }
     }
@@ -559,6 +604,12 @@ mod tests {
         ) -> Result<(), GenerationError> {
             self.next = 0;
             self.begins += 1;
+            if let Some(calls) = &self.begin_calls {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.fail_begin {
+                return Err(GenerationError::new("prefill failed"));
+            }
             self.continuation = mode == UtteranceStart::Continuation;
             self.finished = false;
             Ok(())
@@ -722,22 +773,36 @@ mod tests {
         )
     }
 
+    fn batch_request(
+        generator: Generator,
+        decoder: &mut Decoder,
+        packet_frames: usize,
+        cancellation: CancellationToken,
+    ) -> PreparedPcmBatchRequest<'_, Generator> {
+        PreparedPcmBatchRequest {
+            request: PreparedBatchRequest {
+                prepared: Preparer::default()
+                    .prepare("test", &NormalizationOptions::default())
+                    .unwrap(),
+                generator,
+                cancellation,
+            },
+            decoder,
+            packet_frames,
+        }
+    }
+
     fn batch_row(
         decoder: &mut Decoder,
         total: usize,
         packet_frames: usize,
     ) -> PreparedPcmBatchRequest<'_, Generator> {
-        PreparedPcmBatchRequest {
-            request: crate::PreparedBatchRequest {
-                prepared: Preparer::default()
-                    .prepare("test", &Default::default())
-                    .unwrap(),
-                generator: Generator::new(total),
-                cancellation: CancellationToken::new(),
-            },
+        batch_request(
+            Generator::new(total),
             decoder,
             packet_frames,
-        }
+            CancellationToken::new(),
+        )
     }
 
     #[test]
@@ -858,6 +923,337 @@ mod tests {
             Err(EngineError::BatchResourceAdmission { .. })
         ));
         assert!(decoders.iter().all(|d| d.begins == 0 && d.ends == 0));
+    }
+
+    #[test]
+    fn pcm_batch_matches_singletons_with_independent_packet_schedules_and_caps() {
+        let engine = TtsEngine::new(config(5)).unwrap();
+        for schedules in [[1, 2, 4], [4, 1, 7], [7, 4, 1]] {
+            let totals = [7, 3, 0];
+            let mut decoders: Vec<_> = (0..3).map(|_| Decoder::default()).collect();
+            let requests = decoders
+                .iter_mut()
+                .enumerate()
+                .map(|(index, decoder)| {
+                    batch_request(
+                        Generator::new(totals[index]),
+                        decoder,
+                        schedules[index],
+                        CancellationToken::new(),
+                    )
+                })
+                .collect();
+            let mut batched = [Vec::new(), Vec::new(), Vec::new()];
+            let results = engine
+                .synthesize_prepared_pcm_batch_to(
+                    requests,
+                    BatchSchedulerConfig::default(),
+                    |index, samples, frames| {
+                        assert!(frames <= schedules[index]);
+                        assert_eq!(samples.len(), frames * SAMPLES_PER_FRAME);
+                        batched[index].extend_from_slice(samples);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            for index in 0..3 {
+                let mut singleton = Vec::new();
+                let reference = run(
+                    &engine,
+                    &mut Generator::new(totals[index]),
+                    &mut Decoder::default(),
+                    schedules[index],
+                    &CancellationToken::new(),
+                    &|_| {},
+                    |samples, _| {
+                        singleton.extend_from_slice(samples);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(batched[index], singleton, "row {index}, {schedules:?}");
+                assert_eq!(results[index], Ok(reference));
+                let decoder = &decoders[index];
+                assert_eq!(
+                    (decoder.begins, decoder.ends, decoder.active),
+                    (1, 1, false)
+                );
+            }
+            assert_eq!(
+                results[0].as_ref().unwrap().synthesis.stop_reason,
+                StopReason::FrameCapReached
+            );
+            assert_eq!(
+                results[1].as_ref().unwrap().synthesis.stop_reason,
+                StopReason::EndOfSpeech
+            );
+            assert_eq!(results[2].as_ref().unwrap().packet_count, 0);
+        }
+    }
+
+    #[test]
+    fn pcm_batch_isolates_initialization_model_codec_and_sink_failures() {
+        let engine = TtsEngine::new(config(8)).unwrap();
+        let mut decoders: Vec<_> = (0..7).map(|_| Decoder::default()).collect();
+        decoders[0].fail_begin = true;
+        decoders[2].fail_decode_at = Some(2);
+        decoders[4].invalid_output = 2;
+        let prefill_calls = Arc::new(AtomicUsize::new(0));
+        let requests = decoders
+            .iter_mut()
+            .enumerate()
+            .map(|(index, decoder)| {
+                let mut generator = Generator::new(5);
+                if index == 0 {
+                    generator.begin_calls = Some(Arc::clone(&prefill_calls));
+                }
+                if index == 1 {
+                    generator.fail_at = Some(1);
+                }
+                if index == 5 {
+                    generator.fail_begin = true;
+                }
+                batch_request(
+                    generator,
+                    decoder,
+                    if index == 1 { 4 } else { 2 },
+                    CancellationToken::new(),
+                )
+            })
+            .collect();
+        let mut delivered = [0usize; 7];
+        let results = engine
+            .synthesize_prepared_pcm_batch_to(
+                requests,
+                BatchSchedulerConfig::default(),
+                |index, _, frames| {
+                    if index == 3 {
+                        return Err(GenerationError::new("sink failed"));
+                    }
+                    delivered[index] += frames;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        for (index, message) in [
+            (0, "reference prime failed"),
+            (1, "generator failed"),
+            (2, "decoder failed"),
+            (3, "sink failed"),
+            (5, "prefill failed"),
+        ] {
+            assert_eq!(results[index], Err(pcm_error(message)), "row {index}");
+        }
+        assert!(
+            matches!(&results[4], Err(EngineError::Generation(error)) if error.to_string().contains("non-finite"))
+        );
+        assert!(results[6].is_ok());
+        assert_eq!(delivered, [0, 0, 2, 0, 0, 0, 5]);
+        assert_eq!(
+            prefill_calls.load(Ordering::Relaxed),
+            1,
+            "failed reference priming must not retry its initialized generator"
+        );
+        for (index, decoder) in decoders.iter().enumerate() {
+            let began = usize::from(index != 5);
+            assert_eq!(
+                (decoder.begins, decoder.ends, decoder.active),
+                (began, began, false)
+            );
+        }
+    }
+
+    #[test]
+    fn pcm_batch_cancellation_discards_peer_partial_packets_and_final_callbacks_cannot_succeed() {
+        let engine = TtsEngine::new(config(8)).unwrap();
+        let cancelled_peer = CancellationToken::new();
+        let cancelled_final = CancellationToken::new();
+        let mut decoders: Vec<_> = (0..3).map(|_| Decoder::default()).collect();
+        let requests = decoders
+            .iter_mut()
+            .enumerate()
+            .map(|(index, decoder)| {
+                batch_request(
+                    Generator::new(if index == 2 { 1 } else { 4 }),
+                    decoder,
+                    if index == 1 { 1 } else { 4 },
+                    match index {
+                        0 => cancelled_peer.clone(),
+                        2 => cancelled_final.clone(),
+                        _ => CancellationToken::new(),
+                    },
+                )
+            })
+            .collect();
+        let mut delivered = [0; 3];
+        let results = engine
+            .synthesize_prepared_pcm_batch_to(
+                requests,
+                BatchSchedulerConfig::default(),
+                |index, _, frames| {
+                    delivered[index] += frames;
+                    if index == 1 {
+                        cancelled_peer.cancel();
+                    }
+                    if index == 2 {
+                        cancelled_final.cancel();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(results[0], Err(EngineError::Cancelled));
+        assert_eq!(results[2], Err(EngineError::Cancelled));
+        assert_eq!(
+            results[1].as_ref().unwrap().sample_count,
+            (4 * SAMPLES_PER_FRAME) as u64
+        );
+        assert_eq!(delivered, [0, 4, 1]);
+        assert!(decoders[0].packets.is_empty());
+        assert!(
+            decoders
+                .iter()
+                .all(|decoder| decoder.ends == 1 && !decoder.active)
+        );
+    }
+
+    #[test]
+    fn pcm_batch_accounts_for_each_packet_and_decoder_scratch_before_any_prefill() {
+        let mut settings = config(8);
+        let base = settings.admission.admit(2).unwrap();
+        let scratch = [13, 29];
+        let schedules = [1, 4];
+        let packet_bytes: u64 = schedules
+            .iter()
+            .zip(scratch)
+            .map(|(frames, scratch)| {
+                (frames * (2 * size_of::<u32>() + SAMPLES_PER_FRAME * size_of::<f32>())) as u64
+                    + scratch
+            })
+            .sum();
+        let total = base.weights_resident_bytes
+            + 2 * (base.predicted_peak_bytes - base.weights_resident_bytes)
+            + packet_bytes;
+        settings.admission.budget_bytes = total - 1;
+        let prefill_calls = Arc::new(AtomicUsize::new(0));
+        for should_fit in [false, true] {
+            let engine = TtsEngine::new(settings.clone()).unwrap();
+            let mut decoders: Vec<_> = scratch
+                .iter()
+                .map(|&scratch| Decoder {
+                    scratch,
+                    ..Decoder::default()
+                })
+                .collect();
+            let requests = decoders
+                .iter_mut()
+                .enumerate()
+                .map(|(index, decoder)| {
+                    let mut generator = Generator::new(2);
+                    generator.begin_calls = Some(Arc::clone(&prefill_calls));
+                    batch_request(
+                        generator,
+                        decoder,
+                        schedules[index],
+                        CancellationToken::new(),
+                    )
+                })
+                .collect();
+            let result = engine.synthesize_prepared_pcm_batch_to(
+                requests,
+                BatchSchedulerConfig::default(),
+                |_, _, _| Ok(()),
+            );
+            if should_fit {
+                assert!(result.unwrap().iter().all(Result::is_ok));
+                assert_eq!(prefill_calls.load(Ordering::Relaxed), 2);
+                assert!(
+                    decoders
+                        .iter()
+                        .all(|decoder| decoder.begins == 1 && decoder.ends == 1)
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Err(EngineError::BatchResourceAdmission {
+                        predicted_peak_bytes: total,
+                        budget_bytes: total - 1
+                    })
+                );
+                assert_eq!(prefill_calls.load(Ordering::Relaxed), 0);
+                assert!(
+                    decoders
+                        .iter()
+                        .all(|decoder| decoder.begins == 0 && decoder.ends == 0)
+                );
+            }
+            settings.admission.budget_bytes += 1;
+        }
+    }
+
+    #[test]
+    fn pcm_batch_cleans_all_started_decoders_before_releasing_the_lease_on_unwind() {
+        let engine = Arc::new(TtsEngine::new(config(8)).unwrap());
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let mut decoders: Vec<_> = (0..2)
+            .map(|_| {
+                let engine = Arc::clone(&engine);
+                let cleanups = Arc::clone(&cleanups);
+                Decoder {
+                    on_end: Some(Box::new(move || {
+                        assert_eq!(
+                            engine.synthesize_prepared_batch_to::<Generator>(
+                                Vec::new(),
+                                BatchSchedulerConfig::default(),
+                                |_, _| Ok(())
+                            ),
+                            Err(EngineError::Busy)
+                        );
+                        cleanups.fetch_add(1, Ordering::Relaxed);
+                    })),
+                    ..Decoder::default()
+                }
+            })
+            .collect();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let requests = decoders
+                .iter_mut()
+                .map(|decoder| {
+                    batch_request(Generator::new(1), decoder, 4, CancellationToken::new())
+                })
+                .collect();
+            let _ = engine.synthesize_prepared_pcm_batch_to(
+                requests,
+                BatchSchedulerConfig::default(),
+                |_, _, _| {
+                    assert_eq!(
+                        engine.synthesize_prepared_batch_to::<Generator>(
+                            Vec::new(),
+                            BatchSchedulerConfig::default(),
+                            |_, _| Ok(())
+                        ),
+                        Err(EngineError::Busy)
+                    );
+                    panic!("consumer panicked during final flush");
+                },
+            );
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(cleanups.load(Ordering::Relaxed), 2);
+        assert!(
+            decoders
+                .iter()
+                .all(|decoder| decoder.ends == 1 && !decoder.active)
+        );
+        assert!(
+            engine
+                .synthesize_prepared_batch_to::<Generator>(
+                    Vec::new(),
+                    BatchSchedulerConfig::default(),
+                    |_, _| Ok(())
+                )
+                .is_ok()
+        );
     }
 
     #[test]
