@@ -3,6 +3,7 @@
 //! Shared, stateless command-line dispatch for both FrankenTTS binaries.
 
 mod audition;
+mod batch;
 pub(crate) mod card;
 mod codec_conversion;
 pub mod diagnostics;
@@ -279,7 +280,7 @@ pub fn cli_main() -> ExitCode {
         Err(_)
             if matches!(
                 &cli.command,
-                Command::Say(_) | Command::MakeVideo(_) | Command::Convert(_)
+                Command::Say(_) | Command::Batch(_) | Command::MakeVideo(_) | Command::Convert(_)
             ) => {}
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "error: {error}");
@@ -311,7 +312,7 @@ pub fn cli_main() -> ExitCode {
     // machine contract, and under `--stream raw` stderr carries nothing but events. The
     // plain-text duplicate below would be a non-JSON line in that same stream, so for `say`
     // it only appears when a human (a terminal) is reading stderr.
-    let already_on_contract = matches!(cli.command, Command::Say(_));
+    let already_on_contract = matches!(cli.command, Command::Say(_) | Command::Batch(_));
     match dispatch_process(cli, capabilities) {
         Ok(()) => FttsExitCode::Success.as_exit_code(),
         Err(error) => {
@@ -325,6 +326,28 @@ pub fn cli_main() -> ExitCode {
 
 fn dispatch_process(cli: Cli, capabilities: IoCapabilities) -> Result<(), FttsError> {
     let mut stdin = io::stdin().lock();
+    // Batch emits receipts between groups. An abandoned pipe must not trap the
+    // process after its WAVs have already been finalized.
+    #[cfg(unix)]
+    if matches!(&cli.command, Command::Batch(_)) {
+        let cancelled = || {
+            ACTIVE_CANCEL
+                .lock()
+                .ok()
+                .is_some_and(|state| state.as_ref().is_some_and(|state| state.was_tripped()))
+        };
+        let mut events =
+            raw_output::RawStream::new(io::stdout(), cancelled).map_err(output_error)?;
+        let mut stderr = io::stderr().lock();
+        return dispatch(
+            cli,
+            environment(),
+            &mut stdin,
+            &mut events,
+            &mut stderr,
+            capabilities,
+        );
+    }
     // Both descriptors belong to the command's delivery protocol in raw mode:
     // PCM on stdout, ordered lifecycle receipts on stderr. Either pipe can fill.
     #[cfg(unix)]
@@ -424,6 +447,9 @@ enum Command {
     /// is skipped and the partial WAV kept) — and the run ends with `run_error` kind
     /// "cancelled", exit code 6. A second signal exits immediately.
     Say(SayArgs),
+    /// Render a bounded NDJSON job manifest through one loaded model. Jobs can use
+    /// different texts, voices, languages and seeds. Emits per-job NDJSON receipts.
+    Batch(batch::BatchArgs),
     /// Prepare a G.711 mu-law file and its decoded 8 kHz playback WAV without loading a model.
     #[command(name = "prepare-telephony")]
     PrepareTelephony(PrepareTelephonyArgs),
@@ -1066,7 +1092,8 @@ enum RobotCommand {
     /// Print the versioned NDJSON event schema.
     Schema {
         /// Which contract to print: the one-shot run contract (v1, the default and the shape
-        /// every existing consumer validates) or the talk-session contract (v2).
+        /// every existing consumer validates), the talk-session contract (v2),
+        /// or the manifest-driven batch contract (v1, identified by contract=batch).
         #[arg(default_value = "run")]
         contract: SchemaContract,
     },
@@ -1085,6 +1112,8 @@ enum SchemaContract {
     Run,
     /// The talk-session contract (schema v2).
     Session,
+    /// The manifest-driven batch contract (v1, identified by contract=batch).
+    Batch,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1482,6 +1511,7 @@ fn dispatch(
     }
     match &cli.command {
         Command::Say(args) => run_say(&cli, args, environment, stdin, stdout, stderr, capabilities),
+        Command::Batch(args) => batch::run(&cli, args, environment, stdout),
         Command::PrepareTelephony(args) => write_json_line(
             stdout,
             &telephony::prepare_telephony(
@@ -5570,6 +5600,7 @@ fn run_robot(
             SchemaContract::Session => {
                 session_protocol::session_schema_document(robot::DOCUMENTED_ENVIRONMENT)
             }
+            SchemaContract::Batch => batch::schema_document(),
         },
         RobotCommand::Health => {
             let searched = model_search_paths(environment);

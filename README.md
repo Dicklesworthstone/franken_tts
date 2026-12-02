@@ -659,6 +659,60 @@ text ──► 28-layer talker (runs once per 80 ms frame)
 
 Workspace crates: `ftts-core` (engine), `ftts-model-qwen` (model graph), `ftts-kernels` (compute kernels), `ftts-artifacts` (weight/artifact handling), `ftts-conformance` (oracle parity suites), `ftts-cli` (the `ftts` binary).
 
+### Render a manifest of different utterances
+
+`ftts batch` loads the model once and writes a separate native 24 kHz mono WAV
+for each job. A cohort may mix texts, voices, languages, and seeds; quality
+`.ftvoice` packs retain their transcript-backed ICL conditioning. For example,
+save this as `jobs.ndjson`:
+
+```jsonl
+{"id":"intro","text":"Welcome to the demonstration.","voice":"matt","seed":7}
+{"id":"greeting","text":"Bonjour à toutes et à tous.","voice":"voices/narrator.ftvoice","language":"fr","seed":29}
+```
+
+```bash
+ftts batch jobs.ndjson --output-dir rendered --check
+ftts batch jobs.ndjson --output-dir rendered --batch-size 2 > batch-results.ndjson
+ftts robot schema batch
+```
+
+The destination must be new and its parent must exist. Files are named
+`000001.wav`, `000002.wav`, and so on in manifest order; the receipt maps each
+filename to the job's `id`. Existing directories and files are never overwritten.
+Relative voice paths use the process's working directory, just as `say --voice`
+does. Omitted voices use `--voice`, then `FTTS_DEFAULT_VOICE`, the enrolled default,
+and finally the built-in `matt` voice. Omitted languages use English; omitted seeds
+use the global `--seed` or zero. Global normalization, packet, and math settings
+apply to every job. This command loads its own model and does not use the resident
+daemon.
+
+The default batch size is one, which still avoids loading the model for every
+utterance. Increase `--batch-size` up to 64 when memory permits: compatible rows
+share talker, residual-decoder, and codec execution while preserving independent
+state. Aggregate admission can reject an oversized cohort; choose a smaller batch
+or an appropriate `FTTS_MEMORY_BUDGET_MB`. A higher batch size is not a guaranteed
+speedup. The WAVs preserve every delivered sample after ordinary PCM16 conversion;
+batch does not apply `say`'s optional file-tail processing.
+
+Stdout carries only `contract: "batch"`, `schema_version: 1` NDJSON. Every job
+receives its original zero-based index, ID, language, seed, output path, finalized
+sample count, and `completed`, `truncated`, `cancelled`, or `error` status. Only
+model end-of-speech counts as completion. Failed jobs retain any finalized partial
+WAV, healthy peers continue, and the command exits with the first failed job's
+exit code in manifest order. Ctrl-C cancels outstanding jobs. Finalization failure
+is explicit as `wav_finalized: false`. On Unix, an unread output pipe times out
+after five seconds without progress instead of trapping the process indefinitely.
+
+The manifest is a local regular UTF-8 file, with one object per nonempty line.
+`id` and `text` are required; `voice`, `language`, and `seed` are optional. Unknown
+fields, duplicate IDs, invalid types, and blank text are rejected before any
+output is created. IDs contain 1–64 ASCII letters, digits, hyphens, or underscores.
+Limits are 4,096 jobs, 16 MiB per manifest, 512 KiB per JSON line, and 64 KiB of
+decoded UTF-8 text per job. `--check` validates the manifest, normalization, and
+destination without creating files or loading a model; it does not certify voice
+availability, real token counts, aggregate memory admission, or audio quality.
+
 ### Streaming several requests from Rust
 
 `TtsEngine::synthesize_prepared_codec_batch_to` connects shared model generation to
