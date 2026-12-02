@@ -336,6 +336,17 @@ private final class MultiVoiceCallbackBox: EngineCancellationTarget, @unchecked 
     private let stateLock = NSLock()
     private let publicationLock = NSLock()
     private var cancellationRequested = false
+    private var publishedVoices = 0
+    private var lastProgressIndex: Int?
+
+    var failedVoiceIndex: Int? {
+        publicationLock.lock()
+        defer { publicationLock.unlock() }
+        // A shared preparation/ABI failure occurs before any per-voice callback.
+        // Propagate it to the session without retrying the same plan for every row.
+        return publishedVoices > 0 || lastProgressIndex == publishedVoices ? publishedVoices : nil
+    }
+
     let publishProgress: @Sendable (Int, EngineProgress) -> Void
     let publishVoice: @Sendable (Int, SynthesisOutput) -> Void
 
@@ -361,6 +372,7 @@ private final class MultiVoiceCallbackBox: EngineCancellationTarget, @unchecked 
 
     func publishAndReturnVerdict(index: Int, progress: EngineProgress) -> Int32 {
         publicationLock.lock()
+        lastProgressIndex = index
         publishProgress(index, progress)
         publicationLock.unlock()
         return callbackVerdict()
@@ -369,6 +381,7 @@ private final class MultiVoiceCallbackBox: EngineCancellationTarget, @unchecked 
     func publishAndReturnVerdict(index: Int, output: SynthesisOutput) -> Int32 {
         publicationLock.lock()
         publishVoice(index, output)
+        publishedVoices += 1
         publicationLock.unlock()
         return callbackVerdict()
     }
@@ -803,6 +816,7 @@ actor Engine {
         seed: UInt64,
         language: SynthesisLanguage = .english,
         onProgress: @escaping @Sendable (Int, EngineProgress) -> Void = { _, _ in },
+        onFailure: (@Sendable (Int, String) -> Void)? = nil,
         onVoice: @escaping @Sendable (Int, SynthesisOutput) -> Void
     ) throws {
         guard !Task.isCancelled else { throw EngineError.cancelled }
@@ -826,40 +840,55 @@ actor Engine {
             // Each reference-conditioned voice has its own transcript and codec prefix.
             for (index, voice) in voices.enumerated() {
                 try Task.checkCancellation()
-                let output = try synthesize(
-                    text: text, speaker: voice.speaker, seed: seed, language: language,
-                    voicePack: voice.voicePack,
-                    onProgress: { onProgress(index, $0) }
-                )
-                try Task.checkCancellation()
-                onVoice(index, output)
+                do {
+                    let output = try synthesize(
+                        text: text, speaker: voice.speaker, seed: seed, language: language,
+                        voicePack: voice.voicePack,
+                        onProgress: { onProgress(index, $0) }
+                    )
+                    try Task.checkCancellation()
+                    onVoice(index, output)
+                } catch {
+                    try Task.checkCancellation()
+                    if case EngineError.cancelled = error { throw error }
+                    guard let onFailure else { throw error }
+                    onFailure(index, error.localizedDescription)
+                }
             }
             return
         }
 
         let flatSpeakers = voices.flatMap(\.speaker)
-        let callback = MultiVoiceCallbackBox(
-            publishProgress: onProgress,
-            publishVoice: onVoice
-        )
-        try cancellationController.begin(callback)
-        defer { cancellationController.end(callback) }
-        let context = Unmanaged.passUnretained(callback).toOpaque()
-        let code = flatSpeakers.withUnsafeBufferPointer { speakers in
-            ftts_synthesize_many_with_progress(
-                handle,
-                text,
-                speakers.baseAddress,
-                speakers.count,
-                voices.count,
-                seed,
-                nativeMultiVoiceProgressCallback,
-                nativeMultiVoiceResultCallback,
-                context
+        var next = 0
+        while next < voices.count {
+            try Task.checkCancellation()
+            let first = next
+            let callback = MultiVoiceCallbackBox(
+                publishProgress: { onProgress(first + $0, $1) },
+                publishVoice: { onVoice(first + $0, $1) }
             )
+            try cancellationController.begin(callback)
+            defer { cancellationController.end(callback) }
+            let context = Unmanaged.passUnretained(callback).toOpaque()
+            let code = flatSpeakers.withUnsafeBufferPointer { speakers in
+                let remaining = UnsafeBufferPointer(rebasing: speakers[(first * Self.speakerWidth)...])
+                return ftts_synthesize_many_with_progress(
+                    handle, text, remaining.baseAddress, remaining.count, voices.count - first,
+                    seed, nativeMultiVoiceProgressCallback, nativeMultiVoiceResultCallback, context)
+            }
+            if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
+            guard code != 0 else { return }
+            let error = EngineError.lastFromNative()
+            try Task.checkCancellation()
+            // The native shim publishes one result per completed row, in order,
+            // and stops at the first error. Neither replay successful rows nor
+            // discard the speakers after the one that failed.
+            guard let onFailure, let row = callback.failedVoiceIndex else { throw error }
+            let failed = first + row
+            guard voices.indices.contains(failed) else { throw error }
+            onFailure(failed, error.localizedDescription)
+            next = failed + 1
         }
-        if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
-        guard code == 0 else { throw EngineError.lastFromNative() }
     }
 
     /// Thread-safe and nonisolated so a main-actor Cancel button can signal a native

@@ -557,6 +557,9 @@ final class LabModel {
         !isSynthesizing
             && !isComparingVoices
             && !isClearingModel
+            && !isEnrolling
+            && !recorder.isRecording
+            && !isProfilingBenchmark
             && !isLoadingModel
             && store.phase == .ready
             && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

@@ -39,6 +39,22 @@ struct ImportedVoiceArtifact: Sendable {
     }
 }
 
+/// A small snapshot that can verify and open one saved pack away from the UI actor.
+struct StoredVoiceArtifact: Sendable {
+    let url: URL
+    let vector: [Float]
+    let usesReference: Bool
+
+    func read() throws -> ImportedVoiceArtifact {
+        let artifact = try ImportedVoiceArtifact.read(from: url)
+        guard artifact.isPack, artifact.voice.vector == vector,
+              artifact.voice.usesReference == usesReference else {
+            throw EngineError.native("the saved voice pack no longer matches this voice; import it again")
+        }
+        return artifact
+    }
+}
+
 @MainActor
 @Observable
 final class VoiceLibrary {
@@ -149,24 +165,20 @@ final class VoiceLibrary {
     }
 
     func packedVoice(id: UUID) throws -> PackedVoice? {
-        try storedArtifact(id: id)?.voice
+        try storedArtifact(id: id)?.read().voice
     }
 
-    private func storedArtifact(id: UUID) throws -> ImportedVoiceArtifact? {
+    func storedArtifact(id: UUID) throws -> StoredVoiceArtifact? {
         guard let voice = voice(id: id) else {
             throw EngineError.native("that saved voice no longer exists")
         }
         guard let pack = voice.pack else { return nil }
-        let artifact = try ImportedVoiceArtifact.read(from: packURL(for: id))
-        guard artifact.isPack, artifact.voice.vector == voice.vector,
-              artifact.voice.usesReference == pack.usesReference else {
-            throw EngineError.native("the saved voice pack no longer matches this voice; import it again")
-        }
-        return artifact
+        return StoredVoiceArtifact(
+            url: packURL(for: id), vector: voice.vector, usesReference: pack.usesReference)
     }
 
     func exportPack(id: UUID) throws -> URL {
-        guard let artifact = try storedArtifact(id: id) else {
+        guard let artifact = try storedArtifact(id: id)?.read() else {
             throw EngineError.native("this voice has no imported voice pack")
         }
         let destination = FileManager.default.temporaryDirectory

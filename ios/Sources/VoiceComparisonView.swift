@@ -15,6 +15,60 @@ struct VoiceComparisonCandidate: Identifiable, Sendable {
     let speaker: [Float]
     let personal: Bool
     var voicePackID: UUID? = nil
+    var usesReference = false
+
+    /// Keep adjacent vector voices on one native text plan. An ICL voice needs
+    /// its own prefix; release its pack before opening the next reference.
+    @MainActor
+    static func render(
+        _ candidates: [Self], library: VoiceLibrary,
+        failed: @MainActor (Int, Error) -> Void,
+        group: @MainActor ([Int], [MultiVoiceSynthesisInput]) async throws -> Void
+    ) async throws {
+        var start = 0
+        while start < candidates.count {
+            var end = start + 1
+            if !candidates[start].usesReference {
+                while end < candidates.count, !candidates[end].usesReference { end += 1 }
+            }
+            var indices = [Int]()
+            var inputs = [MultiVoiceSynthesisInput]()
+            for index in start..<end {
+                try Task.checkCancellation()
+                let candidate = candidates[index]
+                do {
+                    let input = try await candidate.synthesisInput(library: library)
+                    indices.append(index)
+                    inputs.append(input)
+                } catch {
+                    try Task.checkCancellation()
+                    failed(index, error)
+                }
+            }
+            try Task.checkCancellation()
+            if !inputs.isEmpty { try await group(indices, inputs) }
+            start = end
+        }
+    }
+
+    @MainActor
+    private func synthesisInput(library: VoiceLibrary) async throws -> MultiVoiceSynthesisInput {
+        guard let voicePackID else {
+            guard !usesReference else { throw EngineError.native("missing reference voice pack") }
+            return MultiVoiceSynthesisInput(speaker: speaker)
+        }
+        guard let source = try library.storedArtifact(id: voicePackID),
+              source.vector == speaker, source.usesReference == usesReference else {
+            throw EngineError.native("that voice pack changed; reopen Voice Lab to compare it")
+        }
+        // Parse and validate even a QUICK pack. The stored vector is never a
+        // fallback for missing reference data or a corrupt artifact.
+        return try await Task.detached(priority: .userInitiated) {
+            let voice = try source.read().voice
+            return MultiVoiceSynthesisInput(
+                speaker: voice.vector, voicePack: voice.usesReference ? voice : nil)
+        }.value
+    }
 }
 
 struct VoiceComparisonResult: Sendable {
@@ -99,6 +153,7 @@ final class VoiceComparisonSession {
     private var progressTask: Task<Void, Never>?
     private var runID = UUID()
     private var observedVoiceSeconds = 0.0
+    private var profiledCount = 0
     private var player: AVAudioPlayer?
     private let progressRelay = VoiceComparisonProgressRelay()
 
@@ -127,7 +182,8 @@ final class VoiceComparisonSession {
                     ? "Reference speech and transcript" : "Your private, locally enrolled voice",
                 speaker: voice.vector,
                 personal: true,
-                voicePackID: voice.pack == nil ? nil : voice.id
+                voicePackID: voice.pack == nil ? nil : voice.id,
+                usesReference: voice.pack?.usesReference ?? false
             )
         })
         candidates = built
@@ -156,20 +212,6 @@ final class VoiceComparisonSession {
 
     func start() {
         guard canStart else { return }
-        let inputs: [MultiVoiceSynthesisInput]
-        do {
-            inputs = try candidates.map { candidate in
-                MultiVoiceSynthesisInput(
-                    speaker: candidate.speaker,
-                    voicePack: try candidate.voicePackID.flatMap {
-                        try model.library.packedVoice(id: $0)
-                    }
-                )
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-            return
-        }
         stopPlayback()
         runTask?.cancel()
         tickerTask?.cancel()
@@ -190,6 +232,7 @@ final class VoiceComparisonSession {
         elapsed = 0
         estimatedRemaining = nil
         observedVoiceSeconds = 0
+        profiledCount = 0
         model.isComparingVoices = true
 
         let started = ProcessInfo.processInfo.systemUptime
@@ -236,8 +279,10 @@ final class VoiceComparisonSession {
                 self.model.drainPendingEngineUnloadIfIdle()
                 self.activeIndex = nil
                 self.activeFraction = 0
-                if self.completedCount == self.candidates.count {
-                    self.activeStage = "All voices forged — tap to compare"
+                if self.settledCount == self.candidates.count {
+                    self.activeStage = self.results.count == self.candidates.count
+                        ? "All voices forged — tap to compare"
+                        : "\(self.results.count) of \(self.candidates.count) voice previews ready"
                     self.estimatedRemaining = nil
                 }
             }
@@ -255,20 +300,29 @@ final class VoiceComparisonSession {
                     throw error
                 }
                 try Task.checkCancellation()
-                try await self.model.engine.synthesizeMany(
-                    text: text,
-                    voices: inputs,
-                    seed: seed,
-                    language: language,
-                    onProgress: { index, event in
-                        progressRelay.offer(index: index, event: event, runID: thisRun)
-                    },
-                    onVoice: { [weak self] index, output in
-                        Task { @MainActor in
-                            self?.receiveVoice(index: index, output: output, runID: thisRun)
-                        }
+                try await VoiceComparisonCandidate.render(
+                    self.candidates, library: self.model.library,
+                    failed: { index, error in
+                        self.receiveFailure(index: index, message: error.localizedDescription, runID: thisRun)
                     }
-                )
+                ) { indices, inputs in
+                    try await self.model.engine.synthesizeMany(
+                        text: text, voices: inputs, seed: seed, language: language,
+                        onProgress: { row, event in
+                            progressRelay.offer(index: indices[row], event: event, runID: thisRun)
+                        },
+                        onFailure: { [weak self] row, message in
+                            Task { @MainActor in
+                                self?.receiveFailure(index: indices[row], message: message, runID: thisRun)
+                            }
+                        },
+                        onVoice: { [weak self] row, output in
+                            Task { @MainActor in
+                                self?.receiveVoice(index: indices[row], output: output, runID: thisRun)
+                            }
+                        }
+                    )
+                }
                 // Native delivery is complete here, but each card's mastering and
                 // atomic WAV write happens off the main actor. Retain run ownership
                 // until every delivered voice is genuinely playable (or failed).
@@ -422,6 +476,8 @@ final class VoiceComparisonSession {
 
     private func receiveProgress(index: Int, event: EngineProgress, runID: UUID) {
         guard self.runID == runID, isRunning, candidates.indices.contains(index) else { return }
+        let current = status[candidates[index].id]
+        guard current == .waiting || current == .forging else { return }
         if activeIndex != index {
             if let old = activeIndex,
                candidates.indices.contains(old),
@@ -442,14 +498,22 @@ final class VoiceComparisonSession {
         }
     }
 
+    private func receiveFailure(index: Int, message: String, runID: UUID) {
+        guard self.runID == runID, candidates.indices.contains(index) else { return }
+        status[candidates[index].id] = .failed(message)
+        completedCount += 1
+        settledCount += 1
+    }
+
     private func receiveVoice(index: Int, output: SynthesisOutput, runID: UUID) {
         guard self.runID == runID, candidates.indices.contains(index) else { return }
         let candidate = candidates[index]
         status[candidate.id] = .mastering
-        completedCount = max(completedCount, index + 1)
+        completedCount += 1
         if let profile = output.profile {
             observedVoiceSeconds += profile.totalMs / 1_000
-            let average = observedVoiceSeconds / Double(max(1, completedCount))
+            profiledCount += 1
+            let average = observedVoiceSeconds / Double(profiledCount)
             estimatedRemaining = Int(ceil(average * Double(candidates.count - completedCount)))
         }
 
@@ -623,7 +687,7 @@ struct VoiceComparisonView: View {
                         .font(.system(size: Lab.typeSize(24), weight: .black, design: .rounded))
                         .foregroundStyle(Lab.textPrimary)
                     Text(
-                        "FrankenTTS prepares this excerpt once, then gives every voice the same words and seed. Favorite the voices that fit; nothing leaves this device."
+                        "Every voice speaks the same excerpt with the same seed. Favorite the voices that fit; nothing leaves this device."
                     )
                     .font(.system(size: Lab.typeSize(13)))
                     .foregroundStyle(Lab.textSecondary)

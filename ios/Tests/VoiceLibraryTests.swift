@@ -83,6 +83,75 @@ final class VoiceLibraryTests: XCTestCase {
         XCTAssertNil(library.voice(id: voice.id))
     }
 
+    func testVoiceLabContinuesPastUnreadablePacksWithoutUsingTheirStoredVectors() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vector = fixture(name: "Preset").vector
+        func candidate(_ name: String, packID: UUID? = nil, reference: Bool = false)
+            -> VoiceComparisonCandidate
+        {
+            VoiceComparisonCandidate(
+                id: name, selectionID: name, name: name, character: "", speaker: vector,
+                personal: packID != nil, voicePackID: packID, usesReference: reference)
+        }
+        var quick = fixture(name: "Unreadable quick pack")
+        quick.pack = SavedVoicePack(usesReference: false)
+        var reference = fixture(name: "Missing reference pack")
+        reference.pack = SavedVoicePack(usesReference: true)
+        for voice in [quick, reference] {
+            try JSONEncoder().encode(voice).write(
+                to: directory.appendingPathComponent("\(voice.id.uuidString).json"))
+        }
+        try Data("broken".utf8).write(
+            to: directory.appendingPathComponent("\(quick.id.uuidString).ftvoice"))
+        let voices = [
+            candidate("First"), candidate("Broken", packID: quick.id), candidate("Second"),
+            candidate("Missing", packID: reference.id, reference: true), candidate("Third"),
+        ]
+        var groups = [[Int]]()
+        var failures = [Int]()
+        try await VoiceComparisonCandidate.render(
+            voices, library: VoiceLibrary(directory: directory),
+            failed: { index, _ in failures.append(index) }
+        ) { indices, inputs in
+            groups.append(indices)
+            XCTAssertEqual(inputs.count, indices.count)
+            XCTAssertTrue(inputs.allSatisfy { $0.voicePack == nil && $0.speaker == vector })
+        }
+        XCTAssertEqual(groups, [[0, 2], [4]])
+        XCTAssertEqual(failures, [1, 3])
+    }
+
+    func testStoppingVoiceLabBetweenGroupsDoesNotStartAnotherVoice() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let library = VoiceLibrary(directory: directory)
+        let vector = fixture(name: "Preset").vector
+        let first = VoiceComparisonCandidate(
+            id: "first", selectionID: "first", name: "First", character: "", speaker: vector,
+            personal: false)
+        let next = VoiceComparisonCandidate(
+            id: "next", selectionID: "next", name: "Next", character: "", speaker: vector,
+            personal: true, voicePackID: UUID(), usesReference: true)
+        let task = Task { @MainActor in
+            do {
+                try await VoiceComparisonCandidate.render(
+                    [first, next], library: library,
+                    failed: { _, _ in XCTFail("opened the next pack after Stop") }
+                ) { indices, _ in
+                    XCTAssertEqual(indices, [0])
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                XCTFail("expected cancellation")
+            } catch is CancellationError {
+                // The next reference was never opened or sent to the engine.
+            } catch {
+                XCTFail("unexpected failure: \(error)")
+            }
+        }
+        await task.value
+    }
+
     private func fixture(name: String) -> EnrolledVoice {
         EnrolledVoice(
             id: UUID(),
