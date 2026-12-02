@@ -2416,6 +2416,15 @@ fn run_say(
         )
     };
 
+    finish_say_run(outcome, &run, &cancel, stderr)
+}
+
+fn finish_say_run(
+    outcome: Result<(), FttsError>,
+    run: &robot::RunContext,
+    cancel: &CancelState,
+    stderr: &mut dyn Write,
+) -> Result<(), FttsError> {
     let outcome = match outcome {
         Err(error) if cancel.was_tripped() && !matches!(error, FttsError::Cancelled(_)) => {
             Err(FttsError::Cancelled("cancelled by signal".into()))
@@ -2434,6 +2443,12 @@ fn run_say(
         event.insert("elapsed_ms".to_owned(), json!(run.elapsed_ms()));
         let reported = write_json_line(stderr, &Value::Object(event));
         if !matches!(error, FttsError::Cancelled(_)) {
+            // SIGINT may arrive while the terminal receipt is blocked on a full
+            // pipe, after the first cancellation check above. The sink's generic
+            // write error must not replace that cancellation with exit code one.
+            if reported.is_err() && cancel.was_tripped() {
+                return Err(FttsError::Cancelled("cancelled by signal".into()));
+            }
             reported?;
         }
     }
@@ -5854,6 +5869,58 @@ fn output_error(error: io::Error) -> FttsError {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn say_cancellation_during_terminal_receipt_preserves_cancelled_exit() {
+        struct CancellingSink<'a> {
+            cancellation: &'a CancelState,
+            fail_write: bool,
+            accepted: Vec<u8>,
+        }
+
+        impl Write for CancellingSink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.cancellation.token.cancel();
+                if self.fail_write {
+                    Err(io::Error::other("cancelled while writing final receipt"))
+                } else {
+                    self.accepted.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for fail_write in [true, false] {
+            let cancellation = CancelState::new();
+            assert!(!cancellation.was_tripped());
+            let mut sink = CancellingSink {
+                cancellation: &cancellation,
+                fail_write,
+                accepted: Vec::new(),
+            };
+            let outcome = finish_say_run(
+                Err(FttsError::ModelNotFound("model unavailable".into())),
+                &robot::RunContext::generate(),
+                &cancellation,
+                &mut sink,
+            );
+            assert!(cancellation.was_tripped());
+            let exit_code = outcome.unwrap_err().exit_code();
+            if fail_write {
+                assert_eq!(exit_code, FttsExitCode::Cancelled);
+                assert!(sink.accepted.is_empty());
+            } else {
+                let receipt: Value = serde_json::from_slice(&sink.accepted).unwrap();
+                assert_eq!(exit_code, FttsExitCode::ModelNotFound);
+                assert_eq!(receipt["event"], "run_error");
+                assert_eq!(receipt["exit_code"], exit_code.as_u8());
+            }
+        }
+    }
 
     #[test]
     fn raw_cancel_discards_queued_output_and_wakes_the_full_queue_producer() {

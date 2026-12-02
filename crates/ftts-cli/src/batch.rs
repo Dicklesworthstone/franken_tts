@@ -267,18 +267,18 @@ pub(crate) fn run(
         &mut terminal_emitted,
         &cancellation,
     );
-    finish_run(result, terminal_emitted, cancellation.was_tripped(), stdout)
+    finish_run(result, terminal_emitted, &cancellation, stdout)
 }
 
 fn finish_run(
     result: Result<(), FttsError>,
     terminal_emitted: bool,
-    cancelled: bool,
+    cancellation: &CancelState,
     stdout: &mut dyn Write,
 ) -> Result<(), FttsError> {
     // A cancelled RawStream can abandon a full pipe before a terminal receipt is
     // written. Preserve the cancellation exit even if that final receipt also fails.
-    let result = if cancelled && !terminal_emitted {
+    let result = if cancellation.was_tripped() && !terminal_emitted {
         Err(FttsError::Cancelled(
             "batch cancelled; any created WAV files are retained".to_owned(),
         ))
@@ -290,10 +290,16 @@ fn finish_run(
     {
         let mut value = event("batch_error");
         value["error"] = failure_json(error);
-        if let Err(output_error) = crate::write_json_line(stdout, &value)
-            && error.exit_code() != FttsExitCode::Cancelled
-        {
-            return Err(output_error);
+        let reported = crate::write_json_line(stdout, &value);
+        if error.exit_code() != FttsExitCode::Cancelled {
+            // Cancellation can arrive during this final write, after the earlier
+            // check. Observe live state before propagating the sink's error.
+            if reported.is_err() && cancellation.was_tripped() {
+                return Err(FttsError::Cancelled(
+                    "batch cancelled; any created WAV files are retained".to_owned(),
+                ));
+            }
+            reported?;
         }
     }
     result
@@ -1107,19 +1113,14 @@ mod tests {
         let output_error = crate::output_error(std::io::Error::other(
             "cancelled while writing job receipts",
         ));
-        let outcome = finish_run(
-            Err(output_error),
-            false,
-            cancellation.was_tripped(),
-            &mut FailedSink,
-        );
+        let outcome = finish_run(Err(output_error), false, &cancellation, &mut FailedSink);
         assert_eq!(outcome.unwrap_err().exit_code(), FttsExitCode::Cancelled);
 
         // Cancellation already returned by the engine also survives a broken sink.
         let outcome = finish_run(
             Err(FttsError::Cancelled("engine cancelled".into())),
             false,
-            false,
+            &CancelState::new(),
             &mut FailedSink,
         );
         assert_eq!(outcome.unwrap_err().exit_code(), FttsExitCode::Cancelled);
@@ -1128,7 +1129,7 @@ mod tests {
         let outcome = finish_run(
             Err(FttsError::Input("invalid request".into())),
             false,
-            false,
+            &CancelState::new(),
             &mut FailedSink,
         );
         assert_eq!(outcome.unwrap_err().exit_code(), FttsExitCode::Generic);
@@ -1137,10 +1138,64 @@ mod tests {
         let outcome = finish_run(
             Err(FttsError::Input("earlier failed job".into())),
             true,
-            cancellation.was_tripped(),
+            &cancellation,
             &mut FailedSink,
         );
         assert_eq!(outcome.unwrap_err().exit_code(), FttsExitCode::Input);
+    }
+
+    #[test]
+    fn cancellation_during_terminal_receipt_preserves_cancelled_exit() {
+        struct CancellingSink<'a> {
+            cancellation: &'a CancelState,
+            fail_write: bool,
+            accepted: Vec<u8>,
+        }
+
+        impl Write for CancellingSink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.cancellation.token.cancel();
+                if self.fail_write {
+                    Err(std::io::Error::other(
+                        "cancelled while writing final receipt",
+                    ))
+                } else {
+                    self.accepted.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for fail_write in [true, false] {
+            let cancellation = CancelState::new();
+            assert!(!cancellation.was_tripped());
+            let mut sink = CancellingSink {
+                cancellation: &cancellation,
+                fail_write,
+                accepted: Vec::new(),
+            };
+            let outcome = finish_run(
+                Err(FttsError::ModelNotFound("model unavailable".into())),
+                false,
+                &cancellation,
+                &mut sink,
+            );
+            assert!(cancellation.was_tripped());
+            let exit_code = outcome.unwrap_err().exit_code();
+            if fail_write {
+                assert_eq!(exit_code, FttsExitCode::Cancelled);
+                assert!(sink.accepted.is_empty());
+            } else {
+                let receipt: Value = serde_json::from_slice(&sink.accepted).unwrap();
+                assert_eq!(exit_code, FttsExitCode::ModelNotFound);
+                assert_eq!(receipt["event"], "batch_error");
+                assert_eq!(receipt["error"]["exit_code"], exit_code.as_u8());
+            }
+        }
     }
 
     #[test]
