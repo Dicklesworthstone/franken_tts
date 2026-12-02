@@ -1497,7 +1497,14 @@ ui.speak.addEventListener("click", async () => {
     const audioSeconds = samples.length / sampleRate;
     ui.synthStatus.textContent = `${audioSeconds.toFixed(1)}s of audio in ${(elapsedMs / 1000).toFixed(1)}s (${(audioSeconds / (elapsedMs / 1000)).toFixed(2)}× real time)`;
     ui.synthBar.style.width = "100%";
-    if (!result.played) ui.player.play().catch(() => {});
+    if (result.resumeSample != null) {
+      // An interrupted audio device can resume on different speakers. Leave
+      // playback under listener control with the finished WAV cued to the tail.
+      ui.player.load();
+      const resumeAt = result.resumeSample / sampleRate;
+      ui.player.currentTime = resumeAt;
+      ui.synthStatus.textContent += ` · Playback interrupted. Press Play to continue at ${resumeAt.toFixed(1)}s.`;
+    } else if (!result.played) ui.player.play().catch(() => {});
   } catch (error) {
     if (error.name !== "AbortError") showError(error);
   } finally {

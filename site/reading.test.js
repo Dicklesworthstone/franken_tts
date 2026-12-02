@@ -84,6 +84,7 @@ test("plays the first section before the second resolves and joins the exact sam
   audio.sources[2].onended();
   const out = await reading;
   assert.equal(out.played, true);
+  assert.equal(out.resumeSample, null);
   assert.equal(out.sampleRate, 24000);
   assert.equal(out.elapsedMs, 6);
   assert.deepEqual([...new Float32Array(out.pcm)], audio.buffers.flat());
@@ -112,6 +113,7 @@ test("a suspended context still yields a complete recording without waiting for 
     onProgress: noop, synthesize: () => packet(0.5),
   });
   assert.equal(result.played, false);
+  assert.equal(result.resumeSample, null);
   assert.deepEqual([...new Float32Array(result.pcm)], [0.5, 0.5]);
 });
 
@@ -211,6 +213,35 @@ test("an interrupted audio device releases live backpressure and keeps the compl
   assert.deepEqual([...new Float32Array(result.pcm)], [0.25, 0.5, 0.75]);
   assert.equal(audio.sources.length, 2);
   assert.ok(audio.sources.every((source) => source.stopped));
+  assert.equal(result.played, false);
+  assert.equal(result.resumeSample, 0, "queued but unheard packets do not advance the replay");
+});
+
+test("interruption records the audible sample through clock gaps and excludes queued future audio", async () => {
+  const audio = playback();
+  audio.context.currentTime = 10;
+  const reading = readSections({
+    text: "Read.", split: false, playWhileGenerating: true, signal: new AbortController().signal,
+    createContext: () => audio.context, onProgress: noop,
+    synthesize: async (_text, emit) => {
+      const frames = new Float32Array(24000);
+      await emit({ pcm: frames.buffer, sampleRate: 24000 });
+      audio.sources[0].onended();
+      audio.context.currentTime = 14; // three seconds of wall-clock silence between packets
+      await emit({ pcm: frames.buffer, sampleRate: 24000 });
+      await emit({ pcm: frames.buffer, sampleRate: 24000 });
+      audio.context.currentTime = 14.25;
+      audio.context.state = "interrupted";
+      audio.context.onstatechange();
+      await emit({ pcm: frames.buffer, sampleRate: 24000 });
+      return { elapsedMs: 7, streamed: true };
+    },
+  });
+  const result = await reading;
+  assert.deepEqual(audio.startTimes, [10, 14, 15]);
+  assert.equal(result.played, false);
+  assert.equal(result.resumeSample, 30000);
+  assert.equal(result.pcm.byteLength, 4 * 24000 * 4);
 });
 
 test("an engine error after live audio never publishes a successful partial recording", async () => {
@@ -351,4 +382,32 @@ test("stopping a reading retires a generating worker and keeps a warm worker dur
     assert.equal(ui.synthStatus.textContent, "Synthesis stopped.");
     assert.equal(ui.dlStatus.textContent === "ready", !generating);
   }
+});
+
+test("the page cues a partly played reading at the unheard tail and waits for an explicit Play", async () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf('ui.speak.addEventListener("click"');
+  const end = app.indexOf("// The enrollment script", start);
+  const ui = {};
+  for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
+    "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
+    ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener: (type, fn) => { ui[id][type] = fn; } };
+  }
+  Object.assign(ui.text, { value: "Read.", maxLength: 600 });
+  ui.readSections.checked = true;
+  ui.player.pause = noop;
+  ui.player.load = () => { assert.equal(ui.player.src, "blob:final"); ui.player.currentTime = 0; };
+  ui.player.play = assert.fail;
+  const run = new Function("ui", "readSections", "noop", "showError", "globalThis",
+    `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
+      clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
+      requireSynthesisLanguage = () => "english", supportedLanguages = ["english"], wavObjectUrl = () => "blob:final",
+      setWavBlob = noop, pcmToWavBlob = noop;
+    let readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` + app.slice(start, end));
+  const result = { pcm: new Float32Array(48000).buffer, sampleRate: 24000, elapsedMs: 4,
+    played: false, resumeSample: 30000 };
+  run(ui, async () => result, noop, assert.fail, {});
+  await ui.speak.click();
+  assert.equal(ui.player.currentTime, 1.25);
+  assert.match(ui.synthStatus.textContent, /Press Play to continue/);
 });

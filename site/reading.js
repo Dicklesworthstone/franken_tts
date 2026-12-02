@@ -47,7 +47,8 @@ export async function readSections({
   signal.throwIfAborted();
   let context;
   let live = true;
-  let played = false;
+  let scheduled = false;
+  let playedSamples = 0;
   const sources = [];
   let nextStart = 0;
   const chunks = [];
@@ -84,10 +85,18 @@ export async function readSections({
         const source = context.createBufferSource();
         source.buffer = buffer;
         source.connect(context.destination);
-        const entry = { source };
+        const sampleOffset = total - pcm.length + offset;
+        const start = Math.max(context.currentTime || 0, nextStart);
+        const entry = { source, started: false };
         entry.done = new Promise((resolve) => {
           entry.finish = (stop = false) => {
             source.onended = null;
+            // A suspended context freezes its clock. Count only the part of a
+            // scheduled source that reached that clock, excluding future buffers.
+            const reached = stop
+              ? Math.max(0, Math.min(samples.length, Math.floor(((context.currentTime || 0) - start) * SAMPLE_RATE)))
+              : samples.length;
+            if (entry.started && reached > 0) playedSamples = Math.max(playedSamples, sampleOffset + reached);
             if (stop) {
               try { source.stop(); } catch { /* already ended */ }
             }
@@ -99,10 +108,9 @@ export async function readSections({
           source.onended = () => entry.finish();
         });
         sources.push(entry);
-        const start = Math.max(context.currentTime || 0, nextStart);
         source.start(start);
+        entry.started = scheduled = true;
         nextStart = start + samples.length / SAMPLE_RATE;
-        played = true;
       } catch { releasePlayback(); }
     }
   }
@@ -130,7 +138,11 @@ export async function readSections({
     onProgress(sections.length, sections.length);
     await Promise.all(sources.map((entry) => entry.done));
     signal.throwIfAborted();
-    return { pcm: joinSpeech(chunks, total), sampleRate: SAMPLE_RATE, elapsedMs, played };
+    return {
+      pcm: joinSpeech(chunks, total), sampleRate: SAMPLE_RATE, elapsedMs,
+      played: playedSamples === total,
+      resumeSample: scheduled && playedSamples < total ? playedSamples : null,
+    };
   } finally {
     signal.removeEventListener("abort", releasePlayback);
     releasePlayback();
