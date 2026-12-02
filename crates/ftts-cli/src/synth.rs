@@ -219,6 +219,33 @@ impl ModelBundle {
         }
     }
 
+    /// Extract the identity codes from the same cleaned samples as the speaker embedding.
+    /// An integrated source can lend the verified mapping already used for the speaker.
+    pub(crate) fn encode_reference_codes(
+        &self,
+        pcm: &[f32],
+        mapped: Option<&ftts_artifacts::fttsq::MappedFttsq>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<Vec<u32>, FttsError> {
+        checkpoint().map_err(engine_error)?;
+        let encoder = match mapped {
+            Some(artifact) => ftts_model_qwen::speech_encoder::SpeechEncoder::load_fttsq_mapped(
+                artifact,
+                &self.codec,
+            ),
+            None => self.load_speech_encoder(),
+        }
+        .map_err(|error| {
+            FttsError::Input(format!(
+                "quality-mode enrollment could not load the codec encoder at {}: {error}",
+                self.codec.display()
+            ))
+        })?;
+        encoder
+            .encode_24khz_pcm_with_checkpoint(pcm, checkpoint)
+            .map_err(engine_error)
+    }
+
     /// The resident protocol selects only a directory, so it cannot represent an
     /// alternative checkpoint in that directory. Such requests must run inline.
     pub(crate) fn uses_directory_default(&self) -> bool {
@@ -481,6 +508,81 @@ impl LoadedModel {
         let mut enrollment = ReferenceEnrollment::new(&self.bundle);
         enrollment.artifact = self.artifact.as_deref();
         enrollment.encode(pcm, cleanup).map(|(vector, _)| vector)
+    }
+
+    /// Enroll a transcript-backed native voice from a caller-selected mono 24 kHz reference.
+    /// The caller checks the words against the recording and owns consent and persistence.
+    /// The transcript is locally screened against voiced duration and retained verbatim.
+    /// Both encoders consume the same cleaned interval. Speaker weights are released
+    /// before loading the codec encoder, and a cancelled call never returns a partial voice.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unusable references, unsuitable transcripts, missing encoder weights,
+    /// cancellation, and incomplete identity features.
+    pub fn icl_voice_from_reference_pcm(
+        &self,
+        pcm: Vec<f32>,
+        transcript: &str,
+        cleanup: ReferenceCleanup<'_>,
+        cancellation: &CancellationToken,
+    ) -> Result<VoiceConditioning, FttsError> {
+        use ftts_artifacts::fttsq::AccessClass;
+        use ftts_core::EnrollmentResult;
+
+        let checkpoint = || cancellation.checkpoint();
+        checkpoint().map_err(engine_error)?;
+        let limits = ftts_model_qwen::enrollment::limits(true);
+        let mut request = checked_icl_reference(pcm, transcript)?;
+
+        // The loaded synthesis bundle may point at a decoder-only artifact. Look for
+        // enrollment tensors in the verified mapping before choosing an encoder sidecar.
+        let class = AccessClass::EnrollmentCodecEncoder;
+        let integrated = self
+            .artifact
+            .as_deref()
+            .zip(self.bundle.canonical_main.as_ref())
+            .filter(|(artifact, _)| {
+                artifact
+                    .reader()
+                    .sections()
+                    .iter()
+                    .any(|section| section.access_class == class)
+            });
+        let mut bundle = self.bundle.clone();
+        let mapped_codec = if let Some((artifact, path)) = integrated {
+            bundle.codec = path.clone();
+            Some(artifact)
+        } else {
+            bundle.codec = select_codec_source(&bundle.root, None, class);
+            bundle.require_enrollment_codec()?;
+            None
+        };
+        let (embedding, cleaned) = {
+            let mut enrollment = ReferenceEnrollment::new(&bundle);
+            enrollment.artifact = self.artifact.as_deref();
+            enrollment.encode_with_checkpoint(request.pcm, cleanup, &checkpoint)?
+        };
+        request.pcm = cleaned;
+        let codes = bundle.encode_reference_codes(&request.pcm, mapped_codec, &checkpoint)?;
+        let result = EnrollmentResult {
+            embedding,
+            codec_codes: Some(codes),
+        };
+        result.validate(&limits, &request).map_err(engine_error)?;
+        checkpoint().map_err(engine_error)?;
+        let codes = result.codec_codes.ok_or_else(|| {
+            FttsError::Input("reference encoder omitted the ICL identity codes".to_owned())
+        })?;
+        let codec_codes = codes
+            .into_iter()
+            .map(|code| code as u16) // validated against the 2,048-entry vocabulary
+            .collect();
+        Ok(VoiceConditioning::Icl {
+            embedding: result.embedding,
+            codec_codes,
+            transcript: transcript.to_owned(),
+        })
     }
 
     /// Whether the fused int8 route has been built for this loaded model.
@@ -823,6 +925,16 @@ impl<'a> ReferenceEnrollment<'a> {
         pcm: Vec<f32>,
         cleanup: ReferenceCleanup<'_>,
     ) -> Result<(Vec<f32>, Vec<f32>), FttsError> {
+        self.encode_with_checkpoint(pcm, cleanup, &|| Ok(()))
+    }
+
+    fn encode_with_checkpoint(
+        &mut self,
+        pcm: Vec<f32>,
+        cleanup: ReferenceCleanup<'_>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(Vec<f32>, Vec<f32>), FttsError> {
+        checkpoint().map_err(engine_error)?;
         let ReferenceCleanup { denoise, dereverb } = cleanup;
         let pcm = match dereverb {
             Some(report) => {
@@ -855,9 +967,11 @@ impl<'a> ReferenceEnrollment<'a> {
             }
             None => pcm,
         };
+        checkpoint().map_err(engine_error)?;
         let mel = log_mel_from_24khz_pcm(&pcm).map_err(|error| {
             FttsError::Input(format!("cannot extract speaker features: {error}"))
         })?;
+        checkpoint().map_err(engine_error)?;
         let encoder = match &mut self.speaker {
             Some(loaded) => loaded,
             slot @ None => {
@@ -870,10 +984,35 @@ impl<'a> ReferenceEnrollment<'a> {
                 slot.insert(loaded)
             }
         };
-        let vector = ftts_model_qwen::enrollment::speaker_embedding(encoder, &mel, &|| Ok(()))
+        let vector = ftts_model_qwen::enrollment::speaker_embedding(encoder, &mel, checkpoint)
             .map_err(engine_error)?;
         Ok((vector, pcm))
     }
+}
+
+fn checked_icl_reference(
+    pcm: Vec<f32>,
+    transcript: &str,
+) -> Result<ftts_core::EnrollmentRequest, FttsError> {
+    let request = ftts_core::EnrollmentRequest {
+        pcm,
+        sample_rate: SPEAKER_SAMPLE_RATE_HZ,
+        include_codec_codes: true,
+    };
+    request
+        .validate(&ftts_model_qwen::enrollment::limits(true))
+        .map_err(engine_error)?;
+    let speech_samples: usize = crate::diagnostics::voice_activity_regions(&request.pcm)
+        .into_iter()
+        .map(|(start, end)| end - start)
+        .sum();
+    let assessment = ftts_core::transcript::assess_transcript(
+        transcript,
+        speech_samples as f64 / f64::from(SPEAKER_SAMPLE_RATE_HZ),
+        None,
+    );
+    crate::resolve_enroll_mode(crate::EnrollMode::Quality, Some(&assessment))?;
+    Ok(request)
 }
 
 /// Write a raw x-vector without replacing an existing enrollment result.
@@ -3453,6 +3592,20 @@ pub fn generation_error(message: &str) -> GenerationError {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn native_icl_requires_a_usable_reference_and_matching_duration_before_encoding() {
+        let mut pcm = vec![0.0; 48_000];
+        assert!(checked_icl_reference(pcm.clone(), "Hello there").is_err());
+        for (i, sample) in pcm[12_000..36_000].iter_mut().enumerate() {
+            *sample = 0.2 * (i as f32 * 0.05).sin();
+        }
+        assert!(checked_icl_reference(pcm.clone(), "Hello there").is_ok());
+        assert!(checked_icl_reference(pcm.clone(), "   ").is_err());
+        assert!(checked_icl_reference(pcm.clone(), &"word ".repeat(100)).is_err());
+        pcm[0] = f32::NAN;
+        assert!(checked_icl_reference(pcm, "Hello there").is_err());
+    }
 
     #[test]
     fn live_packets_can_be_consumed_without_allocating_a_waveform() {

@@ -3982,23 +3982,8 @@ fn run_enroll(
     // embedding came from, so one pack conditions one voice, not two.
     let (codec_codes, pack_transcript) = match resolved {
         ResolvedEnrollMode::Quality => {
-            let encoder = match enrollment_artifact.as_ref() {
-                Some(artifact) => {
-                    ftts_model_qwen::speech_encoder::SpeechEncoder::load_fttsq_mapped(
-                        artifact,
-                        &bundle.codec,
-                    )
-                }
-                None => bundle.load_speech_encoder(),
-            }
-            .map_err(|error| {
-                FttsError::Input(format!(
-                    "quality-mode enrollment could not load the codec encoder at {}: {error}",
-                    bundle.codec.display()
-                ))
-            })?;
-            let codes = encoder.encode_24khz_pcm(&cleaned_pcm).map_err(|error| {
-                FttsError::Input(format!("cannot encode reference to codec tokens: {error}"))
+            let codes = bundle.encode_reference_codes(&cleaned_pcm, enrollment_artifact.as_ref(), &|| {
+                Ok(())
             })?;
             (Some(codes), transcript)
         }
