@@ -537,7 +537,13 @@ async function readColdRows(root, layout, ids) {
 // silently, turning one failed message into a worker that ignores all subsequent ones forever.
 // `handleMessage` reports its own errors, so swallowing here only keeps the chain alive.
 let queue = Promise.resolve();
+const modelRequestTypes = new Set(["cachedModel", "download", "load"]);
+const modelRequests = new Map();
 deliver = (event) => {
+  if (event.data.type === "cancelModel") {
+    modelRequests.get(event.data.requestId)?.abort(new DOMException("Model loading stopped.", "AbortError"));
+    return;
+  }
   // Control replies must reach the suspended synthesis directly. Putting an
   // acknowledgement behind its producer in the request queue deadlocks it.
   if (event.data.type === "synthesisAck" || event.data.type === "cancelSynthesis") {
@@ -554,6 +560,9 @@ deliver = (event) => {
     }
     return;
   }
+  // Register before enqueueing: cancellation can arrive while this request is
+  // still behind initialization or another operation, before its handler runs.
+  if (modelRequestTypes.has(event.data.type)) modelRequests.set(event.data.requestId, new AbortController());
   queue = queue.then(() => handleMessage(event)).catch(() => {});
 };
 // Drain whatever arrived while the module was still evaluating, in the order it arrived.
@@ -564,10 +573,19 @@ for (const event of inbox.splice(0)) deliver(event);
 // metadata and payload reads or collide with an exclusive OPFS sync handle.
 // Older browsers without Web Locks retain the existing single-worker behavior.
 function withModelCacheLock(operation, signal) {
+  signal?.throwIfAborted();
   if (!navigator.locks) return operation();
   return signal
     ? navigator.locks.request("ftts-model-cache", { signal }, operation)
     : navigator.locks.request("ftts-model-cache", operation);
+}
+
+// Sync OPFS reads and resolved promises do not dispatch worker messages. Yield
+// a task between bounded staging chunks so serial builds can receive Cancel.
+async function modelLoadCheckpoint(signal) {
+  signal.throwIfAborted();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  signal.throwIfAborted();
 }
 
 async function emitSynthesisFrame(current, pcm) {
@@ -610,6 +628,10 @@ async function handleMessage({ data }) {
   // actually received and in what order — the fact that no amount of reasoning could supply.
   stage(`msg:${data.type}`);
   let importedVoice = null;
+  const modelController = modelRequestTypes.has(data.type)
+    ? (modelRequests.get(data.requestId) ?? new AbortController()) : null;
+  if (modelController) modelRequests.set(data.requestId, modelController);
+  const modelSignal = modelController?.signal;
   const importVoice = (bytes) => {
     if (typeof WasmVoice !== "function") {
       throw new Error("This engine does not support .ftvoice packs. Reload the page to update it.");
@@ -621,6 +643,7 @@ async function handleMessage({ data }) {
     return importedVoice;
   };
   try {
+    modelSignal?.throwIfAborted();
     switch (data.type) {
       case "init": {
         const wasmUrl = new URL(`${PKG_DIR}/ftts_wasm_bg.wasm?v=@SITEV@`, import.meta.url);
@@ -686,13 +709,15 @@ async function handleMessage({ data }) {
         const { ensureModel } = await import("./loader.js?v=@SITEV@");
         const files = await ensureModel(
           (progress) => reply("downloadProgress", { ...progress, requestId: data.requestId }),
-          { fullVerify: data.fullVerify === true, cacheOnly: data.type === "cachedModel" },
+          { fullVerify: data.fullVerify === true, cacheOnly: data.type === "cachedModel", signal: modelSignal },
         );
+        modelSignal.throwIfAborted();
         reply(data.type, { ok: true, files, requestId: data.requestId });
         break;
       }
       case "load": {
         await withModelCacheLock(async () => {
+          await modelLoadCheckpoint(modelSignal);
           // A superseded engine's wasm-side buffers (~2 GB) must not wait for the
           // FinalizationRegistry: a second load alongside the orphan doubles peak memory,
           // which is exactly the reclaim threshold on iOS.
@@ -725,6 +750,7 @@ async function handleMessage({ data }) {
           // error message invites allocates a second 2 GB alongside the orphan → tab death.
           // (`from_staging` consumes the handle on success, making the later free a no-op.)
           const codecPlan = await planCodecDecoderOnly(root, data.codec.asset);
+          await modelLoadCheckpoint(modelSignal);
           const staging = new ModelStaging();
           loadStaging = staging;
           // What will actually be ingested: the decoder-only codec, plus the artifact's hot prefix
@@ -755,6 +781,7 @@ async function handleMessage({ data }) {
               const stop = limit ?? size;
               modelRange(0, stop, size, "artifact prefix");
               for (let offset = 0; offset < stop; offset += INGEST_SLICE) {
+                await modelLoadCheckpoint(modelSignal);
                 const want = Math.min(INGEST_SLICE, stop - offset);
                 if (sync) {
                   // subarray is a VIEW, not a copy: nothing is allocated per chunk.
@@ -810,6 +837,7 @@ async function handleMessage({ data }) {
             try {
               const scratchTensor = sync ? new Uint8Array(widest) : null;
               for (const tensor of tensors) {
+                modelSignal.throwIfAborted();
                 let bytes;
                 if (sync) {
                   // A VIEW, not a copy: nothing is allocated per tensor.
@@ -839,6 +867,7 @@ async function handleMessage({ data }) {
                     bytesTotal: stagedTotal(),
                     wasmBytes: memoryBytes(),
                   });
+                  await modelLoadCheckpoint(modelSignal);
                 }
               }
             } finally {
@@ -868,6 +897,7 @@ async function handleMessage({ data }) {
           // exclusively on phones is a path nothing tests, and this session already paid for that
           // lesson when a Chromium-only harness hid a WebKit-only failure (NE-007).
           coldLayout = await readColdLayout(root, data.fttsq.asset);
+          await modelLoadCheckpoint(modelSignal);
           stage("reserve-artifact", `${(coldLayout.hotBytes / 1e9).toFixed(2)} GB hot prefix`);
           // The full length rides along with the prefix length: the directory's declared ranges are
           // validated against the REAL artifact, since the section left behind necessarily runs past
@@ -876,6 +906,7 @@ async function handleMessage({ data }) {
           staging.reserve_fttsq_hot_prefix(coldLayout.hotBytes, BigInt(data.fttsq.bytes));
           stage("stream-artifact");
           await drain(data.fttsq, (chunk) => staging.push_fttsq(chunk), coldLayout.hotBytes);
+          await modelLoadCheckpoint(modelSignal);
 
           // Hydrate the talker and RELEASE the artifact before the codec is staged at all.
           //
@@ -892,8 +923,10 @@ async function handleMessage({ data }) {
             `${(codecPlan.totalBytes / 1e9).toFixed(2)} GB decoder of ${(data.codec.bytes / 1e9).toFixed(2)} GB`,
           );
           await pushCodecTensors(data.codec.asset, codecPlan.tensors, staging);
+          await modelLoadCheckpoint(modelSignal);
           stage("widen-codec", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
           staging.finish_codec();
+          await modelLoadCheckpoint(modelSignal);
 
           stage("assemble-engine", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
           engine = WasmEngine.from_staging(
@@ -903,7 +936,8 @@ async function handleMessage({ data }) {
             data.tokenizerConfig,
           );
           loadStaging = null; // consumed by from_staging
-        });
+        }, modelSignal);
+        await modelLoadCheckpoint(modelSignal);
         // Now that linear memory has finished growing, it is safe to park worker threads on it.
         let threads = 1;
         if (teamPending) {
@@ -916,6 +950,7 @@ async function handleMessage({ data }) {
           }
           teamPending = null;
         }
+        modelSignal.throwIfAborted();
         stage("ready", `threads=${threads}`);
         reply("load", { ok: true, threads, requestId: data.requestId });
         break;
@@ -1045,11 +1080,18 @@ async function handleMessage({ data }) {
       }
       loadStaging = null;
     }
-    const cancelled = data.type === "synthesize" && activeSynthesis?.requestId === data.requestId &&
-      activeSynthesis.cancelled;
+    const cancelled = modelSignal?.aborted || (data.type === "synthesize" &&
+      activeSynthesis?.requestId === data.requestId && activeSynthesis.cancelled);
+    if (data.type === "load") {
+      const abandoned = engine;
+      engine = null;
+      coldLayout = null;
+      try { abandoned?.free(); } catch { /* preserve the original failure */ }
+    }
     if (data.type === "synthesize") activeSynthesis = null;
     reply(data.type, { ok: false, error: String(error), cancelled, requestId: data.requestId });
   } finally {
+    if (modelRequests.get(data.requestId) === modelController) modelRequests.delete(data.requestId);
     importedVoice?.free();
   }
 }

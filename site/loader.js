@@ -52,8 +52,35 @@ async function readVerified(root) {
 ///
 /// Without this the digest is one unbroken JS run — ~10 s of it for a 2 GB model on a fast
 /// desktop, considerably more on a phone — and iOS reclaims tabs that stop answering.
-function yieldToEventLoop() {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+function yieldToEventLoop(signal) {
+  return waitForRetry(0, signal);
+}
+
+// Fetch implementations and stream cancellation can themselves stop responding.
+// Race user cancellation independently, then release the transport in readRange's
+// finally block. Never leave an abort listener attached to a completed operation.
+function abortable(operation, signal) {
+  signal?.throwIfAborted();
+  if (!signal) return operation();
+  return new Promise((resolve, reject) => {
+    const finish = (settle, value) => {
+      signal.removeEventListener("abort", aborted);
+      settle(value);
+    };
+    const aborted = () => finish(reject, signal.reason);
+    signal.addEventListener("abort", aborted, { once: true });
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return operation();
+    }).then((value) => finish(resolve, value), (error) => finish(reject, error));
+  });
+}
+
+function waitForRetry(milliseconds, signal) {
+  let timer;
+  return abortable(() => new Promise((resolve) => {
+    timer = setTimeout(resolve, milliseconds);
+  }), signal).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -72,13 +99,15 @@ function yieldToEventLoop() {
  * Falls back to the full digest for any file too small to have two disjoint endpoint windows, and
  * for any manifest entry that carries no endpoint hashes.
  */
-async function endpointsMatch(blob, file, fullVerify) {
+async function endpointsMatch(blob, file, fullVerify, signal) {
+  signal?.throwIfAborted();
   if (blob.size !== file.bytes) return false;
   if (fullVerify || !file.head || !file.tail || file.bytes < 2 * ENDPOINT_BYTES) {
-    return (await digestBlob(blob, 8 * 1024 * 1024, yieldToEventLoop)) === file.sha256;
+    return (await abortable(() => digestBlob(blob, 8 * 1024 * 1024,
+      () => yieldToEventLoop(signal)), signal)) === file.sha256;
   }
-  if ((await digestRange(blob, 0, ENDPOINT_BYTES)) !== file.head) return false;
-  return (await digestRange(blob, file.bytes - ENDPOINT_BYTES, file.bytes)) === file.tail;
+  if ((await abortable(() => digestRange(blob, 0, ENDPOINT_BYTES), signal)) !== file.head) return false;
+  return (await abortable(() => digestRange(blob, file.bytes - ENDPOINT_BYTES, file.bytes), signal)) === file.tail;
 }
 
 async function writeVerified(root, ledger) {
@@ -138,7 +167,7 @@ async function rangeIO(operation, controller, deadline, description) {
   let timer;
   try {
     return await Promise.race([
-      operation(),
+      abortable(operation, controller.signal),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           // Settle with the retryable timeout before aborting the fetch: its
@@ -153,21 +182,26 @@ async function rangeIO(operation, controller, deadline, description) {
   }
 }
 
-async function fetchRange(file, start, end) {
+async function fetchRange(file, start, end, signal) {
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     try {
-      return await readRange(file, start, end);
+      return await readRange(file, start, end, signal);
     } catch (error) {
+      signal?.throwIfAborted();
       if (!(error instanceof RetryableRangeError) || attempt >= RANGE_RETRY_DELAYS_MS.length ||
           error.retryAfterMs > MAX_RETRY_AFTER_MS) throw error;
       const delay = Math.max(RANGE_RETRY_DELAYS_MS[attempt], error.retryAfterMs);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      await waitForRetry(delay, signal);
     }
   }
 }
 
-async function readRange(file, start, end) {
+async function readRange(file, start, end, signal) {
+  signal?.throwIfAborted();
   const controller = new AbortController();
+  const abortTransport = () => controller.abort(signal.reason);
+  signal?.addEventListener("abort", abortTransport, { once: true });
   const context = `range fetch for ${file.asset} bytes ${start}-${end}`;
   let response;
   let reader;
@@ -233,7 +267,7 @@ async function readRange(file, start, end) {
       // Empty chunks are not progress and cannot keep a stalled peer alive.
       // Yield on them so an immediately resolving stream cannot starve timers.
       if (value.byteLength > 0) deadline = performance.now() + RANGE_IDLE_TIMEOUT_MS;
-      else await yieldToEventLoop();
+      else await yieldToEventLoop(signal);
     }
     if (filled !== length) {
       throw new RetryableRangeError(`range fetch for ${file.asset}: expected ${length} bytes, received ${filled}`);
@@ -241,6 +275,7 @@ async function readRange(file, start, end) {
     complete = true;
     return bytes;
   } finally {
+    signal?.removeEventListener("abort", abortTransport);
     if (!complete) {
       // Abort the network even if the response never produced headers. Do not
       // await cancel(): a broken stream's cancellation promise can itself hang,
@@ -263,9 +298,12 @@ async function readRange(file, start, end) {
 // All tabs share one origin-wide cache and verification ledger. Hold the same
 // lock for repair, download and removal so one writer cannot bless (or erase)
 // another worker's partial file. The browser releases it when a worker dies.
-function withCacheLock(operation) {
+function withCacheLock(operation, signal) {
+  signal?.throwIfAborted();
   return navigator.locks
-    ? navigator.locks.request("ftts-model-cache", operation)
+    ? (signal
+        ? navigator.locks.request("ftts-model-cache", { signal }, operation)
+        : navigator.locks.request("ftts-model-cache", operation))
     : operation();
 }
 
@@ -279,11 +317,12 @@ function withCacheLock(operation) {
  * reclaims the tab on iOS. They stay in OPFS and the worker streams them into wasm linear memory
  * a slice at a time; only the small tokenizer files decode to strings.
  */
-export function ensureModel(onProgress, { fullVerify = FULL_VERIFY, cacheOnly = false } = {}) {
-  return withCacheLock(() => downloadAndVerify(onProgress, fullVerify, cacheOnly));
+export function ensureModel(onProgress, { fullVerify = FULL_VERIFY, cacheOnly = false, signal } = {}) {
+  return withCacheLock(() => downloadAndVerify(onProgress, fullVerify, cacheOnly, signal), signal);
 }
 
-async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
+async function downloadAndVerify(onProgress, fullVerify, cacheOnly, signal) {
+  signal?.throwIfAborted();
   const root = await opfsRoot();
   const verified = await readVerified(root);
   const out = {};
@@ -300,6 +339,7 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
     });
 
   for (const file of MODEL_FILES) {
+    signal?.throwIfAborted();
     // Fast path: a previously verified copy.
     try {
       const done = await root.getFileHandle(file.asset);
@@ -315,7 +355,8 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
         const noted = verified[file.asset];
         const trusted = !fullVerify && noted && noted.bytes === file.bytes && noted.sha256 === file.sha256;
         if (!trusted) report("verifying", file.asset);
-        if (trusted || (await endpointsMatch(blob, file, fullVerify || noted?.downloading))) {
+        if (trusted || (await endpointsMatch(blob, file, fullVerify || noted?.downloading, signal))) {
+          signal?.throwIfAborted();
           if (!trusted) {
             verified[file.asset] = { bytes: file.bytes, sha256: file.sha256 };
             await writeVerified(root, verified);
@@ -323,15 +364,18 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
           out[file.key] = file.text
             ? new TextDecoder().decode(await blob.arrayBuffer())
             : { asset: file.asset, bytes: file.bytes };
+          signal?.throwIfAborted();
           bytesDone += file.bytes;
           assetsDone += 1;
           report("cached", file.asset);
           continue;
         }
         // Full-length but the bytes are wrong: corrupt — clear it for a clean redownload.
+        signal?.throwIfAborted();
         if (!cacheOnly) await root.removeEntry(file.asset);
       } else if (blob.size > file.bytes) {
         // Longer than the manifest says: a stale file from an older manifest — clear it.
+        signal?.throwIfAborted();
         if (!cacheOnly) await root.removeEntry(file.asset);
       }
       // A SHORTER file is an interrupted download and must survive to the resume path
@@ -360,6 +404,7 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
     // A worker can disappear immediately after flushing the final range and
     // before comparing the digest. On restart, this state requires a full hash
     // even when the file has its expected length and both endpoints match.
+    signal?.throwIfAborted();
     verified[file.asset] = { downloading: true };
     await writeVerified(root, verified);
     const handle = await root.getFileHandle(file.asset, { create: true });
@@ -380,9 +425,11 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
       const live = offset === 0 ? new Sha256() : null;
       try {
         while (offset < file.bytes) {
+          signal?.throwIfAborted();
           const end = Math.min(offset + CHUNK_BYTES, file.bytes) - 1;
           report("downloading", file.asset, offset);
-          const chunk = await fetchRange(file, offset, end);
+          const chunk = await fetchRange(file, offset, end, signal);
+          signal?.throwIfAborted();
           if (sync) {
             if (sync.write(chunk, { at: offset }) !== chunk.byteLength) {
               throw new Error(`short OPFS write for ${file.asset} at byte ${offset}`);
@@ -409,8 +456,10 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
     const written = await handle.getFile();
     if (!freshDigest) {
       report("verifying", file.asset, file.bytes);
-      freshDigest = await digestBlob(written, 8 * 1024 * 1024, yieldToEventLoop);
+      freshDigest = await abortable(() => digestBlob(written, 8 * 1024 * 1024,
+        () => yieldToEventLoop(signal)), signal);
     }
+    signal?.throwIfAborted();
     if (written.size !== file.bytes || freshDigest !== file.sha256) {
       await root.removeEntry(file.asset);
       delete verified[file.asset];
@@ -423,11 +472,13 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly) {
     out[file.key] = file.text
       ? new TextDecoder().decode(await (await (await root.getFileHandle(file.asset)).getFile()).arrayBuffer())
       : { asset: file.asset, bytes: file.bytes };
+    signal?.throwIfAborted();
     bytesDone += file.bytes;
     assetsDone += 1;
     report("done", file.asset);
   }
 
+  signal?.throwIfAborted();
   return out;
 }
 

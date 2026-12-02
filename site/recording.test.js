@@ -445,14 +445,15 @@ function element() {
       remove: (value) => hidden.delete(value),
       add: (value) => hidden.add(value),
       contains: (value) => hidden.has(value),
+      toggle(value, force) { if (force) hidden.add(value); else hidden.delete(value); },
     },
   };
 }
 
 function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
-    "speak", "playWhileGenerating", "record", "cloneRecording", "importVoice", "loadModel", "clearCache", "consentYes",
-    "recordStatus", "dlStatus", "dlBar", "synthStatus",
+    "speak", "playWhileGenerating", "record", "cloneRecording", "importVoice", "loadModel", "cancelModelLoad", "clearCache", "consentYes",
+    "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent",
     "voice", "saveVoice", "savedVoices", "renameSavedVoice", "deleteSavedVoice",
   ].map((key) => [key, element()]));
   const errors = [];
@@ -641,4 +642,136 @@ test("a worker watchdog invalidates readiness and late replies cannot revive rec
   assert.equal(replacement.terminated, false);
   assert.equal(f.ui.record.disabled, false);
   assert.equal(f.ui.speak.disabled, false);
+});
+
+function modelLoadingFixture() {
+  const f = appFixture();
+  const timers = new Map(), workers = [];
+  let nextTimer = 0;
+  class TestWorker {
+    messages = [];
+    terminated = false;
+    constructor() { workers.push(this); }
+    postMessage(message) { this.messages.push(message); }
+    terminate() { this.terminated = true; }
+    reply(message, payload = {}) { this.onmessage({ data: { ...message, ok: true, ...payload } }); }
+  }
+  const api = new Function("ui", "Worker", "setTimeout", "clearTimeout", "showError", "createVoiceLibrary",
+    [
+      "let clonedVector = null, engineRoute = '', engineThreads = 1, hydrateTotalBytes = 0;",
+      "const location = {search: ''};",
+      "const recordStage = () => {}, clearStage = () => {}, updateLanguageChoices = () => {};",
+      "const clearError = () => {}, releasePageMemoryForEngine = () => {}, gigabytes = (n) => String(n);",
+      controlsSource,
+      appSection("let worker = null;", "// ── crash breadcrumbs"),
+      appSection("function handleWorkerMessage(", "// A worker that dies"),
+      appSection("function retireWorker(", "function stopSynthesis("),
+      appSection("function stopModelLoading(", "function showError("),
+      appSection("async function getModelFiles(", "function updateVoiceCharacter("),
+      appSection('ui.consentYes.addEventListener("click"', 'ui.speak.addEventListener("click"'),
+      "return { autoLoad: loadFromStore, pending, ready: () => engineReady };",
+    ].join("\n"),
+  )(f.ui, TestWorker, (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
+    (id) => timers.delete(id), (error) => f.errors.push(error), createVoiceLibrary);
+  return { ...f, ...api, workers, timers };
+}
+
+const messageTurn = () => new Promise((resolve) => setImmediate(resolve));
+const modelFiles = { fttsq: { bytes: 100 }, codec: { bytes: 40 }, vocab: "{}", merges: "", tokenizerConfig: "{}" };
+
+test("model-load cancellation rejects a racing success and retries without stale readiness", async () => {
+  const f = modelLoadingFixture();
+  const loading = f.ui.consentYes.click();
+  const old = f.workers.at(-1);
+  old.reply(old.messages[0]);
+  await messageTurn();
+  const download = old.messages.at(-1);
+  assert.equal(download.type, "download");
+  assert.equal(f.ui.cancelModelLoad.classList.contains("hidden"), false);
+  f.ui.cancelModelLoad.click();
+  assert.deepEqual(old.messages.at(-1), { type: "cancelModel", requestId: download.requestId });
+  assert.equal(f.ui.cancelModelLoad.disabled, true);
+  assert.equal(f.ui.loadModel.disabled, true, "retry waits for the writer to release ownership");
+  old.reply(download, { files: modelFiles }); // Success raced the user's cancellation.
+  await loading;
+  assert.equal(old.terminated, true);
+  assert.equal(old.messages.some((message) => message.type === "load"), false);
+  assert.equal(f.ready(), false);
+  assert.equal(f.ui.speak.disabled, true);
+  assert.equal(f.ui.record.disabled, true);
+  assert.equal(f.ui.loadModel.disabled, false);
+  assert.equal(f.ui.cancelModelLoad.classList.contains("hidden"), true);
+  assert.match(f.ui.dlStatus.textContent, /Downloaded data is kept/);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.timers.size, 0);
+
+  const retry = f.ui.consentYes.click();
+  const replacement = f.workers.at(-1);
+  replacement.reply(replacement.messages[0]);
+  await messageTurn();
+  replacement.reply(replacement.messages.at(-1), { files: modelFiles });
+  await messageTurn();
+  const hydration = replacement.messages.at(-1);
+  assert.equal(hydration.type, "load");
+  old.reply(hydration, { threads: 6 });
+  assert.equal(f.ready(), false, "retired worker cannot complete the new hydration");
+  replacement.reply(hydration, { threads: 1 });
+  await retry;
+  assert.equal(f.ready(), true);
+  assert.equal(f.ui.speak.disabled, false);
+  assert.equal(f.timers.size, 0);
+});
+
+test("cancelling initialization prevents subsequent download and permits an offline-cache retry", async () => {
+  const f = modelLoadingFixture();
+  const loading = f.ui.consentYes.click();
+  const old = f.workers.at(-1);
+  f.ui.cancelModelLoad.click();
+  await loading;
+  assert.equal(old.terminated, true);
+  assert.deepEqual(old.messages.map(({ type }) => type), ["init"]);
+  assert.equal(f.ready(), false);
+  assert.equal(f.ui.loadModel.disabled, false);
+  assert.equal(f.timers.size, 0);
+  old.reply(old.messages[0]);
+  await messageTurn();
+  assert.equal(old.messages.length, 1, "late initialization cannot start a cancelled download");
+
+  const retry = f.autoLoad();
+  const fresh = f.workers.at(-1);
+  fresh.reply(fresh.messages[0]);
+  await messageTurn();
+  const cache = fresh.messages.at(-1);
+  assert.equal(cache.type, "cachedModel");
+  fresh.reply(cache, { files: modelFiles });
+  await messageTurn();
+  fresh.reply(fresh.messages.at(-1), { threads: 1 });
+  await retry;
+  assert.equal(f.ready(), true);
+  assert.deepEqual(f.errors, []);
+});
+
+test("cancelling a wedged hydration has a bounded worker-retirement fallback", async () => {
+  const f = modelLoadingFixture();
+  const loading = f.autoLoad();
+  const current = f.workers.at(-1);
+  current.reply(current.messages[0]);
+  await messageTurn();
+  current.reply(current.messages.at(-1), { files: modelFiles });
+  await messageTurn();
+  const hydration = current.messages.at(-1);
+  assert.equal(hydration.type, "load");
+  f.ui.cancelModelLoad.click();
+  const fallback = [...f.timers.values()].find(({ ms }) => ms === 10_000);
+  assert.ok(fallback, "synchronous unresponsive code retains a finite hard-stop budget");
+  fallback.fn();
+  await loading;
+  assert.equal(current.terminated, true);
+  assert.equal(f.pending.size, 0);
+  assert.equal(f.timers.size, 0);
+  current.reply(hydration, { threads: 6 });
+  assert.equal(f.ready(), false);
+  assert.equal(f.ui.loadModel.disabled, false);
+  assert.equal(f.ui.speak.disabled, true);
+  assert.deepEqual(f.errors, []);
 });

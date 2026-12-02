@@ -849,3 +849,168 @@ for (const cached of [null, CONTENT.slice(0, 300), new Uint8Array(1200), new Uin
   assert.equal(files.fttsq.bytes, CONTENT.length);
 }
 console.log("PASS  W: automatic cache reads stay offline and explicit repair resumes");
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function bounded(operation) {
+  let timer;
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("cancellation did not settle promptly")), 1000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+// Cancellation must not depend on fetch/read/cancel honoring AbortSignal. Only
+// complete ranges are committed, in both sync and transactional OPFS modes.
+for (const syncWrites of [true, false]) {
+  for (const phase of ["headers", "body"]) {
+    store = makeStore({ syncWrites });
+    const ranges = [];
+    installFetch(CONTENT, ranges);
+    const healthyFetch = globalThis.fetch;
+    const entered = deferred();
+    let transport, bodyCancelled = false;
+    globalThis.fetch = (url, options) => {
+      if (options.headers.Range === "bytes=0-63") return healthyFetch(url, options);
+      transport = options.signal;
+      if (phase === "headers") {
+        entered.resolve();
+        return new Promise(() => {});
+      }
+      return {
+        status: 206,
+        headers: new Headers({ "Content-Range": "bytes 64-127/1000" }),
+        body: { getReader: () => ({
+          read() { entered.resolve(); return new Promise(() => {}); },
+          cancel() { bodyCancelled = true; return new Promise(() => {}); },
+          releaseLock() {},
+        }) },
+      };
+    };
+    const controller = new AbortController();
+    const pending = ensureModel(quiet, { signal: controller.signal });
+    const cancelled = assert.rejects(pending, { name: "AbortError" });
+    await entered.promise;
+    controller.abort();
+    await bounded(cancelled);
+    assert.equal(transport.aborted, true);
+    assert.equal(bodyCancelled, phase === "body");
+    assert.equal(store.openWriters.size, 0);
+    assert.deepEqual(store.files.get("test.bin"), CONTENT.slice(0, 64));
+    assert.deepEqual(store.modelWrites, [0]);
+    assert.deepEqual(store.removed, []);
+    assert.deepEqual(JSON.parse(await makeBlob(store.files.get("verified.json")).text())["test.bin"],
+      { downloading: true });
+    const resumed = [];
+    installFetch(CONTENT, resumed);
+    await ensureModel(quiet);
+    assert.equal(resumed[0][0], 64);
+    assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  }
+}
+console.log("PASS  X: cancellation aborts stalled transports, closes writers and resumes the exact committed prefix");
+
+{
+  store = makeStore({ syncWrites: true });
+  const retrying = deferred();
+  let fetches = 0;
+  globalThis.fetch = () => {
+    fetches++;
+    retrying.resolve();
+    return new Response("retry later", { status: 429, headers: { "Retry-After": "30" } });
+  };
+  const controller = new AbortController();
+  const pending = ensureModel(quiet, { signal: controller.signal });
+  const cancelled = assert.rejects(pending, { name: "AbortError" });
+  await retrying.promise;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  controller.abort();
+  await bounded(cancelled);
+  assert.equal(fetches, 1, "cancelling retry backoff must not issue another request");
+  assert.equal(store.openWriters.size, 0);
+  assert.equal(store.files.get("test.bin").length, 0);
+}
+console.log("PASS  Y: cancellation interrupts server-directed retry backoff");
+
+{
+  store = makeStore();
+  const waiting = deferred();
+  let requests = 0;
+  navigator.locks = {
+    request(name, { signal }, operation) {
+      assert.equal(name, "ftts-model-cache");
+      assert.equal(typeof operation, "function");
+      requests++;
+      waiting.resolve();
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        // Another tab retains this lock for the entire cancellation.
+      });
+    },
+  };
+  const controller = new AbortController();
+  try {
+    const pending = ensureModel(quiet, { signal: controller.signal });
+    const cancelled = assert.rejects(pending, { name: "AbortError" });
+    await waiting.promise;
+    controller.abort();
+    await bounded(cancelled);
+    assert.equal(requests, 1);
+    assert.equal(store.files.size, 0, "cancelled queued lock must not open or mutate OPFS");
+    assert.equal(store.openWriters.size, 0);
+  } finally { delete navigator.locks; }
+  const ranges = [];
+  installFetch(CONTENT, ranges);
+  await ensureModel(quiet);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+}
+console.log("PASS  Z: a queued cache-lock request cancels before any storage mutation and can retry");
+
+{
+  store = makeStore();
+  store.files.set("test.bin", CONTENT.slice());
+  const opened = deferred(), read = deferred();
+  const getFileHandle = store.root.getFileHandle;
+  store.root.getFileHandle = async (name, options) => {
+    const handle = await getFileHandle(name, options);
+    if (name !== "test.bin") return handle;
+    const getFile = handle.getFile;
+    handle.getFile = async () => {
+      const blob = await getFile();
+      const slice = blob.slice;
+      blob.slice = (start, end) => {
+        const piece = slice(start, end);
+        piece.arrayBuffer = async () => {
+          opened.resolve();
+          await read.promise;
+          return CONTENT.slice(start, end).buffer;
+        };
+        return piece;
+      };
+      return blob;
+    };
+    return handle;
+  };
+  const controller = new AbortController();
+  const pending = ensureModel(quiet, { fullVerify: true, signal: controller.signal });
+  const cancelled = assert.rejects(pending, { name: "AbortError" });
+  await opened.promise;
+  controller.abort();
+  await bounded(cancelled);
+  assert.deepEqual(store.files.get("test.bin"), CONTENT);
+  assert.equal(store.files.has("verified.json"), false, "cancelled verification must not publish trust");
+  read.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(store.files.has("verified.json"), false, "a late read must not publish a receipt");
+  store.root.getFileHandle = getFileHandle;
+  globalThis.fetch = () => assert.fail("verification retry must stay offline");
+  await ensureModel(quiet, { fullVerify: true, cacheOnly: true });
+  assert.equal(JSON.parse(await makeBlob(store.files.get("verified.json")).text())["test.bin"].sha256,
+    FIXTURE.MODEL_FILES[0].sha256);
+}
+console.log("PASS AA: cancelled verification preserves bytes and cannot publish late trust");

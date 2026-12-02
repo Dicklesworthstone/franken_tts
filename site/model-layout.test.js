@@ -124,18 +124,19 @@ async function exerciseModelLayoutContract(workerSource) {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const evaluate = new AsyncFunction("dependencies", "self", "navigator", "console", "TextDecoder",
     "requireSynthesisLanguage", "performance", "loader",
-    executable + "\nreturn { planCodecDecoderOnly, readColdLayout, readColdRows, handleMessage };");
+    executable + "\nreturn { planCodecDecoderOnly, readColdLayout, readColdRows, handleMessage, " +
+    "send(data) { self.onmessage({ data }); return queue; } };");
   function makeWorker(root, { locks, onHydration = () => {}, onSynthesis = () => {},
     ensureModel } = {}) {
     const replies = [];
-    const staging = { created: 0, freed: 0, pushed: [] };
+    const staging = { created: 0, freed: 0, engineFreed: 0, pushed: [] };
     const model = {
       text_row_ids: () => new Uint32Array([0, 7]),
       synthesize_with_text_rows(...args) {
         onSynthesis(args);
         return new Float32Array([0.125, -0.125]);
       },
-      free() {},
+      free() { staging.engineFreed++; },
     };
     class ModelStaging {
       constructor() { onHydration("create"); staging.created++; }
@@ -366,26 +367,42 @@ async function exerciseModelLayoutContract(workerSource) {
     const promise = new Promise((done) => { resolve = done; });
     return { promise, resolve };
   }
+  async function promptly(promise) {
+    let timer;
+    try {
+      await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("model cancellation did not settle")), 1000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   function makeLocks() {
     let tail = Promise.resolve();
     const state = { active: 0, owner: null, requests: 0, releases: 0, rejectNext: false };
     const locks = {
-      request(name, operation) {
+      request(name, options, operation) {
+        if (typeof options === "function") operation = options;
+        const signal = options?.signal;
         check(name === "ftts-model-cache", "all cache users share the loader lock name");
         const ticket = ++state.requests;
         if (state.rejectNext) {
           state.rejectNext = false;
           return Promise.reject(new Error("cache lock unavailable"));
         }
-        const result = tail.then(async () => {
+        const acquired = tail.then(async () => {
+          signal?.throwIfAborted();
           check(state.active === 0, "only one cache operation owns the lock");
           state.active++;
           state.owner = ticket;
           try { return await operation({ name, mode: "exclusive" }); }
           finally { state.active--; state.owner = null; state.releases++; }
         });
-        tail = result.catch(() => {});
-        return result;
+        tail = acquired.catch(() => {});
+        if (!signal) return acquired;
+        return new Promise((resolve, reject) => {
+          const aborted = () => reject(signal.reason);
+          signal.addEventListener("abort", aborted, { once: true });
+          acquired.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+        });
       },
     };
     return { locks, state };
@@ -560,6 +577,88 @@ async function exerciseModelLayoutContract(workerSource) {
       "automatic cache read responds to its own request");
     check(cacheModes.length === 2 && cacheModes[0] === false && cacheModes[1] === true,
       "only an explicit download request enables network repair");
+
+    // Model cancellation bypasses the serialized work queue, including before
+    // a queued request has entered its handler or acquired another tab's lock.
+    const queuedStorage = makeRoot(sharedFiles, syncMode);
+    const queuedWorker = await makeWorker(queuedStorage.root);
+    const queued = queuedWorker.api.send(loadMessage(sharedFiles, 30).data);
+    queuedWorker.api.send({ type: "cancelModel", requestId: 30 });
+    await promptly(queued);
+    check(response(queuedWorker, 30)?.cancelled === true && !response(queuedWorker, 30)?.ok,
+      "cancellation before the model handler starts is retained");
+    check(queuedStorage.stats.reads.length === 0 && queuedWorker.staging.created === 0,
+      "an already cancelled request cannot read or allocate");
+
+    const waitingCache = makeLocks();
+    const lockEntered = deferred(), lockRelease = deferred();
+    const holder = waitingCache.locks.request("ftts-model-cache", async () => {
+      lockEntered.resolve();
+      await lockRelease.promise;
+    });
+    await lockEntered.promise;
+    const waitingStorage = makeRoot(sharedFiles, syncMode);
+    const waitingWorker = await makeWorker(waitingStorage.root, { locks: waitingCache.locks });
+    const waitingLoad = waitingWorker.api.send(loadMessage(sharedFiles, 31).data);
+    // Let the handler enter the Web Locks wait, with the holder still active.
+    await Promise.resolve();
+    waitingWorker.api.send({ type: "cancelModel", requestId: 31 });
+    await promptly(waitingLoad);
+    check(response(waitingWorker, 31)?.cancelled === true,
+      "load cancels while another tab retains its cache lock");
+    check(waitingStorage.stats.reads.length === 0 && waitingWorker.staging.created === 0,
+      "cancelled lock wait has no model side effects");
+    lockRelease.resolve();
+    await holder;
+    await waitingWorker.api.send(loadMessage(sharedFiles, 32).data);
+    check(response(waitingWorker, 32)?.ok === true, "load retries after a cancelled lock wait");
+
+    for (const cancelAt of ["reserve", "artifact", "codec", "hydrate-codec", "assemble"]) {
+      const cancelStorage = makeRoot(sharedFiles, syncMode);
+      let cancel = true;
+      const phases = [];
+      const cancelling = await makeWorker(cancelStorage.root, {
+        onHydration(phase) {
+          phases.push(phase);
+          if (cancel && phase === cancelAt) {
+            cancel = false;
+            setTimeout(() => cancelling.api.send({ type: "cancelModel", requestId: 33 }), 0);
+          }
+        },
+      });
+      await promptly(cancelling.api.send(loadMessage(sharedFiles, 33).data));
+      check(response(cancelling, 33)?.cancelled === true && !response(cancelling, 33)?.ok,
+        "staging cancellation returns a correlated terminal failure at " + cancelAt);
+      check(cancelStorage.stats.opens === cancelStorage.stats.closes,
+        "staging cancellation releases every OPFS handle at " + cancelAt);
+      check(cancelling.staging.freed + cancelling.staging.engineFreed === 1,
+        "staging cancellation releases its Wasm allocation exactly once at " + cancelAt);
+      check(cancelAt === "assemble" || !phases.includes("assemble"),
+        "cancelled staging never assembles an engine");
+      await cancelling.api.send(loadMessage(sharedFiles, 34).data);
+      check(response(cancelling, 34)?.ok === true, "a later load succeeds after cancellation at " + cancelAt);
+    }
+
+    const downloadEntered = deferred();
+    let downloadSignal, downloadAttempts = 0;
+    const cancellingDownload = await makeWorker({}, { ensureModel: async (_, { signal }) => {
+      downloadAttempts++;
+      downloadSignal = signal;
+      if (downloadAttempts > 1) return { ready: true };
+      downloadEntered.resolve();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    } });
+    const downloading = cancellingDownload.api.send({ type: "download", requestId: 35 });
+    await downloadEntered.promise;
+    cancellingDownload.api.send({ type: "cancelModel", requestId: 999 });
+    check(!downloadSignal.aborted, "a stale cancellation cannot abort another model request");
+    cancellingDownload.api.send({ type: "cancelModel", requestId: 35 });
+    await promptly(downloading);
+    check(response(cancellingDownload, 35)?.cancelled === true && downloadSignal.aborted,
+      "worker cancellation reaches the loader's own AbortSignal");
+    await cancellingDownload.api.send({ type: "download", requestId: 36 });
+    check(response(cancellingDownload, 36)?.ok === true && !downloadSignal.aborted,
+      "a retry owns a fresh un-aborted loader signal");
   }
 
   return checks;

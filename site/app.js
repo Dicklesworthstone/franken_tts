@@ -26,6 +26,7 @@ const ui = Object.fromEntries(
     "consent-yes",
     "consent-no",
     "load-model",
+    "cancel-model-load",
     "dl-bar",
     "dl-status",
     "memory-warning",
@@ -77,6 +78,7 @@ let engineReady = false;
 let engineStreaming = false;
 let engineBusy = false;
 let modelLoading = false;
+let modelLoadCancelled = false;
 let cacheClearing = false;
 let recordingState = "idle";
 const voiceLibrary = createVoiceLibrary();
@@ -97,6 +99,8 @@ function updateEngineControls() {
   ui.cloneRecording.disabled = !engineReady || occupied;
   ui.importVoice.disabled = occupied;
   ui.loadModel.disabled = occupied;
+  ui.cancelModelLoad.classList.toggle("hidden", !modelLoading);
+  ui.cancelModelLoad.disabled = !modelLoading || modelLoadCancelled;
   ui.clearCache.disabled = occupied;
   ui.consentYes.disabled = occupied;
   updateSavedVoiceControls();
@@ -283,7 +287,7 @@ function handleWorkerMessage({ data }) {
   // matched against the pending map or they would resolve someone else's promise.
   if (data.type === "downloadProgress") {
     const entry = pending.get(`download:${data.requestId}`) ?? pending.get(`cachedModel:${data.requestId}`);
-    entry?.onProgress?.(data);
+    if (!entry?.abortReason) entry?.onProgress?.(data);
     return;
   }
   if (data.type === "stage") {
@@ -300,6 +304,7 @@ function handleWorkerMessage({ data }) {
     return;
   }
   if (data.type === "loadProgress") {
+    if (modelLoadCancelled) return;
     // The worker's own total wins when it sends one: it stages the artifact's hot prefix rather
     // than the whole file, so the download total would leave the bar short of 100% forever.
     const total = Number.isFinite(data.bytesTotal) && data.bytesTotal > 0
@@ -352,7 +357,7 @@ function handleWorkerMessage({ data }) {
       entry.resolve(data);
     } catch (error) { entry.reject(error); }
   } else entry.reject(data.cancelled
-    ? new DOMException("Synthesis stopped.", "AbortError")
+    ? new DOMException(data.type === "synthesize" ? "Synthesis stopped." : "Model loading stopped.", "AbortError")
     : new Error(data.error));
 }
 
@@ -429,6 +434,43 @@ function stopSynthesis() {
   if (retired) ui.dlStatus.textContent = "Model unloaded. Load it from the cache to speak again.";
 }
 ui.stopSynthesis.addEventListener("click", stopSynthesis);
+
+function stopModelLoading() {
+  if (!modelLoading || modelLoadCancelled) return;
+  modelLoadCancelled = true;
+  const reason = new DOMException("Model loading stopped.", "AbortError");
+  const requests = [...pending.entries()].filter(([key]) =>
+    /^(download|cachedModel|load):/.test(key));
+  for (const [key, entry] of requests) {
+    entry.abortReason = reason;
+    worker.postMessage({ type: "cancelModel", requestId: entry.requestId });
+    // Cancellation normally closes the writer and releases the cache lock.
+    // A synchronous Wasm trap or stuck storage operation cannot process it;
+    // retain a bounded hard-stop escape, then reinitialize on retry.
+    entry.cancelTimer ??= setTimeout(() => {
+      if (pending.has(key)) retireWorker(reason);
+    }, 10_000);
+  }
+  if (!requests.length) retireWorker(reason); // initialization has no OPFS writer
+  ui.dlStatus.textContent = "Stopping model load; keeping downloaded data…";
+  updateEngineControls();
+}
+ui.cancelModelLoad.addEventListener("click", stopModelLoading);
+
+function checkModelLoading() {
+  if (modelLoadCancelled) throw new DOMException("Model loading stopped.", "AbortError");
+}
+
+function modelLoadingFailed(error) {
+  if (modelLoadCancelled || error.name === "AbortError") {
+    // A partially hydrated/armed engine must not survive cancellation. The
+    // download's terminal reply has already closed its owned OPFS handles.
+    retireWorker(error);
+    clearStage();
+    ui.dlStatus.textContent = "Model loading stopped. Downloaded data is kept; load again to resume.";
+  } else showError(error);
+  ui.loadModel.classList.remove("hidden");
+}
 
 function showError(error) {
   ui.error.textContent = String(error);
@@ -869,13 +911,16 @@ async function getModelFiles(requestType, onProgress) {
   // without copying the whole file into a replacement writable on every chunk.
   const fullVerify = new URLSearchParams(location.search).has("fullverify");
   await initializeWorker();
+  checkModelLoading();
   const { files } = await call(requestType, { fullVerify }, [], onProgress);
+  checkModelLoading();
   return files;
 }
 
 async function loadFromStore() {
   if (engineOccupied()) return;
   modelLoading = true;
+  modelLoadCancelled = false;
   engineReady = false;
   updateEngineControls();
   releasePageMemoryForEngine();
@@ -897,6 +942,7 @@ async function loadFromStore() {
         tokenizerConfig: files.tokenizerConfig,
       },
     );
+    checkModelLoading();
     engineThreads = loaded?.threads ?? 1;
     ui.dlBar.style.width = "100%";
     ui.dlStatus.textContent =
@@ -907,8 +953,7 @@ async function loadFromStore() {
       " Ready to speak.";
     engineReady = true;
   } catch (error) {
-    showError(error);
-    ui.loadModel.classList.remove("hidden");
+    modelLoadingFailed(error);
   } finally {
     modelLoading = false;
     updateEngineControls();
@@ -1277,6 +1322,7 @@ ui.consentNo.addEventListener("click", () => {
 ui.consentYes.addEventListener("click", async () => {
   if (engineOccupied()) return;
   modelLoading = true;
+  modelLoadCancelled = false;
   engineReady = false;
   updateEngineControls();
   releasePageMemoryForEngine();
@@ -1313,6 +1359,7 @@ ui.consentYes.addEventListener("click", async () => {
         tokenizerConfig: files.tokenizerConfig,
       },
     );
+    checkModelLoading();
     engineThreads = loaded?.threads ?? 1;
     ui.dlBar.style.width = "100%";
     ui.dlStatus.textContent =
@@ -1323,8 +1370,7 @@ ui.consentYes.addEventListener("click", async () => {
       " Ready to speak.";
     engineReady = true;
   } catch (error) {
-    showError(error);
-    ui.loadModel.classList.remove("hidden");
+    modelLoadingFailed(error);
   } finally {
     modelLoading = false;
     updateEngineControls();
@@ -1520,6 +1566,7 @@ ui.recordingFile.addEventListener("change", () => {
 // stream too; a page restored from the back/forward cache gets a fresh controller.
 window.addEventListener("pagehide", () => {
   stopSynthesis();
+  stopModelLoading();
   void voiceRecorder.dispose();
 });
 window.addEventListener("pageshow", () => {
