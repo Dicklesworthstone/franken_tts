@@ -379,8 +379,10 @@ python3 scripts/listening/run_panel.py gate --verdict panels/q4/verdict.json
 python3 scripts/listening/run_panel.py selftest
 ```
 
-`selftest` belongs in `scripts/check.sh` alongside the Rust gates: it needs no model, no audio
-and no network, and it fails loudly if a future edit stops the harness detecting degradation.
+`selftest` belongs in `scripts/check.sh` alongside the Rust gates: it needs no model, no recorded
+speech and no network, and it fails loudly if a future edit stops the harness detecting
+degradation. Telephony scenarios create tiny PCM fixtures and verify their actual hashes and
+WAV shape; the listener responses and objective measurements remain synthetic.
 
 #### Telephony output profile
 
@@ -391,11 +393,46 @@ This instance lives in `scripts/listening/profiles.toml` and reuses the existing
 margin. It does not amend `margins.toml`, calibrate a new statistical policy, or
 claim equivalence without a powered panel.
 
-Process **both systems and every reference, anchor, and foil** through the same
-mono 8 kHz G.711 mu-law channel. Decode the encoded samples to lossless 8 kHz
-playback files for listeners and ASR; the ASR results must measure that channel,
-not the original full-band waveform. Each stimulus in the manifest must include
-the exact format descriptor and the SHA-256 of its processed playback file:
+Prepare **both systems and every reference, anchor, and foil** through the same
+mono 8 kHz G.711 mu-law channel with the native converter:
+
+```bash
+python3 scripts/listening/run_panel.py prepare \
+    --manifest corpus/fullband.json --instance telephony_mulaw_8khz \
+    --ftts target/release/ftts --out corpus/phone/
+```
+
+The input is the ordinary stimulus manifest: retain `manifest_version: "1.0.0"`,
+`comparison`, and each item's identity, role, system, speaker, text, language, and
+canary axes. Its `path` names the source audio relative to that manifest; an
+optional `sha256` must match the source file. WAV/FLAC sources use the default
+`input_format: "pcm"`. For captured `ftts talk --format mulaw-8khz` bytes, set
+`input_format: "mulaw-8khz"` explicitly on that item. Raw input must contain
+nonempty whole 160-byte packets. It is copied and decoded without another codec
+pass; because a raw capture has no original valid-sample count, all captured
+samples, including any existing final silence padding, are retained for playback.
+
+`prepare` runs `ftts prepare-telephony` for every role without loading a model or
+invoking a shell. It writes packet-aligned `.ulaw` captures, decoded mono 8 kHz
+16-bit PCM `.wav` playback, and `corpus/phone/manifest.json`. For PCM sources,
+the native converter normalizes supported input rates to 24 kHz, applies the same
+anti-aliasing decimator and G.711 encoder as streaming, and excludes final packet
+padding from the playback WAV. Existing channel-tagged/prepared inputs are
+rejected to prevent an accidental second codec pass.
+
+All output collisions are checked before conversion, and files are created
+exclusively. A failed conversion leaves any completed artifacts for inspection
+without publishing a completed manifest; retry with a fresh output directory.
+The output manifest preserves comparison and item metadata, replaces playback
+paths and hashes, and records a `preparation` receipt for each item containing
+the original source hash and input format, raw and playback hashes, valid and
+padding sample counts, and packet count. Artifact paths are relative to the
+output manifest. The command checks those receipts against the actual files,
+including exact equality between WAV samples and the decoded valid mu-law prefix.
+
+Use the resulting playback files for listeners and ASR; ASR results must measure
+the phone channel. Each stimulus includes the exact format descriptor and the
+SHA-256 of its processed playback file:
 
 ```json
 {
@@ -415,18 +452,28 @@ The descriptor is the same object emitted as `session_start.pcm`. The objective
 metrics JSON must also identify the manifest's exact `comparison.incumbent` and
 `comparison.candidate` names and declare an `audio_profiles` object with
 `incumbent` and `candidate` keys, each containing that descriptor. Missing,
-full-band, or mismatched format declarations are rejected. The saved plan and
-verdict bind the profile version and stimulus identities, and the verdict records
-the objective metrics file's SHA-256. These are provenance checks on declared
-inputs; the harness does not transcode audio, inspect waveform contents, or run ASR.
+full-band, or mismatched format declarations are rejected. Both `plan` and
+`analyze` read playback files relative to their manifest and reject missing files,
+forged hashes, empty/truncated audio, and any WAV that is not 8 kHz mono 16-bit PCM.
+Every PCM sample must also be an exact G.711 mu-law reconstruction level; samples
+outside those levels fail even with matching headers, hashes, and format labels.
+For prepared manifests, they also recheck the raw capture hash, packet/sample
+counts, silence padding, and decoded playback equality. Independently prepared
+stimuli without native receipts still require the declared profile, actual hash,
+PCM shape, and codec reconstruction levels; those checks cannot establish an
+external resampler's filtering or source history. The saved plan and verdict bind
+the profile version and stimulus identities (including preparation receipts), and
+the verdict records the objective
+metrics file's SHA-256. The harness does not run ASR or establish listening quality
+from successful preparation.
 
 ```bash
 python3 scripts/listening/run_panel.py plan \
-    --manifest corpus/phone.json --instance telephony_mulaw_8khz --out panels/phone/
+    --manifest corpus/phone/manifest.json --instance telephony_mulaw_8khz --out panels/phone/
 
 # Collect real listener responses and ASR metrics for those phone-channel stimuli.
 python3 scripts/listening/run_panel.py analyze \
-    --plan panels/phone/ --manifest corpus/phone.json --instance telephony_mulaw_8khz \
+    --plan panels/phone/ --manifest corpus/phone/manifest.json --instance telephony_mulaw_8khz \
     --responses panels/phone/responses.jsonl --objective panels/phone/objective.json \
     --out panels/phone/verdict.json
 

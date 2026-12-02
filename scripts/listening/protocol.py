@@ -62,6 +62,8 @@ class Stimulus:
     # Evaluation channel, including any codec round trip before lossless playback.
     # An instance may require this declaration on every role, not just the candidate.
     audio_profile: dict[str, Any] | None = None
+    # Native preparation receipt. Paths are relative to the containing manifest.
+    preparation: dict[str, Any] | None = None
 
     @property
     def cell(self) -> tuple[str, str, str, str]:
@@ -74,6 +76,7 @@ class Manifest:
     candidate: str
     items: tuple[Stimulus, ...]
     corpus_id: str
+    base_dir: Path = field(default_factory=Path.cwd, compare=False, repr=False)
 
     def by_cell(self) -> dict[tuple[str, str, str, str], dict[SystemRole, Stimulus]]:
         out: dict[tuple[str, str, str, str], dict[SystemRole, Stimulus]] = {}
@@ -136,6 +139,7 @@ def load_manifest(path: Path) -> Manifest:
                 path=entry.get("path", ""),
                 sha256=entry.get("sha256"),
                 audio_profile=entry.get("audio_profile"),
+                preparation=entry.get("preparation"),
             )
         )
     if not items:
@@ -151,9 +155,14 @@ def load_manifest(path: Path) -> Manifest:
                 {"system": item.system, "role": item.role, "audio_profile": item.audio_profile},
                 sort_keys=True,
             )
+            if item.preparation is not None:
+                identity += ":" + json.dumps(item.preparation, sort_keys=True)
         identities.append(identity)
     corpus_id = hashlib.sha256("\n".join(sorted(identities)).encode("utf-8")).hexdigest()[:16]
-    return Manifest(incumbent=incumbent, candidate=candidate, items=tuple(items), corpus_id=corpus_id)
+    return Manifest(
+        incumbent=incumbent, candidate=candidate, items=tuple(items), corpus_id=corpus_id,
+        base_dir=Path(path).resolve().parent,
+    )
 
 
 # --------------------------------------------------------------------------------------

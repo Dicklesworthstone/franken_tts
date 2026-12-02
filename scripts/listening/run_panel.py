@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """franken_tts listening-panel harness — plan, run, analyse and gate on a listening panel.
 
+    run_panel.py prepare   --manifest M --instance telephony_mulaw_8khz --ftts PATH --out DIR
     run_panel.py plan      --manifest M --instance I --out DIR
     run_panel.py simulate  --plan DIR --manifest M --out responses.jsonl [--identity-effect X ...]
     run_panel.py analyze   --plan DIR --manifest M --responses R [--objective O] --out verdict.json
@@ -25,11 +26,16 @@ Bead: frankentts-v-listening-25m.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
+import os
+import struct
+import subprocess
 import sys
 import tomllib
+import wave
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -93,21 +99,152 @@ def _require_audio_profile(actual: Any, expected: dict[str, Any], source: str) -
         raise pr.ProtocolError(f"{source}: audio_profile must be {expected!r}; got {actual!r}")
 
 
+def _require_sha256(value: Any, source: str) -> str:
+    if (
+        not isinstance(value, str) or len(value) != 64
+        or any(c not in "0123456789abcdefABCDEF" for c in value)
+    ):
+        raise pr.ProtocolError(f"{source}: requires the SHA-256 of the actual audio file")
+    return value.lower()
+
+
+def _file_sha256(path: Path) -> str:
+    try:
+        if not path.is_file():
+            raise pr.ProtocolError(f"cannot read audio/provenance file {path}: expected a regular file")
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError as exc:
+        raise pr.ProtocolError(f"cannot read audio/provenance file {path}: {exc}") from exc
+
+
+def _artifact_path(base_dir: Path, value: Any, source: str) -> Path:
+    if not isinstance(value, str) or not value:
+        raise pr.ProtocolError(f"{source}: requires a nonempty file path")
+    return (base_dir / value).resolve()
+
+
+def _verify_digest(path: Path, digest: Any, source: str) -> str:
+    expected = _require_sha256(digest, source)
+    actual = _file_sha256(path)
+    if actual != expected:
+        raise pr.ProtocolError(f"{source}: SHA-256 mismatch for {path}")
+    return actual
+
+
+def _mulaw_decode(sample: int) -> int:
+    """G.711 mu-law reconstruction, including both positive and negative zero."""
+    sample ^= 0xFF
+    magnitude = (((sample & 0x0F) << 3) + 132) << ((sample & 0x70) >> 4)
+    return 132 - magnitude if sample & 0x80 else magnitude - 132
+
+
+_MULAW_PCM16 = tuple(struct.pack("<h", _mulaw_decode(value)) for value in range(256))
+_MULAW_LEVELS = frozenset(_mulaw_decode(value) for value in range(256))
+
+
+def _verify_playback(path: Path, *, ulaw_path: Path | None = None) -> int:
+    """Read actual PCM frames; an optional raw capture must decode to the same bytes."""
+    try:
+        with wave.open(str(path), "rb") as playback:
+            if (
+                playback.getframerate() != 8000 or playback.getnchannels() != 1
+                or playback.getsampwidth() != 2 or playback.getcomptype() != "NONE"
+            ):
+                raise pr.ProtocolError(f"{path}: playback must be 8 kHz mono 16-bit PCM WAV")
+            frames = playback.getnframes()
+            if frames <= 0:
+                raise pr.ProtocolError(f"{path}: playback WAV contains no samples")
+            # Opening the raw stream only when requested keeps ordinary profile
+            # validation usable for independently prepared, hash-bound PCM stimuli.
+            with contextlib.ExitStack() as stack:
+                encoded = stack.enter_context(ulaw_path.open("rb")) if ulaw_path else None
+                remaining = frames
+                while remaining:
+                    count = min(remaining, 8192)
+                    pcm = playback.readframes(count)
+                    if len(pcm) != count * 2:
+                        raise pr.ProtocolError(f"{path}: truncated PCM playback data")
+                    if encoded is not None:
+                        decoded = b"".join(_MULAW_PCM16[value] for value in encoded.read(count))
+                        if pcm != decoded:
+                            raise pr.ProtocolError(f"{path}: playback differs from decoded mu-law samples")
+                    elif any(sample[0] not in _MULAW_LEVELS for sample in struct.iter_unpack("<h", pcm)):
+                        raise pr.ProtocolError(
+                            f"{path}: PCM samples are outside G.711 mu-law reconstruction levels"
+                        )
+                    remaining -= count
+                if playback.readframes(1):
+                    raise pr.ProtocolError(f"{path}: incomplete PCM playback frame")
+            return frames
+    except (OSError, EOFError, wave.Error) as exc:
+        raise pr.ProtocolError(f"cannot read playback WAV {path}: {exc}") from exc
+
+
+def _receipt_object(receipt: dict[str, Any], key: str) -> dict[str, Any]:
+    value = receipt.get(key)
+    if not isinstance(value, dict):
+        raise pr.ProtocolError(f"preparation receipt requires a {key} object")
+    return value
+
+
+def _receipt_count(value: Any, source: str) -> int:
+    if type(value) is not int or value < 0 or value > (1 << 64) - 1:
+        raise pr.ProtocolError(f"preparation receipt {source} must be a nonnegative u64")
+    return value
+
+
+def _validate_preparation(
+    receipt: Any, expected: dict[str, Any], base_dir: Path,
+    playback_path: Path, playback_sha256: str, playback_samples: int,
+) -> None:
+    if not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int:
+        raise pr.ProtocolError("preparation receipt requires integer schema_version 1")
+    if receipt["schema_version"] != 1:
+        raise pr.ProtocolError("unsupported preparation receipt schema_version")
+    _require_audio_profile(receipt.get("audio_profile"), expected, "preparation receipt")
+    input_format = receipt.get("input_format")
+    if input_format not in ("pcm", "mulaw-8khz"):
+        raise pr.ProtocolError("preparation receipt has an unknown input_format")
+    source = _receipt_object(receipt, "source")
+    _artifact_path(base_dir, source.get("path"), "preparation source")
+    _require_sha256(source.get("sha256"), "preparation source")
+    playback = _receipt_object(receipt, "playback")
+    if _artifact_path(base_dir, playback.get("path"), "preparation playback") != playback_path:
+        raise pr.ProtocolError("preparation playback path does not match stimulus path")
+    if _require_sha256(playback.get("sha256"), "preparation playback") != playback_sha256.lower():
+        raise pr.ProtocolError("preparation playback SHA-256 does not match stimulus SHA-256")
+    samples = _receipt_count(playback.get("samples"), "playback.samples")
+    valid = _receipt_count(receipt.get("valid_samples"), "valid_samples")
+    padding = _receipt_count(receipt.get("padding_samples"), "padding_samples")
+    packets = _receipt_count(receipt.get("packets"), "packets")
+    ulaw = _receipt_object(receipt, "ulaw")
+    ulaw_path = _artifact_path(base_dir, ulaw.get("path"), "preparation ulaw")
+    encoded_bytes = _receipt_count(ulaw.get("bytes"), "ulaw.bytes")
+    _verify_digest(ulaw_path, ulaw.get("sha256"), "preparation ulaw")
+    if (
+        valid == 0 or samples != valid or playback_samples != valid
+        or padding >= expected["packet_samples"] or valid + padding != encoded_bytes
+        or encoded_bytes != packets * expected["packet_bytes"]
+        or ulaw_path.stat().st_size != encoded_bytes
+        or (input_format == "mulaw-8khz" and padding != 0)
+    ):
+        raise pr.ProtocolError("preparation receipt sample/packet counts do not match audio files")
+    with ulaw_path.open("rb") as stream:
+        stream.seek(valid)
+        if stream.read(padding + 1) != b"\xff" * padding:
+            raise pr.ProtocolError("preparation mu-law padding must contain only 0xff silence")
+    _verify_playback(playback_path, ulaw_path=ulaw_path)
+
+
 def validate_manifest_audio(cfg: dict[str, Any], manifest: pr.Manifest) -> None:
     expected = cfg.get("audio_profile")
     if expected is None:
         return
+    verified: dict[tuple[Path, str], int] = {}
     for item in manifest.items:
         _require_audio_profile(item.audio_profile, expected, f"stimulus {item.item_id!r}")
-        if (
-            not isinstance(item.sha256, str)
-            or len(item.sha256) != 64
-            or any(c not in "0123456789abcdefABCDEF" for c in item.sha256)
-        ):
-            raise pr.ProtocolError(
-                f"stimulus {item.item_id!r}: telephony panels require the SHA-256 of "
-                "the actual channel-processed playback stimulus"
-            )
+        digest = _require_sha256(item.sha256, f"stimulus {item.item_id!r}")
         if item.role in ("incumbent", "candidate"):
             system = getattr(manifest, item.role)
             if item.system != system:
@@ -115,6 +252,15 @@ def validate_manifest_audio(cfg: dict[str, Any], manifest: pr.Manifest) -> None:
                     f"stimulus {item.item_id!r}: system {item.system!r} does not match "
                     f"comparison.{item.role} {system!r}"
                 )
+        path = _artifact_path(manifest.base_dir, item.path, f"stimulus {item.item_id!r}")
+        cache_key = (path, digest)
+        if cache_key not in verified:
+            _verify_digest(path, digest, f"stimulus {item.item_id!r}")
+            verified[cache_key] = _verify_playback(path)
+        if item.preparation is not None:
+            _validate_preparation(
+                item.preparation, expected, manifest.base_dir, path, digest, verified[cache_key],
+            )
 
 
 def validate_plan_audio(
@@ -144,6 +290,123 @@ def validate_objective_audio(
         raise pr.ProtocolError("objective.audio_profiles must declare both incumbent and candidate")
     for role in ("incumbent", "candidate"):
         _require_audio_profile(profiles[role], expected, f"objective {role}")
+
+
+def cmd_prepare(args: argparse.Namespace) -> int:
+    """Prepare every panel role with the native, model-free telephony converter."""
+    margins = load_margins(args.margins)
+    cfg = instance_config(margins, args.instance)
+    if args.instance != "telephony_mulaw_8khz":
+        raise pr.ProtocolError("prepare currently supports only telephony_mulaw_8khz")
+    profile = cfg["audio_profile"]
+    manifest_path = Path(args.manifest).resolve()
+    manifest_sha256 = _file_sha256(manifest_path)
+    manifest = pr.load_manifest(manifest_path)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if payload.get("preparation") is not None:
+        raise pr.ProtocolError("manifest is already prepared; refusing a second codec pass")
+    output_dir = Path(args.out).resolve()
+    output_manifest = output_dir / "manifest.json"
+    executable = str(Path(args.ftts).resolve())
+    jobs: list[tuple[dict[str, Any], Path, str, str, Path, Path]] = []
+    output_paths = [output_manifest]
+    for index, (entry, item) in enumerate(zip(payload["items"], manifest.items, strict=True)):
+        if item.audio_profile is not None or item.preparation is not None:
+            raise pr.ProtocolError(
+                f"stimulus {item.item_id!r} is already channel-tagged/prepared; "
+                "refusing a second codec pass"
+            )
+        if item.role in ("incumbent", "candidate") and item.system != getattr(manifest, item.role):
+            raise pr.ProtocolError(f"stimulus {item.item_id!r}: system does not match comparison.{item.role}")
+        input_format = entry.get("input_format", "pcm")
+        if input_format not in ("pcm", "mulaw-8khz"):
+            raise pr.ProtocolError(f"stimulus {item.item_id!r}: unknown input_format {input_format!r}")
+        source_path = _artifact_path(manifest.base_dir, item.path, f"stimulus {item.item_id!r}")
+        source_sha256 = _file_sha256(source_path)
+        if item.sha256 is not None and _require_sha256(item.sha256, "source stimulus") != source_sha256:
+            raise pr.ProtocolError(f"stimulus {item.item_id!r}: source SHA-256 mismatch")
+        if input_format == "mulaw-8khz":
+            size = source_path.stat().st_size
+            if size == 0 or size % profile["packet_bytes"]:
+                raise pr.ProtocolError(
+                    f"stimulus {item.item_id!r}: raw mulaw-8khz input must contain nonempty whole "
+                    f"{profile['packet_bytes']}-byte packets"
+                )
+        # Indexing plus a digest keeps arbitrary manifest identifiers out of paths.
+        name = f"{index:05d}-{hashlib.sha256(str(item.item_id).encode()).hexdigest()[:16]}"
+        ulaw_path, wav_path = output_dir / f"{name}.ulaw", output_dir / f"{name}.wav"
+        output_paths.extend((ulaw_path, wav_path))
+        jobs.append((entry, source_path, source_sha256, input_format, ulaw_path, wav_path))
+    for path in output_paths:
+        if path.exists() or path.is_symlink():
+            raise pr.ProtocolError(f"refusing to overwrite existing preparation output {path}")
+    if output_dir.exists() and not output_dir.is_dir():
+        raise pr.ProtocolError(f"preparation output is not a directory: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    prepared_items = []
+    for entry, source_path, source_sha256, input_format, ulaw_path, wav_path in jobs:
+        command = [
+            executable, "prepare-telephony", str(source_path),
+            "--ulaw-out", str(ulaw_path), "--wav-out", str(wav_path),
+            "--input-format", input_format,
+        ]
+        try:
+            result = subprocess.run(
+                command, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, encoding="utf-8", shell=False, check=False,
+            )
+        except (OSError, UnicodeError) as exc:
+            raise pr.ProtocolError(f"native telephony preparation failed for {source_path}: {exc}") from exc
+        if result.returncode:
+            detail = (result.stderr.strip() or result.stdout.strip())[:2000]
+            raise pr.ProtocolError(
+                f"native telephony preparation failed for {source_path} "
+                f"(exit {result.returncode}): {detail}"
+            )
+        try:
+            receipt = json.loads(result.stdout)
+        except (ValueError, TypeError) as exc:
+            raise pr.ProtocolError("native telephony preparation did not return a JSON receipt") from exc
+        playback_sha256 = _file_sha256(wav_path)
+        samples = _verify_playback(wav_path)
+        _validate_preparation(receipt, profile, output_dir, wav_path, playback_sha256, samples)
+        source = receipt["source"]
+        if (
+            _artifact_path(output_dir, source["path"], "native source") != source_path
+            or source["sha256"].lower() != source_sha256
+            or _file_sha256(source_path) != source_sha256
+            or receipt["input_format"] != input_format
+            or _artifact_path(output_dir, receipt["ulaw"]["path"], "native ulaw") != ulaw_path
+        ):
+            raise pr.ProtocolError("native preparation receipt does not match the requested source/output")
+        if input_format == "mulaw-8khz" and (
+            receipt["valid_samples"] != source_path.stat().st_size
+            or receipt["ulaw"]["sha256"].lower() != source_sha256
+        ):
+            raise pr.ProtocolError("native raw mu-law preparation must preserve the captured bytes")
+        for part, path in (("source", source_path), ("ulaw", ulaw_path), ("playback", wav_path)):
+            receipt[part]["path"] = os.path.relpath(path, output_dir)
+        prepared = dict(entry)
+        prepared.pop("input_format", None)  # The original input format lives in the receipt.
+        prepared.update(
+            path=os.path.relpath(wav_path, output_dir), sha256=playback_sha256,
+            audio_profile=dict(profile), preparation=receipt,
+        )
+        prepared_items.append(prepared)
+    if _file_sha256(manifest_path) != manifest_sha256:
+        raise pr.ProtocolError("source manifest changed during preparation")
+    payload["items"] = prepared_items
+    payload["preparation"] = {
+        "schema_version": 1, "instance": args.instance, "profile_version": cfg["profile_version"],
+        "source_manifest": {"path": os.path.relpath(manifest_path, output_dir), "sha256": manifest_sha256},
+    }
+    # A failed conversion leaves its artifacts for inspection but cannot publish a
+    # seemingly complete manifest. Exclusive creation also catches concurrent writers.
+    with output_manifest.open("x", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2)
+        stream.write("\n")
+    print(json.dumps({"manifest": str(output_manifest), "items": len(prepared_items), "instance": args.instance}))
+    return EXIT_PASS
 
 
 # --------------------------------------------------------------------------------------
@@ -546,6 +809,8 @@ def write_demo_manifest(
     n_texts: int = 16,
     audio_profile: dict[str, Any] | None = None,
 ) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     items: list[dict[str, Any]] = []
     for s in range(n_speakers):
         speaker = f"spk{s + 1:02d}"
@@ -587,17 +852,23 @@ def write_demo_manifest(
             }
         )
     if audio_profile is not None:
+        # Real, tiny PCM fixture so selftests exercise the same file validation as
+        # panels. Shared silence is not speech and is never an audio-quality claim.
+        playback_path = path.with_name(f"{path.stem}-synthetic.wav")
+        with wave.open(str(playback_path), "wb") as playback:
+            playback.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            playback.writeframes(b"\x00\x00" * 160)
+        playback_sha256 = _file_sha256(playback_path)
         for item in items:
             item["audio_profile"] = audio_profile
-            # Synthetic stimuli are identifiers only; no audio is generated or assessed.
-            item["sha256"] = hashlib.sha256(f"synthetic:{item['item_id']}".encode()).hexdigest()
+            item["path"] = playback_path.name
+            item["sha256"] = playback_sha256
     payload = {
         "manifest_version": pr.SCHEMA_VERSION,
+        "synthetic_stimuli": True,
         "comparison": {"incumbent": "q8_baseline", "candidate": "q4_mtp_depths_8_15"},
         "items": items,
     }
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -1143,6 +1414,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="run_panel.py", description=__doc__)
     parser.add_argument("--margins", type=Path, default=default_margins)
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("prepare", help="prepare matched phone-channel stimuli with the native ftts converter")
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--instance", required=True)
+    p.add_argument("--ftts", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.set_defaults(func=cmd_prepare)
 
     p = sub.add_parser("plan", help="build a blinded trial plan")
     p.add_argument("--manifest", type=Path, required=True)
