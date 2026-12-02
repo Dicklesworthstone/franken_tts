@@ -17,6 +17,7 @@ pub mod numa;
 pub mod pcm;
 pub mod ragged;
 pub mod server_admission;
+pub mod telephony;
 pub mod transcript;
 
 pub use batching::PreparedBatchRequest;
