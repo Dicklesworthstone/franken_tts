@@ -1617,9 +1617,9 @@ function makeVoiceRecorder() {
       ui.recordStatus.textContent =
         `recording… ${Math.floor(seconds)}s / 60s. Read the script aloud, then press Stop.`;
     },
-    onComplete: ({ vector }, recordingName) => {
+    onComplete: ({ vector, warnings = [] }, recordingName) => {
       selectClonedVoice(new Float32Array(vector), ui.cloneName.value.trim() || recordingName || "my voice");
-      ui.recordStatus.textContent = `cloned: “${clonedName}” is selected.`;
+      ui.recordStatus.textContent = [`Cloned “${clonedName}”.`, ...warnings].join(" ");
     },
     onError: (error) => {
       ui.recordStatus.textContent = "";

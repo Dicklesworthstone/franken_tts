@@ -845,3 +845,18 @@ test("WAV chooser validates the excerpt and releases the local preview on confir
   assert.equal(ui.wavExcerpt.classList.contains("hidden"), true);
   assert.deepEqual(released, Array(3).fill(["pause", "src", "load", "blob:local"]).flat());
 });
+
+test("the selected voice keeps nonfatal enrollment warnings visible", () => {
+  const ui = { cloneName: { value: "" }, recordStatus: {} };
+  const selected = [];
+  const events = new Function("createVoiceRecorder", "ui", "selectClonedVoice", "clonedName",
+    appSection("function makeVoiceRecorder()", "let voiceRecorder = makeVoiceRecorder();") +
+    "\nreturn makeVoiceRecorder();",
+  )(hooks => hooks, ui, (_vector, name) => selected.push(name), "Local voice");
+  const vector = new Float32Array(1024).buffer;
+  events.onComplete({ vector, warnings: ["The recording is clipped."] }, "Local voice");
+  assert.deepEqual(selected, ["Local voice"]);
+  assert.match(ui.recordStatus.textContent, /clipped/);
+  events.onComplete({ vector }, "Local voice");
+  assert.equal(ui.recordStatus.textContent.includes("clipped"), false, "a clean clone clears the old warning");
+});

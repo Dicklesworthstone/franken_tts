@@ -588,6 +588,55 @@ async function modelLoadCheckpoint(signal) {
   signal.throwIfAborted();
 }
 
+// Match the CLI enrollment gates in diagnostics.rs: 30 ms RMS frames on a
+// 10 ms hop, a 10th-percentile floor, and hysteresis for speech activity.
+// Run before denoising so cleanup cannot hide a bad recording from its owner.
+function enrollmentWarnings(pcm) {
+  const frame = 720, hop = 240;
+  let rails = 0;
+  for (const sample of pcm) {
+    if (!Number.isFinite(sample)) throw new Error("The reference contains non-finite audio.");
+    if (Math.abs(sample) >= 0.985) rails++;
+  }
+  const rms = new Float64Array(1 + Math.floor((pcm.length - frame) / hop));
+  for (let n = 0; n < rms.length; n++) {
+    let sum = 0;
+    const start = n * hop;
+    for (let i = start; i < start + frame; i++) sum += pcm[i] * pcm[i];
+    rms[n] = Math.sqrt(sum / frame);
+  }
+  const ordered = rms.slice().sort();
+  const noise = ordered[Math.round(0.1 * (ordered.length - 1))];
+  const floor = Math.max(0.0001, noise);
+  let startFrame = -1, speech = false, power = 0, activeFrames = 0;
+  for (let n = 0; n <= rms.length; n++) {
+    if (startFrame < 0) {
+      if (n < rms.length && rms[n] >= 3.16 * floor) {
+        startFrame = n;
+        speech = true;
+      }
+    } else if (n === rms.length || rms[n] < floor) {
+      // Keep only entire analysis frames inside this active region.
+      const end = n === rms.length ? pcm.length : n * hop;
+      for (let k = startFrame; k * hop + frame <= end; k++) {
+        power += rms[k] * rms[k];
+        activeFrames++;
+      }
+      startFrame = -1;
+    }
+  }
+  if (!speech) throw new Error("No speech activity detected. Choose a passage with clearly spoken words and natural pauses.");
+  const warnings = [];
+  if (rails > pcm.length * 0.001) {
+    warnings.push(`The recording is clipped (${(100 * rails / pcm.length).toFixed(2)}% at full scale). Try a lower recording level.`);
+  }
+  if (noise > 0 && activeFrames) {
+    const snr = 20 * Math.log10(Math.sqrt(power / activeFrames) / noise);
+    if (snr < 15) warnings.push(`Low speech-to-noise level (about ${Math.round(snr)} dB). Try a quieter recording.`);
+  }
+  return warnings;
+}
+
 async function emitSynthesisFrame(current, pcm) {
   const checkCancellation = () => {
     if (current.cancelled) throw new DOMException("Synthesis stopped.", "AbortError");
@@ -1061,8 +1110,17 @@ async function handleMessage({ data }) {
         if (teamDead) {
           throw new Error(`${teamDead}; reload the page to rebuild the worker team`);
         }
-        const vector = engine.enroll(new Float32Array(data.pcm));
-        reply("enroll", { ok: true, vector: vector.buffer, requestId: data.requestId }, [
+        if (!(data.pcm instanceof ArrayBuffer) || data.pcm.byteLength % 4 ||
+            data.pcm.byteLength < 3 * 24000 * 4 || data.pcm.byteLength > 60 * 24000 * 4) {
+          throw new Error("Voice enrollment needs 3–60 seconds of mono 24 kHz audio.");
+        }
+        const pcm = new Float32Array(data.pcm);
+        const warnings = enrollmentWarnings(pcm);
+        const vector = engine.enroll(pcm);
+        if (!(vector instanceof Float32Array) || vector.length !== 1024 || !vector.every(Number.isFinite)) {
+          throw new Error("The speaker encoder returned an invalid voice vector. Try another recording.");
+        }
+        reply("enroll", { ok: true, vector: vector.buffer, warnings, requestId: data.requestId }, [
           vector.buffer,
         ]);
         break;

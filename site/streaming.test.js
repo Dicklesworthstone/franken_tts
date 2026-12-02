@@ -18,7 +18,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function workerFixture(generate, locks, { voicePacks = true } = {}) {
+async function workerFixture(generate, locks, { voicePacks = true, encodeVoice } = {}) {
   const replies = [], waiting = [], timers = [];
   const voices = [];
   let calls = 0;
@@ -44,6 +44,7 @@ async function workerFixture(generate, locks, { voicePacks = true } = {}) {
     free() { assert.equal(this.freed, false); this.freed = true; }
   }
   class Engine {
+    enroll(pcm) { return encodeVoice(pcm); }
     text_row_ids() { return [7]; }
     text_row_ids_for_voice(text, voice, language, maxFrames) {
       assert.ok(voice instanceof Voice);
@@ -395,4 +396,47 @@ test("page cancellation stops playback immediately and rejects a racing success 
   await assert.rejects(output, { name: "AbortError" });
   assert.equal(page.retired.length, 0);
   assert.equal(page.pending.size, 0);
+});
+
+test("enrollment rejects unusable audio and validates encoder output before returning a clone", async () => {
+  let calls = 0;
+  let vector = new Float32Array(1024).fill(0.125);
+  const worker = await workerFixture(assert.fail, undefined, { encodeVoice() { calls++; return vector; } });
+  let id = 0;
+  const enroll = async pcm => {
+    await worker.request({ type: "enroll", requestId: ++id, pcm: pcm.buffer });
+    return worker.replies.find(r => r.type === "enroll" && r.requestId === id);
+  };
+  const length = 3 * 24000;
+  for (const pcm of [new Float32Array(length - 1), new Float32Array(length),
+    new Float32Array(length).fill(0.1), new Float32Array(length).fill(0.25).fill(NaN, length - 1)]) {
+    const result = await enroll(pcm);
+    assert.equal(result.ok, false);
+    assert.equal(result.vector, undefined);
+    assert.match(result.error, /3–60|No speech activity|non-finite/);
+  }
+  assert.equal(calls, 0, "bad references never enter the encoder");
+  const quiet = Float32Array.from({ length }, (_, i) =>
+    i % 12000 < 8000 ? 0.0007 * Math.sin(i * Math.PI / 20) : 0);
+  const accepted = await enroll(quiet);
+  assert.equal(accepted.ok, true);
+  assert.deepEqual(accepted.warnings, []);
+  assert.equal(new Float32Array(accepted.vector).length, 1024);
+
+  const noisy = Float32Array.from({ length }, (_, i) => i % 12000 < 8000 ? 0.04 : 0.01);
+  const noise = await enroll(noisy);
+  assert.equal(noise.ok, true);
+  assert.match(noise.warnings.join(" "), /speech-to-noise/);
+  quiet.fill(1, 0, 150); // Above the native 0.1% clipping-warning threshold.
+  const clipped = await enroll(quiet);
+  assert.equal(clipped.ok, true);
+  assert.match(clipped.warnings.join(" "), /clipped/);
+
+  for (vector of [new Float32Array(1023), new Float32Array(1024).fill(Infinity)]) {
+    const result = await enroll(quiet);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /invalid voice vector/);
+    assert.equal(result.vector, undefined);
+  }
+  assert.equal(calls, 5);
 });
