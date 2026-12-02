@@ -1263,6 +1263,61 @@ final class LabModel {
 
     var isEnrolling = false
 
+    private var referenceEnrollmentTask: Task<Void, Never>?
+
+    func finishReferenceEnrollment(
+        named name: String, samples: [Float], transcript: String, consentAttested: Bool
+    ) {
+        guard !isEnrolling, !isSynthesizing, !isComparingVoices, !isClearingModel,
+              !isProfilingBenchmark, !recorder.isRecording, store.phase == .ready else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, consentAttested,
+              !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              transcript.utf8.count <= 65_536,
+              (3 * WavWriter.sampleRate...30 * WavWriter.sampleRate).contains(samples.count) else {
+            lastError = "Use a 3–30 second take, name the voice, and confirm the exact transcript and permission."
+            return
+        }
+        let target = enrollmentTarget
+        let lifecycleToken = nextEngineLifecycleToken()
+        isEnrolling = true
+        enrollmentSaved = false
+        lastError = nil
+        referenceEnrollmentTask = Task {
+            defer {
+                referenceEnrollmentTask = nil
+                isEnrolling = false
+                drainPendingEngineUnloadIfIdle()
+            }
+            do {
+                try Task.checkCancellation()
+                try await engine.load(modelDirectory: store.modelDirectory, lifecycleToken: lifecycleToken)
+                isEngineWarm = true
+                try Task.checkCancellation()
+                guard await engine.denoiseAvailable else {
+                    throw EngineError.native("the voice cleanup model is missing; repair the model before enrolling")
+                }
+                let artifact = try await engine.enrollReference(
+                    pcm: samples, transcript: transcript, consentAttested: consentAttested)
+                try Task.checkCancellation()
+                let saved = try library.savePack(name: trimmedName, artifact: artifact, replacing: target)
+                selectedVoice = "voice:\(saved.id.uuidString)"
+                enrollmentTarget = nil
+                enrollmentSaved = true
+            } catch EngineError.cancelled, is CancellationError {
+                // The in-memory take stays in the sheet for another attempt.
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    func stopReferenceEnrollment() {
+        guard let referenceEnrollmentTask else { return }
+        referenceEnrollmentTask.cancel()
+        engine.cancelCurrentWork()
+    }
+
     func finishEnrollment(named name: String, selectExcerpt: Bool) {
         let raw = recorder.stop()
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3778,6 +3833,8 @@ struct EnrollmentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var cloneName: String
     @State private var selectExcerpt = false
+    @State private var usesReference = false
+    @State private var hasReferenceTake = false
 
     init(model: LabModel) {
         self.model = model
@@ -3804,141 +3861,149 @@ struct EnrollmentSheet: View {
     var body: some View {
         ZStack {
             Lab.background.ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 16) {
-                LabLabel(text: "Clone your voice")
-                Text(
-                    "Read this aloud. The first few sentences are enough for a good clone; the whole script polishes it slightly. Background noise is removed automatically before your voice is learned."
-                )
-                .font(.system(size: Lab.typeSize(14)))
-                .foregroundStyle(Lab.textSecondary)
-                ScrollView {
-                    Text(Self.script)
-                        .font(.system(size: Lab.typeSize(15)))
-                        .foregroundStyle(Lab.textPrimary)
-                        .padding(12)
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("Voice enrollment", selection: $usesReference) {
+                    Text("Quick").tag(false)
+                    Text("Transcript reference").tag(true)
                 }
-                .background(Lab.panelStrong, in: RoundedRectangle(cornerRadius: 12))
-                TextField("name your voice", text: $cloneName)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .background(Lab.panelStrong, in: RoundedRectangle(cornerRadius: 10))
-                    .foregroundStyle(Lab.textPrimary)
-                    // Locked once recording starts: the name is required to save, and
-                    // clearing it mid-read would cost the whole take at auto-stop.
-                    .disabled(model.isEnrolling || model.recorder.isRecording)
-                    .accessibilityIdentifier("enrollment-name")
-                Toggle(isOn: $selectExcerpt) {
-                    Text("Select a reference excerpt")
-                    Text("Looks for six seconds of clear speech and can use a three-second excerpt. Keeps the full recording when no excerpt qualifies.")
-                        .font(.caption)
-                }
-                .disabled(model.isEnrolling || model.recorder.isRecording)
-                .accessibilityIdentifier("enrollment-select-excerpt")
-                if model.recorder.isRecording {
-                    // The live meter is the tell that the microphone is actually hearing
-                    // you; a silent bar during the script means stop and fix it now, not
-                    // after a minute of reading.
-                    HStack(spacing: 10) {
-                        Image(systemName: "waveform")
-                            .foregroundStyle(Lab.emerald)
-                        GeometryReader { proxy in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Lab.panelSoft)
-                                Capsule()
-                                    .fill(Lab.emerald)
-                                    .frame(
-                                        width: proxy.size.width
-                                            * CGFloat(max(0.02, model.recorder.level)))
-                                    .animation(.linear(duration: 0.2), value: model.recorder.level)
-                            }
-                        }
-                        .frame(height: 8)
-                        Text("\(Int(model.recorder.seconds))s")
-                            .font(.system(size: Lab.typeSize(12), design: .monospaced))
-                            .foregroundStyle(Lab.textSecondary)
-                    }
-                    .accessibilityLabel("Recording level meter")
-                    Text("Thirty seconds is plenty; recording stops itself at sixty.")
-                        .font(.system(size: Lab.typeSize(11)))
-                        .foregroundStyle(Lab.textSecondary)
-                }
-                if model.isEnrolling {
-                    HStack(spacing: 10) {
-                        ProgressView().tint(Lab.emerald)
-                        Text("computing your voice vector…")
-                            .font(.system(size: Lab.typeSize(12), design: .monospaced))
-                            .foregroundStyle(Lab.textSecondary)
-                    }
-                }
-                HStack {
-                    if model.recorder.isRecording {
-                        Button("⏹ Stop & clone") {
-                            model.finishEnrollment(named: cloneName, selectExcerpt: selectExcerpt)
-                        }
-                        .buttonStyle(PrimaryButtonStyle())
-                    } else if !model.isEnrolling {
-                        Button("🎙 Start recording") {
-                            // Starting a recording must never be a silent no-op. If the
-                            // user cleared the suggested label, restore a unique one;
-                            // it remains editable until the microphone actually starts.
-                            if cloneName.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .isEmpty
-                            {
-                                cloneName = model.library.suggestedEnrollmentName()
-                            }
-                            do {
-                                try model.recorder.start()
-                            } catch {
-                                model.lastError = error.localizedDescription
-                            }
-                        }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .accessibilityIdentifier("enrollment-start-recording")
-                        .accessibilityHint(
-                            "Starts recording immediately. You can edit the suggested voice name first."
-                        )
-                    }
-                    Spacer()
-                    Button("Cancel") {
-                        _ = model.recorder.stop()
-                        model.enrollmentTarget = nil
-                        dismiss()
-                    }
-                    .buttonStyle(GhostButtonStyle())
-                    .disabled(model.isEnrolling)
-                }
-                if let error = model.lastError, !model.recorder.isRecording, !model.isEnrolling {
-                    Text(error).font(.system(size: Lab.typeSize(13))).foregroundStyle(Lab.danger)
+                .pickerStyle(.segmented)
+                .disabled(model.isEnrolling || model.recorder.isRecording || hasReferenceTake)
+                if usesReference {
+                    ReferenceEnrollmentForm(model: model, cloneName: $cloneName, hasTake: $hasReferenceTake)
+                } else {
+                    quickEnrollment
                 }
             }
             .padding(18)
         }
         .presentationDetents([.large])
-        // Recording must also block swipe-dismissal: a dismissed sheet takes its
-        // observers with it, and a recorder nobody is watching would keep the
-        // microphone live indefinitely.
-        .interactiveDismissDisabled(model.isEnrolling || model.recorder.isRecording)
+        .interactiveDismissDisabled(model.isEnrolling || model.recorder.isRecording || hasReferenceTake)
         .onChange(of: model.recorder.seconds) { _, seconds in
-            // Backstop: the script reads in about half a minute.
-            if seconds >= 60, model.recorder.isRecording {
+            if !usesReference, seconds >= 60, model.recorder.isRecording {
                 model.finishEnrollment(named: cloneName, selectExcerpt: selectExcerpt)
             }
         }
         .onChange(of: model.isEnrolling) { was, now in
-            // Enrollment just finished; leave the sheet only on success.
-            if was, !now, model.enrollmentSaved {
-                dismiss()
-            }
+            if was, !now, model.enrollmentSaved { dismiss() }
         }
         .onAppear {
             model.lastError = nil
             model.enrollmentSaved = false
         }
         .onDisappear {
-            // Failsafe for any dismissal path: the microphone never outlives the sheet.
             if model.recorder.isRecording {
                 _ = model.recorder.stop()
                 model.enrollmentTarget = nil
+            }
+        }
+    }
+
+    private var quickEnrollment: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            LabLabel(text: "Clone your voice")
+            Text(
+                "Read this aloud. The first few sentences are enough for a good clone; the whole script polishes it slightly. Background noise is removed automatically before your voice is learned."
+            )
+            .font(.system(size: Lab.typeSize(14)))
+            .foregroundStyle(Lab.textSecondary)
+            ScrollView {
+                Text(Self.script)
+                    .font(.system(size: Lab.typeSize(15)))
+                    .foregroundStyle(Lab.textPrimary)
+                    .padding(12)
+            }
+            .background(Lab.panelStrong, in: RoundedRectangle(cornerRadius: 12))
+            TextField("name your voice", text: $cloneName)
+                .textFieldStyle(.plain)
+                .padding(10)
+                .background(Lab.panelStrong, in: RoundedRectangle(cornerRadius: 10))
+                .foregroundStyle(Lab.textPrimary)
+                // Locked once recording starts: the name is required to save, and
+                // clearing it mid-read would cost the whole take at auto-stop.
+                .disabled(model.isEnrolling || model.recorder.isRecording)
+                .accessibilityIdentifier("enrollment-name")
+            Toggle(isOn: $selectExcerpt) {
+                Text("Select a reference excerpt")
+                Text("Looks for six seconds of clear speech and can use a three-second excerpt. Keeps the full recording when no excerpt qualifies.")
+                    .font(.caption)
+            }
+            .disabled(model.isEnrolling || model.recorder.isRecording)
+            .accessibilityIdentifier("enrollment-select-excerpt")
+            if model.recorder.isRecording {
+                // The live meter is the tell that the microphone is actually hearing
+                // you; a silent bar during the script means stop and fix it now, not
+                // after a minute of reading.
+                HStack(spacing: 10) {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(Lab.emerald)
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Lab.panelSoft)
+                            Capsule()
+                                .fill(Lab.emerald)
+                                .frame(
+                                    width: proxy.size.width
+                                        * CGFloat(max(0.02, model.recorder.level)))
+                                .animation(.linear(duration: 0.2), value: model.recorder.level)
+                        }
+                    }
+                    .frame(height: 8)
+                    Text("\(Int(model.recorder.seconds))s")
+                        .font(.system(size: Lab.typeSize(12), design: .monospaced))
+                        .foregroundStyle(Lab.textSecondary)
+                }
+                .accessibilityLabel("Recording level meter")
+                Text("Thirty seconds is plenty; recording stops itself at sixty.")
+                    .font(.system(size: Lab.typeSize(11)))
+                    .foregroundStyle(Lab.textSecondary)
+            }
+            if model.isEnrolling {
+                HStack(spacing: 10) {
+                    ProgressView().tint(Lab.emerald)
+                    Text("computing your voice vector…")
+                        .font(.system(size: Lab.typeSize(12), design: .monospaced))
+                        .foregroundStyle(Lab.textSecondary)
+                }
+            }
+            HStack {
+                if model.recorder.isRecording {
+                    Button("⏹ Stop & clone") {
+                        model.finishEnrollment(named: cloneName, selectExcerpt: selectExcerpt)
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                } else if !model.isEnrolling {
+                    Button("🎙 Start recording") {
+                        // Starting a recording must never be a silent no-op. If the
+                        // user cleared the suggested label, restore a unique one;
+                        // it remains editable until the microphone actually starts.
+                        if cloneName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            .isEmpty
+                        {
+                            cloneName = model.library.suggestedEnrollmentName()
+                        }
+                        do {
+                            try model.recorder.start()
+                        } catch {
+                            model.lastError = error.localizedDescription
+                        }
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .accessibilityIdentifier("enrollment-start-recording")
+                    .accessibilityHint(
+                        "Starts recording immediately. You can edit the suggested voice name first."
+                    )
+                }
+                Spacer()
+                Button("Cancel") {
+                    _ = model.recorder.stop()
+                    model.enrollmentTarget = nil
+                    dismiss()
+                }
+                .buttonStyle(GhostButtonStyle())
+                .disabled(model.isEnrolling)
+            }
+            if let error = model.lastError, !model.recorder.isRecording, !model.isEnrolling {
+                Text(error).font(.system(size: Lab.typeSize(13))).foregroundStyle(Lab.danger)
             }
         }
     }

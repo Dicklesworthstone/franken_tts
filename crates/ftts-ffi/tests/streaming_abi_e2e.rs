@@ -301,8 +301,9 @@ fn external_cancellation_is_request_scoped_and_independent_of_callback_verdict()
 #[ignore = "requires a synthesis model with speaker and reference codec encoders; set FTTS_MODEL_DIR"]
 fn native_icl_enrollment_returns_a_streamable_voice_and_honors_cancellation() {
     use ftts_ffi::{
-        ftts_enroll, ftts_enroll_icl_voice, ftts_synthesize_voice_streaming,
-        ftts_voice_close, ftts_voice_is_icl, ftts_voice_vector,
+        ftts_enroll, ftts_enroll_icl_voice, ftts_synthesize_voice_streaming, ftts_voice_bytes_free,
+        ftts_voice_close, ftts_voice_export_enrolled_private, ftts_voice_from_bytes,
+        ftts_voice_is_icl, ftts_voice_vector,
     };
 
     let root = PathBuf::from(std::env::var_os("FTTS_MODEL_DIR").expect("set FTTS_MODEL_DIR"));
@@ -343,6 +344,17 @@ fn native_icl_enrollment_returns_a_streamable_voice_and_honors_cancellation() {
             ),
             0
         );
+        assert_eq!(ftts_voice_is_icl(voice), 1);
+        let mut bytes = std::ptr::null_mut();
+        let mut len = 0;
+        assert_eq!(
+            ftts_voice_export_enrolled_private(voice, 1, &raw mut bytes, &raw mut len),
+            0
+        );
+        ftts_voice_close(voice);
+        let voice = ftts_voice_from_bytes(bytes, len);
+        ftts_voice_bytes_free(bytes, len);
+        assert!(!voice.is_null(), "a fresh private enrollment must reopen independently");
         assert_eq!(ftts_voice_is_icl(voice), 1);
         assert_eq!(ftts_voice_vector(voice, embedded.as_mut_ptr()), 0);
         assert_eq!(ftts_enroll(engine, reference.as_ptr(), reference.len(), quick.as_mut_ptr()), 0);

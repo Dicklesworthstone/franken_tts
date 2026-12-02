@@ -332,6 +332,20 @@ final class EngineCancellationController: @unchecked Sendable {
     }
 }
 
+/// Native reference enrollment has no progress callback, so it owns a dedicated
+/// cancellation handle for the entire synchronous encoder call.
+private final class EnrollmentCancellation: EngineCancellationTarget, @unchecked Sendable {
+    let handle: OpaquePointer
+
+    init() throws {
+        guard let token = ftts_cancellation_new() else { throw EngineError.lastFromNative() }
+        handle = token
+    }
+
+    func requestCancellation() { ftts_cancellation_request(handle) }
+    deinit { ftts_cancellation_free(handle) }
+}
+
 private final class MultiVoiceCallbackBox: EngineCancellationTarget, @unchecked Sendable {
     private let stateLock = NSLock()
     private let publicationLock = NSLock()
@@ -933,6 +947,40 @@ actor Engine {
         }
         if start == 0, end == samples.count { return samples }
         return Array(samples[start..<end])
+    }
+
+    func enrollReference(
+        pcm samples: [Float], transcript: String, consentAttested: Bool
+    ) throws -> ImportedVoiceArtifact {
+        guard consentAttested else { throw EngineError.native("confirm the words and voice permission") }
+        guard (1...720_000).contains(samples.count),
+              (1...65_536).contains(transcript.utf8.count) else {
+            throw EngineError.native("reference enrollment needs up to 30 seconds of audio and its transcript")
+        }
+        guard let handle else { throw EngineError.native("engine not loaded") }
+        let token = try EnrollmentCancellation()
+        try cancellationController.begin(token)
+        defer { cancellationController.end(token) }
+        var native: OpaquePointer?
+        let status = samples.withUnsafeBufferPointer { audio in
+            Array(transcript.utf8).withUnsafeBufferPointer { words in
+                ftts_enroll_icl_voice(handle, audio.baseAddress, audio.count, words.baseAddress,
+                                      words.count, token.handle, &native)
+            }
+        }
+        if status == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
+        guard status == 0, let native else { throw EngineError.lastFromNative() }
+        defer { ftts_voice_close(native) }
+        try Task.checkCancellation()
+        var bytes: UnsafeMutablePointer<UInt8>?
+        var count = 0
+        guard ftts_voice_export_enrolled_private(native, consentAttested ? 1 : 0, &bytes, &count) == 0,
+              let bytes else { throw EngineError.lastFromNative() }
+        defer { ftts_voice_bytes_free(bytes, count) }
+        let data = Data(bytes: bytes, count: count)
+        let voice = try PackedVoice(data: data)
+        guard voice.usesReference else { throw EngineError.native("the exported voice has no reference conditioning") }
+        return ImportedVoiceArtifact(data: data, voice: voice, isPack: true)
     }
 
     func enroll(pcm samples: [Float]) throws -> [Float] {

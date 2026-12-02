@@ -8,6 +8,8 @@ import Observation
 
 struct SavedVoicePack: Codable, Equatable, Sendable {
     let usesReference: Bool
+    /// Older packs use the voice ID alone. Re-recordings publish a new file before the metadata swap.
+    var generation: UUID? = nil
 }
 
 struct EnrolledVoice: Identifiable, Codable, Equatable, Sendable {
@@ -146,19 +148,32 @@ final class VoiceLibrary {
         if !artifact.isPack {
             return try add(name: name, vector: artifact.voice.vector)
         }
-        var voice = EnrolledVoice(id: UUID(), name: name, vector: artifact.voice.vector)
-        voice.pack = SavedVoicePack(usesReference: artifact.voice.usesReference)
+        return try savePack(name: name, artifact: artifact)
+    }
+
+    @discardableResult
+    func savePack(
+        name: String, artifact: ImportedVoiceArtifact, replacing id: UUID? = nil
+    ) throws -> EnrolledVoice {
+        guard artifact.isPack else { throw EngineError.native("a saved pack is required") }
+        let old = id.flatMap { self.voice(id: $0) }
+        guard id == nil || old != nil else { throw EngineError.native("that saved voice no longer exists") }
+        var voice = EnrolledVoice(id: id ?? UUID(), name: name, vector: artifact.voice.vector)
+        let pack = SavedVoicePack(
+            usesReference: artifact.voice.usesReference, generation: old == nil ? nil : UUID())
+        voice.pack = pack
         try validate(voice)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // Publish metadata only after the complete immutable pack has been saved.
-        let destination = packURL(for: voice.id)
+        let destination = packURL(for: voice.id, pack: pack)
         try artifact.data.write(to: destination, options: .atomic)
         do {
             try persist(voice)
         } catch {
-            // A failed import must not leave unlisted reference speech in the app's backup.
             try? FileManager.default.removeItem(at: destination)
             throw error
+        }
+        if let old, let previous = old.pack {
+            try? FileManager.default.removeItem(at: packURL(for: old.id, pack: previous))
         }
         reload()
         return voice
@@ -174,12 +189,12 @@ final class VoiceLibrary {
         }
         guard let pack = voice.pack else { return nil }
         return StoredVoiceArtifact(
-            url: packURL(for: id), vector: voice.vector, usesReference: pack.usesReference)
+            url: packURL(for: id, pack: pack), vector: voice.vector, usesReference: pack.usesReference)
     }
 
     func exportPack(id: UUID) throws -> URL {
         guard let artifact = try storedArtifact(id: id)?.read() else {
-            throw EngineError.native("this voice has no imported voice pack")
+            throw EngineError.native("this voice has no saved voice pack")
         }
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent("FrankenTTS-\(id.uuidString).ftvoice")
@@ -197,40 +212,36 @@ final class VoiceLibrary {
     }
 
     func replaceVector(id: UUID, with vector: [Float]) throws {
-        guard var voice = voice(id: id) else {
+        guard let current = voice(id: id) else {
             throw EngineError.native("that saved voice no longer exists")
         }
-        voice.vector = vector
-        voice.pack = nil
-        try persist(voice)
-        try? FileManager.default.removeItem(at: packURL(for: id))
-        reload()
+        try update(id: id, name: current.name, vector: vector)
     }
 
-    /// Replace an enrollment and its label with one atomic file write. Keeping these
-    /// together prevents a failed rename from leaving the new fingerprint stored under
-    /// the old identity while the UI reports that enrollment failed.
     func update(id: UUID, name: String, vector: [Float]) throws {
         guard var voice = voice(id: id) else {
             throw EngineError.native("that saved voice no longer exists")
         }
+        let previous = voice.pack
         voice.name = name
         voice.vector = vector
         voice.pack = nil
         try persist(voice)
-        try? FileManager.default.removeItem(at: packURL(for: id))
+        if let previous { try? FileManager.default.removeItem(at: packURL(for: id, pack: previous)) }
         reload()
     }
 
     func delete(id: UUID) {
-        if (try? FileManager.default.removeItem(at: url(for: id))) != nil {
-            try? FileManager.default.removeItem(at: packURL(for: id))
+        let previous = voice(id: id)?.pack
+        if (try? FileManager.default.removeItem(at: url(for: id))) != nil, let previous {
+            try? FileManager.default.removeItem(at: packURL(for: id, pack: previous))
         }
         reload()
     }
 
-    private func packURL(for id: UUID) -> URL {
-        directory.appendingPathComponent("\(id.uuidString).ftvoice")
+    private func packURL(for id: UUID, pack: SavedVoicePack) -> URL {
+        let suffix = pack.generation.map { ".\($0.uuidString)" } ?? ""
+        return directory.appendingPathComponent("\(id.uuidString)\(suffix).ftvoice")
     }
 
     private func url(for id: UUID) -> URL {

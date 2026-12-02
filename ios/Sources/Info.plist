@@ -36,7 +36,7 @@
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.entertainment</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Your recording is processed entirely on this device into a 4 KB voice fingerprint for synthesis, then discarded. Nothing is uploaded.</string>
+	<string>Record your voice for on-device synthesis. Quick saves a voice fingerprint. Reference mode also saves your confirmed transcript and derived speech codes. The microphone recording is discarded.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Saving keeps your voice card in Photos so you can send it from any app. The card holds only the 4 KB voice fingerprint, never a recording.</string>
 	<key>NSSupportsLiveActivities</key>

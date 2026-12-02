@@ -152,6 +152,66 @@ final class VoiceLibraryTests: XCTestCase {
         await task.value
     }
 
+    func testSavedReferenceKeepsIdentityOnReopenReplacementAndExport() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bytes = Self.privateReferenceFixture()
+        let source = directory.appendingPathComponent("fixture.ftvoice")
+        try bytes.write(to: source)
+        let artifact = try ImportedVoiceArtifact.read(from: source)
+        XCTAssertTrue(artifact.voice.usesReference)
+        let library = VoiceLibrary(directory: directory)
+        let first = try library.savePack(name: "First", artifact: artifact)
+        let oldURL = try XCTUnwrap(library.storedArtifact(id: first.id)).url
+        XCTAssertThrowsError(try library.savePack(name: "", artifact: artifact, replacing: first.id))
+        XCTAssertEqual(try Data(contentsOf: oldURL), bytes)
+        let replacement = try library.savePack(name: "Again", artifact: artifact, replacing: first.id)
+        XCTAssertEqual(replacement.id, first.id)
+        let reopened = VoiceLibrary(directory: directory)
+        XCTAssertEqual(reopened.voice(id: first.id)?.name, "Again")
+        XCTAssertTrue(try XCTUnwrap(reopened.packedVoice(id: first.id)).usesReference)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldURL.path))
+        let exported = try reopened.exportPack(id: first.id)
+        defer { try? FileManager.default.removeItem(at: exported) }
+        XCTAssertEqual(try Data(contentsOf: exported), bytes)
+        let candidate = VoiceComparisonCandidate(
+            id: "reference", selectionID: "reference", name: "Again", character: "",
+            speaker: replacement.vector, personal: true, voicePackID: first.id, usesReference: true)
+        var dispatched = false
+        try await VoiceComparisonCandidate.render(
+            [candidate], library: reopened, failed: { _, error in XCTFail(error.localizedDescription) }
+        ) { indices, inputs in
+            dispatched = true
+            XCTAssertEqual(indices, [0])
+            XCTAssertEqual(inputs.first?.voicePack?.usesReference, true)
+        }
+        XCTAssertTrue(dispatched)
+    }
+
+    func testReferenceEnrollmentRefusesUnconfirmedTakeBeforeLoadingModel() {
+        let model = LabModel()
+        model.store.phase = .ready
+        model.finishReferenceEnrollment(
+            named: "Test", samples: Array(repeating: 0.1, count: 3 * WavWriter.sampleRate),
+            transcript: "A short phrase for testing.", consentAttested: false)
+        XCTAssertFalse(model.isEnrolling)
+        XCTAssertFalse(model.enrollmentSaved)
+        XCTAssertNotNil(model.lastError)
+    }
+
+    /// Native private v1 pack with one 16-code frame and a finite 1,024-wide
+    /// vector. Both payloads are zero-filled and pinned by their SHA-256 digests.
+    private static func privateReferenceFixture() -> Data {
+        let directory = #"{"consent":{"attested":true,"method":"flag","statement_id":"frankentts-consent-v1"},"diagnostics":null,"language":null,"preprocessing":null,"profile":"private","provenance":{"engine":"fixture","source_frames":1920},"schema_version":1,"sections":[{"name":"speaker_embedding","length":4096,"offset":586,"sha256":"ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7"},{"name":"reference_codec_codes","length":64,"offset":4682,"sha256":"f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"}],"speech_regions":[],"transcript":"Reference words."}"#
+        var data = Data([0x46, 0x54, 0x56, 0x43, 0x45, 0, 0, 0, 1, 0, 0, 0])
+        var length = UInt64(directory.utf8.count).littleEndian
+        withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+        data.append(contentsOf: directory.utf8)
+        data.append(Data(repeating: 0, count: 4096 + 64))
+        return data
+    }
+
     private func fixture(name: String) -> EnrolledVoice {
         EnrolledVoice(
             id: UUID(),

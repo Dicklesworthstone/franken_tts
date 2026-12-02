@@ -14,10 +14,13 @@ private final class CaptureSink: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
     private var recentPeak: Float = 0
+    private let maximumSamples: Int
     let converter: AVAudioConverter
     let format: AVAudioFormat
 
-    init?(from input: AVAudioFormat) {
+    init?(from input: AVAudioFormat, maximumSamples: Int) {
+        guard maximumSamples > 0 else { return nil }
+        self.maximumSamples = maximumSamples
         guard
             let target = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32, sampleRate: AudioRecorder.targetRate,
@@ -49,7 +52,7 @@ private final class CaptureSink: @unchecked Sendable {
         var peak: Float = 0
         for value in chunk { peak = max(peak, abs(value)) }
         lock.lock()
-        samples.append(contentsOf: chunk)
+        samples.append(contentsOf: chunk.prefix(maximumSamples - samples.count))
         recentPeak = peak
         lock.unlock()
     }
@@ -85,7 +88,7 @@ final class AudioRecorder {
     private var timer: Timer?
     private var recordingStartedUptime: TimeInterval?
 
-    func start() throws {
+    func start(maximumSeconds: Int = 60) throws {
         guard !isRecording else {
             throw EngineError.native("voice capture is already running")
         }
@@ -100,7 +103,8 @@ final class AudioRecorder {
 
         let input = audioEngine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
-        guard let sink = CaptureSink(from: inputFormat) else {
+        guard (1...60).contains(maximumSeconds),
+              let sink = CaptureSink(from: inputFormat, maximumSamples: maximumSeconds * Int(Self.targetRate)) else {
             try? session.setCategory(.playback)
             throw EngineError.native("cannot build the 24 kHz capture pipeline")
         }
