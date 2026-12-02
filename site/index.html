@@ -338,11 +338,24 @@
               <button id="record" class="pg-btn" disabled title="Load the model before recording your voice.">🎙 Record &amp; clone my voice</button>
               <button id="clone-recording" type="button" class="pg-btn" disabled>Clone from WAV</button>
               <input id="recording-file" type="file" accept=".wav,audio/wav,audio/x-wav" hidden />
+              <label class="pg-note"><input type="checkbox" id="choose-wav-excerpt" /> Choose WAV excerpt</label>
               <button id="import-voice" type="button" class="pg-btn">Import voice file</button>
               <input id="voice-file" type="file" accept=".spk,.ftvoice" hidden />
               <button id="export-voice" type="button" class="pg-btn" disabled>Export .spk voice</button>
               <span id="record-status" class="pg-status"></span>
             </div>
+            <fieldset id="wav-excerpt" class="hidden mb-3 rounded-xl border border-white/10 p-4">
+              <legend class="pg-label">Choose a recording excerpt</legend>
+              <p id="wav-duration" class="pg-note mb-2"></p>
+              <audio id="wav-preview" controls preload="none" class="mb-2" aria-label="Original WAV recording"></audio>
+              <div class="flex flex-wrap items-center gap-2">
+                <label class="pg-note">Start (s) <input id="wav-start" class="pg-input" style="width: 7em" type="number" min="0" step="any" /></label>
+                <label class="pg-note">End (s) <input id="wav-end" class="pg-input" style="width: 7em" type="number" min="0" step="any" /></label>
+                <button type="button" id="wav-use" class="pg-btn primary">Clone excerpt</button>
+                <button type="button" id="wav-cancel" class="pg-btn">Cancel</button>
+              </div>
+              <p id="wav-error" class="pg-status" role="alert"></p>
+            </fieldset>
             <div class="flex flex-wrap items-center gap-3 mb-2" role="group" aria-label="Saved voices">
               <label for="saved-voices" class="pg-status">Saved voices</label>
               <select id="saved-voices" class="pg-input" style="max-width: 220px" disabled>
@@ -363,7 +376,7 @@
               FastEnhancer port the CLI uses, described below), then the speaker encoder, so
               laptop-mic hiss and room rumble never make it into the voice. The audio is discarded
               once the 4 KB voice vector exists. Clone only voices you have the right to use.
-              You can also choose a 3–60 second PCM or 32-bit float WAV recording, up to 64 MiB.
+              Use a 3–60 second PCM or float WAV, or choose a passage from a longer WAV.
             </p>
           </div>
         </div>

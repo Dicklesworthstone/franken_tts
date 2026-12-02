@@ -1,7 +1,9 @@
 // Read a bounded, uncompressed WAV reference without asking the browser to decode
 // an unknown compressed duration. Only the mono samples and a small input block
 // are allocated after the complete file geometry has been checked.
-export const MAX_REFERENCE_FILE_BYTES = 64 * 1024 * 1024;
+// A RIFF/WAVE length is a u32 counting bytes after the first eight. Large
+// recordings stay on disk; only headers and blocks in the chosen interval are read.
+export const MAX_REFERENCE_FILE_BYTES = 0xffffffff + 8;
 const MAX_REFERENCE_SECONDS = 60;
 const MIN_REFERENCE_SECONDS = 3;
 const READ_BYTES = 256 * 1024;
@@ -64,9 +66,20 @@ function sampleReader({ format, bits }) {
   return (view, offset) => view.getInt32(offset, true) / 2147483648;
 }
 
-export async function readReferenceWav(file, { signal } = {}) {
+export function referenceInterval(startSeconds, endSeconds, { frames, sampleRate }) {
+  const start = Math.round(startSeconds * sampleRate);
+  const end = Math.round(endSeconds * sampleRate);
+  if (!Number.isFinite(startSeconds) || !Number.isFinite(endSeconds) ||
+      startSeconds < 0 || endSeconds > frames / sampleRate || start < 0 || end > frames ||
+      end - start < MIN_REFERENCE_SECONDS * sampleRate || end - start > MAX_REFERENCE_SECONDS * sampleRate) {
+    throw new Error("Choose a 3–60 second interval within the recording.");
+  }
+  return { start, end };
+}
+
+export async function readReferenceWav(file, { signal, chooseInterval } = {}) {
   if (!Number.isSafeInteger(file.size) || file.size < 12 || file.size > MAX_REFERENCE_FILE_BYTES) {
-    throw new Error("Choose a WAV recording smaller than 64 MiB and 3–60 seconds long.");
+    throw new Error("Choose a RIFF WAV recording up to 4 GiB.");
   }
   const header = await readExactly(file, 0, 12, signal);
   if (tag(header, 0) !== "RIFF" || tag(header, 8) !== "WAVE") {
@@ -99,18 +112,29 @@ export async function readReferenceWav(file, { signal } = {}) {
     throw new Error("The WAV file ends in a partial audio frame.");
   }
   const samples = dataBytes / format.blockAlign;
-  if (samples < MIN_REFERENCE_SECONDS * format.sampleRate || samples > MAX_REFERENCE_SECONDS * format.sampleRate) {
-    throw new Error("Choose a 3–60 second recording of one speaker.");
+  if (samples < MIN_REFERENCE_SECONDS * format.sampleRate) {
+    throw new Error("Choose a 3–60 second recording or excerpt of one speaker.");
   }
-
-  const pcm = new Float32Array(samples);
+  const info = { frames: samples, sampleRate: format.sampleRate };
+  const duration = samples / format.sampleRate;
+  const choice = chooseInterval ? await chooseInterval(info) : { startSeconds: 0, endSeconds: duration };
+  signal?.throwIfAborted();
+  const range = referenceInterval(choice.startSeconds, choice.endSeconds, info);
+  const pcm = new Float32Array(range.end - range.start);
   const readSample = sampleReader(format);
   const step = format.bits / 8;
   const blockBytes = Math.floor(READ_BYTES / format.blockAlign) * format.blockAlign;
   let output = 0;
+  let firstFrame = 0;
   for (const { start, size } of audio) {
-    for (let offset = 0; offset < size; offset += blockBytes) {
-      const data = await readExactly(file, start + offset, Math.min(blockBytes, size - offset), signal);
+    // Timeline coordinates span every data chunk; metadata and padding between
+    // chunks do not occupy samples. Seek directly to the overlap.
+    const nextFrame = firstFrame + size / format.blockAlign;
+    const from = Math.max(range.start, firstFrame) - firstFrame;
+    const to = Math.min(range.end, nextFrame) - firstFrame;
+    firstFrame = nextFrame;
+    for (let offset = from * format.blockAlign; offset < to * format.blockAlign; offset += blockBytes) {
+      const data = await readExactly(file, start + offset, Math.min(blockBytes, to * format.blockAlign - offset), signal);
       for (let frame = 0; frame < data.byteLength; frame += format.blockAlign) {
         let sum = 0;
         for (let channel = 0; channel < format.channels; channel++) {

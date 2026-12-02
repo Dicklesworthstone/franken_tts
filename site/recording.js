@@ -205,7 +205,7 @@ export function createVoiceRecorder({
       value.finishing = finish(value);
       return await value.finishing;
     } catch (error) {
-      if (current(value)) onError(error);
+      if (current(value) && error?.name !== "AbortError") onError(error);
       return false;
     } finally {
       value.chunks = [];

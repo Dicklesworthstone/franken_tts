@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { createVoiceLibrary } from "./voice-library.js";
+import { referenceInterval } from "./reference-audio.js";
 import {
   createVoiceRecorder,
   RECORDING_SAMPLE_RATE,
@@ -804,4 +805,43 @@ test("an OPFS commit failure racing Stop is surfaced to the user", async () => {
   assert.match(f.errors.at(-1).message, /quota exhausted/);
   assert.notEqual(f.ui.loadModel.textContent, "Resume model load");
   assert.equal(worker.terminated, true);
+});
+
+test("WAV chooser validates the excerpt and releases the local preview on confirm, cancel or disposal", async () => {
+  const ui = Object.fromEntries(["chooseWavExcerpt", "wavStart", "wavEnd", "wavPreview", "wavDuration",
+    "wavExcerpt", "wavUse", "wavCancel", "wavError"].map(key => [key, new EventTarget()]));
+  ui.wavExcerpt.classList = element().classList;
+  ui.wavStart.focus = () => {};
+  const released = [];
+  ui.wavPreview.pause = () => released.push("pause");
+  ui.wavPreview.load = () => released.push("load");
+  ui.wavPreview.removeAttribute = name => released.push(name);
+  const mockUrl = { createObjectURL: () => "blob:local", revokeObjectURL: url => released.push(url) };
+  const choose = new Function("ui", "URL", "referenceInterval",
+    appSection("async function chooseWavInterval(", "function makeVoiceRecorder(") + "\nreturn chooseWavInterval;",
+  )(ui, mockUrl, referenceInterval);
+  const file = { name: "voice.wav" };
+  const short = { frames: 96000, sampleRate: 24000 };
+  const long = { frames: 2400000, sampleRate: 24000 };
+  const active = new AbortController();
+  assert.deepEqual(await choose(file, short, active.signal), { startSeconds: 0, endSeconds: 4 });
+  assert.deepEqual(released, []);
+  const selected = choose(file, long, active.signal);
+  assert.equal(ui.wavExcerpt.classList.contains("hidden"), false);
+  ui.wavStart.valueAsNumber = 17;
+  ui.wavEnd.valueAsNumber = 18;
+  ui.wavUse.dispatchEvent(new Event("click"));
+  assert.match(ui.wavError.textContent, /3–60 second/);
+  ui.wavEnd.valueAsNumber = 21.125;
+  ui.wavUse.dispatchEvent(new Event("click"));
+  assert.deepEqual(await selected, { startSeconds: 17, endSeconds: 21.125 });
+  ui.chooseWavExcerpt.checked = true;
+  const cancelled = choose(file, short, active.signal);
+  ui.wavCancel.dispatchEvent(new Event("click"));
+  await assert.rejects(cancelled, { name: "AbortError" });
+  const abandoned = choose(file, long, active.signal);
+  active.abort();
+  await assert.rejects(abandoned, { name: "AbortError" });
+  assert.equal(ui.wavExcerpt.classList.contains("hidden"), true);
+  assert.deepEqual(released, Array(3).fill(["pause", "src", "load", "blob:local"]).flat());
 });

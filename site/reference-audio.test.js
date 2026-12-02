@@ -79,7 +79,7 @@ test("declared duration and file size are refused before reading audio payload",
     return blob.slice(start, end);
   } }), /3–60 second/);
   assert.ok(requests.every(length => length <= 40));
-  await assert.rejects(readReferenceWav({ size: MAX_REFERENCE_FILE_BYTES + 1, slice: assert.fail }), /64 MiB/);
+  await assert.rejects(readReferenceWav({ size: MAX_REFERENCE_FILE_BYTES + 1, slice: assert.fail }), /4 GiB/);
   await assert.rejects(readReferenceWav(new Blob([wav({ seconds: 2 })])), /3–60 second/);
 });
 
@@ -114,4 +114,87 @@ test("audio reads are bounded and cancellation stops later blocks", async () => 
   } }, { signal: controller.signal }), { name: "AbortError" });
   assert.ok(requests.every(length => length <= 256 * 1024));
   assert.equal(requests.filter(length => length > 40).length, 1);
+});
+
+test("a selected interval seeks across discontinuous data chunks without reading other samples", async () => {
+  const rate = 8000;
+  const framesPerChunk = 40 * rate;
+  const first = Buffer.alloc(framesPerChunk * 2);
+  const second = Buffer.alloc(framesPerChunk * 2);
+  for (let i = 0; i < framesPerChunk; i++) {
+    first.writeInt16LE((i % 1024) + 1, i * 2);
+    second.writeInt16LE(-((i % 1024) + 1), i * 2);
+  }
+  const fmt = wav().subarray(12, 36);
+  const gap = chunk("JUNK", Buffer.from([1, 2, 3, 4, 5]));
+  const body = Buffer.concat([Buffer.from("WAVE"), fmt, chunk("data", first), gap, chunk("data", second)]);
+  const header = Buffer.alloc(8);
+  header.write("RIFF");
+  header.writeUInt32LE(body.length, 4);
+  const blob = new Blob([header, body]);
+  const payloads = [];
+  const start = framesPerChunk - rate - 11;
+  const end = start + rate * 3;
+  const result = await readReferenceWav({ size: blob.size, slice(begin, stop) {
+    if (stop - begin > 40) payloads.push([begin, stop]);
+    return blob.slice(begin, stop);
+  } }, { chooseInterval: ({ frames, sampleRate }) => {
+    assert.equal(sampleRate, rate);
+    assert.equal(frames, 2 * framesPerChunk);
+    assert.deepEqual(payloads, []);
+    return { startSeconds: start / rate, endSeconds: end / rate };
+  } });
+  const dataBegin = 44;
+  const nextData = dataBegin + first.length + gap.length + 8;
+  assert.deepEqual(payloads, [
+    [dataBegin + start * 2, dataBegin + first.length],
+    [nextData, nextData + (end - framesPerChunk) * 2],
+  ]);
+  assert.equal(result.pcm.length, rate * 3);
+  for (let i = 0; i < result.pcm.length; i++) {
+    const position = start + i;
+    const expected = position < framesPerChunk ? first.readInt16LE(position * 2)
+      : second.readInt16LE((position - framesPerChunk) * 2);
+    assert.equal(result.pcm[i], expected / 32768);
+  }
+});
+
+test("a multi-gigabyte sparse recording reads only its selected tail", async () => {
+  const rate = 48000;
+  const frames = 1500000000;
+  const bytes = frames * 2;
+  const header = wav({ rate }).subarray(0, 44);
+  header.writeUInt32LE(bytes + 36, 4);
+  header.writeUInt32LE(bytes, 40);
+  const start = frames - 3 * rate;
+  let payloadBytes = 0;
+  const file = { size: 44 + bytes, slice(begin, end) {
+    if (end <= 44) return new Blob([header.subarray(begin, end)]);
+    assert.ok(begin >= 44 + start * 2, "never reads the unselected source");
+    assert.ok(end <= 44 + bytes);
+    assert.ok(end - begin <= 256 * 1024);
+    payloadBytes += end - begin;
+    return new Blob([new Uint8Array(end - begin)]);
+  } };
+  const result = await readReferenceWav(file, { chooseInterval: info => ({
+    startSeconds: start / rate, endSeconds: info.frames / rate,
+  }) });
+  assert.equal(result.pcm.length, 3 * rate);
+  assert.equal(payloadBytes, 3 * rate * 2);
+});
+
+test("invalid excerpt choices and cancellation never start PCM reads", async () => {
+  const blob = new Blob([wav({ seconds: 70 })]);
+  const file = { size: blob.size, slice(begin, end) {
+    assert.ok(end - begin <= 40, "only reads the WAV headers");
+    return blob.slice(begin, end);
+  } };
+  for (const [startSeconds, endSeconds] of [[-1, 4], [2, 4], [4, 70], [68, 71], [NaN, 5], [1, Infinity]]) {
+    await assert.rejects(readReferenceWav(file, { chooseInterval: () => ({ startSeconds, endSeconds }) }), /3–60 second/);
+  }
+  const controller = new AbortController();
+  await assert.rejects(readReferenceWav(file, { signal: controller.signal, chooseInterval: () => {
+    controller.abort();
+    return { startSeconds: 1, endSeconds: 4 };
+  } }), { name: "AbortError" });
 });
