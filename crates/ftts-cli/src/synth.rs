@@ -2611,6 +2611,26 @@ pub struct PreparedXVectorSynthesis {
     shared: Option<SharedXVectorSetup>,
 }
 
+/// One independently configured request in a native x-vector synthesis cohort.
+///
+/// The plan owns this request's prepared text, normalization and target language.
+/// Several rows may borrow one plan, or each row may use a different plan prepared
+/// from the same [LoadedModel]. Speaker conditioning, sampler seed, cancellation
+/// and packet schedule remain local to this row. Plans and speaker vectors are
+/// borrowed for the duration of the blocking call and are never modified.
+pub struct PreparedXVectorBatchRequest<'a> {
+    /// Text plan produced by [prepare_xvector_synthesis_with_policy].
+    pub plan: &'a PreparedXVectorSynthesis,
+    /// A finite, 1,024-element speaker embedding.
+    pub speaker: &'a [f32],
+    /// Independent production-sampler seed.
+    pub seed: u64,
+    /// Caller-owned cancellation; cancelling it affects only rows sharing it.
+    pub cancellation: &'a CancellationToken,
+    /// Native PCM packet size in 1..=MAX_CODEC_PACKET_FRAMES.
+    pub packet_frames: usize,
+}
+
 struct SharedXVectorSetup {
     projected_target: Vec<HiddenState>,
     header_template: XVectorPromptTemplate,
@@ -3234,16 +3254,11 @@ pub fn synthesize_prepared_xvectors_to(
     seed: u64,
     cancellation: &CancellationToken,
     packet_frames: usize,
-    mut consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
+    consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
 ) -> Result<Vec<Result<ftts_core::PcmSynthesisResult, EngineError>>, FttsError> {
-    use ftts_core::{
-        PreparedBatchRequest, PreparedCodecBatchRequest, batching::BatchSchedulerConfig,
-    };
-    use ftts_model_qwen::streaming::{CodecConditioning, QwenStreamingDecoder};
-
     ensure_prepared_model_identity(plan.model_identity, model.identity)?;
     codec_packet_code_capacity(packet_frames)?;
-    let config = BatchSchedulerConfig::default();
+    let config = ftts_core::batching::BatchSchedulerConfig::default();
     if speakers.len() > config.max_admitted_streams {
         return Err(FttsError::Usage(format!(
             "voice batch exceeds {} streams",
@@ -3251,52 +3266,92 @@ pub fn synthesize_prepared_xvectors_to(
         )));
     }
     cancellation.checkpoint().map_err(engine_error)?;
-    let shared = plan.shared.as_ref();
-    let mut indices = Vec::new();
+    let requests: Vec<_> = speakers
+        .iter()
+        .map(|speaker| PreparedXVectorBatchRequest {
+            plan,
+            speaker,
+            seed,
+            cancellation,
+            packet_frames,
+        })
+        .collect();
+    synthesize_prepared_xvector_requests_to(model, engine, &requests, config, consume_pcm)
+}
+
+/// Stream distinct prepared requests through one warm Qwen model and kernel route.
+///
+/// This path reuses prepared sparse rows, projected targets and prompt prefixes.
+/// For raw text requests or QUALITY/ICL conditioning, use [synthesize_batch_to].
+///
+/// Every row retains its own text, target language, voice, sampler, cancellation,
+/// causal histories and packet size. The callback and result vector use the
+/// original request indices, including when an earlier row is invalid, cancelled
+/// or fails. A callback error terminates only its row. Successful callbacks count
+/// as delivered PCM; callbacks must return promptly to keep other rows runnable.
+///
+/// The configuration bounds admitted streams and the cohort width. This is a
+/// fixed batch, so all requests are available immediately; it does not wait for
+/// future arrivals. Core admission remains authoritative for shared weights plus
+/// all private generation/codec state and packet scratch. An early aggregate KV
+/// check refuses impossible cohorts before constructing generators. Caller-owned
+/// plans, model residency and transient allocations still need an appropriate
+/// measured/configured memory policy; this is not a process-RSS guarantee.
+///
+/// # Errors
+///
+/// Invalid batch configuration, aggregate resource refusal or a busy engine
+/// fails the batch. Invalid individual plans, speaker vectors, packet schedules,
+/// cancelled requests and synthesis failures are returned in their original row.
+pub fn synthesize_prepared_xvector_requests_to(
+    model: &LoadedModel,
+    engine: &TtsEngine,
+    requests: &[PreparedXVectorBatchRequest<'_>],
+    config: ftts_core::batching::BatchSchedulerConfig,
+    mut consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
+) -> Result<Vec<Result<ftts_core::PcmSynthesisResult, EngineError>>, FttsError> {
+    use ftts_core::{PreparedBatchRequest, PreparedCodecBatchRequest};
+    use ftts_model_qwen::streaming::{CodecConditioning, QwenStreamingDecoder};
+
+    let admissions =
+        preflight_xvector_batch(model.identity, engine.admission_policy(), requests, config)?;
     let mut headers = Vec::new();
-    let mut outcomes = vec![None; speakers.len()];
-    for (index, speaker) in speakers.iter().enumerate() {
-        let header = if speaker.iter().all(|sample| sample.is_finite()) {
-            speaker_header(model, &plan.table, shared, speaker, plan.request.language)
-        } else {
-            Err(FttsError::Input("non-finite speaker embedding".to_owned()))
-        };
-        match header {
-            Ok(header) => {
-                indices.push(index);
-                headers.push(header);
+    let mut decoders = Vec::new();
+    let mut outcomes = vec![None; requests.len()];
+    for (index, admitted) in admissions.into_iter().enumerate() {
+        let request = &requests[index];
+        let plan = request.plan;
+        let setup = admitted.and_then(|_| {
+            request.cancellation.checkpoint()?;
+            let header = speaker_header(
+                model,
+                &plan.table,
+                plan.shared.as_ref(),
+                request.speaker,
+                plan.request.language,
+            )
+            .map_err(|error| EngineError::Generation(generation_error(&error.to_string())))?;
+            let decoder = QwenStreamingDecoder::new(&model.codec, CodecConditioning::XVector)?;
+            Ok((header, decoder))
+        });
+        match setup {
+            Ok((header, decoder)) => {
+                headers.push((index, header));
+                decoders.push(decoder);
             }
             Err(error) => {
-                outcomes[index] = Some(Err(EngineError::Generation(GenerationError::new(
-                    error.to_string(),
-                ))));
+                outcomes[index] = Some(Err(error));
             }
         }
     }
     let finish = |rows: Vec<Option<Result<ftts_core::PcmSynthesisResult, EngineError>>>| {
         rows.into_iter()
-            .map(|row| row.expect("all speakers have a result"))
+            .map(|row| row.expect("all prepared requests have a result"))
             .collect()
     };
     if headers.is_empty() {
         return Ok(finish(outcomes));
     }
-    // Refuse a cohort whose KV alone exceeds this engine's budget before the
-    // first generator allocates residual scratch or initializes the int8 route.
-    // The engine rechecks the exact reservation, including decoder packet buffers.
-    let mut policy = engine.admission_policy();
-    let private = policy
-        .budget_bytes
-        .saturating_sub(policy.weights_resident_bytes);
-    policy.budget_bytes = policy.budget_bytes - private + private / headers.len() as u64;
-    admit_synthesis_prompt(
-        policy,
-        &plan.prepared.token_ids,
-        plan.request.language,
-        None,
-        false,
-        &|_| {},
-    )?;
     let layers = model.talker.microdecoder_layer_weights();
     let heads = model.talker.microdecoder_head_slices();
     let weights = model.talker.microdecoder_weights(
@@ -3304,14 +3359,15 @@ pub fn synthesize_prepared_xvectors_to(
         model.talker.residual_embedding_source(),
         &heads,
     );
-    let eos = prompt_eos(model, &plan.table, shared);
-    let mut decoders = (0..headers.len())
-        .map(|_| QwenStreamingDecoder::new(&model.codec, CodecConditioning::XVector))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(engine_error)?;
     let mut rows = Vec::with_capacity(headers.len());
-    for (decoder, header) in decoders.iter_mut().zip(headers) {
-        cancellation.checkpoint().map_err(engine_error)?;
+    let mut indices = Vec::with_capacity(headers.len());
+    for (decoder, (index, header)) in decoders.iter_mut().zip(headers) {
+        let request = &requests[index];
+        let plan = request.plan;
+        if let Err(error) = request.cancellation.checkpoint() {
+            outcomes[index] = Some(Err(error));
+            continue;
+        }
         let generator = VoiceBatchGenerator {
             inner: prompt_generator(
                 model,
@@ -3322,21 +3378,25 @@ pub fn synthesize_prepared_xvectors_to(
                     non_streaming_mode: false,
                 },
                 header,
-                eos.clone(),
+                prompt_eos(model, &plan.table, plan.shared.as_ref()),
                 None,
-                seed,
+                request.seed,
             ),
-            plan: shared,
+            plan: plan.shared.as_ref(),
         };
         rows.push(PreparedCodecBatchRequest {
             request: PreparedBatchRequest {
                 prepared: plan.prepared.clone(),
                 generator,
-                cancellation: cancellation.clone(),
+                cancellation: request.cancellation.clone(),
             },
             decoder,
-            packet_frames,
+            packet_frames: request.packet_frames,
         });
+        indices.push(index);
+    }
+    if rows.is_empty() {
+        return Ok(finish(outcomes));
     }
     let completed = engine
         .synthesize_prepared_codec_batch_to(rows, config, |row, samples, frames| {
@@ -3347,6 +3407,59 @@ pub fn synthesize_prepared_xvectors_to(
         outcomes[index] = Some(result);
     }
     Ok(finish(outcomes))
+}
+
+/// Lower-bound admission before any generator scratch or int8 route is built.
+/// The core PCM facade adds each decoder's exact packet workspace and repeats
+/// aggregate admission before prefill or codec state is allocated.
+fn preflight_xvector_batch(
+    model_identity: u64,
+    mut policy: ftts_core::admission::AdmissionPolicy,
+    requests: &[PreparedXVectorBatchRequest<'_>],
+    config: ftts_core::batching::BatchSchedulerConfig,
+) -> Result<Vec<Result<ftts_core::admission::AdmissionPlan, EngineError>>, FttsError> {
+    validate_batch_config(requests.len(), config)?;
+    policy.kv_dtype = ftts_core::admission::KvDtype::F32;
+    let admissions: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            request.cancellation.checkpoint().and_then(|()| {
+                let plan = request.plan;
+                ensure_prepared_model_identity(plan.model_identity, model_identity).map_err(
+                    |error| EngineError::Generation(generation_error(&error.to_string())),
+                )?;
+                if !(1..=MAX_CODEC_PACKET_FRAMES).contains(&request.packet_frames) {
+                    return Err(EngineError::InvalidConfiguration(
+                        "PCM packet_frames must be between 1 and MAX_CODEC_PACKET_FRAMES",
+                    ));
+                }
+                if request.speaker.len() != TALKER_HIDDEN
+                    || request.speaker.iter().any(|sample| !sample.is_finite())
+                {
+                    return Err(EngineError::Generation(generation_error(
+                        "speaker embedding must contain exactly 1,024 finite values",
+                    )));
+                }
+                let positions = synthesis_prompt_positions(
+                    &plan.prepared.token_ids,
+                    plan.request.language,
+                    None,
+                    false,
+                )
+                .map_err(|error| EngineError::Generation(generation_error(&error.to_string())))?;
+                policy
+                    .admit_with_text_tokens(positions as u64, plan.prepared.token_ids.len() as u64)
+                    .map_err(EngineError::ResourceAdmission)
+            })
+        })
+        .collect();
+    admit_batch_plans(
+        admissions
+            .iter()
+            .filter_map(|admitted| admitted.as_ref().ok()),
+        policy.budget_bytes,
+    )?;
+    Ok(admissions)
 }
 
 fn ensure_prepared_model_identity(
@@ -3391,31 +3504,7 @@ fn synthesis_prompt_plan(
     continuation: bool,
     observer: &dyn SynthesisObserver,
 ) -> Result<ftts_core::admission::AdmissionPlan, FttsError> {
-    let (target_tokens, reference_tokens) =
-        ftts_model_qwen::prompt::prompt_text_lengths(wrapped_target, reference.map(|(ids, _)| ids))
-            .map_err(|error| FttsError::Input(error.to_string()))?;
-    let mode = PromptMode {
-        clone_mode: if reference.is_some() {
-            CloneMode::Icl
-        } else {
-            CloneMode::XVector
-        },
-        non_streaming_mode: false,
-    };
-    let positions = ftts_model_qwen::prompt::prefill_positions_for_header(
-        mode,
-        clone_header_positions(language),
-        target_tokens,
-        reference_tokens,
-        reference.map(|(_, frames)| frames),
-        continuation,
-    )
-    .map_err(|error| match error {
-        ftts_model_qwen::prompt::PromptError::IclTextExceedsContext { .. } => {
-            FttsError::BudgetTimeout(error.to_string())
-        }
-        other => FttsError::Input(other.to_string()),
-    })?;
+    let positions = synthesis_prompt_positions(wrapped_target, language, reference, continuation)?;
     policy.kv_dtype = ftts_core::admission::KvDtype::F32;
     let result = policy
         .admit_with_text_tokens(positions as u64, wrapped_target.len() as u64)
@@ -3432,6 +3521,39 @@ fn synthesis_prompt_plan(
         });
     }
     result.map_err(engine_error)
+}
+
+fn synthesis_prompt_positions(
+    wrapped_target: &[u32],
+    language: ftts_core::SynthesisLanguage,
+    reference: Option<(&[u32], usize)>,
+    continuation: bool,
+) -> Result<usize, FttsError> {
+    let (target_tokens, reference_tokens) =
+        ftts_model_qwen::prompt::prompt_text_lengths(wrapped_target, reference.map(|(ids, _)| ids))
+            .map_err(|error| FttsError::Input(error.to_string()))?;
+    let mode = PromptMode {
+        clone_mode: if reference.is_some() {
+            CloneMode::Icl
+        } else {
+            CloneMode::XVector
+        },
+        non_streaming_mode: false,
+    };
+    ftts_model_qwen::prompt::prefill_positions_for_header(
+        mode,
+        clone_header_positions(language),
+        target_tokens,
+        reference_tokens,
+        reference.map(|(_, frames)| frames),
+        continuation,
+    )
+    .map_err(|error| match error {
+        ftts_model_qwen::prompt::PromptError::IclTextExceedsContext { .. } => {
+            FttsError::BudgetTimeout(error.to_string())
+        }
+        other => FttsError::Input(other.to_string()),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4086,6 +4208,212 @@ pub fn generation_error(message: &str) -> GenerationError {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // These fixtures exercise preflight geometry and refusal without model weights.
+    fn xvector_batch_plan_fixture(
+        identity: u64,
+        language: ftts_core::SynthesisLanguage,
+        target_tokens: usize,
+    ) -> PreparedXVectorSynthesis {
+        let mut request = SynthesisRequest::new("synthetic admission fixture");
+        request.language = language;
+        PreparedXVectorSynthesis {
+            model_identity: identity,
+            request,
+            prepared: PreparedText::new(
+                TalkerCheckpoint::wrap_target_ids(&vec![9707; target_tokens]),
+                NormalizationTrace {
+                    mode: ftts_core::NormalizationMode::Verbatim,
+                    unicode_version: "fixture".to_owned(),
+                    changes: Vec::new(),
+                },
+            ),
+            table: TextEmbeddingTable::from_provided_rows(&[], &[]).unwrap(),
+            shared: None,
+        }
+    }
+
+    #[test]
+    fn prepared_request_preflight_isolates_invalid_and_cancelled_rows() {
+        use ftts_core::{SynthesisLanguage, batching::BatchSchedulerConfig};
+
+        let plan = xvector_batch_plan_fixture(7, SynthesisLanguage::English, 2);
+        let foreign = xvector_batch_plan_fixture(8, SynthesisLanguage::English, 2);
+        let speaker = vec![0.25; TALKER_HIDDEN];
+        let mut nonfinite = speaker.clone();
+        nonfinite[17] = f32::NAN;
+        let active = CancellationToken::new();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let choices = [
+            (&plan, speaker.as_slice(), &active, 1),
+            (&foreign, speaker.as_slice(), &active, 2),
+            (&plan, speaker.as_slice(), &cancelled, 4),
+            (&plan, &[][..], &active, 3),
+            (&plan, nonfinite.as_slice(), &active, 2),
+            (&plan, speaker.as_slice(), &active, 0),
+            (&plan, speaker.as_slice(), &active, 4),
+        ];
+        let requests: Vec<_> = choices
+            .iter()
+            .enumerate()
+            .map(|(index, &(plan, speaker, cancellation, packet_frames))| {
+                PreparedXVectorBatchRequest {
+                    plan,
+                    speaker,
+                    seed: index as u64,
+                    cancellation,
+                    packet_frames,
+                }
+            })
+            .collect();
+        let admitted = preflight_xvector_batch(
+            7,
+            Default::default(),
+            &requests,
+            BatchSchedulerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(admitted.len(), requests.len());
+        assert!(admitted[0].is_ok());
+        assert!(matches!(&admitted[1], Err(EngineError::Generation(error))
+            if error.to_string().contains("different loaded model")));
+        assert_eq!(admitted[2], Err(EngineError::Cancelled));
+        assert!(matches!(admitted[3], Err(EngineError::Generation(_))));
+        assert!(matches!(admitted[4], Err(EngineError::Generation(_))));
+        assert!(matches!(
+            admitted[5],
+            Err(EngineError::InvalidConfiguration(_))
+        ));
+        assert!(admitted[6].is_ok());
+        assert!(!active.is_cancelled());
+    }
+
+    #[test]
+    fn prepared_request_admission_uses_each_plans_language_and_token_count() {
+        use ftts_core::{SynthesisLanguage, batching::BatchSchedulerConfig};
+
+        let english = xvector_batch_plan_fixture(7, SynthesisLanguage::English, 2);
+        let auto = xvector_batch_plan_fixture(7, SynthesisLanguage::Auto, 2);
+        let longer = xvector_batch_plan_fixture(7, SynthesisLanguage::Spanish, 30);
+        let speaker = vec![0.25; TALKER_HIDDEN];
+        let active = CancellationToken::new();
+        let requests: Vec<_> = [&english, &auto, &longer]
+            .into_iter()
+            .map(|plan| PreparedXVectorBatchRequest {
+                plan,
+                speaker: &speaker,
+                seed: 7,
+                cancellation: &active,
+                packet_frames: 1,
+            })
+            .collect();
+        let admitted = preflight_xvector_batch(
+            7,
+            Default::default(),
+            &requests,
+            BatchSchedulerConfig::default(),
+        )
+        .unwrap();
+        let english = admitted[0].as_ref().unwrap();
+        let auto = admitted[1].as_ref().unwrap();
+        let longer = admitted[2].as_ref().unwrap();
+        assert_eq!(english.predicted_max_frames, auto.predicted_max_frames);
+        let header_difference = (clone_header_positions(SynthesisLanguage::English)
+            - clone_header_positions(SynthesisLanguage::Auto))
+            as u64;
+        assert_eq!(
+            english.kv_talker_bytes - auto.kv_talker_bytes,
+            header_difference * ftts_core::admission::TALKER_KV_VALUES_PER_TOKEN * 4
+        );
+        assert!(longer.predicted_max_frames > english.predicted_max_frames);
+        assert!(longer.kv_talker_bytes > english.kv_talker_bytes);
+    }
+
+    #[test]
+    fn ragged_prepared_requests_share_weights_without_equal_memory_slices() {
+        use ftts_core::{SynthesisLanguage, batching::BatchSchedulerConfig};
+
+        let short = xvector_batch_plan_fixture(7, SynthesisLanguage::Auto, 1);
+        let long = xvector_batch_plan_fixture(7, SynthesisLanguage::English, 250);
+        let speaker = vec![0.25; TALKER_HIDDEN];
+        let active = CancellationToken::new();
+        let requests: Vec<_> = [&short, &long]
+            .into_iter()
+            .map(|plan| PreparedXVectorBatchRequest {
+                plan,
+                speaker: &speaker,
+                seed: 7,
+                cancellation: &active,
+                packet_frames: 1,
+            })
+            .collect();
+        let mut policy = ftts_core::admission::AdmissionPolicy {
+            weights_resident_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        };
+        let config = BatchSchedulerConfig::default();
+        let initial = preflight_xvector_batch(7, policy, &requests, config).unwrap();
+        let short_bytes = initial[0].as_ref().unwrap().predicted_peak_bytes;
+        let long_bytes = initial[1].as_ref().unwrap().predicted_peak_bytes;
+        let total = short_bytes + long_bytes - policy.weights_resident_bytes;
+        let long_private = long_bytes - policy.weights_resident_bytes;
+        assert!(long_private > (total - policy.weights_resident_bytes) / 2);
+        policy.budget_bytes = total;
+        assert!(
+            preflight_xvector_batch(7, policy, &requests, config)
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+        policy.budget_bytes -= 1;
+        assert!(matches!(
+            preflight_xvector_batch(7, policy, &requests, config),
+            Err(FttsError::BudgetTimeout(message)) if message.contains(&total.to_string())
+        ));
+
+        // An individually refused row contributes no reservation and cannot
+        // prevent the shorter request from running.
+        policy.budget_bytes = short_bytes;
+        let admitted = preflight_xvector_batch(7, policy, &requests, config).unwrap();
+        assert!(admitted[0].is_ok());
+        assert!(matches!(
+            admitted[1],
+            Err(EngineError::ResourceAdmission(
+                ftts_core::admission::AdmissionRejection::BudgetExceeded { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn prepared_request_batch_configuration_is_checked_even_without_runnable_rows() {
+        use ftts_core::batching::{BatchSchedulerConfig, BatchingPolicy};
+
+        let config = BatchSchedulerConfig {
+            max_admitted_streams: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            preflight_xvector_batch(7, Default::default(), &[], config),
+            Err(FttsError::Usage(_))
+        ));
+        let config = BatchSchedulerConfig {
+            policy: BatchingPolicy::Throughput {
+                max_batch_size: 0,
+                queue_delay: Duration::ZERO,
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            preflight_xvector_batch(7, Default::default(), &[], config),
+            Err(FttsError::Usage(_))
+        ));
+        assert!(
+            preflight_xvector_batch(7, Default::default(), &[], Default::default())
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     fn batch_test_tokenizer() -> QwenTokenizer {
         QwenTokenizer::from_files(

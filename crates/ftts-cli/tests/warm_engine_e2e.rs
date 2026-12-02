@@ -546,3 +546,187 @@ fn prepared_voice_batch_matches_each_speakers_serial_pcm() {
         assert!(same_samples(&retried_pcm[index], &pcm[original]));
     }
 }
+
+#[test]
+fn heterogeneous_prepared_requests_match_singletons_and_cancel_independently() {
+    use ftts_core::{
+        EngineError, SynthesisLanguage,
+        batching::{BatchSchedulerConfig, BatchingPolicy},
+    };
+
+    let Some(bundle) = model_bundle() else {
+        eprintln!("SKIP: configure FTTS_MODEL_DIR for heterogeneous native PCM parity");
+        return;
+    };
+    let model = LoadedModel::load(&bundle).unwrap();
+    let engine = TtsEngine::new(ftts_core::EngineConfig {
+        admission: ftts_core::admission::AdmissionPolicy {
+            max_new_tokens: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let plans = [
+        ("Good morning.", SynthesisLanguage::English),
+        ("Buenos dias, como estas?", SynthesisLanguage::Spanish),
+        (
+            "A different sentence for automatic language.",
+            SynthesisLanguage::Auto,
+        ),
+    ]
+    .map(|(text, language)| {
+        let mut request = SynthesisRequest::new(text);
+        request.language = language;
+        synth::prepare_xvector_synthesis_with_policy(&model, &request, engine.admission_policy())
+            .unwrap()
+    });
+    let speakers = ["aria", "james"].map(|name| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("presets")
+            .join(format!("{name}.spk"));
+        synth::read_speaker_vector(&path).unwrap()
+    });
+    let tokens: [CancellationToken; 6] = std::array::from_fn(|_| CancellationToken::new());
+    tokens[3].cancel();
+    // Successful rows are separated by an invalid voice and a pre-cancelled request.
+    // Text, language, seed and packet schedule differ across all successful rows.
+    let specs = [
+        (0, 0, 7, 1),
+        (0, 2, 8, 1),
+        (1, 1, 31, 3),
+        (2, 0, 47, 2),
+        (2, 0, 83, 2),
+        (1, 1, 97, 0),
+    ];
+    let requests: Vec<_> = specs
+        .iter()
+        .enumerate()
+        .map(
+            |(index, &(plan, speaker, seed, packet_frames))| synth::PreparedXVectorBatchRequest {
+                plan: &plans[plan],
+                speaker: if speaker < speakers.len() {
+                    &speakers[speaker]
+                } else {
+                    &[]
+                },
+                seed,
+                cancellation: &tokens[index],
+                packet_frames,
+            },
+        )
+        .collect();
+    let config = BatchSchedulerConfig {
+        policy: BatchingPolicy::Throughput {
+            max_batch_size: 3,
+            queue_delay: std::time::Duration::ZERO,
+        },
+        max_admitted_streams: requests.len(),
+        ..Default::default()
+    };
+    let mut pcm: [Vec<f32>; 6] = std::array::from_fn(|_| Vec::new());
+    let mut packets = [0_u64; 6];
+    let results = synth::synthesize_prepared_xvector_requests_to(
+        &model,
+        &engine,
+        &requests,
+        config,
+        |index, samples, frames| {
+            assert!([0, 2, 4].contains(&index), "invalid row emitted audio");
+            assert!((1..=requests[index].packet_frames).contains(&frames));
+            assert_eq!(samples.len(), frames * ftts_core::audio::SAMPLES_PER_FRAME);
+            pcm[index].extend_from_slice(samples);
+            packets[index] += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(results.len(), requests.len());
+    assert!(matches!(results[1], Err(EngineError::Generation(_))));
+    assert_eq!(results[3], Err(EngineError::Cancelled));
+    assert!(matches!(
+        results[5],
+        Err(EngineError::InvalidConfiguration(_))
+    ));
+    for index in [0, 2, 4] {
+        let request = &requests[index];
+        let result = results[index].as_ref().unwrap();
+        let reference = synth::synthesize_prepared_xvector(
+            &model,
+            &engine,
+            request.plan,
+            request.speaker,
+            request.seed,
+            request.cancellation,
+            &|_| {},
+            request.packet_frames,
+            None,
+        )
+        .unwrap();
+        assert!(!pcm[index].is_empty(), "request {index} emitted no PCM");
+        assert_eq!(result.synthesis.generated_frames, reference.frames);
+        assert_eq!(result.synthesis.stop_reason, reference.stop_reason);
+        assert_eq!(
+            result.synthesis.prepared_token_count,
+            reference.prepared_token_count
+        );
+        assert_eq!(result.sample_count, pcm[index].len() as u64);
+        assert_eq!(result.packet_count, packets[index]);
+        assert_eq!(
+            result.packet_count,
+            result
+                .synthesis
+                .generated_frames
+                .div_ceil(request.packet_frames as u64)
+        );
+        assert!(
+            same_samples(&pcm[index], &reference.pcm),
+            "request {index} lost its own text, language, seed, voice or codec history"
+        );
+    }
+
+    // Reorder the plans and cancel just one caller after its first delivery.
+    // The surviving caller must still match its earlier independently seeded run.
+    let cancel_one = CancellationToken::new();
+    let keep_one = CancellationToken::new();
+    let requests = [
+        synth::PreparedXVectorBatchRequest {
+            plan: &plans[2],
+            speaker: &speakers[0],
+            seed: 83,
+            cancellation: &cancel_one,
+            packet_frames: 1,
+        },
+        synth::PreparedXVectorBatchRequest {
+            plan: &plans[1],
+            speaker: &speakers[1],
+            seed: 31,
+            cancellation: &keep_one,
+            packet_frames: 2,
+        },
+    ];
+    let mut cancelled_packets = 0;
+    let mut survivor_pcm = Vec::new();
+    let results = synth::synthesize_prepared_xvector_requests_to(
+        &model,
+        &engine,
+        &requests,
+        config,
+        |index, samples, _frames| {
+            if index == 0 {
+                cancelled_packets += 1;
+                cancel_one.cancel();
+            } else {
+                survivor_pcm.extend_from_slice(samples);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(cancelled_packets, 1);
+    assert_eq!(results[0], Err(EngineError::Cancelled));
+    let survivor = results[1].as_ref().unwrap();
+    assert_eq!(survivor.sample_count, survivor_pcm.len() as u64);
+    assert!(!keep_one.is_cancelled());
+    assert!(same_samples(&survivor_pcm, &pcm[2]));
+}

@@ -780,6 +780,29 @@ checkpoint and live state clones retain the cache for warm reuse. Admission stil
 needs shared-weight reservations plus each stream's KV, history, and activation
 storage.
 
+### Reusing independently prepared requests
+
+For repeated or preplanned utterances, the native adapter
+`ftts_cli::synth::synthesize_prepared_xvector_requests_to` accepts
+`PreparedXVectorBatchRequest` rows. Prepare each text with
+`prepare_xvector_synthesis_with_policy` using the consuming engine's admission
+policy, then give each row its own plan, speaker embedding, seed, cancellation
+token, and packet size. Plans preserve their language, normalization, gathered text
+embeddings, and shared prompt prefix. A `BatchSchedulerConfig` bounds the cohort
+and admitted request count.
+
+PCM callbacks and results use the original request index, including when another
+row is rejected. Invalid speakers, mismatched model plans, invalid packet sizes,
+and cancelled rows leave healthy peers runnable. Aggregate admission reserves the
+actual private state of each request and shared weights once before model prefill;
+unequal requests do not have to fit equal memory slices. Check each successful
+result's stop reason: reaching a frame cap is distinct from EOS.
+
+All plans must belong to the supplied loaded model. This adapter supports x-vector
+conditioning. Use `synthesize_batch_to` for raw text and QUALITY/ICL voices, or the
+lower-level typed PCM API for caller-configured generators and decoders. The existing
+`synthesize_prepared_xvectors_to` remains the same-text, multiple-speaker adapter.
+
 ### Live PCM sessions with arrivals and text updates
 
 `TtsEngine::live_pcm_session::<G, D>` creates a caller-driven
