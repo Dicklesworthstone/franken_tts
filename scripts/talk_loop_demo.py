@@ -27,8 +27,8 @@ read it top to bottom. ftts's product surface ends at the talk protocol; nothing
 product code.
 
 Barge-in rule (from the seam contract): fw's `speech_started` arriving while the agent
-is speaking, followed by >=0.5s of continued speech evidence (in replay: the fixture's
-next transcript event within the window), triggers `cancel`; the truncation receipt's
+is speaking arms interruption. A nonempty transcript update at least 0.5 s later confirms
+it; an endpoint or a completed assistant reply disarms it. The truncation receipt's
 spoken_text (a documented UPPER BOUND on what was heard) rewrites the assistant turn.
 
 Latency stamps per turn (NDJSON on stdout, aggregate table on exit):
@@ -77,9 +77,7 @@ class Talk:
             stderr=subprocess.DEVNULL,
             text=True,
         )
-        self.events = []
-        self.consumed = 0  # wait() cursor: each event is matched against AT MOST once
-        self.lock = threading.Condition()
+        self.events = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
         self.player = self._spawn_player() if play else None
         self._tail = threading.Thread(target=self._pump_pcm, daemon=True)
@@ -120,11 +118,11 @@ class Talk:
                 time.sleep(0.02)
 
     def _pump(self):
-        for line in self.proc.stdout:
-            event = json.loads(line)
-            with self.lock:
-                self.events.append(event)
-                self.lock.notify_all()
+        try:
+            for line in self.proc.stdout:
+                self.events.put(json.loads(line))
+        finally:
+            self.events.put(None)
 
     def send(self, op):
         self.proc.stdin.write(json.dumps(op) + "\n")
@@ -132,17 +130,23 @@ class Talk:
 
     def wait(self, want, timeout=180.0):
         deadline = time.monotonic() + timeout
-        with self.lock:
-            while True:
-                while self.consumed < len(self.events):
-                    event = self.events[self.consumed]
-                    self.consumed += 1
-                    if want(event):
-                        return event
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"no matching event; last: {self.events[-1] if self.events else None}")
-                self.lock.wait(remaining)
+        while True:
+            try:
+                event = self.events.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise TimeoutError("no matching ftts event before deadline") from None
+            if event is None:
+                raise RuntimeError(f"ftts closed its event stream (exit {self.proc.poll()})")
+            if want(event):
+                return event
+
+    def poll_receipt(self, want):
+        # Only called after the active reply's first audio, while waiting for
+        # another user turn. Progress and audio events have no further consumer.
+        try:
+            return self.wait(want, timeout=0)
+        except TimeoutError:
+            return None
 
 
 def sentence_chunks(text: str):
@@ -222,6 +226,7 @@ def main():
     reply_index = 0
     utterance = None
     speaking = False
+    speech_started_at = None
     # Barge-in is a policy, not a capability: replay fixtures presume it; live mode
     # earns it only with proven echo cancellation on the capture side (spike arm 1).
     allow_barge = (not live_mode) or args.barge_in
@@ -239,11 +244,15 @@ def main():
         from datetime import datetime
         return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
+    def terminal(event):
+        return (event["event"] in ("speak_complete", "speak_cancelled")
+                and event.get("context") == "demo" and event.get("utterance") == utterance)
+
     def ensure_idle():
         # Wait out the current reply's terminal receipt before the next turn.
         nonlocal speaking
         if speaking:
-            talk.wait(lambda e: e["event"] in ("speak_complete", "speak_cancelled"))
+            talk.wait(terminal)
             speaking = False
 
     # In replay mode the fixture runs ON ITS OWN TIMELINE: the inter-event gaps are
@@ -253,19 +262,20 @@ def main():
     if args.preamble:
         gate_open = time.monotonic()  # consulted only in live arm-2; harmless otherwise
         talk.send({"op": "say", "context": "demo", "text": args.preamble, "continue": False})
-        talk.wait(lambda e: e["event"] == "speak_start")
-        talk.wait(lambda e: e["event"] == "audio")
+        utterance = talk.wait(lambda e: e["event"] == "speak_start")["utterance"]
+        talk.wait(lambda e: e["event"] == "audio" and e.get("utterance") == utterance)
         speaking = True
+        transcript.append(("assistant", args.preamble))
         log({"note": "preamble speaking; the fixture timeline now runs against it"})
         if live_mode and not args.barge_in:
             # Arm 2 cannot let the mic hear the preamble either — hold, then release.
-            talk.wait(lambda e: e["event"] in ("speak_complete", "speak_cancelled"))
+            talk.wait(terminal)
             speaking = False
             gate_close = time.monotonic() + args.gate_hangover_ms / 1000.0
 
     def handle_fw_event(event, arrival):
         """One fw event (replay or live), stamped with its LOCAL arrival time."""
-        nonlocal speaking, utterance, reply_index
+        nonlocal speaking, utterance, reply_index, speech_started_at
         nonlocal gate_open, gate_close, swallow_utterance, gated_drops
         kind = event.get("event")
 
@@ -290,18 +300,25 @@ def main():
                 log({"gated": kind, "reason": "utterance attributed to self-hearing"})
                 return
 
-        if kind == "speech_started" and speaking and allow_barge:
-            # Barge-in: the user talks over the agent. The fixtures place a transcript
-            # event right behind the trigger, standing in for the >=0.5s evidence.
-            talk.send({"op": "cancel", "context": "demo", "id": f"cancel-{utterance}"})
-            receipt = talk.wait(lambda e: e["event"] == "speak_cancelled")
+        if speaking and allow_barge and talk.poll_receipt(terminal):
             speaking = False
-            # THE truncation consumption: the assistant turn in the running transcript
-            # becomes only what was (at most) heard — the receipt, used downstream.
-            if transcript and transcript[-1][0] == "assistant":
+            speech_started_at = None
+        if kind == "speech_started":
+            speech_started_at = arrival if speaking and allow_barge else None
+        elif kind == "utterance_end":
+            speech_started_at = None
+        elif (speech_started_at is not None and kind in ("transcript.partial", "transcript.delta")
+              and event.get("text", "").strip() and arrival - speech_started_at >= 0.5):
+            speech_started_at = None
+            talk.send({"op": "cancel", "context": "demo", "id": f"cancel-{utterance}"})
+            # Natural EOS may have raced the cancel after the nonblocking poll.
+            # Either receipt settles this reply, but only cancellation truncates it.
+            receipt = talk.wait(terminal)
+            speaking = False
+            if receipt["event"] == "speak_cancelled":
                 transcript[-1] = ("assistant (interrupted)", receipt["spoken_text"])
-            log({"turn": "barge-in", "spoken_upper_bound": receipt["spoken_text"],
-                 "frames_delivered": receipt["frames_delivered"]})
+                log({"turn": "barge-in", "spoken_upper_bound": receipt["spoken_text"],
+                     "frames_delivered": receipt["frames_delivered"]})
         if kind == "transcript.delta" and event.get("text"):
             # fw contract (both policies): each delta is a FRESH committed span; the
             # utterance text equals the space-joined spans. A delta that repeats the
@@ -362,7 +379,7 @@ def main():
                 # Arm 2 is half-duplex BY DESIGN: hold until the reply finishes, then
                 # release the gate after the hangover. Events that arrived meanwhile
                 # keep their true arrival stamps, so the gate test above stays exact.
-                talk.wait(lambda e: e["event"] in ("speak_complete", "speak_cancelled"))
+                talk.wait(terminal)
                 speaking = False
                 gate_close = time.monotonic() + args.gate_hangover_ms / 1000.0
             # Otherwise do NOT block for the receipt: the reply keeps speaking while
