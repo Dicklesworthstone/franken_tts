@@ -221,6 +221,7 @@ final class ModelStore {
             throw DownloadError.invalidResponse("The requested repair was not a small model file.")
         }
         let (temporary, response) = try await session.download(for: URLRequest(url: source))
+        defer { try? FileManager.default.removeItem(at: temporary) }
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw DownloadError.invalidResponse("The model server refused the repair download.")
@@ -403,36 +404,19 @@ final class ModelStore {
             var request = URLRequest(url: URL(string: ModelManifest.releaseBase + file.asset)!)
             request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
             let (temporary, response) = try await downloadWithRetry(request)
+            defer { try? FileManager.default.removeItem(at: temporary) }
             try requireActive(taskID)
             guard let http = response as? HTTPURLResponse else {
                 throw DownloadError.invalidResponse("The model server returned an unreadable response.")
             }
 
-            let temporaryBytes = try Self.fileSize(temporary)
-            if http.statusCode == 206 {
-                try Self.validatePartialResponse(
-                    http, requestedStart: offset, requestedEnd: end,
-                    expectedTotal: file.bytes, actualBytes: temporaryBytes)
-                try Self.appendFile(at: temporary, to: destination)
-                offset += temporaryBytes
-            } else if http.statusCode == 200, offset == 0 {
-                // Some CDNs ignore Range and send the whole asset. A download task keeps
-                // that response on disk; verify it before atomically adopting it.
-                guard temporaryBytes == file.bytes else {
-                    throw DownloadError.invalidResponse(
-                        "The model server ignored resume and returned the wrong file size.")
-                }
-                phase = .verifying(asset: file.displayName)
-                guard try await digest(of: temporary) == file.sha256 else {
-                    throw DownloadError.invalidResponse(
-                        "\(file.displayName) did not pass its security check. Please retry.")
-                }
-                try requireActive(taskID)
-                try Self.adoptDownloadedFile(temporary, at: destination)
-                offset = file.bytes
-            } else {
-                throw DownloadError.httpStatus(http.statusCode)
+            let result = try await commitDownload(
+                http, from: temporary, file: file, to: destination, requested: offset...end
+            ) {
+                try self.requireActive(taskID)
             }
+            if result == .verifiedFile { return }
+            offset = end + 1
 
             refreshCachedBytes()
             updateProgress(
@@ -449,6 +433,50 @@ final class ModelStore {
             try? FileManager.default.removeItem(at: destination)
             throw DownloadError.invalidResponse(
                 "\(file.displayName) did not pass its security check. Its partial copy was cleared; retry to fetch a clean copy.")
+        }
+    }
+
+    enum DownloadCommit: Equatable {
+        case appendedRange
+        case verifiedFile
+    }
+
+    /// Keep the installed prefix until a replacement has proved its entire digest.
+    /// The owner check after hashing runs on the main actor with the atomic move:
+    /// a cancelled repair cannot replace the file owned by a newer download.
+    func commitDownload(
+        _ http: HTTPURLResponse, from temporary: URL, file: ModelFile,
+        to destination: URL, requested: ClosedRange<Int64>, checkOwner: () throws -> Void
+    ) async throws -> DownloadCommit {
+        try checkOwner()
+        let byteCount = try Self.fileSize(temporary)
+        switch http.statusCode {
+        case 206:
+            try Self.validatePartialResponse(
+                http, requestedStart: requested.lowerBound, requestedEnd: requested.upperBound,
+                expectedTotal: file.bytes, actualBytes: byteCount)
+            guard try Self.fileSize(destination) == requested.lowerBound else {
+                throw DownloadError.invalidResponse("The saved resume position changed. Please retry.")
+            }
+            try Self.appendFile(at: temporary, to: destination)
+            return .appendedRange
+        case 200:
+            // A server may ignore Range at any offset. Its response is a whole
+            // representation, including when we already have a partial file.
+            guard byteCount == file.bytes else {
+                throw DownloadError.invalidResponse(
+                    "The model server ignored resume and returned the wrong file size.")
+            }
+            phase = .verifying(asset: file.displayName)
+            guard try await digest(of: temporary) == file.sha256 else {
+                throw DownloadError.invalidResponse(
+                    "\(file.displayName) did not pass its security check. Please retry.")
+            }
+            try checkOwner()
+            try Self.adoptDownloadedFile(temporary, at: destination)
+            return .verifiedFile
+        default:
+            throw DownloadError.httpStatus(http.statusCode)
         }
     }
 
@@ -816,17 +844,23 @@ final class ModelStore {
 
     /// Streaming SHA-256 of a file, 8 MiB at a time, off the main actor.
     private nonisolated func digest(of url: URL) async throws -> String {
-        try await Task.detached(priority: .utility) {
+        let hashing = Task.detached(priority: .utility) {
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
             var hasher = SHA256()
             while true {
+                try Task.checkCancellation()
                 let data = try handle.read(upToCount: 8 * 1024 * 1024) ?? Data()
                 if data.isEmpty { break }
                 hasher.update(data: data)
             }
             return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await hashing.value
+        } onCancel: {
+            hashing.cancel()
+        }
     }
 
     private static func formatEta(seconds: Double) -> String {

@@ -286,6 +286,76 @@ final class ModelStoreTests: XCTestCase {
         XCTAssertTrue(valid)
     }
 
+    @MainActor
+    func testResumeAcceptsACompleteVerifiedResponseAfterEarlierRanges() async throws {
+        let directory = temporaryURL(extension: "model")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ModelStore(modelDirectory: directory)
+        let destination = directory.appendingPathComponent("model.bin")
+        let temporary = directory.appendingPathComponent("received")
+        let file = ModelFile(
+            asset: "model.bin", relativePath: "model.bin", bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let origin = URL(string: "https://example.invalid/model.bin")!
+        let partial = HTTPURLResponse(url: origin, statusCode: 206, httpVersion: nil,
+                                      headerFields: ["Content-Range": "bytes 1-1/3"])!
+        let full = HTTPURLResponse(url: origin, statusCode: 200, httpVersion: nil,
+                                   headerFields: nil)!
+        try Data("a".utf8).write(to: destination)
+        try Data("b".utf8).write(to: temporary)
+        let first = try await store.commitDownload(
+            partial, from: temporary, file: file, to: destination, requested: 1...1
+        ) {}
+        XCTAssertEqual(first, .appendedRange)
+        XCTAssertEqual(try Data(contentsOf: destination), Data("ab".utf8))
+
+        // Resuming the last byte can return the whole asset if the CDN ignores Range.
+        try Data("abc".utf8).write(to: temporary)
+        let second = try await store.commitDownload(
+            full, from: temporary, file: file, to: destination, requested: 2...2
+        ) {}
+        XCTAssertEqual(second, .verifiedFile)
+        XCTAssertEqual(try Data(contentsOf: destination), Data("abc".utf8))
+    }
+
+    @MainActor
+    func testResumePreservesPrefixOnWrongSizeWrongDigestAndLostOwnership() async throws {
+        let directory = temporaryURL(extension: "model")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ModelStore(modelDirectory: directory)
+        let destination = directory.appendingPathComponent("model.bin")
+        let temporary = directory.appendingPathComponent("received")
+        let file = ModelFile(
+            asset: "model.bin", relativePath: "model.bin", bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let full = HTTPURLResponse(url: URL(string: "https://example.invalid/model.bin")!,
+                                   statusCode: 200, httpVersion: nil, headerFields: nil)!
+        try Data("a".utf8).write(to: destination)
+        for body in ["ab", "bad", "abc"] {
+            try Data(body.utf8).write(to: temporary)
+            var checks = 0
+            do {
+                _ = try await store.commitDownload(
+                    full, from: temporary, file: file, to: destination, requested: 1...1
+                ) {
+                    checks += 1
+                    if body == "abc", checks == 2 { throw CancellationError() }
+                }
+                XCTFail("Unexpectedly accepted \(body)")
+            } catch {
+                if body == "abc" {
+                    XCTAssertTrue(error is CancellationError)
+                    XCTAssertEqual(checks, 2, "owner must be checked again after hashing")
+                } else {
+                    XCTAssertEqual(checks, 1)
+                }
+            }
+            XCTAssertEqual(try Data(contentsOf: destination), Data("a".utf8))
+        }
+    }
+
     private func fttsqFixture() throws -> Data {
         let payloadOffset = 2_048
         let fileLength = 4_096
