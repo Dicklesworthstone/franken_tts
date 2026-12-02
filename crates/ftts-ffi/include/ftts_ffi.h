@@ -229,6 +229,23 @@ int32_t ftts_select_reference_segment(const float *pcm, size_t len,
 /* Enrolls a voice from mono 24 kHz f32 PCM into out[FTTS_SPEAKER_WIDTH]. 0 on success. */
 int32_t ftts_enroll(FttsEngine *engine, const float *pcm, size_t len, float *out);
 
+/* Enroll an ICL voice from one caller-selected mono 24 kHz reference (up to
+ * 30 seconds) and its verbatim transcript. transcript_len is the exact UTF-8 byte
+ * length, 1..65536, excluding any terminator. Both inputs remain readable through
+ * return. The host obtains consent and checks the words against this clip.
+ * Enrollment applies the native cleanup policy, screens voiced duration and text,
+ * and extracts the embedding and codec tokens from the same cleaned samples.
+ * Requires speech encoder weights. Missing weights or rejected text are errors.
+ *
+ * Returns 0 and one owned FttsVoice on success. Use it with the portable-voice
+ * synthesis APIs and release it with ftts_voice_close. On failure a valid output
+ * slot is cleared to NULL. A non-NULL cancellation handle may be signalled from
+ * any thread and must remain live through return; cancellation returns
+ * FTTS_SYNTH_CANCELLED. Engine access stays externally serialized. */
+int32_t ftts_enroll_icl_voice(FttsEngine *engine, const float *pcm, size_t len,
+                              const uint8_t *transcript, size_t transcript_len,
+                              const FttsCancellation *handle, FttsVoice **out_voice);
+
 /* ---- branded share video: identical frames to `ftts make-video` -------------------- */
 
 /* 1 when the neural denoiser artifact is in the engine's model directory. */

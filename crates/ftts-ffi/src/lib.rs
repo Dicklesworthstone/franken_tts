@@ -387,6 +387,19 @@ pub struct FttsEngine {
     last_profile_json: CString,
 }
 
+impl FttsEngine {
+    fn reference_cleanup<'a>(
+        &self,
+        report: &'a mut Option<ftts_cli::synth::DenoiseReport>,
+    ) -> ReferenceCleanup<'a> {
+        let denoise = self.loaded.bundle().root.join(DENOISE_ARTIFACT_RELPATH).is_file();
+        ReferenceCleanup {
+            denoise: denoise.then_some(report),
+            dereverb: None,
+        }
+    }
+}
+
 /// Largest accepted portable voice file or in-memory import (64 MiB).
 pub const FTTS_MAX_VOICE_FILE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -1784,16 +1797,7 @@ pub unsafe extern "C" fn ftts_enroll(
         // same default `ftts enroll` applies - and inside the pipeline the neural route
         // is preferred with spectral subtraction as its fallback.
         let mut denoise_report = None;
-        let denoise_available = engine
-            .loaded
-            .bundle()
-            .root
-            .join(DENOISE_ARTIFACT_RELPATH)
-            .is_file();
-        let cleanup = ReferenceCleanup {
-            denoise: denoise_available.then_some(&mut denoise_report),
-            dereverb: None,
-        };
+        let cleanup = engine.reference_cleanup(&mut denoise_report);
         let vector = match engine
             .loaded
             .speaker_from_reference_pcm(pcm.to_vec(), cleanup)
@@ -1813,6 +1817,91 @@ pub unsafe extern "C" fn ftts_enroll(
         let target = unsafe { std::slice::from_raw_parts_mut(out, SPEAKER_WIDTH) };
         target.copy_from_slice(&vector);
         0
+    })
+}
+
+/// Enroll an immutable transcript-backed ICL voice from one selected mono 24 kHz clip.
+/// The transcript is length-delimited UTF-8. Matching the words to the recording
+/// and obtaining consent are the host's responsibility.
+///
+/// # Safety
+/// The engine must be live and externally serialized. The PCM and transcript
+/// buffers must be readable for their declared lengths. A non-null cancellation
+/// handle stays live until return. `out_voice` is a writable, disjoint pointer slot.
+#[allow(unsafe_code)] // audited C entry point: all slices have bounded lengths
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_enroll_icl_voice(
+    engine: *mut FttsEngine,
+    pcm: *const f32,
+    len: usize,
+    transcript: *const u8,
+    transcript_len: usize,
+    handle: *const FttsCancellation,
+    out_voice: *mut *mut FttsVoice,
+) -> i32 {
+    guarded(1, || {
+        if out_voice.is_null() {
+            set_error("null voice output slot");
+            return 1;
+        }
+        // SAFETY: the header requires a writable output slot, independent of inputs.
+        unsafe { *out_voice = std::ptr::null_mut() };
+        if engine.is_null() || pcm.is_null() || transcript.is_null() {
+            set_error("null input to ftts_enroll_icl_voice");
+            return 1;
+        }
+        let limits = ftts_model_qwen::enrollment::limits(true);
+        if len == 0 || len > limits.max_samples {
+            set_error("ICL reference must contain at most 30 seconds of mono 24 kHz audio");
+            return 1;
+        }
+        if !(1..=ftts_core::transcript::MAX_TRANSCRIPT_BYTES).contains(&transcript_len) {
+            set_error("ICL transcript must contain 1 to 65536 UTF-8 bytes");
+            return 1;
+        }
+        // SAFETY: if supplied, the host owns this handle for the whole call.
+        let cancellation = unsafe { handle.as_ref() }
+            .map(|handle| handle.token.clone())
+            .unwrap_or_default();
+        if cancellation.is_cancelled() {
+            set_error("voice enrollment cancelled");
+            return FTTS_SYNTH_CANCELLED;
+        }
+        // SAFETY: bounded, non-null buffers are readable for the checked lengths.
+        let (pcm, transcript) = unsafe {
+            (
+                std::slice::from_raw_parts(pcm, len),
+                std::slice::from_raw_parts(transcript, transcript_len),
+            )
+        };
+        let Ok(transcript) = std::str::from_utf8(transcript) else {
+            set_error("ICL transcript is not UTF-8");
+            return 1;
+        };
+        // SAFETY: the caller keeps a live, serialized engine for this call.
+        let engine = unsafe { &*engine };
+        let mut denoise_report = None;
+        let cleanup = engine.reference_cleanup(&mut denoise_report);
+        match engine.loaded.icl_voice_from_reference_pcm(
+            pcm.to_vec(),
+            transcript,
+            cleanup,
+            &cancellation,
+        ) {
+            Ok(conditioning) if !cancellation.is_cancelled() => {
+                // SAFETY: this transfers one owned voice into the checked output slot.
+                unsafe { *out_voice = Box::into_raw(Box::new(FttsVoice { conditioning })) };
+                0
+            }
+            Ok(_) | Err(ftts_cli::FttsError::Cancelled(_)) => {
+                set_error("voice enrollment cancelled");
+                FTTS_SYNTH_CANCELLED
+            }
+            Err(error) => {
+                set_error(error.to_string());
+                1
+            }
+        }
     })
 }
 
@@ -1991,6 +2080,21 @@ pub unsafe extern "C" fn ftts_video_close(renderer: *mut FttsVideoRenderer) {
 #[allow(unsafe_code)] // tests exercise the C ABI exactly as a caller would
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_icl_enrollment_clears_the_output_handle() {
+        let mut voice = std::ptr::dangling_mut::<FttsVoice>();
+        // SAFETY: the output slot is writable. Null inputs must be rejected before use.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            ftts_enroll_icl_voice(
+                std::ptr::null_mut(), std::ptr::null(), 0, std::ptr::null(), 0,
+                std::ptr::null(), &raw mut voice,
+            )
+        };
+        assert_ne!(status, 0);
+        assert!(voice.is_null());
+    }
 
     fn portable_voice_fixture(quality: bool) -> ftts_artifacts::voice::VoicePack {
         use ftts_artifacts::voice::{ConsentAttestation, ConsentMethod, Provenance, VoiceProfile};

@@ -296,3 +296,67 @@ fn external_cancellation_is_request_scoped_and_independent_of_callback_verdict()
     unsafe { ftts_engine_close(engine) };
     eprintln!("receipt: {{\"test\":\"ffi_external_cancel\",\"outcome\":\"passed\"}}");
 }
+
+#[test]
+#[ignore = "requires a synthesis model with speaker and reference codec encoders; set FTTS_MODEL_DIR"]
+fn native_icl_enrollment_returns_a_streamable_voice_and_honors_cancellation() {
+    use ftts_ffi::{
+        ftts_enroll, ftts_enroll_icl_voice, ftts_synthesize_voice_streaming,
+        ftts_voice_close, ftts_voice_is_icl, ftts_voice_vector,
+    };
+
+    let root = PathBuf::from(std::env::var_os("FTTS_MODEL_DIR").expect("set FTTS_MODEL_DIR"));
+    let engine = open_engine(&root);
+    // A synthetic voiced burst between pauses exercises the feature and ABI
+    // contracts; this fixture makes no claim about perceived speaker similarity.
+    let mut reference = vec![0.0_f32; 48_000];
+    for (index, sample) in reference[12_000..36_000].iter_mut().enumerate() {
+        *sample = 0.25 * (index as f32 * 0.0576).sin();
+    }
+    let transcript = "Hello there.".as_bytes();
+    let mut voice = std::ptr::null_mut();
+    let mut quick = vec![0.0; SPEAKER_WIDTH];
+    let mut embedded = vec![0.0; SPEAKER_WIDTH];
+    let text = CString::new("Hello again.").unwrap();
+    let mut collector = Collector {
+        samples: Vec::new(), packets: 0, frame_indices: Vec::new(), cancel_after_packets: Some(1),
+    };
+    // SAFETY: engine access is serialized, borrowed buffers outlive the calls,
+    // the writable slots are distinct and the collector remains live until return.
+    #[allow(unsafe_code)]
+    unsafe {
+        let cancel = ftts_cancellation_new();
+        ftts_cancellation_request(cancel);
+        assert_eq!(
+            ftts_enroll_icl_voice(
+                engine, reference.as_ptr(), reference.len(), transcript.as_ptr(),
+                transcript.len(), cancel, &raw mut voice,
+            ),
+            FTTS_SYNTH_CANCELLED
+        );
+        assert!(voice.is_null());
+        ftts_cancellation_free(cancel);
+        assert_eq!(
+            ftts_enroll_icl_voice(
+                engine, reference.as_ptr(), reference.len(), transcript.as_ptr(),
+                transcript.len(), std::ptr::null(), &raw mut voice,
+            ),
+            0
+        );
+        assert_eq!(ftts_voice_is_icl(voice), 1);
+        assert_eq!(ftts_voice_vector(voice, embedded.as_mut_ptr()), 0);
+        assert_eq!(ftts_enroll(engine, reference.as_ptr(), reference.len(), quick.as_mut_ptr()), 0);
+        assert_eq!(embedded, quick);
+        assert_eq!(
+            ftts_synthesize_voice_streaming(
+                engine, text.as_ptr(), voice, SEED, 1, Some(collect),
+                (&raw mut collector).cast(), std::ptr::null(),
+            ),
+            FTTS_SYNTH_CANCELLED
+        );
+        ftts_voice_close(voice);
+        ftts_engine_close(engine);
+    }
+    assert_eq!(collector.packets, 1);
+    assert_eq!(collector.samples.len(), ftts_core::audio::SAMPLES_PER_FRAME);
+}
