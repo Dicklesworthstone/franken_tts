@@ -1,0 +1,1586 @@
+//! Caller-driven, continuously admitted PCM synthesis under one engine lease.
+//!
+//! A session owns each request's generator, decoder and bounded packet buffers.
+//! Admit requests as they arrive, then step ready requests through both cohort
+//! hooks. No worker or transport thread is created. Callbacks and model checkpoints
+//! must cooperate with cancellation; a blocked callback also blocks other requests.
+//!
+//! Completed requests are returned and retired on each step, so neither finished
+//! audio nor a lifetime history of results accumulates. Dropping the session ends
+//! every begun decoder and drops its generators before releasing engine ownership.
+//! The modeled memory reservation includes declared codec scratch, but remains
+//! subject to the same configured-weight/activation limits as ordinary synthesis.
+
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    CancellationToken, CodeFrame, CodecDecoder, CodecPacket, EngineConfig, EngineError,
+    EngineStage, FrameGenerator, GenerationError, NormalizationTraceSummary, PcmSynthesisResult,
+    PreparedText, SynthesisAdmission, SynthesisResult, TtsEngine, UtteranceStart,
+    admission::{AdmissionPlan, AdmissionRejection, StopReason},
+    audio::SAMPLES_PER_FRAME,
+    batching::{
+        BatchAdmission, BatchSchedulerConfig, BatchSchedulerMetrics, BatchingPolicy,
+        ContinuousBatchScheduler, QuantumOutcome, StreamId, StreamStatus,
+    },
+    pcm::PacketLayout,
+};
+
+/// One owned request admitted to a live PCM session.
+///
+/// Model weights may be borrowed and shared. Every request must own independent
+/// generator/decoder state. ICL generators and decoders must use matching reference
+/// codes. Fresh includes all text now; Continuation accepts later text controls.
+pub struct LivePcmRequest<G: FrameGenerator, D: CodecDecoder> {
+    pub prepared: PreparedText,
+    pub generator: G,
+    pub decoder: D,
+    pub cancellation: CancellationToken,
+    pub packet_frames: usize,
+    pub start_mode: UtteranceStart,
+}
+
+/// A retired request, including delivery evidence even when its outcome is an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LivePcmCompletion {
+    pub stream_id: StreamId,
+    pub result: Result<PcmSynthesisResult, EngineError>,
+    /// Packets whose callback returned success, including before later cancellation.
+    pub packet_count: u64,
+    /// Native-rate mono samples accepted by successful callbacks.
+    pub sample_count: u64,
+}
+
+/// Caller-owned live scheduling state, holding the engine's single-inference lease.
+///
+/// Drive this value from one owner. Cancellation is observed when it is driven or
+/// at a decoder checkpoint. Active wall time between calls counts toward the
+/// rolling synthesis budget; waiting for continuation text is excluded. The text
+/// stall timeout closes the text stream on the next step and lets the model reach
+/// EOS. Initial, final and text-stall partial packets are delivered without padding.
+///
+/// If caller or backend code unwinds during model work, further work is refused:
+/// drop the session to release its state and lease. No output is reused after a
+/// failed, cancelled or unwound request.
+pub struct LivePcmSession<'engine, G: FrameGenerator, D: CodecDecoder> {
+    // Field order is deliberate: decoder cleanup and generator drops precede the lease.
+    rows: BTreeMap<StreamId, LiveRow<D>>,
+    scheduler: ContinuousBatchScheduler<G>,
+    engine: &'engine TtsEngine,
+    poisoned: bool,
+    _lease: SynthesisAdmission,
+}
+
+impl TtsEngine {
+    /// Acquire exclusive engine ownership for a caller-driven live PCM session.
+    pub fn live_pcm_session<G: FrameGenerator, D: CodecDecoder>(
+        &self,
+        config: BatchSchedulerConfig,
+    ) -> Result<LivePcmSession<'_, G, D>, EngineError> {
+        if config.max_admitted_streams == 0 {
+            return Err(EngineError::InvalidConfiguration(
+                "batch max_admitted_streams must be greater than zero",
+            ));
+        }
+        if matches!(
+            config.policy,
+            BatchingPolicy::Throughput {
+                max_batch_size: 0,
+                ..
+            }
+        ) {
+            return Err(EngineError::InvalidConfiguration(
+                "batch max_batch_size must be greater than zero",
+            ));
+        }
+        let lease = self.acquire_synthesis_admission(&|_| {})?;
+        Ok(LivePcmSession {
+            rows: BTreeMap::new(),
+            scheduler: ContinuousBatchScheduler::with_admission_policy(
+                config,
+                self.config.admission,
+            ),
+            engine: self,
+            poisoned: false,
+            _lease: lease,
+        })
+    }
+}
+
+impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
+    /// Admit one request, checking aggregate memory before prefill or decoder begin.
+    ///
+    /// Capacity/resource refusal does not change existing requests. Rejected owned
+    /// inputs are dropped before this call returns; the session keeps its lease.
+    pub fn admit(&mut self, request: LivePcmRequest<G, D>) -> Result<StreamId, EngineError> {
+        self.ensure_usable()?;
+        self.poisoned = true;
+        let result = self.admit_inner(request);
+        self.poisoned = false;
+        result
+    }
+
+    fn admit_inner(&mut self, request: LivePcmRequest<G, D>) -> Result<StreamId, EngineError> {
+        if self.rows.len() >= self.scheduler.config().max_admitted_streams {
+            return Err(EngineError::Busy);
+        }
+        request.cancellation.checkpoint()?;
+        let layout = PacketLayout::new(&request.decoder, request.packet_frames)?
+            .with_cohort_scratch(&request.decoder, request.packet_frames)?;
+        let mut policy = self.engine.config.admission;
+        policy.ring_buffer_bytes = policy
+            .ring_buffer_bytes
+            .checked_add(layout.buffer_bytes)
+            .ok_or_else(reservation_overflow)?;
+        let plan = BatchAdmission::new(
+            policy,
+            &request.generator,
+            &request.prepared,
+            request.start_mode,
+        )?
+        .plan;
+        require_aggregate(
+            self.rows.values().map(|row| row.plan).chain([plan]),
+            self.engine.config.admission.budget_bytes,
+        )?;
+        let mut row = LiveRow {
+            progress: LiveProgress {
+                cancellation: request.cancellation,
+                started: Instant::now(),
+                stalled_total: Duration::ZERO,
+                waiting_since: None,
+                stall_started: None,
+                frame_credits: Cell::new(0),
+                start_mode: request.start_mode,
+                normalization: request.prepared.normalization_trace.summary(),
+                token_count: request.prepared.token_ids.len() as u64,
+            },
+            packet: OwnedPacket::new(request.decoder, request.packet_frames, layout),
+            plan,
+            text_finished: request.start_mode == UtteranceStart::Fresh,
+            terminal: None,
+            pending_error: None,
+            pending_credit: 0,
+            flush: false,
+        };
+        let id = self.scheduler.admit_with_policy(
+            request.generator,
+            &request.prepared,
+            request.start_mode,
+            policy,
+        )?;
+        let checkpoint = || row.progress.checkpoint(&self.engine.config);
+        let initialized = checkpoint()
+            .and_then(|()| row.packet.begin(&checkpoint))
+            .and_then(|()| checkpoint());
+        if let Err(error) = initialized {
+            row.packet.end();
+            self.scheduler.cancel(id);
+            drop(self.scheduler.retire(id));
+            return Err(error);
+        }
+        self.rows.insert(id, row);
+        Ok(id)
+    }
+
+    /// Extend an open text stream after both per-stream and aggregate re-admission.
+    ///
+    /// A resource rejection leaves accepted text, packet state, queue position and
+    /// deadlines unchanged, so the caller may retry a smaller chunk. Empty chunks
+    /// do not reset the text stall timeout. A model error is terminal on the next step.
+    pub fn append_text(
+        &mut self,
+        id: StreamId,
+        prepared: &PreparedText,
+    ) -> Result<(), EngineError> {
+        self.ensure_usable()?;
+        self.poisoned = true;
+        let result = self.append_text_inner(id, prepared);
+        self.poisoned = false;
+        result
+    }
+
+    fn append_text_inner(
+        &mut self,
+        id: StreamId,
+        prepared: &PreparedText,
+    ) -> Result<(), EngineError> {
+        let row = self.rows.get_mut(&id).ok_or_else(unknown_stream)?;
+        if let Some(error) = &row.pending_error {
+            return Err(error.clone());
+        }
+        if row.text_finished {
+            return Err(live_error(
+                "cannot append text after the text stream is finished",
+            ));
+        }
+        row.progress.checkpoint(&self.engine.config)?;
+        // Text projection/admission is CPU work, even when input arrived during a stall.
+        row.progress.pause_wait();
+        let rows = &self.rows;
+        let budget = self.engine.config.admission.budget_bytes;
+        let mut accepted = None;
+        let result = self
+            .scheduler
+            .append_text_checked(id, prepared, |plan, added| {
+                require_aggregate(
+                    rows.iter()
+                        .filter(|(other, _)| **other != id)
+                        .map(|(_, row)| row.plan)
+                        .chain([plan]),
+                    budget,
+                )?;
+                accepted = Some((plan, added));
+                Ok(())
+            });
+        let row = self.rows.get_mut(&id).expect("live row remains admitted");
+        if let Some((plan, added)) = accepted {
+            // A failing model append may already have allocated state. Keep its
+            // proposed reservation until that terminal request is retired.
+            row.plan = plan;
+            if result.is_ok() {
+                row.progress.token_count = row.progress.token_count.saturating_add(added);
+            }
+        }
+        if self.scheduler.stream_status(id) == Some(StreamStatus::AwaitingText) {
+            row.progress.continue_wait();
+        } else {
+            row.progress.stop_stall();
+        }
+        let result = result.and_then(|()| row.progress.checkpoint(&self.engine.config));
+        if let Err(error @ (EngineError::Generation(_) | EngineError::BudgetExceeded(_))) = &result
+        {
+            row.pending_error = Some(error.clone());
+        }
+        result
+    }
+
+    /// Finish an open continuation's text. Repeated or Fresh controls are refused.
+    pub fn finish_text(&mut self, id: StreamId) -> Result<(), EngineError> {
+        self.ensure_usable()?;
+        self.poisoned = true;
+        let result = self.finish_text_inner(id);
+        self.poisoned = false;
+        result
+    }
+
+    fn finish_text_inner(&mut self, id: StreamId) -> Result<(), EngineError> {
+        let row = self.rows.get_mut(&id).ok_or_else(unknown_stream)?;
+        if let Some(error) = &row.pending_error {
+            return Err(error.clone());
+        }
+        row.progress.checkpoint(&self.engine.config)?;
+        if row.text_finished {
+            return Err(live_error("the text stream is already finished"));
+        }
+        row.progress.pause_wait();
+        let result = self.scheduler.finish_text(id);
+        if result.is_ok() {
+            row.text_finished = true;
+            row.progress.stop_stall();
+        } else {
+            row.progress.continue_wait();
+        }
+        let result = result.and_then(|()| row.progress.checkpoint(&self.engine.config));
+        if let Err(error) = &result {
+            row.pending_error = Some(error.clone());
+        }
+        result
+    }
+
+    /// Cancel and retire one request immediately on the owner thread.
+    ///
+    /// This does not cancel its caller-supplied token, which may also be shared
+    /// with other requests. Buffered, undelivered PCM is discarded.
+    pub fn cancel(&mut self, id: StreamId) -> Option<LivePcmCompletion> {
+        if !self.rows.contains_key(&id) {
+            return None;
+        }
+        let was_poisoned = self.poisoned;
+        self.poisoned = true;
+        let result = self.retire(id, Err(EngineError::Cancelled));
+        self.poisoned = was_poisoned;
+        Some(result)
+    }
+
+    /// Advance one ready generation cohort and its full/final/text-stall codec packets.
+    ///
+    /// Each callback receives a stable stream ID and native 24 kHz mono samples.
+    /// Row failures and cancellation do not stop healthy peers. Check every
+    /// completion, including the explicit FrameCapReached success outcome.
+    pub fn step(
+        &mut self,
+        mut consume_pcm: impl FnMut(StreamId, &[f32], usize) -> Result<(), GenerationError>,
+    ) -> Result<Vec<LivePcmCompletion>, EngineError> {
+        self.ensure_usable()?;
+        self.poisoned = true;
+        let completed = self.step_inner(&mut consume_pcm);
+        self.poisoned = false;
+        Ok(completed)
+    }
+
+    /// Apply bounded arrivals/controls and advance one PCM scheduling quantum.
+    ///
+    /// The apply callback runs on this same owner and may admit requests or apply
+    /// text/cancel controls, routing their results to its callers. Use a bounded
+    /// sync_channel. Initial cohorts wait only for the remaining queue delay;
+    /// active speech and resumed text never pay that delay again. At most 64
+    /// controls run per quantum. This method does not park an empty session
+    /// indefinitely; the caller owns its event loop and shutdown.
+    pub fn step_live<M>(
+        &mut self,
+        inbox: &Receiver<M>,
+        apply: impl FnMut(&mut Self, M),
+        consume_pcm: impl FnMut(StreamId, &[f32], usize) -> Result<(), GenerationError>,
+    ) -> Result<Vec<LivePcmCompletion>, EngineError> {
+        self.ensure_usable()?;
+        let config = *self.scheduler.config();
+        config.receive_live_controls(
+            self,
+            inbox,
+            |session| session.scheduler.live_readiness(),
+            apply,
+        );
+        self.step(consume_pcm)
+    }
+
+    /// Number of admitted requests; finished bookkeeping is not retained.
+    #[must_use]
+    pub fn stream_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[must_use]
+    pub fn stream_status(&self, id: StreamId) -> Option<StreamStatus> {
+        self.scheduler.stream_status(id)
+    }
+
+    #[must_use]
+    pub fn stream_admission(&self, id: StreamId) -> Option<AdmissionPlan> {
+        self.rows.get(&id).map(|row| row.plan)
+    }
+
+    /// Current shared-weight-plus-private-state reservation, not measured process RSS.
+    #[must_use]
+    pub fn reserved_memory_bytes(&self) -> u64 {
+        aggregate_bytes(self.rows.values().map(|row| row.plan))
+            .expect("admitted reservations cannot overflow")
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> &BatchSchedulerMetrics {
+        self.scheduler.metrics()
+    }
+
+    fn ensure_usable(&self) -> Result<(), EngineError> {
+        if self.poisoned {
+            Err(live_error(
+                "live PCM session unwound during work; drop it before retrying",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn step_inner(
+        &mut self,
+        consume_pcm: &mut impl FnMut(StreamId, &[f32], usize) -> Result<(), GenerationError>,
+    ) -> Vec<LivePcmCompletion> {
+        let mut completed = Vec::new();
+        let ids: Vec<_> = self.rows.keys().copied().collect();
+        for id in ids {
+            let row = self.rows.get_mut(&id).expect("listed live row");
+            let error = row
+                .pending_error
+                .take()
+                .or_else(|| row.progress.checkpoint(&self.engine.config).err());
+            if let Some(error) = error {
+                completed.push(self.retire(id, Err(error)));
+                continue;
+            }
+            if row
+                .progress
+                .stall_started
+                .is_some_and(|start| start.elapsed() >= self.engine.config.text_stall_timeout)
+                && let Err(error) = self.finish_text_inner(id)
+            {
+                completed.push(self.retire(id, Err(error)));
+            }
+        }
+        if self.rows.is_empty() {
+            return completed;
+        }
+        let quantum_error = match self.scheduler.step_quantum() {
+            Ok(QuantumOutcome::Idle | QuantumOutcome::Stepped { .. })
+            | Err(EngineError::Generation(_)) => None,
+            Err(error) => Some(error),
+        };
+        for (&id, row) in &mut self.rows {
+            row.pending_credit = 0;
+            row.flush = false;
+            row.pending_error = (|| {
+                row.progress.checkpoint(&self.engine.config)?;
+                if let Some(error) = &quantum_error {
+                    return Err(error.clone());
+                }
+                if let Some(error) = self.scheduler.stream_error(id) {
+                    return Err(EngineError::Generation(error.clone()));
+                }
+                let frames = self.scheduler.take_frames(id).ok_or_else(unknown_stream)?;
+                for frame in frames {
+                    row.packet.buffer(frame)?;
+                    if row.packet.buffered_frames == row.packet.packet_frames {
+                        row.pending_credit += 1;
+                    } else {
+                        row.progress
+                            .frame_credits
+                            .set(row.progress.frame_credits.get() + 1);
+                    }
+                }
+                match self.scheduler.stream_status(id) {
+                    Some(StreamStatus::Finished) => row.terminal = Some(StopReason::EndOfSpeech),
+                    Some(StreamStatus::FrameCapReached) => {
+                        row.terminal = Some(StopReason::FrameCapReached);
+                    }
+                    Some(StreamStatus::AwaitingText) if row.text_finished => {
+                        return Err(live_error(
+                            "generator is waiting for text after finish_text",
+                        ));
+                    }
+                    Some(StreamStatus::AwaitingText) => row.flush = true,
+                    Some(StreamStatus::Active | StreamStatus::Queued) => {}
+                    Some(StreamStatus::Cancelled) => return Err(EngineError::Cancelled),
+                    Some(StreamStatus::Failed) | None => {
+                        return Err(live_error("live stream has no recorded terminal outcome"));
+                    }
+                }
+                row.flush |= row.terminal.is_some();
+                row.progress.checkpoint(&self.engine.config)
+            })()
+            .err();
+        }
+
+        // Split each row's progress and decoder borrows for typed cohort dispatch.
+        let mut bindings: Vec<_> = self
+            .rows
+            .iter_mut()
+            .filter(|(_, row)| row.pending_error.is_none())
+            .map(|(&id, row)| {
+                (
+                    id,
+                    &row.progress,
+                    &mut row.packet,
+                    row.flush,
+                    row.pending_credit,
+                )
+            })
+            .collect();
+        let checkpoints: Vec<_> = bindings
+            .iter()
+            .map(|(_, progress, _, _, _)| {
+                let progress = *progress;
+                let config = &self.engine.config;
+                move || progress.checkpoint(config)
+            })
+            .collect();
+        let mut indices = Vec::new();
+        let mut packets = Vec::new();
+        for (index, ((_, _, packet, flush, _), checkpoint)) in
+            bindings.iter_mut().zip(&checkpoints).enumerate()
+        {
+            let packet = &mut **packet;
+            if packet.buffered_frames == 0
+                || (!*flush && packet.buffered_frames != packet.packet_frames)
+            {
+                continue;
+            }
+            packet.pcm.clear();
+            indices.push(index);
+            packets.push(CodecPacket {
+                decoder: &mut packet.decoder,
+                codes: &packet.codes,
+                frames: packet.buffered_frames,
+                output: &mut packet.pcm,
+                checkpoint,
+            });
+        }
+        let mut decoded = vec![
+            Err(live_error(
+                "codec batch hook did not report a packet outcome"
+            ));
+            packets.len()
+        ];
+        if !packets.is_empty() {
+            D::decode_packets(&mut packets, &mut decoded);
+        }
+        drop(packets);
+        let mut outcomes: Vec<Option<Result<(), EngineError>>> =
+            (0..bindings.len()).map(|_| None).collect();
+        for (index, outcome) in indices.into_iter().zip(decoded) {
+            outcomes[index] = Some(outcome);
+        }
+        let deliveries: Vec<_> = bindings
+            .iter_mut()
+            .zip(&checkpoints)
+            .zip(outcomes)
+            .map(
+                |(((id, progress, packet, _, credits), checkpoint), decoded)| {
+                    let result = (|| {
+                        checkpoint()?;
+                        if let Some(decoded) = decoded {
+                            decoded?;
+                            packet.validate_pcm()?;
+                            checkpoint()?;
+                            consume_pcm(*id, &packet.pcm, packet.buffered_frames)
+                                .map_err(EngineError::Generation)?;
+                            packet.packet_count += 1;
+                            packet.sample_count += packet.pcm.len() as u64;
+                            packet.codes.clear();
+                            packet.buffered_frames = 0;
+                            // A slow packet cannot earn time retroactively.
+                            checkpoint()?;
+                            progress
+                                .frame_credits
+                                .set(progress.frame_credits.get() + *credits);
+                        }
+                        Ok(())
+                    })();
+                    (*id, result)
+                },
+            )
+            .collect();
+        drop(checkpoints);
+        drop(bindings);
+        for (id, result) in deliveries {
+            if let Err(error) = result {
+                self.rows
+                    .get_mut(&id)
+                    .expect("borrowed live row")
+                    .pending_error = Some(error);
+            }
+        }
+        let ids: Vec<_> = self.rows.keys().copied().collect();
+        for id in ids {
+            let row = self.rows.get_mut(&id).expect("listed live row");
+            // Later callbacks may cancel or exhaust an earlier row, including
+            // an empty EOS or a buffered partial that had no callback of its own.
+            let error = row
+                .pending_error
+                .take()
+                .or_else(|| row.progress.checkpoint(&self.engine.config).err());
+            if let Some(error) = error {
+                completed.push(self.retire(id, Err(error)));
+            } else if let Some(reason) = row.terminal {
+                completed.push(self.retire(id, Ok(reason)));
+            } else if self.scheduler.stream_status(id) == Some(StreamStatus::AwaitingText) {
+                // Codec work and callbacks preceded the excluded wait.
+                row.progress.start_stall();
+            }
+        }
+        completed
+    }
+
+    fn retire(
+        &mut self,
+        id: StreamId,
+        outcome: Result<StopReason, EngineError>,
+    ) -> LivePcmCompletion {
+        // Keep the reservation visible until request-local model state is gone.
+        self.rows
+            .get_mut(&id)
+            .expect("retiring live row")
+            .packet
+            .end();
+        self.scheduler.cancel(id);
+        drop(self.scheduler.retire(id));
+        let row = self.rows.remove(&id).expect("retiring live row");
+        let packet_count = row.packet.packet_count;
+        let sample_count = row.packet.sample_count;
+        let result = outcome.map(|stop_reason| PcmSynthesisResult {
+            synthesis: SynthesisResult {
+                stop_reason,
+                frame_limit: row.plan.predicted_max_frames,
+                utterance_start: row.progress.start_mode,
+                normalization: row.progress.normalization.clone(),
+                generated_frames: row.progress.frame_credits.get(),
+                code_frames: Vec::new(),
+                prepared_token_count: usize::try_from(row.progress.token_count)
+                    .unwrap_or(usize::MAX),
+            },
+            packet_count,
+            sample_count,
+        });
+        drop(row);
+        LivePcmCompletion {
+            stream_id: id,
+            result,
+            packet_count,
+            sample_count,
+        }
+    }
+}
+
+fn aggregate_bytes(plans: impl IntoIterator<Item = AdmissionPlan>) -> Result<u64, EngineError> {
+    let mut shared = 0_u64;
+    let mut private = 0_u64;
+    for plan in plans {
+        shared = shared.max(plan.weights_resident_bytes);
+        let bytes = plan
+            .predicted_peak_bytes
+            .checked_sub(plan.weights_resident_bytes)
+            .ok_or_else(reservation_overflow)?;
+        private = private
+            .checked_add(bytes)
+            .ok_or_else(reservation_overflow)?;
+    }
+    shared.checked_add(private).ok_or_else(reservation_overflow)
+}
+
+fn require_aggregate(
+    plans: impl IntoIterator<Item = AdmissionPlan>,
+    budget_bytes: u64,
+) -> Result<(), EngineError> {
+    let predicted_peak_bytes = aggregate_bytes(plans)?;
+    if predicted_peak_bytes > budget_bytes {
+        Err(EngineError::BatchResourceAdmission {
+            predicted_peak_bytes,
+            budget_bytes,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn reservation_overflow() -> EngineError {
+    EngineError::ResourceAdmission(AdmissionRejection::Overflow {
+        term: "aggregate live PCM reservation",
+    })
+}
+
+fn live_error(message: impl Into<String>) -> EngineError {
+    EngineError::Generation(GenerationError::new(message))
+}
+
+fn unknown_stream() -> EngineError {
+    live_error("unknown live PCM stream id")
+}
+
+struct LiveProgress {
+    cancellation: CancellationToken,
+    started: Instant,
+    stalled_total: Duration,
+    waiting_since: Option<Instant>,
+    stall_started: Option<Instant>,
+    frame_credits: Cell<u64>,
+    start_mode: UtteranceStart,
+    normalization: NormalizationTraceSummary,
+    token_count: u64,
+}
+
+impl LiveProgress {
+    fn checkpoint(&self, config: &EngineConfig) -> Result<(), EngineError> {
+        self.cancellation.checkpoint()?;
+        let earned = config
+            .synthesis_frame_budget
+            .checked_mul(u32::try_from(self.frame_credits.get()).unwrap_or(u32::MAX))
+            .and_then(|duration| duration.checked_add(config.synthesis_stage_budget))
+            .unwrap_or(Duration::MAX);
+        let excluded = self.stalled_total.saturating_add(
+            self.waiting_since
+                .map_or(Duration::ZERO, |start| start.elapsed()),
+        );
+        if self.started.elapsed().saturating_sub(excluded) > earned {
+            return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
+        }
+        Ok(())
+    }
+
+    fn pause_wait(&mut self) {
+        if let Some(start) = self.waiting_since.take() {
+            self.stalled_total = self.stalled_total.saturating_add(start.elapsed());
+        }
+    }
+
+    fn continue_wait(&mut self) {
+        if self.stall_started.is_some() {
+            self.waiting_since = Some(Instant::now());
+        }
+    }
+
+    fn stop_stall(&mut self) {
+        self.pause_wait();
+        self.stall_started = None;
+    }
+
+    fn start_stall(&mut self) {
+        let now = Instant::now();
+        self.stall_started.get_or_insert(now);
+        self.waiting_since.get_or_insert(now);
+    }
+}
+
+struct LiveRow<D: CodecDecoder> {
+    progress: LiveProgress,
+    packet: OwnedPacket<D>,
+    plan: AdmissionPlan,
+    text_finished: bool,
+    terminal: Option<StopReason>,
+    pending_error: Option<EngineError>,
+    pending_credit: u64,
+    flush: bool,
+}
+
+struct OwnedPacket<D: CodecDecoder> {
+    decoder: D,
+    layout: PacketLayout,
+    packet_frames: usize,
+    codes: Vec<u32>,
+    pcm: Vec<f32>,
+    buffered_frames: usize,
+    packet_count: u64,
+    sample_count: u64,
+    begun: bool,
+}
+
+impl<D: CodecDecoder> OwnedPacket<D> {
+    fn new(decoder: D, packet_frames: usize, layout: PacketLayout) -> Self {
+        Self {
+            decoder,
+            layout,
+            packet_frames,
+            codes: Vec::new(),
+            pcm: Vec::new(),
+            buffered_frames: 0,
+            packet_count: 0,
+            sample_count: 0,
+            begun: false,
+        }
+    }
+
+    fn begin(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.codes
+            .try_reserve_exact(self.layout.code_capacity)
+            .map_err(|error| live_error(format!("cannot allocate codec packet: {error}")))?;
+        self.pcm
+            .try_reserve_exact(self.layout.sample_capacity)
+            .map_err(|error| live_error(format!("cannot allocate PCM packet: {error}")))?;
+        self.begun = true;
+        self.decoder.begin_utterance(checkpoint)
+    }
+
+    fn buffer(&mut self, frame: CodeFrame) -> Result<(), EngineError> {
+        if frame.codes.len() != self.layout.code_groups {
+            return Err(live_error(format!(
+                "generated frame contains {} codes; codec requires {}",
+                frame.codes.len(),
+                self.layout.code_groups,
+            )));
+        }
+        if self.buffered_frames == self.packet_frames {
+            return Err(live_error(
+                "a ready codec packet must be decoded before buffering another frame",
+            ));
+        }
+        self.codes.extend_from_slice(&frame.codes);
+        self.buffered_frames += 1;
+        Ok(())
+    }
+
+    fn validate_pcm(&self) -> Result<(), EngineError> {
+        let expected = self.buffered_frames * SAMPLES_PER_FRAME;
+        if self.pcm.len() != expected {
+            return Err(live_error(format!(
+                "codec returned {} samples for {} frames; expected {expected}",
+                self.pcm.len(),
+                self.buffered_frames,
+            )));
+        }
+        if let Some(index) = self.pcm.iter().position(|sample| !sample.is_finite()) {
+            return Err(live_error(format!(
+                "codec returned a non-finite sample at packet index {index}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        if std::mem::take(&mut self.begun) {
+            self.decoder.end_utterance();
+        }
+    }
+}
+
+impl<D: CodecDecoder> Drop for OwnedPacket<D> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FrameStep, NormalizationMode, NormalizationTrace};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    #[derive(Default)]
+    struct Trace {
+        begins: AtomicUsize,
+        appends: AtomicUsize,
+        finishes: AtomicUsize,
+        decoder_begins: AtomicUsize,
+        decoder_ends: AtomicUsize,
+        generation_cohorts: Mutex<Vec<usize>>,
+        codec_cohorts: Mutex<Vec<usize>>,
+        cleanup: Mutex<Vec<&'static str>>,
+    }
+
+    struct Generator {
+        trace: Arc<Trace>,
+        base: u32,
+        next: usize,
+        total: usize,
+        finished: bool,
+        fail_at: Option<usize>,
+        fail_append: bool,
+        audit_engine: Option<Arc<TtsEngine>>,
+    }
+
+    impl FrameGenerator for Generator {
+        fn begin_utterance(
+            &mut self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            self.trace.begins.fetch_add(1, Ordering::Relaxed);
+            self.total = prepared.token_ids.len();
+            self.finished = mode == UtteranceStart::Fresh;
+            Ok(())
+        }
+
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.trace.appends.fetch_add(1, Ordering::Relaxed);
+            self.total += prepared.token_ids.len();
+            if self.fail_append {
+                Err(GenerationError::new("append failed after mutation"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.trace.finishes.fetch_add(1, Ordering::Relaxed);
+            self.finished = true;
+            Ok(())
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            if self.fail_at == Some(self.next) {
+                return Err(GenerationError::new("generator failed"));
+            }
+            if self.next < self.total {
+                let code = self.base + self.next as u32;
+                self.next += 1;
+                Ok(FrameStep::Frame(CodeFrame { codes: vec![code] }))
+            } else if self.finished {
+                Ok(FrameStep::Finished)
+            } else {
+                Ok(FrameStep::AwaitingText)
+            }
+        }
+
+        fn next_frames(
+            generators: &mut [&mut Self],
+            outputs: &mut [Result<FrameStep, GenerationError>],
+        ) {
+            if let Some(first) = generators.first() {
+                first
+                    .trace
+                    .generation_cohorts
+                    .lock()
+                    .unwrap()
+                    .push(generators.len());
+            }
+            for (generator, output) in generators.iter_mut().zip(outputs) {
+                *output = generator.next_frame();
+            }
+        }
+    }
+
+    impl Drop for Generator {
+        fn drop(&mut self) {
+            if let Some(engine) = &self.audit_engine {
+                assert!(matches!(
+                    engine.acquire_synthesis_admission(&|_| {}),
+                    Err(EngineError::Busy)
+                ));
+            }
+            self.trace.cleanup.lock().unwrap().push("generator");
+        }
+    }
+
+    struct Decoder {
+        trace: Arc<Trace>,
+        scratch: u64,
+        cohort_scratch: u64,
+        fail_begin: bool,
+        omit_output: bool,
+        non_finite: bool,
+        audit_engine: Option<Arc<TtsEngine>>,
+    }
+
+    impl CodecDecoder for Decoder {
+        fn codes_per_frame(&self) -> usize {
+            1
+        }
+        fn packet_scratch_bytes(&self, _: usize) -> u64 {
+            self.scratch
+        }
+        fn batch_packet_scratch_bytes(&self, _: usize) -> u64 {
+            self.cohort_scratch
+        }
+
+        fn begin_utterance(
+            &mut self,
+            checkpoint: &dyn Fn() -> Result<(), EngineError>,
+        ) -> Result<(), EngineError> {
+            self.trace.decoder_begins.fetch_add(1, Ordering::Relaxed);
+            checkpoint()?;
+            if self.fail_begin {
+                Err(live_error("decoder begin failed"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn decode_packet(
+            &mut self,
+            codes: &[u32],
+            frames: usize,
+            output: &mut Vec<f32>,
+            checkpoint: &dyn Fn() -> Result<(), EngineError>,
+        ) -> Result<(), EngineError> {
+            checkpoint()?;
+            assert_eq!(codes.len(), frames);
+            output.clear();
+            for &code in codes {
+                output.extend(std::iter::repeat_n(code as f32, SAMPLES_PER_FRAME));
+            }
+            if self.non_finite {
+                output[0] = f32::NAN;
+            }
+            checkpoint()
+        }
+
+        fn decode_packets(
+            packets: &mut [CodecPacket<'_, Self>],
+            outputs: &mut [Result<(), EngineError>],
+        ) {
+            if let Some(first) = packets.first() {
+                first
+                    .decoder
+                    .trace
+                    .codec_cohorts
+                    .lock()
+                    .unwrap()
+                    .push(packets.len());
+            }
+            for (packet, output) in packets.iter_mut().zip(outputs) {
+                if !packet.decoder.omit_output {
+                    *output = packet.decoder.decode_packet(
+                        packet.codes,
+                        packet.frames,
+                        packet.output,
+                        packet.checkpoint,
+                    );
+                }
+            }
+        }
+
+        fn end_utterance(&mut self) {
+            if let Some(engine) = &self.audit_engine {
+                assert!(matches!(
+                    engine.acquire_synthesis_admission(&|_| {}),
+                    Err(EngineError::Busy)
+                ));
+            }
+            self.trace.decoder_ends.fetch_add(1, Ordering::Relaxed);
+            self.trace.cleanup.lock().unwrap().push("decoder");
+        }
+    }
+
+    fn prepared(tokens: usize) -> PreparedText {
+        PreparedText::new(
+            vec![7; tokens],
+            NormalizationTrace {
+                mode: NormalizationMode::Verbatim,
+                unicode_version: "fixture".to_owned(),
+                changes: Vec::new(),
+            },
+        )
+    }
+
+    fn request(
+        base: u32,
+        tokens: usize,
+        packet_frames: usize,
+        mode: UtteranceStart,
+        trace: &Arc<Trace>,
+    ) -> LivePcmRequest<Generator, Decoder> {
+        LivePcmRequest {
+            prepared: prepared(tokens),
+            generator: Generator {
+                trace: Arc::clone(trace),
+                base,
+                next: 0,
+                total: 0,
+                finished: false,
+                fail_at: None,
+                fail_append: false,
+                audit_engine: None,
+            },
+            decoder: Decoder {
+                trace: Arc::clone(trace),
+                scratch: 4096,
+                cohort_scratch: 8192,
+                fail_begin: false,
+                omit_output: false,
+                non_finite: false,
+                audit_engine: None,
+            },
+            cancellation: CancellationToken::new(),
+            packet_frames,
+            start_mode: mode,
+        }
+    }
+
+    fn config() -> EngineConfig {
+        EngineConfig {
+            synthesis_stage_budget: Duration::from_secs(30),
+            synthesis_frame_budget: Duration::from_secs(1),
+            admission: crate::admission::AdmissionPolicy {
+                max_new_tokens: 8,
+                heuristic_eos_backstop: false,
+                weights_resident_bytes: 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn scheduler_config() -> BatchSchedulerConfig {
+        BatchSchedulerConfig {
+            policy: BatchingPolicy::Throughput {
+                max_batch_size: 8,
+                queue_delay: Duration::ZERO,
+            },
+            max_admitted_streams: 8,
+            ..Default::default()
+        }
+    }
+
+    fn plan(config: &EngineConfig, request: &LivePcmRequest<Generator, Decoder>) -> AdmissionPlan {
+        let layout = PacketLayout::new(&request.decoder, request.packet_frames)
+            .unwrap()
+            .with_cohort_scratch(&request.decoder, request.packet_frames)
+            .unwrap();
+        let mut policy = config.admission;
+        policy.ring_buffer_bytes += layout.buffer_bytes;
+        BatchAdmission::new(
+            policy,
+            &request.generator,
+            &request.prepared,
+            request.start_mode,
+        )
+        .unwrap()
+        .plan
+    }
+
+    fn expected(base: u32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|frame| std::iter::repeat_n((base + frame as u32) as f32, SAMPLES_PER_FRAME))
+            .collect()
+    }
+
+    #[test]
+    fn live_arrivals_departures_and_ragged_packets_preserve_each_stream() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let a = session
+            .admit(request(10, 5, 2, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        let mut audio: BTreeMap<StreamId, Vec<f32>> = BTreeMap::new();
+        let mut consume = |id, pcm: &[f32], _| {
+            audio.entry(id).or_default().extend_from_slice(pcm);
+            Ok(())
+        };
+        assert!(session.step(&mut consume).unwrap().is_empty());
+        let b = session
+            .admit(request(50, 1, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        assert!(session.step(&mut consume).unwrap().is_empty());
+        let mut done = session.step(&mut consume).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].stream_id, b);
+        assert_eq!(session.stream_status(b), None);
+        let c = session
+            .admit(request(80, 2, 4, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        for _ in 0..16 {
+            done.extend(session.step(&mut consume).unwrap());
+            if session.is_empty() {
+                break;
+            }
+        }
+        assert!(session.is_empty());
+        assert_eq!(session.reserved_memory_bytes(), 0);
+        assert_eq!(audio[&a], expected(10, 5));
+        assert_eq!(audio[&b], expected(50, 1));
+        assert_eq!(audio[&c], expected(80, 2));
+        for completion in &done {
+            let result = completion.result.as_ref().unwrap();
+            assert_eq!(result.synthesis.stop_reason, StopReason::EndOfSpeech);
+            assert_eq!(
+                result.sample_count,
+                result.synthesis.generated_frames * SAMPLES_PER_FRAME as u64
+            );
+        }
+        assert_eq!(done.len(), 3);
+        assert!(trace.generation_cohorts.lock().unwrap().contains(&2));
+        assert!(trace.codec_cohorts.lock().unwrap().contains(&2));
+        assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn live_admission_charges_both_scratch_classes_before_work_and_reuses_retired_capacity() {
+        let trace = Arc::new(Trace::default());
+        let mut config = config();
+        let row = request(1, 1, 2, UtteranceStart::Fresh, &trace);
+        let one = plan(&config, &row);
+        config.admission.budget_bytes = aggregate_bytes([one, one]).unwrap();
+        let engine = TtsEngine::new(config).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let first = session.admit(row).unwrap();
+        session
+            .admit(request(2, 1, 2, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        assert!(matches!(
+            session.admit(request(3, 1, 2, UtteranceStart::Fresh, &trace)),
+            Err(EngineError::BatchResourceAdmission { .. })
+        ));
+        assert_eq!(trace.begins.load(Ordering::Relaxed), 2);
+        assert_eq!(trace.decoder_begins.load(Ordering::Relaxed), 2);
+        let cancelled = session.cancel(first).unwrap();
+        assert_eq!(cancelled.result, Err(EngineError::Cancelled));
+        assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 1);
+        session
+            .admit(request(4, 1, 2, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        assert_eq!(session.stream_count(), 2);
+        assert!(matches!(
+            session.admit(request(5, 1, 0, UtteranceStart::Fresh, &trace)),
+            Err(EngineError::InvalidConfiguration(_))
+        ));
+        assert_eq!(trace.begins.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn continuation_growth_checks_aggregate_before_mutation_and_keeps_failed_allocations_reserved()
+    {
+        let trace = Arc::new(Trace::default());
+        let mut config = config();
+        let first = request(10, 1, 1, UtteranceStart::Continuation, &trace);
+        let second = request(30, 1, 1, UtteranceStart::Fresh, &trace);
+        let one = plan(&config, &first);
+        let token_bytes =
+            crate::admission::TALKER_KV_VALUES_PER_TOKEN * config.admission.kv_dtype.size_bytes();
+        config.admission.budget_bytes = aggregate_bytes([one, one]).unwrap() + 2 * token_bytes;
+        let engine = TtsEngine::new(config).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let a = session.admit(first).unwrap();
+        let b = session.admit(second).unwrap();
+        let before = session.stream_admission(a).unwrap();
+        let bytes = session.reserved_memory_bytes();
+        assert!(matches!(
+            session.append_text(a, &prepared(4)),
+            Err(EngineError::BatchResourceAdmission { .. })
+        ));
+        assert_eq!(trace.appends.load(Ordering::Relaxed), 0);
+        assert_eq!(session.stream_admission(a).unwrap(), before);
+        assert_eq!(session.reserved_memory_bytes(), bytes);
+        session.append_text(a, &prepared(1)).unwrap();
+        assert_eq!(trace.appends.load(Ordering::Relaxed), 1);
+        assert_eq!(session.reserved_memory_bytes(), bytes + token_bytes);
+        assert!(session.append_text(b, &prepared(1)).is_err());
+        assert!(session.finish_text(b).is_err());
+        session.cancel(a).unwrap();
+        session.cancel(b).unwrap();
+
+        let mut broken = request(50, 1, 1, UtteranceStart::Continuation, &trace);
+        broken.generator.fail_append = true;
+        let broken_id = session.admit(broken).unwrap();
+        let bytes = session.reserved_memory_bytes();
+        let error = session.append_text(broken_id, &prepared(2)).unwrap_err();
+        assert_eq!(session.reserved_memory_bytes(), bytes + 2 * token_bytes);
+        assert_eq!(
+            session.append_text(broken_id, &prepared(1)),
+            Err(error.clone())
+        );
+        let done = session
+            .step(|_, _, _| panic!("failed append must emit no PCM"))
+            .unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].result, Err(error));
+        assert_eq!(session.reserved_memory_bytes(), 0);
+    }
+
+    #[test]
+    fn continuation_flushes_before_waiting_and_stall_timeout_closes_text_once() {
+        let trace = Arc::new(Trace::default());
+        let mut config = config();
+        config.text_stall_timeout = Duration::from_secs(2);
+        let engine = TtsEngine::new(config).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let id = session
+            .admit(request(10, 1, 4, UtteranceStart::Continuation, &trace))
+            .unwrap();
+        let mut audio = Vec::new();
+        assert!(
+            session
+                .step(|_, _, _| panic!("partial frame must remain buffered"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            session
+                .step(|row, pcm, frames| {
+                    assert_eq!(row, id);
+                    assert_eq!(frames, 1);
+                    audio.extend_from_slice(pcm);
+                    Ok(())
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(audio, expected(10, 1));
+        assert_eq!(session.stream_status(id), Some(StreamStatus::AwaitingText));
+        // Model a long caller wait without slowing the test or excluding model work.
+        let waited = Duration::from_secs(120);
+        {
+            let progress = &mut session.rows.get_mut(&id).unwrap().progress;
+            progress.started -= waited;
+            progress.stall_started = Some(Instant::now() - waited);
+            progress.waiting_since = Some(Instant::now() - waited);
+        }
+        session.append_text(id, &prepared(0)).unwrap();
+        let done = session
+            .step(|_, _, _| panic!("EOS has no more PCM"))
+            .unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            done[0].result.as_ref().unwrap().synthesis.stop_reason,
+            StopReason::EndOfSpeech
+        );
+        assert_eq!(trace.finishes.load(Ordering::Relaxed), 1);
+        assert_eq!(done[0].sample_count, SAMPLES_PER_FRAME as u64);
+    }
+
+    #[test]
+    fn resumed_text_and_explicit_finish_preserve_audio_while_peer_reaches_frame_cap() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let a = session
+            .admit(request(10, 1, 3, UtteranceStart::Continuation, &trace))
+            .unwrap();
+        let mut audio: BTreeMap<StreamId, Vec<f32>> = BTreeMap::new();
+        let mut consume = |id, pcm: &[f32], _| {
+            audio.entry(id).or_default().extend_from_slice(pcm);
+            Ok(())
+        };
+        assert!(session.step(&mut consume).unwrap().is_empty());
+        assert!(session.step(&mut consume).unwrap().is_empty());
+        assert_eq!(session.stream_status(a), Some(StreamStatus::AwaitingText));
+        let b = session
+            .admit(request(50, 10, 3, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        session.append_text(a, &prepared(2)).unwrap();
+        assert_eq!(session.stream_status(a), Some(StreamStatus::Active));
+        session.finish_text(a).unwrap();
+        assert!(session.append_text(a, &prepared(1)).is_err());
+        assert!(session.finish_text(a).is_err());
+        let mut done = Vec::new();
+        for _ in 0..16 {
+            done.extend(session.step(&mut consume).unwrap());
+            if session.is_empty() {
+                break;
+            }
+        }
+        assert!(session.is_empty());
+        assert_eq!(audio[&a], expected(10, 3));
+        assert_eq!(audio[&b], expected(50, 8));
+        let continued = done.iter().find(|result| result.stream_id == a).unwrap();
+        let result = continued.result.as_ref().unwrap();
+        assert_eq!(result.synthesis.stop_reason, StopReason::EndOfSpeech);
+        assert_eq!(result.synthesis.prepared_token_count, 3);
+        assert_eq!(result.synthesis.generated_frames, 3);
+        assert_eq!(result.sample_count, 3 * SAMPLES_PER_FRAME as u64);
+        let capped = done.iter().find(|result| result.stream_id == b).unwrap();
+        let result = capped.result.as_ref().unwrap();
+        assert_eq!(result.synthesis.stop_reason, StopReason::FrameCapReached);
+        assert_eq!(result.synthesis.generated_frames, 8);
+        assert_eq!(result.sample_count, 8 * SAMPLES_PER_FRAME as u64);
+        assert_eq!(trace.appends.load(Ordering::Relaxed), 1);
+        assert_eq!(trace.finishes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn later_callback_cancellation_overrides_earlier_empty_eos_and_buffered_partial() {
+        for empty_eos in [false, true] {
+            let trace = Arc::new(Trace::default());
+            let engine = TtsEngine::new(config()).unwrap();
+            let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+            let earlier = request(
+                10,
+                usize::from(!empty_eos),
+                4,
+                UtteranceStart::Fresh,
+                &trace,
+            );
+            let cancel_earlier = earlier.cancellation.clone();
+            let a = session.admit(earlier).unwrap();
+            let b = session
+                .admit(request(50, 1, 1, UtteranceStart::Fresh, &trace))
+                .unwrap();
+            let done = session
+                .step(|id, _, _| {
+                    assert_eq!(id, b);
+                    cancel_earlier.cancel();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].stream_id, a);
+            assert_eq!(done[0].result, Err(EngineError::Cancelled));
+            assert_eq!(done[0].sample_count, 0);
+            let done = session
+                .step(|_, _, _| panic!("peer only needs EOS"))
+                .unwrap();
+            assert!(done[0].result.is_ok());
+            assert!(session.is_empty());
+        }
+    }
+
+    #[test]
+    fn explicit_cancel_does_not_cancel_shared_tokens_and_sink_failures_leave_peers_running() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let first = request(10, 3, 1, UtteranceStart::Fresh, &trace);
+        let shared = first.cancellation.clone();
+        let a = session.admit(first).unwrap();
+        let mut second = request(30, 2, 1, UtteranceStart::Fresh, &trace);
+        second.cancellation = shared.clone();
+        let b = session.admit(second).unwrap();
+        assert_eq!(
+            session.cancel(a).unwrap().result,
+            Err(EngineError::Cancelled)
+        );
+        shared.checkpoint().unwrap();
+        let c = session
+            .admit(request(50, 2, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        let mut audio = Vec::new();
+        let done = session
+            .step(|id, pcm, _| {
+                if id == b {
+                    return Err(GenerationError::new("sink failed"));
+                }
+                assert_eq!(id, c);
+                audio.extend_from_slice(pcm);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].stream_id, b);
+        assert_eq!(done[0].sample_count, 0);
+        for _ in 0..4 {
+            session
+                .step(|id, pcm, _| {
+                    assert_eq!(id, c);
+                    audio.extend_from_slice(pcm);
+                    Ok(())
+                })
+                .unwrap();
+            if session.is_empty() {
+                break;
+            }
+        }
+        assert!(session.is_empty());
+        assert_eq!(audio, expected(50, 2));
+    }
+
+    #[test]
+    fn malformed_missing_codec_outputs_and_generator_failures_are_isolated() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let good = session
+            .admit(request(10, 1, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        let mut nan = request(20, 1, 1, UtteranceStart::Fresh, &trace);
+        nan.decoder.non_finite = true;
+        session.admit(nan).unwrap();
+        let mut missing = request(30, 1, 1, UtteranceStart::Fresh, &trace);
+        missing.decoder.omit_output = true;
+        session.admit(missing).unwrap();
+        let mut failure = request(40, 1, 1, UtteranceStart::Fresh, &trace);
+        failure.generator.fail_at = Some(0);
+        session.admit(failure).unwrap();
+        let done = session
+            .step(|id, pcm, _| {
+                assert_eq!(id, good);
+                assert_eq!(pcm, expected(10, 1));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(done.len(), 3);
+        assert!(
+            done.iter()
+                .all(|row| row.result.is_err() && row.sample_count == 0)
+        );
+        assert_eq!(session.stream_count(), 1);
+        let done = session
+            .step(|_, _, _| panic!("good stream only needs EOS"))
+            .unwrap();
+        assert_eq!(done[0].stream_id, good);
+        assert!(done[0].result.is_ok());
+    }
+
+    #[test]
+    fn failed_begin_and_unwind_end_owned_state_before_releasing_engine_ownership() {
+        let trace = Arc::new(Trace::default());
+        let engine = Arc::new(TtsEngine::new(config()).unwrap());
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let mut broken = request(10, 1, 1, UtteranceStart::Fresh, &trace);
+        broken.decoder.fail_begin = true;
+        broken.decoder.audit_engine = Some(Arc::clone(&engine));
+        broken.generator.audit_engine = Some(Arc::clone(&engine));
+        assert!(session.admit(broken).is_err());
+        assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 1);
+        assert!(session.is_empty());
+        for base in [20, 30] {
+            let mut row = request(base, 2, 1, UtteranceStart::Fresh, &trace);
+            row.decoder.audit_engine = Some(Arc::clone(&engine));
+            row.generator.audit_engine = Some(Arc::clone(&engine));
+            session.admit(row).unwrap();
+        }
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.step(|_, _, _| panic!("consumer unwind"))
+        }));
+        assert!(unwind.is_err());
+        assert!(
+            session
+                .step(|_, _, _| panic!("poisoned session must not run"))
+                .is_err()
+        );
+        assert!(matches!(
+            engine.live_pcm_session::<Generator, Decoder>(scheduler_config()),
+            Err(EngineError::Busy)
+        ));
+        drop(session);
+        assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 3);
+        let cleanup = trace.cleanup.lock().unwrap();
+        assert_eq!(
+            cleanup.as_slice(),
+            [
+                "decoder",
+                "generator",
+                "decoder",
+                "decoder",
+                "generator",
+                "generator"
+            ]
+        );
+        drop(cleanup);
+        engine
+            .live_pcm_session::<Generator, Decoder>(scheduler_config())
+            .unwrap();
+    }
+
+    #[test]
+    fn live_control_channel_coalesces_arrivals_and_shutdown_flushes_without_waiting() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut config = scheduler_config();
+        config.policy = BatchingPolicy::Throughput {
+            max_batch_size: 2,
+            queue_delay: Duration::from_secs(60),
+        };
+        let mut session = engine.live_pcm_session(config).unwrap();
+        let (sender, inbox) = mpsc::sync_channel(2);
+        sender
+            .send(request(10, 1, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        sender
+            .send(request(20, 1, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        drop(sender);
+        let mut ids = Vec::new();
+        let mut packets = Vec::new();
+        assert!(
+            session
+                .step_live(
+                    &inbox,
+                    |session, request| {
+                        ids.push(session.admit(request).unwrap());
+                    },
+                    |id, pcm, _| {
+                        packets.push((id, pcm.to_vec()));
+                        Ok(())
+                    }
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(ids.len(), 2);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(trace.generation_cohorts.lock().unwrap().as_slice(), [2]);
+        let done = session
+            .step_live(
+                &inbox,
+                |_, _| panic!("closed inbox"),
+                |_, _, _| panic!("EOS emits no packets"),
+            )
+            .unwrap();
+        assert_eq!(done.len(), 2);
+        assert!(session.is_empty());
+        assert!(
+            session
+                .step_live(
+                    &inbox,
+                    |_, _| panic!("closed inbox"),
+                    |_, _, _| { panic!("empty session") }
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

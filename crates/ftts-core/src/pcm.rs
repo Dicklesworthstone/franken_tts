@@ -530,31 +530,18 @@ impl Drop for ConsumerGuard<'_> {
     }
 }
 
-struct PcmConsumer<'a, F, D: CodecDecoder + ?Sized = dyn CodecDecoder + 'a> {
-    decoder: &'a mut D,
-    observer: &'a dyn SynthesisObserver,
-    consume_pcm: F,
-    packet_frames: usize,
-    code_groups: usize,
-    code_capacity: usize,
-    sample_capacity: usize,
-    buffer_bytes: u64,
-    codes: Vec<u32>,
-    pcm: Vec<f32>,
-    buffered_frames: usize,
-    packet_count: u64,
-    sample_count: u64,
-    started: bool,
+/// Allocation-free packet geometry shared by borrowed and owned PCM consumers.
+pub(super) struct PacketLayout {
+    pub(super) code_groups: usize,
+    pub(super) code_capacity: usize,
+    pub(super) sample_capacity: usize,
+    pub(super) buffer_bytes: u64,
 }
 
-impl<'a, F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder + ?Sized>
-    PcmConsumer<'a, F, D>
-{
-    fn new(
-        decoder: &'a mut D,
+impl PacketLayout {
+    pub(super) fn new(
+        decoder: &(impl CodecDecoder + ?Sized),
         packet_frames: usize,
-        observer: &'a dyn SynthesisObserver,
-        consume_pcm: F,
     ) -> Result<Self, EngineError> {
         if !(1..=MAX_CODEC_PACKET_FRAMES).contains(&packet_frames) {
             return Err(EngineError::InvalidConfiguration(
@@ -582,6 +569,63 @@ impl<'a, F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder
             .and_then(|bytes| u64::try_from(bytes).ok())
             .and_then(|bytes| bytes.checked_add(decoder.packet_scratch_bytes(packet_frames)))
             .ok_or_else(overflow)?;
+        Ok(Self {
+            code_groups,
+            code_capacity,
+            sample_capacity,
+            buffer_bytes,
+        })
+    }
+
+    pub(super) fn with_cohort_scratch(
+        mut self,
+        decoder: &(impl CodecDecoder + ?Sized),
+        packet_frames: usize,
+    ) -> Result<Self, EngineError> {
+        self.buffer_bytes = self
+            .buffer_bytes
+            .checked_add(decoder.batch_packet_scratch_bytes(packet_frames))
+            .ok_or(EngineError::ResourceAdmission(
+                crate::admission::AdmissionRejection::Overflow {
+                    term: "codec cohort scratch",
+                },
+            ))?;
+        Ok(self)
+    }
+}
+
+struct PcmConsumer<'a, F, D: CodecDecoder + ?Sized = dyn CodecDecoder + 'a> {
+    decoder: &'a mut D,
+    observer: &'a dyn SynthesisObserver,
+    consume_pcm: F,
+    packet_frames: usize,
+    code_groups: usize,
+    code_capacity: usize,
+    sample_capacity: usize,
+    buffer_bytes: u64,
+    codes: Vec<u32>,
+    pcm: Vec<f32>,
+    buffered_frames: usize,
+    packet_count: u64,
+    sample_count: u64,
+    started: bool,
+}
+
+impl<'a, F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder + ?Sized>
+    PcmConsumer<'a, F, D>
+{
+    fn new(
+        decoder: &'a mut D,
+        packet_frames: usize,
+        observer: &'a dyn SynthesisObserver,
+        consume_pcm: F,
+    ) -> Result<Self, EngineError> {
+        let PacketLayout {
+            code_groups,
+            code_capacity,
+            sample_capacity,
+            buffer_bytes,
+        } = PacketLayout::new(decoder, packet_frames)?;
         Ok(Self {
             decoder,
             observer,

@@ -13,6 +13,7 @@ pub mod audio;
 pub mod batching;
 pub mod health;
 pub mod language;
+pub mod live_pcm;
 pub mod numa;
 pub mod pcm;
 pub mod ragged;
@@ -22,6 +23,7 @@ pub mod transcript;
 
 pub use batching::PreparedBatchRequest;
 pub use language::SynthesisLanguage;
+pub use live_pcm::{LivePcmCompletion, LivePcmRequest, LivePcmSession};
 pub use pcm::{
     CodecDecoder, CodecPacket, PcmSynthesisResult, PreparedCodecBatchRequest,
     PreparedPcmBatchRequest,

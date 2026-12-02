@@ -381,6 +381,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
             stream.generated_frames,
             id,
             &mut self.ready_queue,
+            |_, _| Ok(()),
         )?;
         if was_stalled && stream.status == StreamStatus::Active {
             // Resuming an existing utterance must never open a fresh batching window.

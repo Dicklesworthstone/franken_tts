@@ -780,6 +780,36 @@ checkpoint and live state clones retain the cache for warm reuse. Admission stil
 needs shared-weight reservations plus each stream's KV, history, and activation
 storage.
 
+### Live PCM sessions with arrivals and text updates
+
+`TtsEngine::live_pcm_session::<G, D>` creates a caller-driven
+`LivePcmSession` that owns one engine lease. Admit a `LivePcmRequest` whenever
+work arrives; each request owns its generator, decoder, cancellation token, text,
+and packet size. All rows must use the same resident model, with independent
+request state. Requests receive stable
+`StreamId` values, and `step` advances ready generation and codec cohorts while
+delivering PCM through an indexed callback. The session creates no worker threads.
+
+Unlike a fixed batch, the session accepts arrivals after earlier requests have
+started and releases completed requests' state immediately. Each step returns only
+new `LivePcmCompletion` records, including accepted packet and sample counts on
+failure. `cancel` retires one request immediately and returns its completion;
+it does not cancel a token that another request might share.
+
+For a `Continuation` request, use `append_text` and `finish_text` to supply
+incremental text. Admission includes the active cohort, packet buffers, and declared
+codec workspace before model work. An append that exceeds the memory budget leaves
+the accepted text and queue unchanged, so callers can retry a smaller chunk. Partial
+packets flush at text stalls and completion without padding. Time spent waiting for
+text is excluded from the synthesis budget; active caller delays and callbacks count.
+
+`step_live` can receive arrivals and controls from a bounded channel while applying
+the configured initial cohort delay. The caller owns event-loop shutdown and
+transport backpressure. A blocked callback blocks the session; cancellation must
+remain cooperative. Check every completion's stop reason, including frame caps.
+This API supplies the live PCM scheduling layer; resident and talk transports still
+need their own concurrent connection dispatch.
+
 ### Voice enrollment from Rust
 
 With the default `ftts-core` runtime feature, `TtsEngine::enroll` returns a speaker

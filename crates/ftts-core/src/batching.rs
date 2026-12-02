@@ -237,6 +237,7 @@ impl BatchTextUpdate<'_> {
         generated_frames: usize,
         id: StreamId,
         ready: &mut VecDeque<StreamId>,
+        validate_admission: impl FnOnce(AdmissionPlan, u64) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         if let Some(error) = failure {
             return Err(EngineError::Generation(error.clone()));
@@ -257,6 +258,7 @@ impl BatchTextUpdate<'_> {
                 let next = admission
                     .expect("scheduled streams have an admission plan")
                     .with_appended_tokens(added, generated_frames)?;
+                validate_admission(next.plan, added)?;
                 generator
                     .append_text(chunk)
                     .map_err(EngineError::Generation)?;
@@ -647,7 +649,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         self.admit_with_policy(generator, prepared, start_mode, policy)
     }
 
-    fn admit_with_policy(
+    pub(super) fn admit_with_policy(
         &mut self,
         mut generator: G,
         prepared: &PreparedText,
@@ -707,6 +709,25 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         id: StreamId,
         update: BatchTextUpdate<'_>,
     ) -> Result<(), EngineError> {
+        self.update_text_checked(id, update, |_, _| Ok(()))
+    }
+
+    /// An owner can extend aggregate admission before an append mutates model state.
+    pub(super) fn append_text_checked(
+        &mut self,
+        id: StreamId,
+        prepared: &PreparedText,
+        validate_admission: impl FnOnce(AdmissionPlan, u64) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.update_text_checked(id, BatchTextUpdate::Append(prepared), validate_admission)
+    }
+
+    fn update_text_checked(
+        &mut self,
+        id: StreamId,
+        update: BatchTextUpdate<'_>,
+        validate_admission: impl FnOnce(AdmissionPlan, u64) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let stream = self
             .streams
             .get_mut(&id)
@@ -720,6 +741,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             stream.generated_frames,
             id,
             &mut self.ready_queue,
+            validate_admission,
         )?;
         if was_stalled && stream.status == StreamStatus::Active {
             // Resuming an existing utterance must never open a fresh batching window.
@@ -774,6 +796,14 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             return self.streams.remove(&id);
         }
         None
+    }
+
+    pub(super) fn live_readiness(&self) -> (usize, usize, Option<Instant>) {
+        (
+            self.ready_queue.len(),
+            self.streams.len(),
+            self.first_ready_at,
+        )
     }
 
     /// Drive one native live scheduling quantum with a channel of arrivals or controls.
