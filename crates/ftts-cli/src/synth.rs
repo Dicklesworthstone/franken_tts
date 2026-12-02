@@ -2586,6 +2586,7 @@ pub fn synthesize(
         request,
         voice,
         None,
+        false,
         seed,
         cancellation,
         observer,
@@ -2593,6 +2594,69 @@ pub fn synthesize(
         text_feed,
         pcm_sink,
     )
+}
+
+/// Synthesizes a document chunk after the caller has normalized the whole document.
+///
+/// `request.text` is encoded exactly as supplied: neither NFC nor pronunciation rules
+/// run again. The caller retains the document's normalization trace; this chunk reports
+/// no additional changes. Both x-vector and ICL conditioning retain the ordinary prompt
+/// admission, cancellation, and decoding path. Reference transcripts still receive their
+/// own normal text preparation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthesize_normalized(
+    model: &LoadedModel,
+    engine: &TtsEngine,
+    request: &SynthesisRequest,
+    voice: &VoiceConditioning,
+    seed: u64,
+    cancellation: &CancellationToken,
+    observer: &dyn SynthesisObserver,
+    packet_frames: usize,
+    pcm_sink: Option<&mut dyn PcmPacketSink>,
+) -> Result<SynthesizedAudio, FttsError> {
+    synthesize_inner(
+        model,
+        engine,
+        request,
+        voice,
+        None,
+        true,
+        seed,
+        cancellation,
+        observer,
+        packet_frames,
+        None,
+        pcm_sink,
+    )
+}
+
+fn prepare_target_text(
+    tokenizer: &QwenTokenizer,
+    request: &SynthesisRequest,
+    already_normalized: bool,
+) -> Result<PreparedText, FttsError> {
+    let raw = if already_normalized {
+        let token_ids = tokenizer
+            .encode_normalized(&request.text)
+            .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
+        PreparedText::new(
+            token_ids,
+            NormalizationTrace {
+                mode: request.normalization_options.mode,
+                unicode_version: ftts_model_qwen::tokenizer::unicode_version(),
+                changes: Vec::new(),
+            },
+        )
+    } else {
+        tokenizer
+            .prepare(&request.text, &request.normalization_options)
+            .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?
+    };
+    Ok(PreparedText::new(
+        TalkerCheckpoint::wrap_target_ids(&raw.token_ids),
+        raw.normalization_trace,
+    ))
 }
 
 /// Voice-independent work shared by a fair multi-voice comparison.
@@ -2730,6 +2794,7 @@ pub fn synthesize_prepared_xvector(
         &plan.request,
         &VoiceConditioning::XVector(speaker.to_vec()),
         Some(plan),
+        false,
         seed,
         cancellation,
         observer,
@@ -3563,6 +3628,7 @@ fn synthesize_inner(
     request: &SynthesisRequest,
     voice: &VoiceConditioning,
     prepared_xvector: Option<&PreparedXVectorSynthesis>,
+    already_normalized: bool,
     seed: u64,
     cancellation: &CancellationToken,
     observer: &dyn SynthesisObserver,
@@ -3591,14 +3657,7 @@ fn synthesize_inner(
         }
         plan.prepared.clone()
     } else {
-        let raw = model
-            .tokenizer
-            .prepare(&request.text, &request.normalization_options)
-            .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
-        PreparedText::new(
-            TalkerCheckpoint::wrap_target_ids(&raw.token_ids),
-            raw.normalization_trace,
-        )
+        prepare_target_text(&model.tokenizer, request, already_normalized)?
     };
     let wrapped_reference = voice.wrapped_reference(&model.tokenizer)?;
     admit_synthesis_prompt(
@@ -4412,6 +4471,80 @@ mod tests {
             preflight_xvector_batch(7, Default::default(), &[], Default::default())
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn normalized_document_target_preserves_literal_replacements_through_preparation() {
+        // GPT-2 byte symbols for the UTF-8 encodings of the combining accent and é
+        // keep this regression on the real byte-level encoder without model weights.
+        let tokenizer = QwenTokenizer::from_files(
+            TokenizerFiles {
+                vocab_json: r#"{"C":0,"a":1,"f":2,"e":3,"Ì":4,"ģ":5,"Ã":6,"©":7,"X":8,"Y":9}"#,
+                merges_txt: "#version: 0.2\n",
+                tokenizer_config_json: r#"{"added_tokens_decoder":{}}"#,
+            },
+            ftts_model_qwen::tokenizer::TokenizerRegex::Official,
+        )
+        .unwrap();
+        let options = NormalizationOptions {
+            mode: ftts_core::NormalizationMode::LocaleAware,
+            language_spans: Vec::new(),
+            pronunciation_lexicon: vec![
+                ftts_core::PronunciationEntry {
+                    language: "und".to_owned(),
+                    surface: "X".to_owned(),
+                    spoken: "Cafe\u{301}".to_owned(),
+                },
+                ftts_core::PronunciationEntry {
+                    language: "und".to_owned(),
+                    surface: "Café".to_owned(),
+                    spoken: "Y".to_owned(),
+                },
+            ],
+        };
+        let mut request = SynthesisRequest::new("X").with_normalization_options(options);
+        let original = prepare_target_text(&tokenizer, &request, false).unwrap();
+        request.text = tokenizer
+            .normalize(&request.text, &request.normalization_options)
+            .unwrap()
+            .text;
+        assert_eq!(request.text, "Cafe\u{301}");
+        let normalized = prepare_target_text(&tokenizer, &request, true).unwrap();
+        assert_eq!(normalized.token_ids, original.token_ids);
+        assert_eq!(
+            normalized.token_ids,
+            TalkerCheckpoint::wrap_target_ids(&tokenizer.encode_normalized("Cafe\u{301}").unwrap())
+        );
+        assert!(normalized.normalization_trace.changes.is_empty());
+        let normalized_again = prepare_target_text(&tokenizer, &request, false).unwrap();
+        assert_eq!(
+            normalized_again.token_ids,
+            TalkerCheckpoint::wrap_target_ids(&tokenizer.encode("Y").unwrap())
+        );
+        assert_ne!(normalized.token_ids, normalized_again.token_ids);
+
+        // Whole-document span offsets must not be revalidated against a short chunk.
+        request.normalization_options.language_spans = vec![ftts_core::LanguageSpan {
+            range: 100..101,
+            language: "en".to_owned(),
+        }];
+        assert_eq!(
+            prepare_target_text(&tokenizer, &request, true)
+                .unwrap()
+                .token_ids,
+            original.token_ids
+        );
+        let pass_through = PreparedPassThrough {
+            prepared: normalized,
+        };
+        assert_eq!(
+            pass_through
+                .prepare("X", &request.normalization_options)
+                .unwrap()
+                .token_ids,
+            original.token_ids,
+            "the engine must receive the exact prepared chunk ids"
         );
     }
 

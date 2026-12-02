@@ -1,4 +1,4 @@
-//! Interruptible Unix stdio for a one-shot raw synthesis request. Direct descriptor
+//! Interruptible Unix stdio for one-shot synthesis and batch receipts. Direct descriptor
 //! writes count accepted bytes, and idle text input remains interruptible before EOF.
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -73,7 +73,7 @@ impl<F: AsFd> Write for RawStream<F> {
         loop {
             if let Some(kind) = self.abandoned {
                 let message = if kind == io::ErrorKind::TimedOut {
-                    "raw output stalled for five seconds; drain both stdout and stderr"
+                    "command output stalled for five seconds; drain both stdout and stderr"
                 } else {
                     "cancelled while waiting for output"
                 };

@@ -7,6 +7,7 @@ mod batch;
 pub(crate) mod card;
 mod codec_conversion;
 pub mod diagnostics;
+mod document;
 mod error;
 mod micro_pack;
 mod pronunciation;
@@ -517,6 +518,17 @@ struct PrepareTelephonyArgs {
 
 #[derive(Debug, clap::Args)]
 struct SayArgs {
+    /// Narrate a document as bounded independent utterances through one loaded model.
+    /// Paragraph/sentence boundaries are preferred. Voice and language are reused;
+    /// prosody and generation state restart at each chunk. Runs in this process.
+    #[arg(long)]
+    document: bool,
+
+    /// Maximum Unicode characters per document chunk (default 500).
+    /// Smaller chunks reduce per-utterance memory and generation time.
+    #[arg(long = "chunk-chars", value_name = "COUNT", requires = "document", value_parser = clap::value_parser!(u32).range(32..=4000))]
+    chunk_characters: Option<u32>,
+
     /// Target speech language: auto, English, Chinese, German, Spanish, Japanese,
     /// Korean, French, Russian, Italian, or Portuguese. ISO language codes also work.
     #[arg(long, value_name = "LANGUAGE", default_value = "english")]
@@ -2559,6 +2571,8 @@ fn run_make_video(
     };
     if let Some(staging_path) = &staging {
         let say_args = SayArgs {
+            document: false,
+            chunk_characters: None,
             language: args.language,
             pronounce: args.pronounce.clone(),
             text: args.text.clone(),
@@ -2758,6 +2772,9 @@ fn run_say_events(
     output: SayEventOutput<'_>,
     emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
 ) -> Result<(), FttsError> {
+    if args.document {
+        return document::run(cli, args, environment, stdin, run, output, emit);
+    }
     let settings = EffectiveSettings::resolve(cli, environment)?;
     let normalization = normalization_for_say(settings.normalize.into(), &args.pronounce)?;
 
@@ -3844,9 +3861,10 @@ impl AudioOutput {
     ///
     /// `raw` is where PCM goes under `--stream raw`; it is ignored by the other sinks. The event's
     /// `byte_offset` is the offset *before* this packet, so a consumer can seek with it — on the
-    /// RAW stream. On a trimmed file sink the chunk events describe samples HANDED to the writer,
-    /// up to a quarter second of which the tail trim may withhold, so the final chunk's advertised
-    /// range can exceed the file; `run_complete.audio_bytes` is the authoritative file size.
+    /// RAW stream. On a trimmed file sink the chunk events describe cumulative samples HANDED to
+    /// the writer. Each utterance may omit part of its held tail, so these logical offsets stay
+    /// monotonic across document chunks while `run_complete.audio_bytes` reports the physical
+    /// file size.
     ///
     /// `duration_ms` is derived from the sample count rather than taken from a caller-supplied
     /// clock: it describes how much *audio* this packet holds, which is a property of the samples,
@@ -3958,19 +3976,32 @@ impl AudioOutput {
 }
 
 fn read_text(args: &SayArgs, stdin: &mut dyn Read) -> Result<String, FttsError> {
+    let limit = if args.document {
+        document::MAX_DOCUMENT_BYTES
+    } else {
+        SCAFFOLD_ADMISSION_TEXT_LIMIT_BYTES
+    };
     let text = match (&args.text, &args.file) {
-        (Some(text), None) if text == "-" => read_utf8(stdin, "stdin")?,
-        (Some(text), None) => text.clone(),
-        (None, Some(path)) if path == Path::new("-") => read_utf8(stdin, "stdin")?,
-        (None, Some(path)) => fs::read_to_string(path).map_err(|error| {
-            FttsError::Input(format!(
-                "cannot read text file {}: {error}; use `ftts say --file PATH --check --model PATH`",
-                path.display()
-            ))
-        })?,
+        (Some(text), None) if text == "-" => read_utf8(stdin, "stdin", limit)?,
+        (Some(text), None) => {
+            if text.len() > limit {
+                return Err(FttsError::BudgetTimeout(format!(
+                    "input exceeds the {limit}-byte text limit; use --document for bounded narration or split the input"
+                )));
+            }
+            text.clone()
+        }
+        (None, Some(path)) if path == Path::new("-") => read_utf8(stdin, "stdin", limit)?,
+        (None, Some(path)) => {
+            let mut file = fs::File::open(path).map_err(|error| {
+                FttsError::Input(format!("cannot open text file {}: {error}", path.display()))
+            })?;
+            read_utf8(&mut file, &path.display().to_string(), limit)?
+        }
         (None, None) => {
             return Err(FttsError::Usage(
-                "missing text; use `ftts say TEXT`, `ftts say --file PATH`, or `ftts say -`".to_owned(),
+                "missing text; use `ftts say TEXT`, `ftts say --file PATH`, or `ftts say -`"
+                    .to_owned(),
             ));
         }
         (Some(_), Some(_)) => unreachable!("clap enforces the conflict"),
@@ -3984,13 +4015,21 @@ fn read_text(args: &SayArgs, stdin: &mut dyn Read) -> Result<String, FttsError> 
     Ok(text)
 }
 
-fn read_utf8(reader: &mut dyn Read, source: &str) -> Result<String, FttsError> {
+fn read_utf8(reader: &mut dyn Read, source: &str, limit: usize) -> Result<String, FttsError> {
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).map_err(|error| {
-        FttsError::Input(format!(
-            "cannot read {source}: {error}; retry with readable UTF-8 input"
-        ))
-    })?;
+    reader
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            FttsError::Input(format!(
+                "cannot read {source}: {error}; retry with readable UTF-8 input"
+            ))
+        })?;
+    if bytes.len() > limit {
+        return Err(FttsError::BudgetTimeout(format!(
+            "{source} exceeds the {limit}-byte text limit; use --document for bounded narration or split the input"
+        )));
+    }
     String::from_utf8(bytes).map_err(|error| {
         FttsError::Input(format!(
             "{source} is not valid UTF-8: {error}; transcode it before `ftts say`"
@@ -5397,6 +5436,8 @@ fn run_voices(
         )));
     }
     let say = SayArgs {
+        document: false,
+        chunk_characters: None,
         language: SynthesisLanguage::English,
         pronounce: Vec::new(),
         text: Some(PREVIEW_SENTENCE.to_owned()),
@@ -6633,7 +6674,7 @@ mod tests {
     // updating this snapshot. The snapshot exists to make CLI-surface changes deliberate rather
     // than accidental, so it is re-baselined only alongside a real, intended command — never
     // widened to stop failing.
-    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,batch,prepare-telephony,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=language,pronounce,file,model,voice,output,stream,format,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
+    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,batch,prepare-telephony,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=document,chunk-chars,language,pronounce,file,model,voice,output,stream,format,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
 
     #[test]
     fn clap_surface_matches_snapshot() {
@@ -6685,6 +6726,8 @@ mod tests {
         let expected = fs::read_to_string(&root).expect("checked-in README");
         let from_argument = read_text(
             &SayArgs {
+                document: false,
+                chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
                 output_positional: None,
@@ -6704,6 +6747,8 @@ mod tests {
         .expect("argument text");
         let from_file = read_text(
             &SayArgs {
+                document: false,
+                chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
                 output_positional: None,
@@ -6723,6 +6768,8 @@ mod tests {
         .expect("file text");
         let from_stdin = read_text(
             &SayArgs {
+                document: false,
+                chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
                 output_positional: None,
@@ -7682,6 +7729,8 @@ mod tests {
             }),
         };
         let args = SayArgs {
+            document: false,
+            chunk_characters: None,
             language: SynthesisLanguage::English,
             pronounce: Vec::new(),
             text: Some("checked text".to_owned()),

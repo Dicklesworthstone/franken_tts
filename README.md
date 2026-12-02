@@ -468,6 +468,40 @@ Both file output and `ftts say --stream raw` use the warm resident engine with t
 The rules apply to synthesized speech. `make-video --audio` uses existing audio.
 Events report counts and rule names without logging the replacement text.
 
+### Narrating a document
+
+Use `--document` to render a chapter or other long UTF-8 input as a sequence of bounded
+utterances into one audio file. The model loads once in the current process and the voice
+conditioning is reused for every chunk:
+
+```bash
+ftts say --document --file chapter.txt --voice me.ftvoice -o chapter.wav
+ftts say --document --file chapter.txt --chunk-chars 400 --check
+cat chapter.txt | ftts say --document - --stream raw > chapter.pcm 2> chapter-events.ndjson
+```
+
+The default chunk limit is 500 Unicode characters; `--chunk-chars` accepts 32–4,000.
+Splitting prefers paragraph and sentence boundaries, then whitespace, with a hard character
+boundary when needed. Each chunk receives its own token and memory admission check, uses
+the requested language and seed, and starts fresh generation and codec state. This makes
+long inputs usable without retaining the document's waveform or a growing model context.
+Prosody restarts at chunk boundaries; continuous long-form voice quality and drift have not
+been listening-certified.
+
+Document input and its normalized form are each bounded to 4 MiB, with at most 16,384
+nonblank chunks. Pronunciation replacement runs once on the complete document before
+splitting, preserving phrases that cross a proposed boundary and preventing repeated
+replacement. `--check` reports the chunk count and estimated per-chunk admission without
+loading model weights; actual tokenized, voice-conditioned admission remains authoritative.
+
+WAV output applies the existing tail-noise rule independently at each completed utterance.
+Raw PCM and native G.711 mu-law retain their normal streaming behavior, and compressed
+containers are encoded only after every chunk completes cleanly. A failed, capped, or
+cancelled chunk stops the document and preserves the audio already accepted by the sink;
+later chunks are not synthesized. Robot events identify each `document_chunk_N/TOTAL`
+stage, and `--trace` records the document policy and aggregate generation counts without
+storing the document text. The final completion receipt reports the actual file length.
+
 ### The enrollment passage
 
 Any natural speech works, but a phonetically rich passage measurably beats casual filler; this is to voices what "the quick brown fox" is to fonts. The script below is the Speech Accent Archive's **"Please call Stella"** elicitation paragraph, which packs most English phonemes and the discriminative consonant clusters into four sentences, followed by the opening of the **Rainbow Passage** for connected, flowing prosody. The speaker encoder pools over the whole recording with no truncation, but the voice information it extracts saturates well before a minute, so the first few sentences already make a good clone and about thirty seconds of reading is the polished version:

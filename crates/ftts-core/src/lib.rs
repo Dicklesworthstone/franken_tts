@@ -11,6 +11,7 @@
 pub mod admission;
 pub mod audio;
 pub mod batching;
+pub mod document;
 pub mod health;
 pub mod language;
 pub mod live_pcm;

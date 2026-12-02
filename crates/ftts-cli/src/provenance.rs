@@ -48,6 +48,12 @@ fn voice_identity(voice: &VoiceConditioning) -> Value {
 }
 
 impl GenerationTrace {
+    pub(crate) fn with_document(mut self, mut document: Value, normalize: &str) -> Self {
+        document["normalize"] = json!(normalize);
+        self.receipt["document"] = document;
+        self
+    }
+
     pub(crate) fn prepare(
         directory: &Path,
         run_id: &str,

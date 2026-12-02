@@ -1,0 +1,1083 @@
+//! Bounded document narration: one model, independent admitted utterances, one audio sink.
+//!
+//! Splitting is explicit because independent utterances reset prosody and autoregressive state.
+//! Normalization runs before partitioning so a pronunciation rule can cross a chunk boundary
+//! without being lost or applied twice. Neither text nor waveform history is persisted.
+
+use std::ops::Range;
+use std::sync::mpsc::{self, SyncSender};
+
+use super::*;
+
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DOCUMENT_CHUNKS: usize = 16_384;
+const QUEUED_PACKETS: usize = 8;
+
+struct Document {
+    text: String,
+    chunks: Vec<Range<usize>>,
+    chunk_characters: usize,
+    normalization: ftts_core::NormalizationTraceSummary,
+}
+
+impl Document {
+    fn prepare(
+        text: &str,
+        normalization: &NormalizationOptions,
+        chunk_characters: usize,
+    ) -> Result<Self, FttsError> {
+        if text.len() > MAX_DOCUMENT_BYTES {
+            return Err(FttsError::BudgetTimeout(format!(
+                "document exceeds the {MAX_DOCUMENT_BYTES}-byte input limit"
+            )));
+        }
+        let normalized = ftts_model_qwen::tokenizer::normalize_text_bounded(
+            text,
+            normalization,
+            MAX_DOCUMENT_BYTES,
+        )
+        .map_err(|error| match error {
+            ftts_model_qwen::tokenizer::TokenizerError::NormalizedTextTooLarge { .. } => {
+                FttsError::BudgetTimeout(format!("normalized document exceeds its limit: {error}"))
+            }
+            _ => FttsError::Input(format!("cannot normalize document: {error}")),
+        })?;
+        let normalization = normalized.trace.summary();
+        let text = normalized.text;
+        // Refuse a provably excessive chunk count before allocating the range vector.
+        ftts_core::document::chunk_ranges("", chunk_characters)
+            .map_err(|error| FttsError::Usage(error.to_string()))?;
+        if text.chars().count() > MAX_DOCUMENT_CHUNKS * chunk_characters {
+            return Err(FttsError::BudgetTimeout(format!(
+                "document exceeds the {MAX_DOCUMENT_CHUNKS}-chunk limit at --chunk-chars {chunk_characters}; increase the chunk size or split the input"
+            )));
+        }
+        let chunks: Vec<_> = ftts_core::document::chunk_ranges(&text, chunk_characters)
+            .map_err(|error| FttsError::Usage(error.to_string()))?
+            .into_iter()
+            .filter(|range| !text[range.clone()].trim().is_empty())
+            .take(MAX_DOCUMENT_CHUNKS + 1)
+            .collect();
+        if chunks.is_empty() {
+            return Err(FttsError::Input(
+                "document has no non-whitespace text after normalization".into(),
+            ));
+        }
+        if chunks.len() > MAX_DOCUMENT_CHUNKS {
+            return Err(FttsError::BudgetTimeout(format!(
+                "document needs {} chunks, above the {MAX_DOCUMENT_CHUNKS} limit; increase --chunk-chars or split the document",
+                chunks.len()
+            )));
+        }
+        Ok(Self {
+            text,
+            chunks,
+            chunk_characters,
+            normalization,
+        })
+    }
+
+    fn description(&self) -> Value {
+        json!({
+            "chunks": self.chunks.len(),
+            "chunk_characters": self.chunk_characters,
+            "text_bytes": self.text.len(),
+            "text_characters": self.text.chars().count(),
+            "normalization": "once before segmentation",
+            "conditioning": "independent utterances; shared model and voice",
+            "seed_policy": "same requested seed for each chunk",
+        })
+    }
+
+    fn preflight(&self, settings: &EffectiveSettings) -> Result<Value, FttsError> {
+        let mut largest_peak = 0;
+        let mut largest_frames = 0;
+        // Keep only maxima, never a document-sized array of admission receipts.
+        for (index, range) in self.chunks.iter().enumerate() {
+            let plan = admission_plan(&self.text[range.clone()], settings)
+                .map_err(|error| error.with_detail(&format!("document chunk {}", index + 1)))?;
+            largest_peak = largest_peak.max(plan["predicted_peak_bytes"].as_u64().unwrap_or(0));
+            largest_frames = largest_frames.max(plan["predicted_max_frames"].as_u64().unwrap_or(0));
+        }
+        Ok(json!({
+            "status": "accepted",
+            "scope": "estimated per-chunk preflight; actual tokenization and voice-conditioned admission remain authoritative",
+            "peak_chunk_bytes": largest_peak,
+            "max_chunk_frames": largest_frames,
+            "document": self.description(),
+        }))
+    }
+}
+
+/// Uses the same event catalogue and output conversion as ordinary `say`.
+pub(super) fn run(
+    cli: &Cli,
+    args: &SayArgs,
+    environment: &Environment,
+    stdin: &mut dyn Read,
+    run: &robot::RunContext,
+    output: SayEventOutput<'_>,
+    emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
+) -> Result<(), FttsError> {
+    let settings = EffectiveSettings::resolve(cli, environment)?;
+    let normalization = normalization_for_say(settings.normalize.into(), &args.pronounce)?;
+    let requested_output = args.output.as_ref().or(args.output_positional.as_ref());
+    let plan = requested_output
+        .map(|path| OutputPlan::for_path_and_format(path, args.format))
+        .transpose()?;
+    let format = plan
+        .as_ref()
+        .map_or_else(|| args.format.unwrap_or_default(), OutputPlan::audio_format);
+    let raw = args.stream == Some(StreamMode::Raw);
+
+    let mut start = run.event(robot::EventType::RunStart);
+    start.insert("command".into(), json!("say"));
+    start.insert("profile".into(), json!(settings.profile.as_str()));
+    start.insert(
+        "packet_frames".into(),
+        json!(settings.packet_frames.as_str()),
+    );
+    start.insert("math_mode".into(), json!(settings.math_mode.as_str()));
+    start.insert("stateless".into(), json!(true));
+    start.insert("seed".into(), json!(cli.seed));
+    start.insert("model".into(), json!(args.model));
+    start.insert("voice".into(), json!(args.voice));
+    emit(&Value::Object(start))?;
+
+    let mut seq = 0;
+    emit_stage(run, emit, "document_prepare", "begin", &mut seq)?;
+    let text = read_text(args, stdin)?;
+    let document = Document::prepare(
+        &text,
+        &normalization,
+        args.chunk_characters
+            .map_or(ftts_core::document::DEFAULT_CHUNK_CHARACTERS, |count| {
+                count as usize
+            }),
+    )?;
+    drop(text);
+    let admission = document.preflight(&settings)?;
+    let model = resolve_model(args.model.as_deref(), environment)?;
+    let voice = resolve_requested_voice(args.voice.as_deref(), environment)?;
+    emit_stage(run, emit, "document_prepare", "end", &mut seq)?;
+
+    let mut prepared = run.event(robot::EventType::TextPrepared);
+    prepared.insert("normalize".into(), json!(settings.normalize.as_str()));
+    prepared.insert(
+        "unicode_version".into(),
+        json!(ftts_model_qwen::tokenizer::unicode_version()),
+    );
+    prepared.insert("char_count".into(), json!(document.text.chars().count()));
+    prepared.insert("trace_requested".into(), json!(cli.trace.is_some()));
+    emit(&Value::Object(prepared))?;
+    if args.check {
+        emit(&json!({
+            "schema_version": ROBOT_SCHEMA_VERSION, "event": "check_complete",
+            "run_id": run.run_id(), "model": model, "voice": voice,
+            "profile": settings.profile.as_str(), "packet_frames": settings.packet_frames.as_str(),
+            "math_mode": settings.math_mode.as_str(), "voice_pack": settings.voice_pack.as_str(),
+            "normalize": settings.normalize.as_str(), "seed": cli.seed,
+            "normalization_trace_requested": cli.trace.is_some(),
+            "trace": cli.trace, "output": requested_output, "admission": admission,
+        }))?;
+        emit_complete(run, emit, None, 0, 0, format)?;
+        return Ok(());
+    }
+
+    let mut audio = match (&plan, raw, format) {
+        (Some(plan), false, talk::TalkAudioFormat::Mulaw8Khz) => {
+            AudioOutput::mulaw_file(&plan.wav_path)?
+        }
+        (Some(plan), false, _) => AudioOutput::wav(&plan.wav_path)?,
+        (None, true, talk::TalkAudioFormat::Mulaw8Khz) => AudioOutput::raw_mulaw(),
+        (None, true, _) => AudioOutput::raw(),
+        (None, false, _) => {
+            return Err(FttsError::Usage(
+                "document narration needs -o PATH or --stream raw".into(),
+            ));
+        }
+        (Some(_), true, _) => unreachable!("clap enforces the output conflict"),
+    };
+
+    // Every error after output creation passes through partial finalization. A failed middle
+    // chunk never starts later chunks or produces a successful document completion receipt.
+    let rendered = (|| {
+        checkpoint(output.cancel)?;
+        emit_stage(run, emit, "load", "begin", &mut seq)?;
+        let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
+        let voice_path = match voice.as_ref().map(PathBuf::from).or_else(|| {
+            ["default.ftvoice", "default.spk"]
+                .iter()
+                .map(|name| bundle.root.join(name))
+                .find(|path| path.is_file())
+        }) {
+            Some(path) => path,
+            None => materialize_preset_voice(DEFAULT_PRESET_VOICE)
+                .expect("the default voice is a built-in preset")?,
+        };
+        let mut denoise_report = None;
+        let denoise = bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file();
+        let conditioning = synth::say_voice_conditioning(
+            &bundle,
+            &voice_path,
+            denoise.then_some(&mut denoise_report),
+        )?;
+        let trace = cli
+            .trace
+            .as_deref()
+            .map(|directory| {
+                provenance::GenerationTrace::prepare(
+                    directory,
+                    run.run_id(),
+                    cli.seed,
+                    &bundle,
+                    &voice_path,
+                    &conditioning,
+                )
+                .map(|trace| {
+                    trace.with_document(document.description(), settings.normalize.as_str())
+                })
+            })
+            .transpose()?;
+        checkpoint(output.cancel)?;
+        let loaded = if output.human_progress && !args.robot && !raw {
+            synth::LoadedModel::load_with_human_progress(&bundle)?
+        } else {
+            synth::LoadedModel::load(&bundle)?
+        };
+        let engine = ftts_core::TtsEngine::from_process_environment()
+            .map_err(|error| FttsError::Generic(format!("cannot start the engine: {error}")))?;
+        emit_stage(run, emit, "load", "end", &mut seq)?;
+        emit_stage(run, emit, "synthesis", "begin", &mut seq)?;
+        let summary = stream_chunks(
+            &document,
+            output.cancel,
+            |text, sink, observer| {
+                // Lexicon expansion already ran on the complete document. Literal spoken
+                // replacements must bypass even NFC at this already-normalized boundary.
+                let request = SynthesisRequest::new(text)
+                    .with_language(args.language)
+                    .with_normalization_options(NormalizationOptions {
+                        mode: settings.normalize.into(),
+                        ..NormalizationOptions::default()
+                    })
+                    .with_normalization_trace(cli.trace.is_some());
+                synth::synthesize_normalized(
+                    &loaded,
+                    &engine,
+                    &request,
+                    &conditioning,
+                    cli.seed.unwrap_or(0),
+                    &output.cancel.token,
+                    observer,
+                    usize::from(settings.packet_frames.frames_per_packet()),
+                    Some(sink),
+                )
+            },
+            |message| match message {
+                Message::Begin(index, accepted) => {
+                    emit_stage(
+                        run,
+                        emit,
+                        &chunk_stage(index, document.chunks.len()),
+                        "begin",
+                        &mut seq,
+                    )?;
+                    accepted.send(()).map_err(|_| {
+                        FttsError::Generic(
+                            "document producer stopped before chunk admission".into(),
+                        )
+                    })
+                }
+                Message::Packet(pcm, frames) => audio.deliver_live(
+                    &pcm,
+                    u8::try_from(frames).unwrap_or(u8::MAX),
+                    AudioDelivery {
+                        raw: output.raw_audio,
+                        run,
+                        emit,
+                        seq: &mut seq,
+                        cancel: output.cancel,
+                    },
+                ),
+                Message::End(index, accepted) => {
+                    // The existing utterance-tail rule must run at every independent EOS,
+                    // otherwise the intermediate utterances retain their end-noise bursts.
+                    finish_chunk_output(&mut audio)?;
+                    emit_stage(
+                        run,
+                        emit,
+                        &chunk_stage(index, document.chunks.len()),
+                        "end",
+                        &mut seq,
+                    )?;
+                    accepted.send(()).map_err(|_| {
+                        FttsError::Generic(
+                            "document producer stopped before chunk acknowledgement".into(),
+                        )
+                    })
+                }
+                Message::Progress(frame) => {
+                    let mut event = run.event(robot::EventType::Frame);
+                    event.insert("index".into(), json!(frame));
+                    event.insert("total_estimate".into(), Value::Null);
+                    event.insert("elapsed_ms".into(), json!(run.elapsed_ms()));
+                    emit(&Value::Object(event))
+                }
+            },
+        )?;
+        checkpoint(output.cancel)?;
+        emit_stage(run, emit, "synthesis", "end", &mut seq)?;
+        audio.finish_live(AudioDelivery {
+            raw: output.raw_audio,
+            run,
+            emit,
+            seq: &mut seq,
+            cancel: output.cancel,
+        })?;
+        Ok((summary, trace))
+    })();
+    let (mut summary, trace) = match rendered {
+        Ok(result) if !output.cancel.was_tripped() => result,
+        _ if output.cancel.was_tripped() => {
+            return Err(cancelled_run_disposition(audio, plan.as_ref()));
+        }
+        Err(error) => return Err(finalize_partial_on_failure(audio, plan.as_ref(), error)),
+        Ok(_) => unreachable!("untripped success handled above"),
+    };
+    summary.normalization = cli.trace.as_ref().map(|_| document.normalization.clone());
+    let streamed_bytes = audio.byte_offset();
+    let sample_rate = audio.sample_rate_hz();
+    let mulaw = audio.is_mulaw();
+    if streamed_bytes == 0 {
+        emit_stage(run, emit, "output", "begin", &mut seq)?;
+    }
+    let samples = audio.finish_recording(true)?;
+    checkpoint(output.cancel).map_err(|error| match &plan {
+        Some(plan) => error.with_detail(&plan.partial_location()),
+        None => error,
+    })?;
+    if let Some(plan) = &plan {
+        plan.finalize()?;
+    }
+    checkpoint(output.cancel)?;
+    emit_stage(run, emit, "output", "end", &mut seq)?;
+    if let Some(trace) = trace {
+        if mulaw {
+            trace.finish_encoded(&summary, samples, "mulaw-8khz", sample_rate)?;
+        } else {
+            trace.finish(&summary, samples)?;
+        }
+    }
+    let bytes = if raw || mulaw {
+        streamed_bytes
+    } else {
+        samples * 2
+    };
+    checkpoint(output.cancel)?;
+    emit_complete(run, emit, Some(&summary), samples, bytes, format)
+}
+
+fn checkpoint(cancel: &CancelState) -> Result<(), FttsError> {
+    if cancel.was_tripped() {
+        Err(FttsError::Cancelled("document narration cancelled".into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn chunk_stage(index: usize, total: usize) -> String {
+    format!("document_chunk_{}/{total}", index + 1)
+}
+
+fn finish_chunk_output(audio: &mut AudioOutput) -> Result<(), FttsError> {
+    if let AudioSink::Wav(writer) = &mut audio.sink {
+        writer.finish_utterance().map_err(output_error)?;
+    }
+    // File packet offsets describe cumulative samples handed to the writer. Trimming
+    // must not rewind that sequence between chunks; run_complete reports physical size.
+    Ok(())
+}
+
+enum Message {
+    Begin(usize, SyncSender<()>),
+    Packet(Vec<f32>, usize),
+    End(usize, SyncSender<()>),
+    Progress(u64),
+}
+
+struct ChannelSink(SyncSender<Message>);
+
+impl synth::PcmPacketSink for ChannelSink {
+    fn retain_pcm(&self) -> bool {
+        false
+    }
+
+    fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), FttsError> {
+        send(&self.0, Message::Packet(samples.to_vec(), frames))
+    }
+}
+
+fn send(sender: &SyncSender<Message>, message: Message) -> Result<(), FttsError> {
+    sender.send(message).map_err(|_| {
+        FttsError::Generic("document output stopped accepting audio or progress".into())
+    })
+}
+
+fn stream_chunks(
+    document: &Document,
+    cancel: &CancelState,
+    mut synthesize: impl FnMut(
+        &str,
+        &mut dyn synth::PcmPacketSink,
+        &dyn ftts_core::SynthesisObserver,
+    ) -> Result<synth::SynthesizedAudio, FttsError>
+    + Send,
+    consume: impl FnMut(Message) -> Result<(), FttsError>,
+) -> Result<synth::SynthesizedAudio, FttsError> {
+    let (tx, rx) = mpsc::sync_channel(QUEUED_PACKETS);
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(move || {
+            let mut summary: Option<synth::SynthesizedAudio> = None;
+            for (index, range) in document.chunks.iter().enumerate() {
+                checkpoint(cancel)?;
+                let (accepted, acknowledgement) = mpsc::sync_channel(1);
+                send(&tx, Message::Begin(index, accepted))?;
+                acknowledgement.recv().map_err(|_| FttsError::Generic(
+                    "document output failed before chunk admission".into(),
+                ))?;
+                checkpoint(cancel)?;
+                let base = summary.as_ref().map_or(0, |audio| audio.frames);
+                let last_progress = std::sync::Mutex::new(None::<std::time::Instant>);
+                let observer = |event| {
+                    if let ftts_core::SynthesisEvent::FrameProgress { frame } = event
+                        && let Ok(mut last) = last_progress.lock()
+                        && last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+                    {
+                        *last = Some(std::time::Instant::now());
+                        let _ = tx.try_send(Message::Progress(base + frame));
+                    }
+                };
+                let mut sink = ChannelSink(tx.clone());
+                let audio = synthesize(&document.text[range.clone()], &mut sink, &observer)
+                    .map_err(|error| error.with_detail(&format!("document chunk {} of {}", index + 1, document.chunks.len())))?;
+                checkpoint(cancel)?;
+                if !audio.stop_reason.is_clean_completion() {
+                    return Err(FttsError::BudgetTimeout(format!(
+                        "document chunk {} of {} ended with {} after {} frames (limit {}); later chunks were not synthesized; reduce --chunk-chars or adjust the generation budget",
+                        index + 1, document.chunks.len(), audio.stop_reason, audio.frames, audio.frame_limit,
+                    )));
+                }
+                // Acknowledgement binds successful synthesis to successful delivery and
+                // per-utterance tail finalization. An output failure drops this sender,
+                // unblocking the producer without starting another chunk.
+                let (accepted, acknowledgement) = mpsc::sync_channel(1);
+                send(&tx, Message::End(index, accepted))?;
+                acknowledgement.recv().map_err(|_| FttsError::Generic(
+                    "document output failed before chunk acknowledgement".into(),
+                ))?;
+                match &mut summary {
+                    None => summary = Some(audio),
+                    Some(summary) => {
+                        summary.frames += audio.frames;
+                        summary.frame_limit += audio.frame_limit;
+                        summary.prepared_token_count += audio.prepared_token_count;
+                    }
+                }
+            }
+            summary.ok_or_else(|| FttsError::Input("document has no speakable chunks".into()))
+        });
+        // Dropping the receiver on any output error wakes every blocked send before join.
+        let delivered = consume_live_output(rx, || cancel.was_tripped(), consume);
+        let produced = producer.join().unwrap_or_else(|_| {
+            Err(FttsError::Generic(
+                "document synthesis thread panicked".into(),
+            ))
+        });
+        delivered.and(produced)
+    })
+}
+
+fn emit_complete(
+    run: &robot::RunContext,
+    emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
+    summary: Option<&synth::SynthesizedAudio>,
+    samples: u64,
+    bytes: u64,
+    format: talk::TalkAudioFormat,
+) -> Result<(), FttsError> {
+    let rate = if format == talk::TalkAudioFormat::Mulaw8Khz {
+        MULAW_SAMPLE_RATE_HZ
+    } else {
+        ftts_core::audio::SAMPLE_RATE_HZ
+    };
+    let mut event = run.event(robot::EventType::RunComplete);
+    event.insert("exit_code".into(), json!(0));
+    event.insert("elapsed_ms".into(), json!(run.elapsed_ms()));
+    event.insert(
+        "frames".into(),
+        json!(summary.map_or(0, |audio| audio.frames)),
+    );
+    event.insert("audio_bytes".into(), json!(bytes));
+    event.insert("samples".into(), json!(samples));
+    event.insert(
+        "duration_ms".into(),
+        json!(samples * 1000 / u64::from(rate)),
+    );
+    if let Some(summary) = summary {
+        event.insert(
+            "prepared_token_count".into(),
+            json!(summary.prepared_token_count),
+        );
+        if let Some(ttfa) = summary.ttfa_audible.or(summary.ttfa) {
+            event.insert(
+                "ttfa_ms".into(),
+                json!(u64::try_from(ttfa.as_millis()).unwrap_or(u64::MAX)),
+            );
+        }
+    }
+    if format == talk::TalkAudioFormat::Mulaw8Khz {
+        event.insert("format".into(), json!("mulaw-8khz"));
+        event.insert("sample_rate_hz".into(), json!(rate));
+    }
+    emit(&Value::Object(event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ftts_core::admission::StopReason;
+    use std::time::Duration;
+
+    fn fake_audio(frames: u64, tokens: usize, stop_reason: StopReason) -> synth::SynthesizedAudio {
+        synth::SynthesizedAudio {
+            language: SynthesisLanguage::English,
+            stop_reason,
+            frame_limit: frames + 16,
+            utterance_start: ftts_core::UtteranceStart::Fresh,
+            normalization: None,
+            seed: 37,
+            sampling_mode: ftts_model_qwen::sampler::SamplingMode::CanonicalGreedy,
+            frames,
+            prepared_token_count: tokens,
+            pcm: Vec::new(),
+            ttfa: Some(Duration::from_millis(11)),
+            ttfa_audible: Some(Duration::from_millis(13)),
+        }
+    }
+
+    /// A broken channel/acknowledgement must fail this test rather than hang the
+    /// workspace gate. On timeout the detached worker is intentionally not joined.
+    fn bounded<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = done.send(work());
+        });
+        let value = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("document producer or chunk acknowledgement did not terminate");
+        worker.join().expect("document test worker panicked");
+        value
+    }
+
+    fn document() -> Document {
+        Document::prepare("abcdef", &NormalizationOptions::default(), 2).unwrap()
+    }
+
+    #[test]
+    fn streams_indexed_chunks_in_order_with_cumulative_counts_and_no_retained_pcm() {
+        let (result, inputs, phases, packets, progress) = bounded(|| {
+            let document = document();
+            let cancel = CancelState::new();
+            let mut inputs = Vec::new();
+            let mut phases = Vec::new();
+            let mut packets = Vec::new();
+            let mut progress = Vec::new();
+            let result = stream_chunks(
+                &document,
+                &cancel,
+                |text, sink, observer| {
+                    assert!(
+                        !sink.retain_pcm(),
+                        "the complete document must never be retained"
+                    );
+                    inputs.push(text.to_owned());
+                    let frames = inputs.len();
+                    let samples =
+                        vec![frames as f32 / 4.0; frames * ftts_core::audio::SAMPLES_PER_FRAME];
+                    sink.deliver(&samples, frames)?;
+                    observer.on_event(ftts_core::SynthesisEvent::FrameProgress {
+                        frame: frames as u64 - 1,
+                    });
+                    Ok(fake_audio(
+                        frames as u64,
+                        text.len(),
+                        StopReason::EndOfSpeech,
+                    ))
+                },
+                |message| {
+                    match message {
+                        Message::Begin(index, accepted) => {
+                            phases.push(("begin", index));
+                            accepted.send(()).expect("producer awaits chunk admission");
+                        }
+                        Message::Packet(samples, frames) => packets.push((samples, frames)),
+                        Message::End(index, accepted) => {
+                            phases.push(("end", index));
+                            accepted
+                                .send(())
+                                .expect("live producer awaits acknowledgement");
+                        }
+                        Message::Progress(frame) => progress.push(frame),
+                    }
+                    Ok(())
+                },
+            );
+            (result, inputs, phases, packets, progress)
+        });
+        let result = result.unwrap();
+        assert_eq!(inputs, ["ab", "cd", "ef"]);
+        assert_eq!(
+            phases,
+            [
+                ("begin", 0),
+                ("end", 0),
+                ("begin", 1),
+                ("end", 1),
+                ("begin", 2),
+                ("end", 2)
+            ]
+        );
+        assert_eq!(progress, [0, 2, 5]);
+        assert_eq!(result.frames, 6);
+        assert_eq!(result.frame_limit, 54);
+        assert_eq!(result.prepared_token_count, 6);
+        assert!(result.pcm.is_empty());
+        assert_eq!(packets.len(), 3);
+        for (index, (samples, frames)) in packets.iter().enumerate() {
+            assert_eq!(*frames, index + 1);
+            assert_eq!(samples.len(), *frames * ftts_core::audio::SAMPLES_PER_FRAME);
+            assert!(samples.iter().all(|sample| *sample == *frames as f32 / 4.0));
+        }
+    }
+
+    #[test]
+    fn trimmed_document_chunks_keep_logical_offsets_and_report_physical_file_size() {
+        let path = std::env::temp_dir().join(format!(
+            "ftts-document-offsets-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let file = fs::File::create_new(&path).unwrap();
+        let writer =
+            ftts_core::audio::WavWriter::new_trimming_tail(file, ftts_core::audio::SAMPLE_RATE_HZ)
+                .unwrap();
+        let mut audio = AudioOutput {
+            sink: AudioSink::Wav(Box::new(writer)),
+            ..AudioOutput::none()
+        };
+        let mut pcm: Vec<_> = (0..24_000)
+            .map(|index| 0.6 * (index as f32 * std::f32::consts::TAU * 200.0 / 24_000.0).sin())
+            .collect();
+        pcm.extend((0..2_400).map(|index| if index % 2 == 0 { 0.02 } else { -0.02 }));
+        pcm.extend(std::iter::repeat_n(1.0e-6, 2_400));
+        let mut logical_bytes = 0;
+        for _ in 0..2 {
+            for packet in pcm.chunks(ftts_core::audio::SAMPLES_PER_FRAME) {
+                let event = audio
+                    .write_packet(packet, &mut io::sink(), "document-offsets", 1)
+                    .unwrap();
+                assert_eq!(event["byte_offset"], logical_bytes);
+                assert_eq!(event["bytes"], packet.len() * 2);
+                assert!(robot::validate_event(&event).is_empty(), "{event}");
+                logical_bytes += (packet.len() * 2) as u64;
+            }
+            finish_chunk_output(&mut audio).unwrap();
+            assert_eq!(audio.byte_offset(), logical_bytes);
+            assert_eq!(audio.samples_written, logical_bytes / 2);
+        }
+        let samples = audio.finish_recording(true).unwrap();
+        assert_eq!(samples, 2 * (pcm.len() as u64 - 2_400));
+        assert!(
+            samples * 2 < logical_bytes,
+            "the fixture must actually trim both tails"
+        );
+        let bytes = fs::read(&path).unwrap();
+        let declared = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        assert_eq!(u64::from(declared), samples * 2);
+        assert_eq!(bytes.len() as u64, 44 + samples * 2);
+    }
+
+    #[test]
+    fn failed_or_truncated_middle_chunk_preserves_delivered_prefix_and_stops_later_work() {
+        for truncated in [false, true] {
+            let (result, inputs, completed, packets) = bounded(move || {
+                let document = document();
+                let cancel = CancelState::new();
+                let mut inputs = Vec::new();
+                let mut completed = Vec::new();
+                let mut packets = 0;
+                let result = stream_chunks(
+                    &document,
+                    &cancel,
+                    |text, sink, _| {
+                        inputs.push(text.to_owned());
+                        sink.deliver(&[0.25; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
+                        if inputs.len() == 2 && !truncated {
+                            return Err(FttsError::Generic("synthetic model failure".into()));
+                        }
+                        let reason = if inputs.len() == 2 {
+                            StopReason::FrameCapReached
+                        } else {
+                            StopReason::EndOfSpeech
+                        };
+                        Ok(fake_audio(1, text.len(), reason))
+                    },
+                    |message| {
+                        match message {
+                            Message::Packet(_, _) => packets += 1,
+                            Message::End(index, accepted) => {
+                                completed.push(index);
+                                accepted.send(()).unwrap();
+                            }
+                            Message::Begin(_, accepted) => {
+                                accepted.send(()).unwrap();
+                            }
+                            Message::Progress(_) => {}
+                        }
+                        Ok(())
+                    },
+                );
+                (result, inputs, completed, packets)
+            });
+            let error = result.err().expect("expected a document failure");
+            assert!(
+                error.to_string().contains("document chunk 2 of 3"),
+                "{error}"
+            );
+            assert_eq!(inputs, ["ab", "cd"]);
+            assert_eq!(
+                completed,
+                [0],
+                "a failed chunk has no successful End acknowledgement"
+            );
+            assert_eq!(
+                packets, 2,
+                "already delivered PCM is retained before the failure"
+            );
+            if truncated {
+                assert!(matches!(error, FttsError::BudgetTimeout(_)));
+            } else {
+                assert!(error.to_string().contains("synthetic model failure"));
+            }
+        }
+    }
+
+    #[test]
+    fn rejecting_chunk_begin_stops_before_model_work_and_preserves_output_failure() {
+        for timed_out in [false, true] {
+            let (result, calls, tripped) = bounded(move || {
+                let document = document();
+                let cancel = CancelState::new();
+                let mut calls = 0;
+                let result = stream_chunks(
+                    &document,
+                    &cancel,
+                    |_text, _sink, _| {
+                        calls += 1;
+                        Ok(fake_audio(1, 2, StopReason::EndOfSpeech))
+                    },
+                    |message| match message {
+                        Message::Begin(index, _accepted) => {
+                            assert_eq!(index, 0);
+                            if timed_out {
+                                Err(FttsError::BudgetTimeout("synthetic output stall".into()))
+                            } else {
+                                Err(FttsError::Generic("synthetic begin sink failure".into()))
+                            }
+                        }
+                        _ => panic!("no model messages may precede a Begin acknowledgement"),
+                    },
+                );
+                (result, calls, cancel.was_tripped())
+            });
+            assert_eq!(
+                calls, 0,
+                "an abandoned begin receipt must not start prefill"
+            );
+            assert!(
+                !tripped,
+                "output failure must not become signal cancellation"
+            );
+            let error = result.err().expect("expected a document failure");
+            if timed_out {
+                assert!(matches!(error, FttsError::BudgetTimeout(_)));
+                assert!(error.to_string().contains("synthetic output stall"));
+            } else {
+                assert!(matches!(error, FttsError::Generic(_)));
+                assert!(error.to_string().contains("synthetic begin sink failure"));
+            }
+        }
+    }
+
+    #[test]
+    fn rejecting_chunk_end_releases_the_ack_waiter_and_never_starts_the_next_chunk() {
+        let (result, inputs, packets) = bounded(|| {
+            let document = document();
+            let cancel = CancelState::new();
+            let mut inputs = Vec::new();
+            let mut packets = 0;
+            let result = stream_chunks(
+                &document,
+                &cancel,
+                |text, sink, _| {
+                    inputs.push(text.to_owned());
+                    sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
+                    Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
+                },
+                |message| match message {
+                    Message::End(index, _accepted) => {
+                        assert_eq!(index, 0);
+                        Err(FttsError::Generic(
+                            "synthetic chunk-end sink failure".into(),
+                        ))
+                    }
+                    Message::Packet(_, _) => {
+                        packets += 1;
+                        Ok(())
+                    }
+                    Message::Begin(_, accepted) => {
+                        accepted.send(()).unwrap();
+                        Ok(())
+                    }
+                    Message::Progress(_) => Ok(()),
+                },
+            );
+            (result, inputs, packets)
+        });
+        assert_eq!(inputs, ["ab"]);
+        assert_eq!(packets, 1);
+        assert!(
+            result
+                .err()
+                .expect("expected a document failure")
+                .to_string()
+                .contains("synthetic chunk-end sink failure")
+        );
+    }
+
+    #[test]
+    fn rejecting_a_packet_drops_queued_acknowledgements_and_preserves_the_sink_error() {
+        let (result, inputs) = bounded(|| {
+            let document = document();
+            let cancel = CancelState::new();
+            let mut inputs = Vec::new();
+            let result = stream_chunks(
+                &document,
+                &cancel,
+                |text, sink, _| {
+                    inputs.push(text.to_owned());
+                    sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
+                    Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
+                },
+                |message| match message {
+                    Message::Packet(_, _) => {
+                        Err(FttsError::Generic("synthetic packet sink failure".into()))
+                    }
+                    Message::End(_, accepted) => {
+                        accepted.send(()).unwrap();
+                        Ok(())
+                    }
+                    Message::Begin(_, accepted) => {
+                        accepted.send(()).unwrap();
+                        Ok(())
+                    }
+                    Message::Progress(_) => Ok(()),
+                },
+            );
+            (result, inputs)
+        });
+        assert_eq!(inputs, ["ab"]);
+        assert!(
+            result
+                .err()
+                .expect("expected a document failure")
+                .to_string()
+                .contains("synthetic packet sink failure")
+        );
+    }
+
+    #[test]
+    fn cancellation_after_an_acknowledged_chunk_stops_before_the_next_synthesis() {
+        let (result, inputs, completed) = bounded(|| {
+            let document = document();
+            let cancel = CancelState::new();
+            let mut inputs = Vec::new();
+            let mut completed = Vec::new();
+            let result = stream_chunks(
+                &document,
+                &cancel,
+                |text, sink, _| {
+                    inputs.push(text.to_owned());
+                    sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
+                    Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
+                },
+                |message| {
+                    match message {
+                        Message::Begin(_, accepted) => accepted.send(()).unwrap(),
+                        Message::End(index, accepted) => {
+                            completed.push(index);
+                            cancel.token.cancel();
+                            accepted.send(()).unwrap();
+                        }
+                        Message::Packet(_, _) | Message::Progress(_) => {}
+                    }
+                    Ok(())
+                },
+            );
+            (result, inputs, completed)
+        });
+        assert_eq!(inputs, ["ab"]);
+        assert_eq!(completed, [0]);
+        assert!(matches!(result, Err(FttsError::Cancelled(_))));
+    }
+
+    fn pronunciation(rules: &[(&str, &str)]) -> NormalizationOptions {
+        NormalizationOptions {
+            mode: NormalizationMode::LocaleAware,
+            pronunciation_lexicon: rules
+                .iter()
+                .map(|(surface, spoken)| ftts_core::PronunciationEntry {
+                    language: "und".into(),
+                    surface: (*surface).into(),
+                    spoken: (*spoken).into(),
+                })
+                .collect(),
+            ..NormalizationOptions::default()
+        }
+    }
+
+    #[test]
+    fn whole_document_normalization_keeps_cross_boundary_pronunciations_non_cascading() {
+        let options = pronunciation(&[("X Y", "spoken"), ("spoken", "WRONG")]);
+        let document = Document::prepare("A X Y B", &options, 4).unwrap();
+        assert_eq!(document.text, "A spoken B");
+        assert!(document.chunks.len() > 1);
+        let reconstructed: String = document
+            .chunks
+            .iter()
+            .map(|range| &document.text[range.clone()])
+            .collect();
+        assert_eq!(reconstructed, "A spoken B");
+        assert!(
+            document
+                .chunks
+                .iter()
+                .all(|range| document.text[range.clone()].chars().count() <= 4)
+        );
+    }
+
+    #[test]
+    fn document_partition_preserves_literal_non_nfc_pronunciation_bytes() {
+        let literal = "Cafe\u{301}";
+        let options = pronunciation(&[("X", literal)]);
+        let document = Document::prepare("X", &options, 3).unwrap();
+        assert_eq!(document.text.as_bytes(), literal.as_bytes());
+        let reconstructed: String = document
+            .chunks
+            .iter()
+            .map(|range| &document.text[range.clone()])
+            .collect();
+        assert_eq!(reconstructed.as_bytes(), literal.as_bytes());
+        assert_ne!(reconstructed, "Café");
+    }
+
+    #[test]
+    fn document_refuses_blank_invalid_and_excessive_chunk_requests() {
+        let normalization = NormalizationOptions::default();
+        for blank in ["", " \t\r\n "] {
+            assert!(matches!(
+                Document::prepare(blank, &normalization, 4),
+                Err(FttsError::Input(_))
+            ));
+        }
+        for size in [0, ftts_core::document::MAX_CHUNK_CHARACTERS + 1] {
+            assert!(matches!(
+                Document::prepare("text", &normalization, size),
+                Err(FttsError::Usage(_))
+            ));
+        }
+        let excessive_chunks = "a".repeat(MAX_DOCUMENT_CHUNKS + 1);
+        assert!(matches!(
+            Document::prepare(&excessive_chunks, &normalization, 1),
+            Err(FttsError::BudgetTimeout(_))
+        ));
+    }
+
+    #[test]
+    fn document_bounds_both_input_and_pronunciation_expansion() {
+        let maximum = "a".repeat(MAX_DOCUMENT_BYTES);
+        let document = Document::prepare(
+            &maximum,
+            &NormalizationOptions::default(),
+            ftts_core::document::MAX_CHUNK_CHARACTERS,
+        )
+        .expect("the exact byte limit remains accepted");
+        assert_eq!(document.text.len(), MAX_DOCUMENT_BYTES);
+        drop(document);
+        let mut oversized = maximum;
+        oversized.push('a');
+        assert!(matches!(
+            Document::prepare(&oversized, &NormalizationOptions::default(), 4_000),
+            Err(FttsError::BudgetTimeout(_))
+        ));
+        let options = pronunciation(&[("X", &oversized)]);
+        assert!(matches!(
+            Document::prepare("X", &options, 4_000),
+            Err(FttsError::BudgetTimeout(_))
+        ));
+    }
+
+    #[test]
+    fn input_reader_stops_after_the_limit_probe_and_counts_utf8_bytes() {
+        struct CountingInput {
+            consumed: usize,
+        }
+        impl std::io::Read for CountingInput {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                // A producer with no EOF must still be refused at limit + 1.
+                output.fill(b'a');
+                self.consumed += output.len();
+                Ok(output.len())
+            }
+        }
+        for limit in [0, 1, 4, 17] {
+            let mut input = CountingInput { consumed: 0 };
+            let outcome = super::super::read_utf8(&mut input, "synthetic input", limit);
+            assert!(matches!(outcome, Err(FttsError::BudgetTimeout(_))));
+            assert_eq!(
+                input.consumed,
+                limit + 1,
+                "the reader must not drain an unbounded producer"
+            );
+        }
+        let mut exact = std::io::Cursor::new("é".as_bytes());
+        assert_eq!(
+            super::super::read_utf8(&mut exact, "UTF-8 input", 2).unwrap(),
+            "é"
+        );
+        let mut over = std::io::Cursor::new("é".as_bytes());
+        assert!(matches!(
+            super::super::read_utf8(&mut over, "UTF-8 input", 1),
+            Err(FttsError::BudgetTimeout(_))
+        ));
+        let mut invalid = std::io::Cursor::new([0xff]);
+        assert!(matches!(
+            super::super::read_utf8(&mut invalid, "invalid input", 1),
+            Err(FttsError::Input(_))
+        ));
+    }
+}

@@ -1,4 +1,4 @@
-//! Exercise the real raw-output CLI with a registered loopback resident and no checkpoint.
+//! Exercise real CLI delivery with a registered loopback resident and no checkpoint.
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -108,6 +108,138 @@ fn register_fixture(label: &str, math_mode: &str) -> Fixture {
         state,
         voice,
         listener,
+    }
+}
+
+#[test]
+fn document_check_normalizes_and_partitions_a_large_utf8_file_without_loading_or_output() {
+    let Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    } = register_fixture("document-check", "fast");
+    // X Y crosses the 32-character cut in the original input. Its replacement must
+    // happen before partitioning, must not cascade through spoken=WRONG, and must
+    // share the document's NFC pass for the decomposed accent in the original text.
+    let prefix = format!("{} ", "文".repeat(30));
+    let input = format!("{prefix}X Y Cafe\u{301}.\n\n").repeat(650);
+    let expected = format!("{prefix}spoken Café.\n\n").repeat(650);
+    assert!(
+        input.len() > 65_536,
+        "exercise the document-only input limit"
+    );
+    let input_path = root.join("document.txt");
+    let output_path = root.join("must-not-create").join("document.wav");
+    let trace_path = root.join("must-not-create-trace");
+    fs::write(&input_path, input).unwrap();
+
+    for chunk_characters in [None, Some(32_u64)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ftts"));
+        command
+            .args(["--normalize", "locale-aware", "--trace"])
+            .arg(&trace_path)
+            .args(["say", "--robot", "--document", "--check", "--model"])
+            .arg(&model)
+            .arg("--voice")
+            .arg(&voice)
+            .arg("--file")
+            .arg(&input_path)
+            .args(["--pronounce", "X Y=spoken", "--pronounce", "spoken=WRONG"])
+            .env("FTTS_RESIDENT_DIR", &state)
+            .env("FTTS_NO_RESIDENT", "0")
+            .env_remove("FTTS_MEMORY_BUDGET_MB")
+            .env_remove("FTTS_MAX_FRAMES")
+            .env("FTTS_RESIDENT_CLIENT_TIMEOUT_SECS", "1")
+            .env("FTTS_RESIDENT_SPAWN_WAIT_SECS", "1")
+            .stdin(Stdio::null());
+        if let Some(limit) = chunk_characters {
+            command
+                .arg("--chunk-chars")
+                .arg(limit.to_string())
+                .arg("--output")
+                .arg(&output_path);
+        }
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "--document --check must work with unhydratable fixture weights: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let records: Vec<Value> = String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let check = records
+            .iter()
+            .find(|event| event["event"] == "check_complete")
+            .expect("document preflight receipt");
+        let document = &check["admission"]["document"];
+        let limit = chunk_characters.unwrap_or(500);
+        assert_eq!(check["normalize"], "locale-aware");
+        assert_eq!(check["admission"]["status"], "accepted");
+        assert_eq!(document["chunk_characters"], limit);
+        assert_eq!(document["text_bytes"], expected.len());
+        assert_eq!(document["text_characters"], expected.chars().count());
+        let chunks = document["chunks"].as_u64().unwrap();
+        assert!(chunks > 1);
+        assert!(chunks * limit >= u64::try_from(expected.chars().count()).unwrap());
+        let prepared = records
+            .iter()
+            .find(|event| event["event"] == "text_prepared")
+            .expect("whole-document preparation receipt");
+        assert_eq!(prepared["normalize"], "locale-aware");
+        assert_eq!(prepared["char_count"], expected.chars().count());
+        assert!(records.iter().all(|event| {
+            event["event"] != "audio_chunk"
+                && event["event"] != "frame"
+                && !(event["event"] == "stage"
+                    && matches!(
+                        event["name"].as_str(),
+                        Some("load" | "synthesis" | "output")
+                    ))
+        }));
+        let complete = records.last().expect("preflight completion");
+        assert_eq!(complete["event"], "run_complete");
+        assert_eq!(complete["audio_bytes"], 0);
+        assert_eq!(complete["samples"], 0);
+        assert!(!output_path.parent().unwrap().exists());
+        assert!(!trace_path.exists());
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn document_chunk_flags_fail_before_reading_input_or_loading_a_model() {
+    let Fixture { root, model, .. } = register_fixture("document-flags", "fast");
+    let absent_input = root.join("must-not-read.txt");
+    for flags in [
+        vec!["--chunk-chars", "32"],
+        vec!["--document", "--chunk-chars", "31"],
+        vec!["--document", "--chunk-chars", "4001"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_ftts"))
+            .args(["say", "--robot", "--check", "--model"])
+            .arg(&model)
+            .arg("--file")
+            .arg(&absent_input)
+            .args(&flags)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{flags:?}");
+        assert!(
+            result.stdout.is_empty(),
+            "argument errors precede run_start"
+        );
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains("--chunk-chars") || error.contains("--document"));
     }
 }
 
@@ -441,7 +573,7 @@ fn reap_by(child: &mut std::process::Child, expected_code: i32, limit: Duration)
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("stalled raw stream did not exit with {expected_code} within {limit:?}");
+            panic!("stalled synthesis did not exit with {expected_code} within {limit:?}");
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -509,6 +641,201 @@ fn first_signal_cancels_unfinished_raw_stdin_before_model_lookup() {
         );
         assert_eq!(records.last().unwrap()["kind"], "cancelled");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn first_signal_cancels_unfinished_file_stdin_before_model_lookup() {
+    for text_args in [vec!["-"], vec!["--file", "-"]] {
+        let (reader, events) = std::io::pipe().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+            .args(["say", "--robot", "--no-resident", "--check"])
+            .args(text_args)
+            .stdin(Stdio::piped())
+            .stdout(events)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let events = read_run_start(reader, &mut child);
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"partial text")
+            .unwrap();
+        // The writer stays open: EOF must not be what releases the input reader.
+        cancel_and_reap(&mut child);
+        let output = child.wait_with_output().unwrap();
+        let errors: Vec<Value> = String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["event"], "run_error");
+        assert_eq!(errors[0]["kind"], "cancelled");
+        assert!(events.lines().all(|line| {
+            serde_json::from_str::<Value>(&line.unwrap()).unwrap()["event"] != "run_complete"
+        }));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn first_signal_survives_unread_file_progress_and_terminal_pipes() {
+    for terminal_error in [false, true] {
+        unread_file_events(terminal_error, true);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unread_file_progress_and_terminal_pipes_time_out_without_a_signal() {
+    for terminal_error in [false, true] {
+        unread_file_events(terminal_error, false);
+    }
+}
+
+#[cfg(unix)]
+fn unread_file_events(terminal_error: bool, interrupt: bool) {
+    let Fixture { model, voice, .. } = register_fixture("file-events", "fast");
+    let (reader, progress) = std::io::pipe().unwrap();
+    let (errors, terminal) = std::io::pipe().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args(["say", "--robot", "--no-resident", "--check", "--model"])
+        .arg(model)
+        .arg("--voice")
+        .arg(voice)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(progress.try_clone().unwrap())
+        .stderr(terminal.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let reader = read_run_start(reader, &mut child);
+    // Wait for input before saturating the selected output. A valid explicit
+    // model directory guarantees another progress event after nonempty text.
+    fill_pipe(if terminal_error { &terminal } else { &progress });
+    let mut input = child.stdin.take().unwrap();
+    if !terminal_error {
+        input.write_all(b"hello").unwrap();
+    }
+    // Empty input produces a terminal run_error; nonempty input resumes progress.
+    drop(input);
+    if interrupt {
+        cancel_and_reap(&mut child);
+    } else {
+        reap_by(&mut child, 5, Duration::from_secs(8));
+    }
+    // Both readers and writers remain live until after exit. Closing an endpoint
+    // would mask the stall by turning it into BrokenPipe or EOF.
+    drop((reader, errors, progress, terminal));
+}
+
+#[cfg(unix)]
+#[test]
+fn first_signal_finalizes_a_partial_wav_when_file_progress_stalls() {
+    let Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    } = register_fixture("file-progress", "fast");
+    let wav = root.join("partial.wav");
+    let error_path = root.join("errors.ndjson");
+    let (reader, progress) = std::io::pipe().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args([
+            "--math-mode",
+            "fast",
+            "say",
+            "--robot",
+            "--packet-frames",
+            "2",
+            "--model",
+        ])
+        .arg(model)
+        .arg("--voice")
+        .arg(voice)
+        .arg("--output")
+        .arg(&wav)
+        .arg(TEXT)
+        .env("FTTS_RESIDENT_DIR", state)
+        .env("FTTS_NO_RESIDENT", "0")
+        .env("FTTS_TRIM_TAIL", "0")
+        .stdin(Stdio::null())
+        .stdout(progress.try_clone().unwrap())
+        .stderr(fs::File::create(&error_path).unwrap())
+        .spawn()
+        .unwrap();
+    let mut reader = read_run_start(reader, &mut child);
+    let (mut stream, _) = receive_request(listener);
+    write_line(
+        &mut stream,
+        json!({"stream": true, "language": "english", "math_mode": "fast"}),
+    );
+    write_line(&mut stream, json!({"packet_frames": FIRST_FRAMES}));
+    stream
+        .write_all(
+            &1.0_f32
+                .to_le_bytes()
+                .repeat(FIRST_FRAMES * SAMPLES_PER_FRAME),
+        )
+        .unwrap();
+    let mut saw_chunk = false;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let event: Value = serde_json::from_str(&line).unwrap();
+        saw_chunk |= event["event"] == "audio_chunk";
+        // The first packet's frame progress follows its audio receipt. Drain
+        // both before stalling, so the next packet can reach the file writer.
+        if saw_chunk && event["event"] == "frame" {
+            break;
+        }
+    }
+    fill_pipe(&progress);
+    write_line(&mut stream, json!({"packet_frames": 1}));
+    stream
+        .write_all(&(-1.0_f32).to_le_bytes().repeat(SAMPLES_PER_FRAME))
+        .unwrap();
+    let expected_pcm_bytes = 3 * SAMPLES_PER_FRAME * 2;
+    let deadline = Instant::now() + DEADLINE;
+    while fs::metadata(&wav).unwrap().len() < (44 + expected_pcm_bytes) as u64 {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("file delivery did not commit its second packet");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    cancel_and_reap(&mut child);
+    let bytes = fs::read(&wav).unwrap();
+    assert_eq!(bytes.len(), 44 + expected_pcm_bytes);
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
+        bytes.len() - 8
+    );
+    assert_eq!(
+        u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize,
+        expected_pcm_bytes
+    );
+    let errors = fs::read_to_string(error_path).unwrap();
+    let events: Vec<Value> = errors
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["kind"], "cancelled");
+    assert!(
+        events[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("partial WAV")
+    );
+    drop((reader, progress));
 }
 
 #[cfg(unix)]
