@@ -69,8 +69,8 @@ use ftts_model_qwen::tokenizer::QwenTokenizer;
 const PACKET_FRAMES: usize = 1;
 /// Retry pending finish controls even when no further client operations arrive.
 const ROUTER_POLL: Duration = Duration::from_millis(10);
-/// Audio packets in flight between the codec worker and writer: 80 ms native PCM
-/// packets or 20 ms mu-law packets. Both formats have bounded delivery lead.
+/// Decoded packets awaiting the PCM writer. Barge-in discards packets that have
+/// not started their write, independently of how full this queue is.
 const PCM_QUEUE_PACKETS: usize = 32;
 /// Event-line queue to the stdout owner.
 const EVENT_QUEUE_LINES: usize = 256;
@@ -138,6 +138,7 @@ enum PcmJob {
         context: String,
         utterance: u64,
         packet: AudioPacket,
+        cancellation: CancellationToken,
         /// Start clock carried only by the first packet; the writer measures delivery.
         utterance_started: Option<Instant>,
     },
@@ -442,6 +443,20 @@ pub(crate) enum UtteranceOutcome {
     Failed(String),
 }
 
+impl UtteranceOutcome {
+    /// Generation can reach EOS before a client interrupts delivery. The router
+    /// serializes cancellation with the terminal receipt, after the PCM fence.
+    fn at_receipt(self, state: Option<&ActiveUtterance>) -> Self {
+        if matches!(self, Self::Complete { .. })
+            && state.is_some_and(|active| active.cancellation.is_cancelled())
+        {
+            Self::Cancelled
+        } else {
+            self
+        }
+    }
+}
+
 /// Router inbox: stdin ops, synthesis-thread completions, and SIGINT strikes share one
 /// queue.
 pub(crate) enum RouterIn {
@@ -550,6 +565,7 @@ impl QueueSink {
                     context: self.context.clone(),
                     utterance: self.utterance,
                     packet,
+                    cancellation: self.cancellation.clone(),
                     utterance_started,
                 },
                 || self.cancellation.is_cancelled(),
@@ -561,8 +577,9 @@ impl QueueSink {
     }
 }
 
-/// Drain already-accepted PCM even after request cancellation. A failed fence is a
-/// session fault: it cannot produce a cancelled receipt or admit another utterance.
+/// Settle the writer after generation ends. Before acknowledging this fence it
+/// finishes any in-progress packet and discards queued packets of a cancelled
+/// utterance. A failed fence cannot authorize a receipt or a new utterance.
 fn drain_pcm(queue: &SyncSender<PcmJob>, transport: &Transport) -> Result<(), TransportError> {
     let (fence_tx, fence_rx) = sync_channel(1);
     let deadline = transport.deadline();
@@ -884,6 +901,7 @@ fn pcm_writer_loop(
             context,
             utterance,
             packet,
+            cancellation,
             utterance_started,
         } = job
         else {
@@ -897,6 +915,12 @@ fn pcm_writer_loop(
             }
             continue;
         };
+        // Only this thread writes audio. Once a packet enters the writer its
+        // write, flush and accounting must complete even if barge-in arrives.
+        // All later packets of the interrupted utterance stop at this boundary.
+        if cancellation.is_cancelled() {
+            continue;
+        }
         let mut pcm_bytes = Vec::new();
         let (bytes, frames, output_samples) = match &packet {
             AudioPacket::Pcm { samples, frames } => {
@@ -1194,7 +1218,7 @@ pub(crate) fn run_talk_with_conditioning(
                 // No engine consumes further controls after synthesis returns. Close
                 // the feed before PCM drain so later appends are refused immediately.
                 drop(job.feed_rx);
-                // Even a cancelled synthesis must settle already-accepted PCM. A
+                // Even a cancelled synthesis must fence the PCM writer. A
                 // transport fault outranks cancellation and MUST NOT post Done.
                 if drain_pcm(&pcm_tx_synth, &synth_transport).is_err() {
                     return;
@@ -1452,11 +1476,12 @@ fn route(
                 utterance,
                 outcome,
             } => {
+                let state = active.take();
+                let outcome = outcome.at_receipt(state.as_ref());
                 let interrupted = matches!(
                     &outcome,
                     UtteranceOutcome::Cancelled | UtteranceOutcome::Failed(_)
                 );
-                let state = active.take();
                 report_unconsumed_text(sid, state.as_ref(), &outcome, events, next_seq)?;
                 let receipt = finish_utterance(
                     sid,
@@ -2332,6 +2357,7 @@ fn settle_utterance(
             && context == state.context
             && utterance == state.utterance
         {
+            let outcome = outcome.at_receipt(Some(state));
             report_unconsumed_text(sid, Some(state), &outcome, events, next_seq)?;
             let receipt = finish_utterance(
                 sid,
@@ -3767,6 +3793,7 @@ mod tests {
                 samples: vec![0.5, -0.5],
                 frames: 1,
             },
+            cancellation: CancellationToken::new(),
             utterance_started: Some(Instant::now()),
         }
     }
@@ -4142,6 +4169,127 @@ mod tests {
 
         drop(pcm_tx);
         transport.join_worker(writer, "test PCM writer").unwrap();
+    }
+
+    #[test]
+    fn barge_in_discards_a_full_audio_backlog_at_the_next_wire_packet_boundary() {
+        struct InterruptOnFlush {
+            output: CapturedPackets,
+            interrupt: CancellationToken,
+        }
+
+        impl Write for InterruptOnFlush {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.output.write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                // Barge-in while the first packet is in flight. It counts as
+                // delivered; every other packet waiting from this turn does not.
+                self.interrupt.cancel();
+                self.output.flush()
+            }
+        }
+
+        for (format, bytes, duration_ms, whole_frames) in [
+            (TalkAudioFormat::S16le, 3840_u64, 80, 1),
+            (TalkAudioFormat::Mulaw8Khz, 160, 20, 0),
+        ] {
+            let packet = || match format {
+                TalkAudioFormat::S16le => AudioPacket::Pcm {
+                    samples: vec![0.5; ftts_core::audio::SAMPLES_PER_FRAME],
+                    frames: 1,
+                },
+                TalkAudioFormat::Mulaw8Khz => AudioPacket::Mulaw {
+                    bytes: [0x80; MULAW_FRAME_SAMPLES],
+                    samples: MULAW_FRAME_SAMPLES,
+                },
+            };
+            let transport = Transport::new(Duration::from_secs(5));
+            let (events, event_rx) = test_events(&transport, PCM_QUEUE_PACKETS + 2);
+            let (pcm_tx, pcm_rx) = sync_channel(PCM_QUEUE_PACKETS);
+            let mut sink = QueueSink {
+                queue: pcm_tx.clone(),
+                context: "test".to_owned(),
+                utterance: 0,
+                started: Instant::now(),
+                first_sent: false,
+                cancellation: CancellationToken::new(),
+                transport: transport.clone(),
+            };
+            for _ in 0..PCM_QUEUE_PACKETS {
+                sink.send_packet(packet()).unwrap();
+            }
+
+            let captured = CapturedPackets::default();
+            let output = InterruptOnFlush {
+                output: captured.clone(),
+                interrupt: sink.cancellation.clone(),
+            };
+            let ledger = Arc::new(DeliveryLedger::default());
+            let writer_ledger = Arc::clone(&ledger);
+            let writer = transport.spawn_worker("test PCM writer", move || {
+                pcm_writer_loop(
+                    output,
+                    pcm_rx,
+                    events,
+                    writer_ledger,
+                    Arc::new(AtomicU64::new(0)),
+                    "test-session".to_owned(),
+                )
+            });
+            drain_pcm(&pcm_tx, &transport).unwrap();
+            assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), bytes);
+            assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), whole_frames);
+            assert_eq!(ledger.utterance_audio_ms.load(Ordering::Relaxed), duration_ms);
+            assert_eq!(ledger.utterance_text_frames.load(Ordering::Relaxed), 1);
+            let first = event_rx.try_recv().unwrap();
+            assert_eq!(first["byte_offset"], 0);
+            assert_eq!(first["bytes"], bytes);
+            assert!(event_rx.try_recv().is_err());
+
+            // Reuse the channel; the old token must not affect a fresh turn.
+            sink.cancellation = CancellationToken::new();
+            sink.utterance = 1;
+            sink.first_sent = false;
+            sink.send_packet(packet()).unwrap();
+            drain_pcm(&pcm_tx, &transport).unwrap();
+            let next = event_rx.try_recv().unwrap();
+            assert_eq!(next["byte_offset"], bytes);
+            assert_eq!(next["frame_index"], 0);
+            assert_eq!(next["utterance"], 1);
+            if format == TalkAudioFormat::Mulaw8Khz {
+                assert_eq!(next["sample_index"], 0);
+            }
+            assert_eq!(captured.packets.lock().unwrap().len(), 2);
+            assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), 2 * bytes);
+            drop(sink);
+            drop(pcm_tx);
+            transport.join_worker(writer, "test PCM writer").unwrap();
+        }
+    }
+
+    #[test]
+    fn client_cancel_before_the_terminal_receipt_wins_over_eos_but_preserves_failures() {
+        let (active, _feed) = active_with_feed();
+        let completed = || UtteranceOutcome::Complete {
+            frames: 4,
+            ttfa_ms: None,
+            elapsed_ms: 1,
+        };
+        assert!(matches!(
+            completed().at_receipt(Some(&active)),
+            UtteranceOutcome::Complete { .. }
+        ));
+        active.cancellation.cancel();
+        assert!(matches!(
+            completed().at_receipt(Some(&active)),
+            UtteranceOutcome::Cancelled
+        ));
+        assert!(matches!(
+            UtteranceOutcome::Failed("codec error".into()).at_receipt(Some(&active)),
+            UtteranceOutcome::Failed(_)
+        ));
     }
 
     #[test]
