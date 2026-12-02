@@ -22,7 +22,7 @@ pub mod transcript;
 
 pub use batching::PreparedBatchRequest;
 pub use language::SynthesisLanguage;
-pub use pcm::{CodecDecoder, PcmSynthesisResult};
+pub use pcm::{CodecDecoder, PcmSynthesisResult, PreparedPcmBatchRequest};
 
 use std::{
     env, fmt,
@@ -1416,15 +1416,7 @@ impl TtsEngine {
         let _admission = self.acquire_synthesis_admission(observer)?;
         // The consumer releases codec state before the engine's single-owner lease.
         let mut consumer = pcm::ConsumerGuard::new(consumer);
-        let mut policy = self.config.admission;
-        policy.ring_buffer_bytes = policy
-            .ring_buffer_bytes
-            .checked_add(consumer.buffer_bytes())
-            .ok_or(EngineError::ResourceAdmission(
-                admission::AdmissionRejection::Overflow {
-                    term: "codec packet buffers",
-                },
-            ))?;
+        let policy = consumer.admission_policy(self.config.admission)?;
         let check_cancellation = || {
             cancellation.checkpoint().inspect_err(|_| {
                 observer.on_event(SynthesisEvent::Health {

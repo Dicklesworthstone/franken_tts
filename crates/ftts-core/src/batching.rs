@@ -871,6 +871,23 @@ impl TtsEngine {
         config: BatchSchedulerConfig,
         mut consume_frame: impl FnMut(usize, CodeFrame) -> Result<(), GenerationError>,
     ) -> Result<Vec<Result<SynthesisResult, EngineError>>, EngineError> {
+        let callback = std::cell::RefCell::new(&mut consume_frame);
+        let requests = requests.into_iter().enumerate().map(|(index, request)| {
+            let callback = &callback;
+            (
+                request,
+                Ok(move |frame| callback.borrow_mut()(index, frame)),
+            )
+        });
+        self.run_prepared_batch(requests, config, |result, _| result)
+    }
+
+    pub(super) fn run_prepared_batch<G: FrameGenerator, C: crate::pcm::FrameConsumer, R>(
+        &self,
+        requests: impl ExactSizeIterator<Item = (PreparedBatchRequest<G>, Result<C, EngineError>)>,
+        config: BatchSchedulerConfig,
+        finish: impl Fn(SynthesisResult, &C) -> R,
+    ) -> Result<Vec<Result<R, EngineError>>, EngineError> {
         if config.max_admitted_streams == 0 {
             return Err(EngineError::InvalidConfiguration(
                 "batch max_admitted_streams must be greater than zero",
@@ -895,10 +912,9 @@ impl TtsEngine {
         let _lease = self.acquire_synthesis_admission(&|_| {})?;
         // Keep owned generators in a local declared after the lease, so even
         // aggregate-preflight refusal drops them before releasing ownership.
-        let pending_requests = requests;
+        let pending_requests: Vec<_> = requests.collect();
         let count = pending_requests.len();
-        let mut results: Vec<Option<Result<SynthesisResult, EngineError>>> =
-            (0..count).map(|_| None).collect();
+        let mut results: Vec<Option<Result<R, EngineError>>> = (0..count).map(|_| None).collect();
         let mut admissions = Vec::with_capacity(count);
         let mut shared_weights = 0_u64;
         let mut private_bytes = 0_u64;
@@ -907,10 +923,12 @@ impl TtsEngine {
                 term: "aggregate batch reservation",
             })
         };
-        for (index, request) in pending_requests.iter().enumerate() {
+        for (index, (request, consumer)) in pending_requests.iter().enumerate() {
             let admitted = request.cancellation.checkpoint().and_then(|()| {
+                let consumer = consumer.as_ref().map_err(Clone::clone)?;
+                let policy = consumer.admission_policy(self.config.admission)?;
                 BatchAdmission::new(
-                    self.config.admission,
+                    policy,
                     &request.generator,
                     &request.prepared,
                     UtteranceStart::Fresh,
@@ -947,11 +965,13 @@ impl TtsEngine {
 
         let mut scheduler =
             ContinuousBatchScheduler::with_admission_policy(config, self.config.admission);
-        let mut live: Vec<Option<BatchProgress>> = (0..count).map(|_| None).collect();
-        for (index, (request, admission)) in
+        let mut live: Vec<Option<(BatchProgress, C)>> = (0..count).map(|_| None).collect();
+        for (index, ((request, consumer), admission)) in
             pending_requests.into_iter().zip(admissions).enumerate()
         {
-            let Some(admission) = admission else { continue };
+            let (Some(admission), Ok(mut consumer)) = (admission, consumer) else {
+                continue;
+            };
             let PreparedBatchRequest {
                 prepared,
                 generator,
@@ -983,17 +1003,21 @@ impl TtsEngine {
                 prepared_token_count: prepared.token_ids.len(),
                 normalization: prepared.normalization_trace.summary(),
             };
-            if let Err(error) = progress.checkpoint(self) {
+            let checkpoint = || progress.checkpoint(self);
+            if let Err(error) = checkpoint()
+                .and_then(|()| consumer.begin(&checkpoint))
+                .and_then(|()| checkpoint())
+            {
                 retire_batch_request(&mut scheduler, id);
                 results[index] = Some(Err(error));
             } else {
-                live[index] = Some(progress);
+                live[index] = Some((progress, consumer));
             }
         }
 
         while live.iter().any(Option::is_some) {
             for (index, slot) in live.iter_mut().enumerate() {
-                if let Some(progress) = slot.as_ref()
+                if let Some((progress, _)) = slot.as_ref()
                     && let Err(error) = progress.checkpoint(self)
                 {
                     retire_batch_request(&mut scheduler, progress.id);
@@ -1013,7 +1037,7 @@ impl TtsEngine {
                 ))),
             };
             for (index, slot) in live.iter_mut().enumerate() {
-                let Some(mut progress) = slot.take() else {
+                let Some((mut progress, mut consumer)) = slot.take() else {
                     continue;
                 };
                 let outcome = (|| {
@@ -1029,11 +1053,11 @@ impl TtsEngine {
                     })?;
                     for frame in frames {
                         progress.checkpoint(self)?;
-                        let delivery = consume_frame(index, frame);
+                        let delivery = consumer.consume(frame, &|| progress.checkpoint(self));
                         // Cancellation/expiry has the same priority as after a model
                         // step. Late delivery cannot extend its own deadline.
                         progress.checkpoint(self)?;
-                        delivery.map_err(EngineError::Generation)?;
+                        delivery?;
                         progress.delivered_frames += 1;
                     }
                     match scheduler.stream_status(progress.id) {
@@ -1056,9 +1080,15 @@ impl TtsEngine {
                 match outcome {
                     Ok(Some(reason)) => {
                         retire_batch_request(&mut scheduler, progress.id);
-                        results[index] = Some(Ok(progress.complete(reason)));
+                        let checkpoint = || progress.checkpoint(self);
+                        let flushed = consumer.flush(&checkpoint);
+                        results[index] = Some(
+                            checkpoint()
+                                .and(flushed)
+                                .map(|()| finish(progress.complete(reason), &consumer)),
+                        );
                     }
-                    Ok(None) => *slot = Some(progress),
+                    Ok(None) => *slot = Some((progress, consumer)),
                     Err(error) => {
                         retire_batch_request(&mut scheduler, progress.id);
                         results[index] = Some(Err(error));

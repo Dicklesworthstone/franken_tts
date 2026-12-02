@@ -97,7 +97,68 @@ pub struct PcmSynthesisResult {
     pub sample_count: u64,
 }
 
+/// A prepared generator paired with its own decoder and bounded packet schedule.
+/// For ICL synthesis the generator and decoder must use the same reference codes.
+pub struct PreparedPcmBatchRequest<'a, G: FrameGenerator> {
+    pub request: crate::PreparedBatchRequest<G>,
+    pub decoder: &'a mut dyn CodecDecoder,
+    pub packet_frames: usize,
+}
+
 impl TtsEngine {
+    /// Decode a prepared generator cohort to independent streams of mono 24 kHz PCM.
+    ///
+    /// The callback receives the original request index, borrowed samples, and the
+    /// number of codec frames in the packet. Its backpressure applies to the batch.
+    /// Each request has its own decoder history and packet size. EOS and frame caps
+    /// flush its partial packet. Errors and cancellation discard its pending packet.
+    /// Successful rows report only samples acknowledged by the callback.
+    ///
+    /// Admission includes each row's packet storage and declared decoder scratch
+    /// before any prefill or codec initialization. Configure persistent codec
+    /// state and shared weights through the engine's admission policy. See
+    /// [`Self::synthesize_prepared_batch_to`] for deadlines and resource bounds.
+    ///
+    /// ```no_run
+    /// use ftts_core::{CodecDecoder, EngineError, FrameGenerator, GenerationError,
+    ///     PcmSynthesisResult, PreparedBatchRequest, PreparedPcmBatchRequest, TtsEngine};
+    ///
+    /// fn render_pair<G: FrameGenerator>(
+    ///     engine: &TtsEngine,
+    ///     requests: [PreparedBatchRequest<G>; 2],
+    ///     decoders: [&mut dyn CodecDecoder; 2],
+    ///     write: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
+    /// ) -> Result<Vec<Result<PcmSynthesisResult, EngineError>>, EngineError> {
+    ///     let rows = requests.into_iter().zip(decoders).map(|(request, decoder)| {
+    ///         PreparedPcmBatchRequest { request, decoder, packet_frames: 2 }
+    ///     }).collect();
+    ///     engine.synthesize_prepared_pcm_batch_to(rows, Default::default(), write)
+    /// }
+    /// ```
+    pub fn synthesize_prepared_pcm_batch_to<G: FrameGenerator>(
+        &self,
+        requests: Vec<PreparedPcmBatchRequest<'_, G>>,
+        config: crate::batching::BatchSchedulerConfig,
+        consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
+    ) -> Result<Vec<Result<PcmSynthesisResult, EngineError>>, EngineError> {
+        let callback = std::cell::RefCell::new(consume_pcm);
+        let requests = requests.into_iter().enumerate().map(|(index, row)| {
+            let callback = &callback;
+            let consumer = PcmConsumer::new(
+                row.decoder,
+                row.packet_frames,
+                &|_| {},
+                move |pcm, frames| callback.borrow_mut()(index, pcm, frames),
+            );
+            (row.request, consumer)
+        });
+        self.run_prepared_batch(requests, config, |synthesis, consumer| PcmSynthesisResult {
+            synthesis,
+            sample_count: consumer.sample_count,
+            packet_count: consumer.packet_count,
+        })
+    }
+
     /// Synthesize directly to a blocking PCM consumer with bounded packet storage.
     ///
     /// `packet_frames` must be in `1..=MAX_CODEC_PACKET_FRAMES`; one, two and four
@@ -154,6 +215,21 @@ pub(super) trait FrameConsumer {
         0
     }
 
+    fn admission_policy(
+        &self,
+        mut policy: crate::admission::AdmissionPolicy,
+    ) -> Result<crate::admission::AdmissionPolicy, EngineError> {
+        policy.ring_buffer_bytes = policy
+            .ring_buffer_bytes
+            .checked_add(self.buffer_bytes())
+            .ok_or(EngineError::ResourceAdmission(
+                crate::admission::AdmissionRejection::Overflow {
+                    term: "codec packet buffers",
+                },
+            ))?;
+        Ok(policy)
+    }
+
     fn begin(
         &mut self,
         _checkpoint: &dyn Fn() -> Result<(), EngineError>,
@@ -196,8 +272,11 @@ impl<'a> ConsumerGuard<'a> {
         Self { consumer }
     }
 
-    pub(super) fn buffer_bytes(&self) -> u64 {
-        self.consumer.buffer_bytes()
+    pub(super) fn admission_policy(
+        &self,
+        policy: crate::admission::AdmissionPolicy,
+    ) -> Result<crate::admission::AdmissionPolicy, EngineError> {
+        self.consumer.admission_policy(policy)
     }
 
     pub(super) fn begin(
@@ -384,13 +463,23 @@ impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>> FrameConsumer for P
     }
 
     fn end(&mut self) {
-        if self.started {
-            self.started = false;
+        self.end_decoder();
+    }
+}
+
+// Owned by a live batch row or by the singleton facade. End even after a
+// partial begin or a callback unwind, while its engine lease is still held.
+impl<F> Drop for PcmConsumer<'_, F> {
+    fn drop(&mut self) {
+        self.end_decoder();
+    }
+}
+
+impl<F> PcmConsumer<'_, F> {
+    fn end_decoder(&mut self) {
+        if std::mem::take(&mut self.started) {
             self.decoder.end_utterance();
         }
-        self.codes.clear();
-        self.pcm.clear();
-        self.buffered_frames = 0;
     }
 }
 
@@ -631,6 +720,144 @@ mod tests {
             None,
             sink,
         )
+    }
+
+    fn batch_row(
+        decoder: &mut Decoder,
+        total: usize,
+        packet_frames: usize,
+    ) -> PreparedPcmBatchRequest<'_, Generator> {
+        PreparedPcmBatchRequest {
+            request: crate::PreparedBatchRequest {
+                prepared: Preparer::default()
+                    .prepare("test", &Default::default())
+                    .unwrap(),
+                generator: Generator::new(total),
+                cancellation: CancellationToken::new(),
+            },
+            decoder,
+            packet_frames,
+        }
+    }
+
+    #[test]
+    fn pcm_batch_matches_singletons_through_eos_and_frame_caps() {
+        let engine = TtsEngine::new(config(5)).unwrap();
+        let cases = [(3, 2), (8, 4), (0, 1)];
+        let mut decoders = cases.map(|_| Decoder::default());
+        let requests = decoders
+            .iter_mut()
+            .zip(cases)
+            .map(|(decoder, (total, packet))| batch_row(decoder, total, packet))
+            .collect();
+        let mut audio = cases.map(|_| Vec::new());
+        let results = engine
+            .synthesize_prepared_pcm_batch_to(requests, Default::default(), |i, pcm, frames| {
+                assert_eq!(pcm.len(), frames * SAMPLES_PER_FRAME);
+                audio[i].extend_from_slice(pcm);
+                Ok(())
+            })
+            .unwrap();
+        for (i, (total, packet)) in cases.into_iter().enumerate() {
+            let mut expected = Vec::new();
+            let reference = run(
+                &engine,
+                &mut Generator::new(total),
+                &mut Decoder::default(),
+                packet,
+                &CancellationToken::new(),
+                &|_| {},
+                |pcm, _| {
+                    expected.extend_from_slice(pcm);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(results[i].as_ref().unwrap(), &reference);
+            assert_eq!(audio[i], expected);
+            assert_eq!((decoders[i].begins, decoders[i].ends), (1, 1));
+        }
+    }
+
+    #[test]
+    fn pcm_batch_isolates_codec_errors_and_cancellation_during_partial_flush() {
+        let engine = TtsEngine::new(config(8)).unwrap();
+        let cancel = CancellationToken::new();
+        let mut decoders = [
+            Decoder {
+                fail_begin: true,
+                ..Default::default()
+            },
+            Decoder {
+                cancel_decode: Some(cancel.clone()),
+                ..Default::default()
+            },
+            Decoder {
+                invalid_output: 2,
+                ..Default::default()
+            },
+            Decoder::default(),
+            Decoder::default(),
+            Decoder::default(),
+        ];
+        let mut requests: Vec<_> = decoders.iter_mut().map(|d| batch_row(d, 1, 4)).collect();
+        requests[1].request.cancellation = cancel;
+        requests[5].packet_frames = 0;
+        let mut invoked = Vec::new();
+        let results = engine
+            .synthesize_prepared_pcm_batch_to(requests, Default::default(), |i, _, _| {
+                invoked.push(i);
+                if i == 3 {
+                    return Err(GenerationError::new("sink closed"));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(invoked, [3, 4]);
+        assert_eq!(results[0], Err(pcm_error("reference prime failed")));
+        assert_eq!(results[1], Err(EngineError::Cancelled));
+        assert_eq!(
+            results[2],
+            Err(pcm_error(
+                "codec returned a non-finite sample at packet index 0"
+            ))
+        );
+        assert_eq!(results[3], Err(pcm_error("sink closed")));
+        assert_eq!(
+            results[4].as_ref().unwrap().sample_count,
+            SAMPLES_PER_FRAME as u64
+        );
+        assert!(matches!(
+            results[5],
+            Err(EngineError::InvalidConfiguration(_))
+        ));
+        for (i, d) in decoders.iter().enumerate() {
+            assert_eq!(d.begins, usize::from(i != 5));
+            assert_eq!(d.ends, d.begins);
+        }
+    }
+
+    #[test]
+    fn pcm_batch_charges_each_decoders_private_scratch_before_begin() {
+        let mut config = config(1);
+        config.admission.weights_resident_bytes = 0;
+        config.admission.ring_buffer_bytes = 0;
+        config.admission.budget_bytes = 30_000_000;
+        let engine = TtsEngine::new(config).unwrap();
+        let mut decoders = [(); 2].map(|_| Decoder {
+            scratch: 12_000_000,
+            ..Default::default()
+        });
+        let requests = decoders.iter_mut().map(|d| batch_row(d, 1, 1)).collect();
+        let result =
+            engine.synthesize_prepared_pcm_batch_to(requests, Default::default(), |_, _, _| {
+                panic!("over budget")
+            });
+        assert!(matches!(
+            result,
+            Err(EngineError::BatchResourceAdmission { .. })
+        ));
+        assert!(decoders.iter().all(|d| d.begins == 0 && d.ends == 0));
     }
 
     #[test]
