@@ -79,6 +79,7 @@ let engineStreaming = false;
 let engineBusy = false;
 let modelLoading = false;
 let modelLoadCancelled = false;
+let resumeModelLoad = null;
 let cacheClearing = false;
 let recordingState = "idle";
 const voiceLibrary = createVoiceLibrary();
@@ -340,7 +341,12 @@ function handleWorkerMessage({ data }) {
   const entry = matched === undefined ? undefined : pending.get(matched);
   if (!entry) return;
   pending.delete(matched);
-  if (entry.abortReason || entry.packetError) {
+  const modelFailure = /^(download|cachedModel|load)$/.test(data.type) && !data.ok && !data.cancelled;
+  if (modelFailure) {
+    // A transactional writer can fail while closing after Stop. Report that
+    // error even if a stop request raced its reply.
+    entry.reject(new Error(data.error));
+  } else if (entry.abortReason || entry.packetError) {
     entry.reject(entry.abortReason || entry.packetError);
   } else if (data.ok) {
     // The last recorded stage completed without killing the tab; clearing here is what
@@ -461,14 +467,19 @@ function checkModelLoading() {
   if (modelLoadCancelled) throw new DOMException("Model loading stopped.", "AbortError");
 }
 
-function modelLoadingFailed(error) {
+function modelLoadingFailed(error, retry) {
   if (modelLoadCancelled || error.name === "AbortError") {
     // A partially hydrated/armed engine must not survive cancellation. The
     // download's terminal reply has already closed its owned OPFS handles.
     retireWorker(error);
     clearStage();
-    ui.dlStatus.textContent = "Model loading stopped. Downloaded data is kept; load again to resume.";
-  } else showError(error);
+    if (error.name === "AbortError") {
+      resumeModelLoad = retry;
+      ui.loadModel.textContent = "Resume model load";
+      ui.dlStatus.textContent = "Model loading stopped. Resume to continue from the saved bytes.";
+    }
+  }
+  if (error.name !== "AbortError") showError(error);
   ui.loadModel.classList.remove("hidden");
 }
 
@@ -953,7 +964,7 @@ async function loadFromStore() {
       " Ready to speak.";
     engineReady = true;
   } catch (error) {
-    modelLoadingFailed(error);
+    modelLoadingFailed(error, loadFromStore);
   } finally {
     modelLoading = false;
     updateEngineControls();
@@ -1310,6 +1321,13 @@ function drawWaveform(samples) {
 ui.loadModel.addEventListener("click", () => {
   if (engineOccupied()) return;
   clearError();
+  if (resumeModelLoad) {
+    const retry = resumeModelLoad;
+    resumeModelLoad = null;
+    ui.loadModel.textContent = "Download & load model…";
+    ui.loadModel.classList.add("hidden");
+    return retry();
+  }
   ui.consent.classList.remove("hidden");
   ui.loadModel.classList.add("hidden");
 });
@@ -1319,7 +1337,8 @@ ui.consentNo.addEventListener("click", () => {
   ui.loadModel.classList.remove("hidden");
 });
 
-ui.consentYes.addEventListener("click", async () => {
+ui.consentYes.addEventListener("click", downloadAndLoadModel);
+async function downloadAndLoadModel() {
   if (engineOccupied()) return;
   modelLoading = true;
   modelLoadCancelled = false;
@@ -1370,12 +1389,12 @@ ui.consentYes.addEventListener("click", async () => {
       " Ready to speak.";
     engineReady = true;
   } catch (error) {
-    modelLoadingFailed(error);
+    modelLoadingFailed(error, downloadAndLoadModel);
   } finally {
     modelLoading = false;
     updateEngineControls();
   }
-});
+}
 
 ui.speak.addEventListener("click", async () => {
   if (!engineReady || engineOccupied()) return;
@@ -1721,6 +1740,8 @@ ui.clearCache.addEventListener("click", async () => {
   if (engineOccupied()) return;
   clearError();
   cacheClearing = true;
+  resumeModelLoad = null;
+  ui.loadModel.textContent = "Download & load model…";
   // Even a partially failed deletion may have removed cold embedding rows.
   retireWorker(new DOMException("Model cache is being cleared.", "AbortError"));
   try {

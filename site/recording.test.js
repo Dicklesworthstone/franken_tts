@@ -453,7 +453,7 @@ function element() {
 function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
     "speak", "playWhileGenerating", "record", "cloneRecording", "importVoice", "loadModel", "cancelModelLoad", "clearCache", "consentYes",
-    "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent",
+    "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent", "consentNo",
     "voice", "saveVoice", "savedVoices", "renameSavedVoice", "deleteSavedVoice",
   ].map((key) => [key, element()]));
   const errors = [];
@@ -668,7 +668,7 @@ function modelLoadingFixture() {
       appSection("function retireWorker(", "function stopSynthesis("),
       appSection("function stopModelLoading(", "function showError("),
       appSection("async function getModelFiles(", "function updateVoiceCharacter("),
-      appSection('ui.consentYes.addEventListener("click"', 'ui.speak.addEventListener("click"'),
+      appSection('ui.loadModel.addEventListener("click"', 'ui.speak.addEventListener("click"'),
       "return { autoLoad: loadFromStore, pending, ready: () => engineReady };",
     ].join("\n"),
   )(f.ui, TestWorker, (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
@@ -701,14 +701,16 @@ test("model-load cancellation rejects a racing success and retries without stale
   assert.equal(f.ui.record.disabled, true);
   assert.equal(f.ui.loadModel.disabled, false);
   assert.equal(f.ui.cancelModelLoad.classList.contains("hidden"), true);
-  assert.match(f.ui.dlStatus.textContent, /Downloaded data is kept/);
+  assert.match(f.ui.dlStatus.textContent, /Resume/);
+  assert.equal(f.ui.loadModel.textContent, "Resume model load");
   assert.deepEqual(f.errors, []);
   assert.equal(f.timers.size, 0);
 
-  const retry = f.ui.consentYes.click();
+  const retry = f.ui.loadModel.click();
   const replacement = f.workers.at(-1);
   replacement.reply(replacement.messages[0]);
   await messageTurn();
+  assert.equal(replacement.messages.at(-1).type, "download", "resume reuses the download consent");
   replacement.reply(replacement.messages.at(-1), { files: modelFiles });
   await messageTurn();
   const hydration = replacement.messages.at(-1);
@@ -774,4 +776,32 @@ test("cancelling a wedged hydration has a bounded worker-retirement fallback", a
   assert.equal(f.ui.loadModel.disabled, false);
   assert.equal(f.ui.speak.disabled, true);
   assert.deepEqual(f.errors, []);
+
+  const retry = f.ui.loadModel.click();
+  const fresh = f.workers.at(-1);
+  fresh.reply(fresh.messages[0]);
+  await messageTurn();
+  const cache = fresh.messages.at(-1);
+  assert.equal(cache.type, "cachedModel", "resuming an offline load must stay offline");
+  fresh.reply(cache, { ok: false, error: "Cached model needs repair" });
+  await retry;
+  assert.match(f.errors.at(-1).message, /needs repair/);
+  f.ui.loadModel.click();
+  assert.equal(f.ui.consent.classList.contains("hidden"), false, "network repair needs explicit consent");
+  assert.ok(fresh.messages.every((message) => message.type !== "download"));
+});
+
+test("an OPFS commit failure racing Stop is surfaced to the user", async () => {
+  const f = modelLoadingFixture();
+  const loading = f.ui.consentYes.click();
+  const worker = f.workers.at(-1);
+  worker.reply(worker.messages[0]);
+  await messageTurn();
+  const download = worker.messages.at(-1);
+  f.ui.cancelModelLoad.click();
+  worker.reply(download, { ok: false, cancelled: false, error: "Storage quota exhausted on close" });
+  await loading;
+  assert.match(f.errors.at(-1).message, /quota exhausted/);
+  assert.notEqual(f.ui.loadModel.textContent, "Resume model load");
+  assert.equal(worker.terminated, true);
 });

@@ -1080,7 +1080,7 @@ async function handleMessage({ data }) {
       }
       loadStaging = null;
     }
-    const cancelled = modelSignal?.aborted || (data.type === "synthesize" &&
+    const cancelled = (modelSignal?.aborted && error?.name === "AbortError") || (data.type === "synthesize" &&
       activeSynthesis?.requestId === data.requestId && activeSynthesis.cancelled);
     if (data.type === "load") {
       const abandoned = engine;

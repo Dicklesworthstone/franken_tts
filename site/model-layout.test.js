@@ -659,6 +659,19 @@ async function exerciseModelLayoutContract(workerSource) {
     await cancellingDownload.api.send({ type: "download", requestId: 36 });
     check(response(cancellingDownload, 36)?.ok === true && !downloadSignal.aborted,
       "a retry owns a fresh un-aborted loader signal");
+
+    const writing = deferred();
+    const failedWriter = await makeWorker({}, { ensureModel: async (_, { signal }) => {
+      writing.resolve();
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      throw new DOMException("quota exhausted on close", "QuotaExceededError");
+    } });
+    const outcome = failedWriter.api.send({ type: "download", requestId: 37 });
+    await writing.promise;
+    failedWriter.api.send({ type: "cancelModel", requestId: 37 });
+    await promptly(outcome);
+    check(!response(failedWriter, 37)?.cancelled && response(failedWriter, 37)?.error.includes("quota exhausted"),
+      "a writer close failure during cancellation remains a storage error");
   }
 
   return checks;
