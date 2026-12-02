@@ -348,19 +348,19 @@ fn dispatch_process(cli: Cli, capabilities: IoCapabilities) -> Result<(), FttsEr
             capabilities,
         );
     }
-    // Both descriptors belong to the command's delivery protocol in raw mode:
-    // PCM on stdout, ordered lifecycle receipts on stderr. Either pipe can fill.
+    // Every say request owns both delivery descriptors. File output still emits
+    // progress on stdout and failures on stderr; either pipe can fill even before
+    // model lookup or after a WAV has been finalized.
     #[cfg(unix)]
-    if let Command::Say(args) = &cli.command
-        && args.stream == Some(StreamMode::Raw)
-    {
+    if let Command::Say(args) = &cli.command {
         let cancelled = || {
             ACTIVE_CANCEL
                 .lock()
                 .ok()
                 .is_some_and(|state| state.as_ref().is_some_and(|state| state.was_tripped()))
         };
-        let mut pcm = raw_output::RawStream::new(io::stdout(), cancelled).map_err(output_error)?;
+        let mut output =
+            raw_output::RawStream::new(io::stdout(), cancelled).map_err(output_error)?;
         let mut events =
             raw_output::RawStream::new(io::stderr(), cancelled).map_err(output_error)?;
         // A producer can keep stdin open indefinitely without sending another byte.
@@ -377,7 +377,7 @@ fn dispatch_process(cli: Cli, capabilities: IoCapabilities) -> Result<(), FttsEr
             cli,
             environment(),
             reader,
-            &mut pcm,
+            &mut output,
             &mut events,
             capabilities,
         );
@@ -2349,10 +2349,9 @@ fn run_say(
 ) -> Result<(), FttsError> {
     let run = robot::RunContext::generate();
     let cancel = std::sync::Arc::new(CancelState::new());
-    // A raw run can already be stuck emitting its initial event, before model lookup.
-    if args.stream == Some(StreamMode::Raw) {
-        install_cancel_handler(cancel.clone());
-    }
+    // File and raw runs can both wait on stdin or an initial lifecycle receipt
+    // before model lookup. Install their cancellation state before any such IO.
+    install_cancel_handler(cancel.clone());
     // `--stream raw` puts PCM on stdout, so events move to stderr. One contract, chosen once here
     // so no later emission can pick the other stream and interleave NDJSON with audio bytes. The
     // two branches also settle the borrows: in raw mode audio owns `stdout` and events own
@@ -2959,9 +2958,6 @@ fn run_say_events(
     let seed = cli.seed.unwrap_or(0);
 
     let cancel = output.cancel;
-    if !raw_stream {
-        install_cancel_handler(std::sync::Arc::clone(cancel));
-    }
     if cancel.was_tripped() {
         return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
     }
