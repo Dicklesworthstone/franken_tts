@@ -401,3 +401,72 @@ fn packet_one_equals_packet_four_bit_for_bit() {
          packet boundary, which breaks the streaming==batch contract"
     );
 }
+
+#[test]
+fn prepared_voice_batch_matches_each_speakers_serial_pcm() {
+    let Some(root) = model_dir() else {
+        eprintln!("SKIP: configure FTTS_MODEL_DIR for the batch-to-serial audio comparison");
+        return;
+    };
+    let bundle = ModelBundle::resolve(&root).unwrap();
+    let model = LoadedModel::load(&bundle).unwrap();
+    let engine = TtsEngine::new(ftts_core::EngineConfig {
+        admission: ftts_core::admission::AdmissionPolicy {
+            max_new_tokens: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let request = SynthesisRequest::new("Good morning.");
+    let plan =
+        synth::prepare_xvector_synthesis_with_policy(&model, &request, engine.admission_policy())
+            .unwrap();
+    let speakers = ["aria", "james"].map(|name| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("presets")
+            .join(format!("{name}.spk"));
+        synth::read_speaker_vector(&path).unwrap()
+    });
+    let token = CancellationToken::new();
+    let mut pcm = [Vec::new(), Vec::new(), Vec::new()];
+    let results = synth::synthesize_prepared_xvectors_to(
+        &model,
+        &engine,
+        &plan,
+        &[&speakers[0], &[], &speakers[1]],
+        7,
+        &token,
+        3,
+        |index, samples, frames| {
+            assert_eq!(samples.len(), frames * ftts_core::audio::SAMPLES_PER_FRAME);
+            pcm[index].extend_from_slice(samples);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results[1].is_err());
+    assert!(pcm[1].is_empty());
+    for (i, slot) in [0, 2].into_iter().enumerate() {
+        let row = results[slot].as_ref().unwrap();
+        let reference = synth::synthesize_prepared_xvector(
+            &model,
+            &engine,
+            &plan,
+            &speakers[i],
+            7,
+            &token,
+            &|_| {},
+            3,
+            None,
+        )
+        .unwrap();
+        assert_eq!(row.synthesis.stop_reason, reference.stop_reason);
+        assert_eq!(row.synthesis.generated_frames, reference.frames);
+        assert!(
+            same_samples(&pcm[slot], &reference.pcm),
+            "PCM differs for speaker {i}"
+        );
+    }
+}

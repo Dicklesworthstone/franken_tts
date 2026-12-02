@@ -2026,6 +2026,14 @@ impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
     fn next_frame(&mut self) -> Result<ftts_core::FrameStep, GenerationError> {
         self.inner.next_frame()
     }
+
+    fn next_frames(
+        generators: &mut [&mut Self],
+        outputs: &mut [Result<ftts_core::FrameStep, GenerationError>],
+    ) {
+        let mut rows: Vec<_> = generators.iter_mut().map(|g| &mut g.inner).collect();
+        QwenGenerator::next_frames(&mut rows, outputs);
+    }
 }
 
 impl LoadedModel {
@@ -2069,6 +2077,30 @@ pub struct SynthesizedAudio {
 }
 
 impl SynthesizedAudio {
+    pub(crate) fn from_pcm_result(
+        language: ftts_core::SynthesisLanguage,
+        seed: u64,
+        result: ftts_core::SynthesisResult,
+        pcm: Vec<f32>,
+        ttfa: Option<Duration>,
+        ttfa_audible: Option<Duration>,
+    ) -> Self {
+        Self {
+            language,
+            stop_reason: result.stop_reason,
+            frame_limit: result.frame_limit,
+            utterance_start: result.utterance_start,
+            normalization: Some(result.normalization),
+            seed,
+            sampling_mode: SamplingMode::Production,
+            frames: result.generated_frames,
+            prepared_token_count: result.prepared_token_count,
+            pcm,
+            ttfa,
+            ttfa_audible,
+        }
+    }
+
     /// Accept only an utterance that reached model end-of-speech. Use this after draining
     /// streaming packets and before publishing a completed take.
     ///
@@ -2460,6 +2492,216 @@ pub fn synthesize_prepared_xvector(
     )
 }
 
+fn speaker_header(
+    model: &LoadedModel,
+    table: &TextEmbeddingTable,
+    shared: Option<&SharedXVectorSetup>,
+    speaker: &[f32],
+    language: ftts_core::SynthesisLanguage,
+) -> Result<ftts_model_qwen::prompt::PromptHeader, FttsError> {
+    match shared {
+        Some(shared) => shared.header_template.with_speaker(speaker),
+        None => model.talker.xvector_header(table, speaker, language),
+    }
+    .map_err(checkpoint_error)
+}
+
+fn prompt_eos(
+    model: &LoadedModel,
+    table: &TextEmbeddingTable,
+    shared: Option<&SharedXVectorSetup>,
+) -> HiddenState {
+    shared.map_or_else(|| model.talker.tts_eos(table), |p| p.tts_eos.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_generator<'w>(
+    model: &'w LoadedModel,
+    table: &'w TextEmbeddingTable,
+    microdecoder_weights: ftts_model_qwen::microdecoder::MicrodecoderWeights<'w>,
+    prompt_mode: PromptMode,
+    header: ftts_model_qwen::prompt::PromptHeader,
+    tts_eos: HiddenState,
+    reference: Option<ReferencePrompt>,
+    seed: u64,
+) -> QwenGenerator<'w> {
+    // The fused int8 tables are a process asset, not an utterance one: the first utterance on
+    // this LoadedModel pays the ~146 ms Q8-table build and every later one borrows the same
+    // Arc (the wasm engine has cached `hydrated.int8` across presses since its first release).
+    // new_with_artifact would rebuild identical tables per call from the same weights and
+    // artifact; lending the prepared ones changes no bytes — the route is built from exactly
+    // the config below, and assemble() is shared by both constructors.
+    let generator_config = QwenGeneratorConfig {
+        talker_config: TalkerConfig::default(),
+        talker_weights: model
+            .talker
+            .talker_weights(&model.talker.talker_layer_weights()),
+        text: model.talker.text_weights(table),
+        cold_rows: Some(&model.talker),
+        feedback: model.talker.feedback_tables(),
+        microdecoder_config: MicrodecoderConfig::default(),
+        microdecoder_weights: microdecoder_weights,
+        prompt_mode,
+        header,
+        tts_eos,
+        reference,
+        // The PRODUCT samples, exactly as the pinned upstream runtime does
+        // (generation_config.json: do_sample=true, T=0.9, top_k=50, repetition_penalty=1.05,
+        // subtalker likewise); canonical greedy remains the conformance decoder only. The p7r
+        // forensics that certified this path: our talker draw stack matched torch's choices
+        // code-for-code for seven straight frames from the same prefill, the silence defect was
+        // the subtalker being forced greedy under a sampled talker (a measured silence
+        // attractor the reference reproduces in that mismatched configuration), and with the
+        // subtalker sampling per depth the engine's utterance envelope matches the reference's
+        // sampled runs (peak frame RMS 0.086 with trailing silence). Determinism scope: build +
+        // ISA + sampler version + seed, 16 draws per frame.
+        sampling_mode: SamplingMode::Production,
+        seed,
+    };
+    let int8 = model.int8_route.get_or_init(|| {
+        let artifact = model.artifact.as_deref();
+        let micro_pack = artifact.and_then(crate::micro_pack::load);
+        prepare_int8_route_with_micro_pack(
+            &generator_config.talker_config,
+            &generator_config.talker_weights,
+            &generator_config.microdecoder_config,
+            &generator_config.microdecoder_weights,
+            artifact,
+            micro_pack,
+        )
+        .map(std::sync::Arc::new)
+    });
+    QwenGenerator::new_with_prepared_int8(generator_config, int8.clone())
+}
+
+/// Render the same prepared text for a bounded cohort of speakers through one loaded Qwen model.
+/// Each speaker gets its own sampler at the supplied seed, causal decoder, and indexed PCM stream.
+/// The callback receives native 24 kHz mono f32 samples. A per-row failure leaves peers runnable.
+/// The engine accounts for private codec and generation state under its aggregate admission policy.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_prepared_xvectors_to(
+    model: &LoadedModel,
+    engine: &TtsEngine,
+    plan: &PreparedXVectorSynthesis,
+    speakers: &[&[f32]],
+    seed: u64,
+    cancellation: &CancellationToken,
+    packet_frames: usize,
+    mut consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
+) -> Result<Vec<Result<ftts_core::PcmSynthesisResult, EngineError>>, FttsError> {
+    use ftts_core::{
+        PreparedBatchRequest, PreparedPcmBatchRequest, batching::BatchSchedulerConfig,
+    };
+    use ftts_model_qwen::streaming::{CodecConditioning, QwenStreamingDecoder};
+
+    ensure_prepared_model_identity(plan.model_identity, model.identity)?;
+    codec_packet_code_capacity(packet_frames)?;
+    let config = BatchSchedulerConfig::default();
+    if speakers.len() > config.max_admitted_streams {
+        return Err(FttsError::Usage(format!(
+            "voice batch exceeds {} streams",
+            config.max_admitted_streams
+        )));
+    }
+    cancellation.checkpoint().map_err(engine_error)?;
+    let shared = plan.shared.as_ref();
+    let mut indices = Vec::new();
+    let mut headers = Vec::new();
+    let mut outcomes = vec![None; speakers.len()];
+    for (index, speaker) in speakers.iter().enumerate() {
+        let header = if speaker.iter().all(|sample| sample.is_finite()) {
+            speaker_header(model, &plan.table, shared, speaker, plan.request.language)
+        } else {
+            Err(FttsError::Input("non-finite speaker embedding".to_owned()))
+        };
+        match header {
+            Ok(header) => {
+                indices.push(index);
+                headers.push(header);
+            }
+            Err(error) => {
+                outcomes[index] = Some(Err(EngineError::Generation(GenerationError::new(
+                    error.to_string(),
+                ))));
+            }
+        }
+    }
+    let finish = |rows: Vec<Option<Result<ftts_core::PcmSynthesisResult, EngineError>>>| {
+        rows.into_iter()
+            .map(|row| row.expect("all speakers have a result"))
+            .collect()
+    };
+    if headers.is_empty() {
+        return Ok(finish(outcomes));
+    }
+    // Refuse a cohort whose KV alone exceeds this engine's budget before the
+    // first generator allocates residual scratch or initializes the int8 route.
+    // The engine rechecks the exact reservation, including decoder packet buffers.
+    let mut policy = engine.admission_policy();
+    let private = policy
+        .budget_bytes
+        .saturating_sub(policy.weights_resident_bytes);
+    policy.budget_bytes = policy.budget_bytes - private + private / headers.len() as u64;
+    admit_synthesis_prompt(
+        policy,
+        &plan.prepared.token_ids,
+        plan.request.language,
+        None,
+        false,
+        &|_| {},
+    )?;
+    let layers = model.talker.microdecoder_layer_weights();
+    let heads = model.talker.microdecoder_head_slices();
+    let weights = model.talker.microdecoder_weights(
+        &layers,
+        model.talker.residual_embedding_source(),
+        &heads,
+    );
+    let eos = prompt_eos(model, &plan.table, shared);
+    let mut decoders = (0..headers.len())
+        .map(|_| QwenStreamingDecoder::new(&model.codec, CodecConditioning::XVector))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(engine_error)?;
+    let mut rows = Vec::with_capacity(headers.len());
+    for (decoder, header) in decoders.iter_mut().zip(headers) {
+        cancellation.checkpoint().map_err(engine_error)?;
+        let generator = VoiceBatchGenerator {
+            inner: prompt_generator(
+                model,
+                &plan.table,
+                weights.clone(),
+                PromptMode {
+                    clone_mode: CloneMode::XVector,
+                    non_streaming_mode: false,
+                },
+                header,
+                eos.clone(),
+                None,
+                seed,
+            ),
+            plan: shared,
+        };
+        rows.push(PreparedPcmBatchRequest {
+            request: PreparedBatchRequest {
+                prepared: plan.prepared.clone(),
+                generator,
+                cancellation: cancellation.clone(),
+            },
+            decoder,
+            packet_frames,
+        });
+    }
+    let completed = engine
+        .synthesize_prepared_pcm_batch_to(rows, config, |row, samples, frames| {
+            consume_pcm(indices[row], samples, frames)
+        })
+        .map_err(engine_error)?;
+    for (index, result) in indices.into_iter().zip(completed) {
+        outcomes[index] = Some(result);
+    }
+    Ok(finish(outcomes))
+}
+
 fn ensure_prepared_model_identity(
     plan_identity: u64,
     model_identity: u64,
@@ -2610,16 +2852,13 @@ fn synthesize_inner(
     // official path; `extract_prompt_text_ids` slices `[3..-2]` itself.
     let (header, prompt_mode, reference) = match voice {
         VoiceConditioning::XVector(speaker) => {
-            let header = match prepared_xvector.and_then(|plan| plan.shared.as_ref()) {
-                Some(shared) => shared
-                    .header_template
-                    .with_speaker(speaker)
-                    .map_err(checkpoint_error)?,
-                None => model
-                    .talker
-                    .xvector_header(table, speaker, request.language)
-                    .map_err(checkpoint_error)?,
-            };
+            let header = speaker_header(
+                model,
+                table,
+                prepared_xvector.and_then(|p| p.shared.as_ref()),
+                speaker,
+                request.language,
+            )?;
             (
                 header,
                 PromptMode {
@@ -2653,69 +2892,25 @@ fn synthesize_inner(
             )
         }
     };
-    let tts_eos = prepared_xvector
-        .and_then(|plan| plan.shared.as_ref())
-        .map_or_else(
-            || model.talker.tts_eos(table),
-            |shared| shared.tts_eos.clone(),
-        );
-    // 4. Borrowed weights for the generator.
-    let talker_layers = model.talker.talker_layer_weights();
     let micro_layers = model.talker.microdecoder_layer_weights();
-    let residual = model.talker.residual_embedding_source();
     let heads = model.talker.microdecoder_head_slices();
-
-    // The fused int8 tables are a process asset, not an utterance one: the first utterance on
-    // this LoadedModel pays the ~146 ms Q8-table build and every later one borrows the same
-    // Arc (the wasm engine has cached `hydrated.int8` across presses since its first release).
-    // new_with_artifact would rebuild identical tables per call from the same weights and
-    // artifact; lending the prepared ones changes no bytes — the route is built from exactly
-    // the config below, and assemble() is shared by both constructors.
-    let sampling_mode = SamplingMode::Production;
-    let generator_config = QwenGeneratorConfig {
-        talker_config: TalkerConfig::default(),
-        talker_weights: model.talker.talker_weights(&talker_layers),
-        text: model.talker.text_weights(table),
-        cold_rows: Some(&model.talker),
-        feedback: model.talker.feedback_tables(),
-        microdecoder_config: MicrodecoderConfig::default(),
-        microdecoder_weights: model
-            .talker
-            .microdecoder_weights(&micro_layers, residual, &heads),
-        prompt_mode,
-        header,
-        tts_eos,
-        reference,
-        // The PRODUCT samples, exactly as the pinned upstream runtime does
-        // (generation_config.json: do_sample=true, T=0.9, top_k=50, repetition_penalty=1.05,
-        // subtalker likewise); canonical greedy remains the conformance decoder only. The p7r
-        // forensics that certified this path: our talker draw stack matched torch's choices
-        // code-for-code for seven straight frames from the same prefill, the silence defect was
-        // the subtalker being forced greedy under a sampled talker (a measured silence
-        // attractor the reference reproduces in that mismatched configuration), and with the
-        // subtalker sampling per depth the engine's utterance envelope matches the reference's
-        // sampled runs (peak frame RMS 0.086 with trailing silence). Determinism scope: build +
-        // ISA + sampler version + seed, 16 draws per frame.
-        sampling_mode,
-        seed,
-    };
-    let int8 = model.int8_route.get_or_init(|| {
-        let artifact = model.artifact.as_deref();
-        let micro_pack = artifact.and_then(crate::micro_pack::load);
-        prepare_int8_route_with_micro_pack(
-            &generator_config.talker_config,
-            &generator_config.talker_weights,
-            &generator_config.microdecoder_config,
-            &generator_config.microdecoder_weights,
-            artifact,
-            micro_pack,
-        )
-        .map(std::sync::Arc::new)
-    });
-    let generator = QwenGenerator::new_with_prepared_int8(generator_config, int8.clone());
+    let shared = prepared_xvector.and_then(|plan| plan.shared.as_ref());
     let mut generator = VoiceBatchGenerator {
-        inner: generator,
-        plan: prepared_xvector.and_then(|plan| plan.shared.as_ref()),
+        inner: prompt_generator(
+            model,
+            table,
+            model.talker.microdecoder_weights(
+                &micro_layers,
+                model.talker.residual_embedding_source(),
+                &heads,
+            ),
+            prompt_mode,
+            header,
+            prompt_eos(model, table, shared),
+            reference,
+            seed,
+        ),
+        plan: shared,
     };
     // 5. The engine owns admission, the budget, cancellation, and the frame loop — and the
     // codec decodes IN PARALLEL with it: the frame sink moves every produced frame
@@ -2955,20 +3150,14 @@ fn synthesize_inner(
     LAST_SYNTHESIS_PROFILE.with(|slot| slot.set(profile));
     append_synth_profile_report(&profile);
 
-    Ok(SynthesizedAudio {
-        language: request.language,
-        stop_reason: result.stop_reason,
-        frame_limit: result.frame_limit,
-        utterance_start: result.utterance_start,
-        normalization: Some(result.normalization),
+    Ok(SynthesizedAudio::from_pcm_result(
+        request.language,
         seed,
-        sampling_mode,
-        frames: result.generated_frames,
-        prepared_token_count: result.prepared_token_count,
-        pcm: decoded.pcm,
-        ttfa: decoded.ttfa,
-        ttfa_audible: decoded.ttfa_audible,
-    })
+        result,
+        decoded.pcm,
+        decoded.ttfa,
+        decoded.ttfa_audible,
+    ))
 }
 
 /// The audibility floor for the `ttfa_audible` mark: −60 dBFS (10^(−60/20) = 0.001 in
@@ -3238,14 +3427,16 @@ fn log_debug_codes(printed: &mut usize, frame: &ftts_core::CodeFrame) {
 }
 
 /// Map an engine refusal onto the CLI's exit-code contract.
-fn engine_error(error: EngineError) -> FttsError {
+pub(crate) fn engine_error(error: EngineError) -> FttsError {
     match error {
         // A cooperative cancellation is not a generic failure: the CLI exit-code
         // contract (and the battery's library-level assertions) need the documented
         // class, not a stringly-typed Generic.
         EngineError::Cancelled => FttsError::Cancelled("synthesis cancelled".to_owned()),
         EngineError::BudgetExceeded(_) => FttsError::BudgetTimeout(error.to_string()),
-        EngineError::ResourceAdmission(_) => FttsError::BudgetTimeout(error.to_string()),
+        EngineError::ResourceAdmission(_) | EngineError::BatchResourceAdmission { .. } => {
+            FttsError::BudgetTimeout(error.to_string())
+        }
         EngineError::TextPreparation(_) | EngineError::Enrollment(_) => {
             FttsError::Input(error.to_string())
         }

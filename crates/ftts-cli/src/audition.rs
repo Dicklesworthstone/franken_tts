@@ -75,6 +75,11 @@ pub(crate) struct AuditionArgs {
     #[arg(long, value_name = "HELD_OUT_AUDIO")]
     identity_reference: Option<PathBuf>,
 
+    /// Number of candidate voices to generate together. Larger groups share model execution
+    /// and require separate KV and codec state per voice. The default renders one at a time.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=6))]
+    batch_size: u8,
+
     /// Also audition the equal-weight mean of the selected x-vectors from 2–3
     /// distinct recordings. Keep each individual pack and compare by listening.
     /// Add --identity-reference to score the mean and the individuals against one take.
@@ -389,22 +394,79 @@ pub(crate) fn run(
         .then(|| selected_mean(&prepared))
         .transpose()?;
     let mut entries = Vec::with_capacity(prepared.len());
-    for candidate in prepared {
-        let audio = render(&candidate.pack.embedding)?;
-        if let Some(encoder) = scorer.as_mut() {
-            let id = candidate.candidate.rank;
-            let reference = held_out
-                .as_ref()
-                .map(|target| &target.embedding)
-                .or_else(|| baseline_embeddings.get(&candidate.source_id))
-                .unwrap_or(&candidate.pack.embedding);
-            let cosine = audio.speaker_cosine(encoder, reference).map_err(|error| {
-                FttsError::Input(format!("cannot score audition candidate {id}: {error}"))
-            })?;
-            identity_scores.push((id, cosine));
+    let mut remaining = prepared.into_iter();
+    while remaining.len() > 0 {
+        let group: Vec<_> = remaining
+            .by_ref()
+            .take(usize::from(args.batch_size))
+            .collect();
+        let speakers: Vec<_> = group
+            .iter()
+            .map(|candidate| candidate.pack.embedding.as_slice())
+            .collect();
+        let probes = if speakers.len() == 1 {
+            vec![render(speakers[0])]
+        } else {
+            let packet_frames = usize::from(settings.packet_frames.frames_per_packet());
+            let mut recordings: Vec<_> = (0..group.len())
+                .map(|_| ProbeRecording::default())
+                .collect();
+            let started = std::time::Instant::now();
+            let outcomes = synth::synthesize_prepared_xvectors_to(
+                &loaded,
+                &engine,
+                &plan,
+                &speakers,
+                seed,
+                &cancellation.token,
+                packet_frames,
+                |index, samples, _| recordings[index].append(samples, started),
+            )?;
+            outcomes
+                .into_iter()
+                .zip(recordings)
+                .map(|(outcome, recording)| {
+                    let result = outcome.map_err(synth::engine_error)?;
+                    complete_probe(synth::SynthesizedAudio::from_pcm_result(
+                        request.language,
+                        seed,
+                        result.synthesis,
+                        recording.samples,
+                        recording.ttfa,
+                        recording.audible,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut first_error = None;
+        for (candidate, audio) in group.into_iter().zip(probes) {
             check_cancelled(&cancellation)?;
+            let audio = match audio {
+                Ok(audio) => audio,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+
+            if let Some(encoder) = scorer.as_mut() {
+                let id = candidate.candidate.rank;
+                let reference = held_out
+                    .as_ref()
+                    .map(|target| &target.embedding)
+                    .or_else(|| baseline_embeddings.get(&candidate.source_id))
+                    .unwrap_or(&candidate.pack.embedding);
+                let cosine = audio.speaker_cosine(encoder, reference).map_err(|error| {
+                    FttsError::Input(format!("cannot score audition candidate {id}: {error}"))
+                })?;
+                identity_scores.push((id, cosine));
+                check_cancelled(&cancellation)?;
+            }
+            entries.push(publish_candidate(&args.output_dir, candidate, audio)?);
         }
-        entries.push(publish_candidate(&args.output_dir, candidate, audio)?);
+        if let Some(error) = first_error {
+            return Err(error);
+        }
     }
     check_cancelled(&cancellation)?;
     let mut report = completion_report(&sources, profile, seed, args.export_references, entries);
@@ -672,6 +734,32 @@ fn package_candidate(
 // Make validation a prerequisite for both scoring and publishing; a partial utterance
 // can otherwise look like a very good match to its reference.
 struct CompleteProbe(synth::SynthesizedAudio);
+
+#[derive(Default)]
+struct ProbeRecording {
+    samples: Vec<f32>,
+    ttfa: Option<std::time::Duration>,
+    audible: Option<std::time::Duration>,
+}
+
+impl ProbeRecording {
+    fn append(
+        &mut self,
+        samples: &[f32],
+        started: std::time::Instant,
+    ) -> Result<(), ftts_core::GenerationError> {
+        self.samples.try_reserve(samples.len()).map_err(|err| {
+            ftts_core::GenerationError::new(format!("cannot retain audition PCM: {err}"))
+        })?;
+        self.samples.extend_from_slice(samples);
+        let elapsed = started.elapsed();
+        self.ttfa.get_or_insert(elapsed);
+        if self.audible.is_none() && samples.iter().any(|s| s.abs() > synth::AUDIBLE_FLOOR) {
+            self.audible = Some(elapsed);
+        }
+        Ok(())
+    }
+}
 
 impl CompleteProbe {
     /// Reconstruct the normalized PCM16 samples in the audition WAV. Symphonia decodes
@@ -1110,6 +1198,7 @@ mod tests {
             score_identity: false,
             identity_reference: None,
             compare_mean: false,
+            batch_size: 1,
             whole_recording_baseline: false,
             denoise: false,
             no_denoise: false,

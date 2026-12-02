@@ -517,6 +517,11 @@ a QUICK `.ftvoice` pack and `candidate-N.audition.wav`; `auditions.json` records
 intervals, signal scores and artifact hashes. Listen to choose: signal scores are not a
 calibrated identity or naturalness ranking, and speaker separation is not performed.
 
+On a host with room for several decoder states, add `--batch-size 3` to render up to
+three candidate voices together. Each candidate keeps its own sampler and codec history.
+The default batch size is one. If a group exceeds the engine's memory budget, choose
+a smaller batch size.
+
 Add `--score-identity` to compare each generated WAV with the voice that conditioned it.
 The speaker encoder measures the cosine similarity between the complete PCM16 probe's
 embedding and that candidate's reference embedding. The scored report (schema v3) lists
