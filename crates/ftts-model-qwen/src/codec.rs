@@ -111,6 +111,9 @@ pub enum CodecError {
     CodeLayout,
     /// A requested U8S8 reduction cannot safely accumulate in i32.
     I32AccumulatorOverflow { reduction_k: usize },
+    /// A retained cohort activation buffer cannot be reserved without exceeding capacity or
+    /// available memory. Other packet rows may continue decoding.
+    ScratchAllocation { elements: usize },
     /// A saved streaming-state blob does not fit this decoder (truncated, foreign version, or a
     /// buffer whose length this geometry could never hold).
     StateBlob { reason: &'static str },
@@ -2524,6 +2527,344 @@ pub struct CodecStreamingState {
     final_conv: CausalConvStream,
 }
 
+/// One independently cancellable packet in a shared-checkpoint codec cohort.
+///
+/// Each row keeps its own causal state, absolute transformer position, packet shape and output.
+/// A failed row is cleared without publishing partial samples or changing another row's history.
+pub struct CodecBatchPacket<'a, E> {
+    /// This utterance's exclusive convolution histories and transformer caches.
+    pub state: &'a mut CodecStreamingState,
+    /// Complete frame-major codec rows for this packet only.
+    pub codes: &'a [i32],
+    /// Number of new codec frames; peers may submit different packet sizes.
+    pub frames: usize,
+    /// Replaced with finalized PCM, or cleared when this row fails.
+    pub output: &'a mut Vec<f32>,
+    /// Preserves the caller's cancellation or resource-budget error unchanged.
+    pub checkpoint: &'a dyn Fn() -> Result<(), E>,
+}
+
+/// Capacity of either retained activation buffer, including every waveform expansion. Operator
+/// internals still use their existing transient scratch; only these two buffers live per row.
+pub(crate) fn codec_batch_buffer_elements(
+    config: CodecConfig,
+    weights: &CodecDecoderWeights<'_>,
+    frames: usize,
+) -> Option<usize> {
+    let mut width = config
+        .codec_latent_dim
+        .max(config.transformer_hidden_dim)
+        .max(config.transformer_latent_dim)
+        .max(weights.pre_conv.output_channels);
+    let mut rate = 1usize;
+    for stage in &weights.latent_upsample {
+        rate = rate.checked_mul(stage.transposed.stride)?;
+        width = width.max(rate.checked_mul(stage.transposed.output_channels)?);
+    }
+    width = width.max(rate.checked_mul(weights.decoder_input.output_channels)?);
+    for block in &weights.decoder_blocks {
+        rate = rate.checked_mul(block.transposed.stride)?;
+        width = width.max(rate.checked_mul(block.transposed.output_channels)?);
+        for unit in &block.residual_units {
+            width = width.max(rate.checked_mul(unit.first_conv.output_channels)?);
+            width = width.max(rate.checked_mul(unit.second_conv.output_channels)?);
+        }
+    }
+    width = width.max(rate.checked_mul(weights.final_conv.output_channels)?);
+    width.checked_mul(frames)
+}
+
+struct CodecBatchWork {
+    hidden: Vec<f32>,
+    next: Vec<f32>,
+    frames: usize,
+}
+
+impl CodecBatchWork {
+    fn new(frames: usize, capacity: usize) -> Result<Self, CodecError> {
+        let reserve = || {
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(capacity)
+                .map_err(|_| CodecError::ScratchAllocation { elements: capacity })?;
+            Ok::<_, CodecError>(buffer)
+        };
+        Ok(Self {
+            hidden: reserve()?,
+            next: reserve()?,
+            frames,
+        })
+    }
+}
+
+fn run_codec_batch_stage<E>(
+    packets: &mut [CodecBatchPacket<'_, E>],
+    work: &mut [Option<CodecBatchWork>],
+    outcomes: &mut [Result<(), E>],
+    mut run: impl FnMut(&mut CodecBatchPacket<'_, E>, &mut CodecBatchWork) -> Result<(), E>,
+) {
+    for ((packet, work), outcome) in packets.iter_mut().zip(work).zip(outcomes) {
+        let Some(buffers) = work.as_mut() else {
+            continue;
+        };
+        let result = (packet.checkpoint)().and_then(|()| run(packet, buffers));
+        if let Err(error) = result {
+            packet.output.clear();
+            packet.state.clear();
+            *outcome = Err(error);
+            *work = None;
+        }
+    }
+}
+
+/// Visit each codec stage across compatible rows before moving to the next stage. Every kernel
+/// sees its original per-packet shape and reduction order: sharing changes scheduling only.
+pub(crate) fn push_codec_batch_checked<E: From<CodecError>>(
+    config: CodecConfig,
+    quantizer: SplitResidualVectorQuantizer<'_>,
+    weights: &CodecDecoderWeights<'_>,
+    packets: &mut [CodecBatchPacket<'_, E>],
+    outcomes: &mut [Result<(), E>],
+) {
+    assert_eq!(
+        packets.len(),
+        outcomes.len(),
+        "one codec outcome per packet"
+    );
+    // Unlabelled diagnostic taps must retain the serial trace. A lone row also needs no gather
+    // workspace and follows the existing checked path directly.
+    if packets.len() <= 1 || taps_active() {
+        for (packet, outcome) in packets.iter_mut().zip(outcomes) {
+            packet.output.clear();
+            *outcome = if packet.state.config != config
+                || config.groups == 0
+                || packet
+                    .state
+                    .frames_seen
+                    .checked_add(packet.frames)
+                    .is_none()
+                || codec_batch_buffer_elements(config, weights, packet.frames).is_none()
+            {
+                packet.state.clear();
+                Err(CodecError::CodeLayout.into())
+            } else {
+                packet.state.push_checked(
+                    quantizer,
+                    weights,
+                    packet.codes,
+                    packet.frames,
+                    packet.output,
+                    packet.checkpoint,
+                )
+            };
+        }
+        return;
+    }
+
+    let mut work = Vec::with_capacity(packets.len());
+    for (packet, outcome) in packets.iter_mut().zip(outcomes.iter_mut()) {
+        packet.output.clear();
+        let capacity = codec_batch_buffer_elements(config, weights, packet.frames);
+        let result = (packet.checkpoint)().and_then(|()| {
+            if packet.state.config != config
+                || config.groups == 0
+                || packet.frames == 0
+                || packet.frames.checked_mul(config.groups) != Some(packet.codes.len())
+                || packet
+                    .state
+                    .frames_seen
+                    .checked_add(packet.frames)
+                    .is_none()
+                || capacity.is_none()
+            {
+                Err(CodecError::CodeLayout.into())
+            } else {
+                Ok(())
+            }
+        });
+        let result = result.and_then(|()| {
+            CodecBatchWork::new(
+                packet.frames,
+                capacity.expect("validated activation geometry"),
+            )
+            .map_err(E::from)
+        });
+        match result {
+            Ok(buffers) => {
+                work.push(Some(buffers));
+                *outcome = Ok(());
+            }
+            Err(error) => {
+                packet.state.clear();
+                work.push(None);
+                *outcome = Err(error);
+            }
+        }
+    }
+
+    run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+        buffers
+            .hidden
+            .resize(packet.frames * config.codec_latent_dim, 0.0);
+        quantizer.decode(config, packet.codes, packet.frames, &mut buffers.hidden)?;
+        tap_block("quant", &buffers.hidden);
+        Ok(())
+    });
+    run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+        packet.state.pre_conv.push(
+            &buffers.hidden,
+            packet.frames,
+            weights.pre_conv.weight,
+            Some(weights.pre_conv.bias),
+            weights.pre_conv.output_channels,
+            &mut buffers.next,
+        );
+        core::mem::swap(&mut buffers.hidden, &mut buffers.next);
+        tap_block("preconv", &buffers.hidden);
+        Ok(())
+    });
+    run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+        buffers
+            .next
+            .resize(packet.frames * config.transformer_hidden_dim, 0.0);
+        dense_linear(
+            DenseClass::Transformer,
+            &buffers.hidden,
+            weights.pre_transformer.input_proj,
+            Some(weights.pre_transformer.input_proj_bias),
+            packet.frames,
+            config.transformer_latent_dim,
+            config.transformer_hidden_dim,
+            &mut buffers.next,
+        );
+        core::mem::swap(&mut buffers.hidden, &mut buffers.next);
+        Ok(())
+    });
+
+    let max_frames = work
+        .iter()
+        .flatten()
+        .map(|buffers| buffers.frames)
+        .max()
+        .unwrap_or(0);
+    // Preserve the original frame -> layer order within every stream. Interleave only the
+    // independent stream dimension; ragged packets never receive padded transformer positions.
+    for frame in 0..max_frames {
+        for (layer_index, layer) in weights.pre_transformer.layers.iter().copied().enumerate() {
+            run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+                if frame < packet.frames {
+                    let start = frame * config.transformer_hidden_dim;
+                    forward_codec_transformer_step(
+                        config,
+                        layer,
+                        packet.state.frames_seen + frame,
+                        &mut buffers.hidden[start..start + config.transformer_hidden_dim],
+                        &mut packet.state.transformer_caches[layer_index],
+                    );
+                }
+                Ok(())
+            });
+        }
+    }
+    run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+        buffers.next.resize(buffers.hidden.len(), 0.0);
+        f32ref::rms_norm_with_arithmetic(
+            &buffers.hidden,
+            weights.pre_transformer.final_norm,
+            config.rms_norm_eps,
+            packet.frames,
+            config.transformer_hidden_dim,
+            f32ref::F32RmsNormArithmetic::Lanes4ReciprocalSqrt,
+            &mut buffers.next,
+        );
+        buffers
+            .hidden
+            .resize(packet.frames * config.transformer_latent_dim, 0.0);
+        dense_linear(
+            DenseClass::Transformer,
+            &buffers.next,
+            weights.pre_transformer.output_proj,
+            Some(weights.pre_transformer.output_proj_bias),
+            packet.frames,
+            config.transformer_hidden_dim,
+            config.transformer_latent_dim,
+            &mut buffers.hidden,
+        );
+        packet.state.frames_seen += packet.frames;
+        tap_block("pretrans", &buffers.hidden);
+        Ok(())
+    });
+    for (stage_index, stage_weights) in weights.latent_upsample.iter().copied().enumerate() {
+        run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+            buffers.frames = packet.state.latent_upsample[stage_index].push(
+                &buffers.hidden,
+                buffers.frames,
+                stage_weights,
+                &mut buffers.next,
+            );
+            core::mem::swap(&mut buffers.hidden, &mut buffers.next);
+            tap_block(&format!("up{stage_index}"), &buffers.hidden);
+            Ok(())
+        });
+    }
+    run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+        packet.state.decoder_input.push(
+            &buffers.hidden,
+            buffers.frames,
+            weights.decoder_input.weight,
+            Some(weights.decoder_input.bias),
+            weights.decoder_input.output_channels,
+            &mut buffers.next,
+        );
+        core::mem::swap(&mut buffers.hidden, &mut buffers.next);
+        tap_block("decin", &buffers.hidden);
+        Ok(())
+    });
+    for (block_index, block_weights) in weights.decoder_blocks.iter().copied().enumerate() {
+        run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+            buffers.frames = packet.state.decoder_blocks[block_index].push(
+                &buffers.hidden,
+                buffers.frames,
+                block_weights,
+                &mut buffers.next,
+            );
+            core::mem::swap(&mut buffers.hidden, &mut buffers.next);
+            tap_block(&format!("dec{block_index}"), &buffers.hidden);
+            Ok(())
+        });
+    }
+    run_codec_batch_stage(packets, &mut work, outcomes, |_packet, buffers| {
+        snake_beta_in_place(
+            &mut buffers.hidden,
+            buffers.frames,
+            weights.final_alpha_log,
+            weights.final_beta_log,
+        );
+        tap_block("snake", &buffers.hidden);
+        Ok(())
+    });
+    run_codec_batch_stage(packets, &mut work, outcomes, |packet, buffers| {
+        packet.state.final_conv.push(
+            &buffers.hidden,
+            buffers.frames,
+            weights.final_conv.weight,
+            Some(weights.final_conv.bias),
+            weights.final_conv.output_channels,
+            packet.output,
+        );
+        assert_eq!(
+            packet.output.len(),
+            buffers.frames,
+            "streaming codec output must be mono"
+        );
+        tap_block("fin", packet.output);
+        for sample in packet.output.iter_mut() {
+            *sample = sample.clamp(-1.0, 1.0);
+        }
+        (packet.checkpoint)()
+    });
+}
+
 fn tap_block(tag: &str, buf: &[f32]) {
     if taps_active() {
         tap_emit(&format!("ftts-tapC b={tag} h={:016x}", tap_hash_f32(buf)));
@@ -3706,6 +4047,244 @@ mod tests {
         };
 
         run(config, quantizer, weights);
+    }
+
+    fn with_small_attention_decoder(
+        run: impl FnOnce(CodecConfig, SplitResidualVectorQuantizer<'_>, CodecDecoderWeights<'_>),
+    ) {
+        with_small_decoder(|config, quantizer, weights| {
+            let mut weights = weights.clone();
+            let projection = [0.07, -0.03, 0.02, 0.04];
+            let layer = CodecTransformerLayerWeights {
+                input_layernorm: &[1.0; 2],
+                q_proj: &projection,
+                k_proj: &projection,
+                v_proj: &projection,
+                o_proj: &projection,
+                self_attn_layer_scale: &[0.1, 0.2],
+                post_attention_layernorm: &[1.0; 2],
+                gate_proj: &projection,
+                up_proj: &projection,
+                down_proj: &projection,
+                mlp_layer_scale: &[0.2, 0.1],
+            };
+            let layers = [layer; 2];
+            weights.pre_transformer.layers = &layers;
+            run(config, quantizer, weights);
+        });
+    }
+
+    #[test]
+    fn codec_batch_preserves_ragged_packet_shapes_histories_and_state_bits() {
+        with_small_attention_decoder(|config, quantizer, weights| {
+            use std::cell::RefCell;
+
+            let execution = CodecExecutionWeights::default();
+            let mut shared: Vec<_> = (0..3)
+                .map(|_| CodecStreamingState::new(config, &weights))
+                .collect();
+            let mut private = shared.clone();
+            for (index, (shared, private)) in shared.iter_mut().zip(&mut private).enumerate() {
+                shared.bind_execution_weights(&execution);
+                let reference: Vec<i32> = (0..index * 3)
+                    .flat_map(|frame| [(frame % 2) as i32, 0])
+                    .collect();
+                if !reference.is_empty() {
+                    shared
+                        .prime_reference(quantizer, &weights, &reference, reference.len() / 2)
+                        .unwrap();
+                    private
+                        .prime_reference(quantizer, &weights, &reference, reference.len() / 2)
+                        .unwrap();
+                }
+            }
+            for (round, sizes) in [[1, 2, 4], [4, 1, 3], [2, 3, 1]].into_iter().enumerate() {
+                let codes: Vec<Vec<i32>> = sizes
+                    .iter()
+                    .enumerate()
+                    .map(|(row, frames)| {
+                        (0..*frames)
+                            .flat_map(|frame| [((frame + row + round) % 2) as i32, 0])
+                            .collect()
+                    })
+                    .collect();
+                let mut actual = [Vec::new(), Vec::new(), Vec::new()];
+                let visits = RefCell::new(Vec::new());
+                let checkpoints: Vec<_> = (0..3)
+                    .map(|row| {
+                        let visits = &visits;
+                        move || {
+                            visits.borrow_mut().push(row);
+                            Ok::<(), CodecError>(())
+                        }
+                    })
+                    .collect();
+                let mut packets: Vec<_> = shared
+                    .iter_mut()
+                    .zip(&codes)
+                    .zip(&mut actual)
+                    .zip(&checkpoints)
+                    .enumerate()
+                    .map(
+                        |(row, (((state, codes), output), checkpoint))| CodecBatchPacket {
+                            state,
+                            codes,
+                            frames: sizes[row],
+                            output,
+                            checkpoint,
+                        },
+                    )
+                    .collect();
+                // Cohort membership order is independent of absolute frame positions and histories.
+                if round == 1 {
+                    packets.rotate_left(1);
+                }
+                let mut outcomes = [Ok(()), Ok(()), Ok(())];
+                push_codec_batch_checked(config, quantizer, &weights, &mut packets, &mut outcomes);
+                assert!(outcomes.iter().all(Result::is_ok));
+                drop(packets);
+                if round == 0 {
+                    assert_eq!(
+                        &visits.borrow()[..6],
+                        &[0, 1, 2, 0, 1, 2],
+                        "ready rows must share stage execution rather than finish one utterance first"
+                    );
+                }
+                for row in 0..3 {
+                    let mut expected = Vec::new();
+                    private[row]
+                        .push(quantizer, &weights, &codes[row], sizes[row], &mut expected)
+                        .unwrap();
+                    assert_eq!(
+                        actual[row]
+                            .iter()
+                            .map(|sample| sample.to_bits())
+                            .collect::<Vec<_>>(),
+                        expected
+                            .iter()
+                            .map(|sample| sample.to_bits())
+                            .collect::<Vec<_>>(),
+                        "PCM differs at round {round}, row {row}"
+                    );
+                    assert_eq!(
+                        shared[row].save(),
+                        private[row].save(),
+                        "history differs at round {round}, row {row}"
+                    );
+                    let expected_window = shared[row].frames_seen.min(config.sliding_window);
+                    assert!(
+                        shared[row]
+                            .transformer_caches
+                            .iter()
+                            .all(|cache| cache.len() == expected_window)
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn codec_batch_clears_failed_rows_and_continues_healthy_peers() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Failure {
+            Codec(CodecError),
+            Cancelled(&'static str),
+        }
+        impl From<CodecError> for Failure {
+            fn from(error: CodecError) -> Self {
+                Self::Codec(error)
+            }
+        }
+        with_small_attention_decoder(|config, quantizer, weights| {
+            let mut states = [
+                CodecStreamingState::new(config, &weights),
+                CodecStreamingState::new(config, &weights),
+                CodecStreamingState::new(config, &weights),
+            ];
+            let mut expected_state = CodecStreamingState::new(config, &weights);
+            let good = || Ok::<(), Failure>(());
+            let calls = std::cell::Cell::new(0);
+            let cancel = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 7 {
+                    Err(Failure::Cancelled("row two"))
+                } else {
+                    Ok(())
+                }
+            };
+            let (mut healthy_pcm, mut invalid_pcm, mut cancelled_pcm) =
+                (vec![99.0], vec![99.0], vec![99.0]);
+            let [healthy, invalid, cancelled] = &mut states;
+            let mut packets = [
+                CodecBatchPacket {
+                    state: healthy,
+                    codes: &[0, 0, 1, 0],
+                    frames: 2,
+                    output: &mut healthy_pcm,
+                    checkpoint: &good,
+                },
+                CodecBatchPacket {
+                    state: invalid,
+                    codes: &[2, 0],
+                    frames: 1,
+                    output: &mut invalid_pcm,
+                    checkpoint: &good,
+                },
+                CodecBatchPacket {
+                    state: cancelled,
+                    codes: &[0, 0, 1, 0],
+                    frames: 2,
+                    output: &mut cancelled_pcm,
+                    checkpoint: &cancel,
+                },
+            ];
+            let mut outcomes = [Ok(()), Ok(()), Ok(())];
+            push_codec_batch_checked(config, quantizer, &weights, &mut packets, &mut outcomes);
+            assert!(outcomes[0].is_ok());
+            assert!(matches!(
+                outcomes[1],
+                Err(Failure::Codec(CodecError::InvalidCode { .. }))
+            ));
+            assert_eq!(outcomes[2], Err(Failure::Cancelled("row two")));
+            assert!(invalid_pcm.is_empty() && cancelled_pcm.is_empty());
+            let mut expected = Vec::new();
+            expected_state
+                .push(quantizer, &weights, &[0, 0, 1, 0], 2, &mut expected)
+                .unwrap();
+            assert_eq!(
+                healthy_pcm.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(states[0].save(), expected_state.save());
+            let fresh = CodecStreamingState::new(config, &weights).save();
+            assert_eq!(states[1].save(), fresh);
+            assert_eq!(
+                states[2].save(),
+                fresh,
+                "partial transformer work must not survive cancellation"
+            );
+        });
+    }
+
+    #[test]
+    fn codec_batch_workspace_bound_is_checked_and_reservation_is_fallible() {
+        with_small_decoder(|config, quantizer, weights| {
+            assert_eq!(
+                codec_batch_buffer_elements(config, &weights, 4),
+                Some(4 * 1_920)
+            );
+            assert_eq!(
+                codec_batch_buffer_elements(config, &weights, usize::MAX),
+                None
+            );
+            assert!(matches!(
+                CodecBatchWork::new(1, usize::MAX),
+                Err(CodecError::ScratchAllocation {
+                    elements: usize::MAX
+                })
+            ));
+            push_codec_batch_checked::<CodecError>(config, quantizer, &weights, &mut [], &mut []);
+        });
     }
 
     #[test]

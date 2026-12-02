@@ -2805,6 +2805,8 @@ fn prompt_generator<'w>(
 /// Each speaker gets its own sampler at the supplied seed, causal decoder, and indexed PCM stream.
 /// The callback receives native 24 kHz mono f32 samples. A per-row failure leaves peers runnable.
 /// The engine accounts for private codec and generation state under its aggregate admission policy.
+/// Ready codec packets keep their concrete Qwen decoder type so the engine can decode the cohort
+/// through Qwen's shared codec route while preserving each speaker's independent causal history.
 #[allow(clippy::too_many_arguments)]
 pub fn synthesize_prepared_xvectors_to(
     model: &LoadedModel,
@@ -2817,7 +2819,7 @@ pub fn synthesize_prepared_xvectors_to(
     mut consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
 ) -> Result<Vec<Result<ftts_core::PcmSynthesisResult, EngineError>>, FttsError> {
     use ftts_core::{
-        PreparedBatchRequest, PreparedPcmBatchRequest, batching::BatchSchedulerConfig,
+        PreparedBatchRequest, PreparedCodecBatchRequest, batching::BatchSchedulerConfig,
     };
     use ftts_model_qwen::streaming::{CodecConditioning, QwenStreamingDecoder};
 
@@ -2908,7 +2910,7 @@ pub fn synthesize_prepared_xvectors_to(
             ),
             plan: shared,
         };
-        rows.push(PreparedPcmBatchRequest {
+        rows.push(PreparedCodecBatchRequest {
             request: PreparedBatchRequest {
                 prepared: plan.prepared.clone(),
                 generator,
@@ -2919,7 +2921,7 @@ pub fn synthesize_prepared_xvectors_to(
         });
     }
     let completed = engine
-        .synthesize_prepared_pcm_batch_to(rows, config, |row, samples, frames| {
+        .synthesize_prepared_codec_batch_to(rows, config, |row, samples, frames| {
             consume_pcm(indices[row], samples, frames)
         })
         .map_err(engine_error)?;

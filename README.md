@@ -661,27 +661,27 @@ Workspace crates: `ftts-core` (engine), `ftts-model-qwen` (model graph), `ftts-k
 
 ### Streaming several requests from Rust
 
-`TtsEngine::synthesize_prepared_pcm_batch_to` connects shared model generation to
-independent streaming audio decoders. Prepare each request's text and generator,
+`TtsEngine::synthesize_prepared_codec_batch_to` connects shared model generation to
+ready codec-packet cohorts. Prepare each request's text and generator,
 then pair its `PreparedBatchRequest` with a `QwenStreamingDecoder` in a
-`PreparedPcmBatchRequest`. Reuse the same resident model so compatible generators
+`PreparedCodecBatchRequest`. Reuse the same resident model so compatible generators
 can share execution; each decoder borrows the codec weights but keeps its own
-causal history. For an
-ICL voice, configure the generator and decoder with the same reference codes.
+causal history. For an ICL voice, configure the generator and decoder with the same
+reference codes.
 
 ```rust
 use ftts_core::{
-    EngineError, FrameGenerator, GenerationError, PcmSynthesisResult,
-    PreparedPcmBatchRequest, TtsEngine,
+    CodecDecoder, EngineError, FrameGenerator, GenerationError, PcmSynthesisResult,
+    PreparedCodecBatchRequest, TtsEngine,
     audio::WavWriter, batching::BatchSchedulerConfig,
 };
 
-fn render_batch<G: FrameGenerator>(
+fn render_batch<G: FrameGenerator, D: CodecDecoder>(
     engine: &TtsEngine,
-    requests: Vec<PreparedPcmBatchRequest<'_, G>>,
+    requests: Vec<PreparedCodecBatchRequest<'_, G, D>>,
     outputs: &mut [WavWriter<std::fs::File>],
 ) -> Result<Vec<Result<PcmSynthesisResult, EngineError>>, EngineError> {
-    engine.synthesize_prepared_pcm_batch_to(
+    engine.synthesize_prepared_codec_batch_to(
         requests,
         BatchSchedulerConfig::default(),
         |index, samples, _frames| {
@@ -701,17 +701,25 @@ EOS or the frame cap flushes its final partial packet. A failed decoder, failed
 output, cancelled request, or expired budget ends that row while healthy rows
 continue. Check every returned result: reaching a frame cap is distinct from EOS.
 
-The engine admits the aggregate memory reservation before prefill or decoder
-initialization and retains at most one codec packet per request. Callbacks provide
+The engine admits the aggregate memory reservation, including decoder-declared
+cohort workspace, before prefill or decoder initialization and retains at most
+one codec packet per request. Callbacks provide
 blocking backpressure for the batch, so use a bounded transport that cooperates
-with cancellation. The API shares generator cohorts; codec packets are decoded
-serially. Throughput still depends on the model backend, hardware, and workload.
-For a single request, use `TtsEngine::synthesize_pcm_to` with the same decoder.
+with cancellation. Qwen visits matching codec stages across compatible ready
+streams while preserving each stream's original packet shape and causal state.
+It does not wait for matching packet sizes to form a cohort. Throughput still
+depends on the model backend, hardware, and workload; no speedup is implied by
+the API. Voice audition's `--batch-size` uses this same path.
+
+For heterogeneous trait-object decoders, the existing
+`TtsEngine::synthesize_prepared_pcm_batch_to` and `PreparedPcmBatchRequest` remain
+available with serial codec dispatch. For a single request, use
+`TtsEngine::synthesize_pcm_to` with the same decoder.
 
 Qwen decoders from one `CodecCheckpoint` share the six immutable
 transposed-convolution weight layouts. They are allocated lazily on first use;
-creating or cloning a stream copies its causal history without duplicating these
-layouts. At the pinned model dimensions, a complete set occupies 106,872,832 bytes
+each stream keeps its own causal history, and clones share the immutable layouts.
+At the pinned model dimensions, a complete set occupies 106,872,832 bytes
 (about 101.9 MiB), so four active streams share one set instead of four. This is a
 layout-size calculation, not an RSS or throughput measurement. The loaded
 checkpoint and live state clones retain the cache for warm reuse. Admission still

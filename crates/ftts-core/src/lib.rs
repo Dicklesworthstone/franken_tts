@@ -22,7 +22,10 @@ pub mod transcript;
 
 pub use batching::PreparedBatchRequest;
 pub use language::SynthesisLanguage;
-pub use pcm::{CodecDecoder, PcmSynthesisResult, PreparedPcmBatchRequest};
+pub use pcm::{
+    CodecDecoder, CodecPacket, PcmSynthesisResult, PreparedCodecBatchRequest,
+    PreparedPcmBatchRequest,
+};
 
 use std::{
     env, fmt,

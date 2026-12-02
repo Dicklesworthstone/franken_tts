@@ -65,6 +65,15 @@ pub trait CodecDecoder {
         0
     }
 
+    /// Additional per-row scratch retained only by [`Self::decode_packets`].
+    ///
+    /// The typed batch facade adds this allocation-free estimate to ordinary
+    /// packet scratch before any prefill or decoder initialization. The dynamic
+    /// and singleton facades do not allocate or reserve this cohort workspace.
+    fn batch_packet_scratch_bytes(&self, _packet_frames: usize) -> u64 {
+        0
+    }
+
     /// Reset per-utterance state and apply any explicit reference conditioning.
     fn begin_utterance(
         &mut self,
@@ -81,9 +90,69 @@ pub trait CodecDecoder {
         checkpoint: &dyn Fn() -> Result<(), EngineError>,
     ) -> Result<(), EngineError>;
 
+    /// Decode independently ready packets using their original packet shapes.
+    ///
+    /// `outputs` has exactly one slot per packet, in the same order. Replace
+    /// every slot, including failed or cancelled rows; one row's failure must
+    /// not prevent its peers from running. Packets may have different lengths,
+    /// conditioning, histories, and checkpoints. Backends may share immutable
+    /// weights or operations across compatible rows, while retaining independent
+    /// causal state and falling back to ordinary decoding for incompatible rows.
+    ///
+    /// Each packet's checkpoint must be called at the same bounded work seams
+    /// as singleton decoding. Return its exact error and never deliver audio
+    /// here: the engine validates PCM, checks cancellation, and invokes each
+    /// consumer afterward. Additional cohort scratch must be included in
+    /// [`Self::batch_packet_scratch_bytes`]. Use the existing shared parallel owner;
+    /// do not create a worker pool per row.
+    ///
+    /// The default is serial. `Self: Sized` preserves existing trait-object
+    /// callers; [`TtsEngine::synthesize_prepared_codec_batch_to`] retains the
+    /// concrete decoder type needed to dispatch an override.
+    ///
+    /// # Panics
+    /// The default implementation panics if the slices have different lengths.
+    fn decode_packets(
+        packets: &mut [CodecPacket<'_, Self>],
+        outputs: &mut [Result<(), EngineError>],
+    ) where
+        Self: Sized,
+    {
+        assert_eq!(packets.len(), outputs.len());
+        for (packet, output) in packets.iter_mut().zip(outputs) {
+            *output = (packet.checkpoint)().and_then(|()| {
+                let decoded = packet.decoder.decode_packet(
+                    packet.codes,
+                    packet.frames,
+                    packet.output,
+                    packet.checkpoint,
+                );
+                (packet.checkpoint)().and(decoded)
+            });
+        }
+    }
+
     /// Release or clear request-local state, including after a failed begin.
     /// This method must not emit audio or start model work.
     fn end_utterance(&mut self);
+}
+
+/// One bounded packet in a concrete decoder cohort.
+///
+/// The buffers and decoder are borrowed exclusively for the cohort call. Its
+/// output must contain exactly `frames * SAMPLES_PER_FRAME` finite samples on
+/// success. The checkpoint belongs to this row, including its rolling budget.
+pub struct CodecPacket<'a, D: CodecDecoder> {
+    /// Independent, already begun decoder state.
+    pub decoder: &'a mut D,
+    /// Complete frame-major rows, with `decoder.codes_per_frame()` codes each.
+    pub codes: &'a [u32],
+    /// Number of frames in this packet, including a possible final partial.
+    pub frames: usize,
+    /// Replace this row's PCM buffer; it is empty when the engine dispatches it.
+    pub output: &'a mut Vec<f32>,
+    /// Preserve this row's exact cancellation or budget error.
+    pub checkpoint: &'a dyn Fn() -> Result<(), EngineError>,
 }
 
 /// Successful PCM delivery, with the engine's original termination evidence.
@@ -112,7 +181,82 @@ pub struct PreparedPcmBatchRequest<'a, G: FrameGenerator> {
     pub packet_frames: usize,
 }
 
+/// A prepared PCM request retaining its concrete decoder type for codec batching.
+///
+/// This is the typed companion to [`PreparedPcmBatchRequest`]. Decoders have
+/// independent histories and may borrow the same immutable model checkpoint.
+/// Different conditioning and packet schedules are allowed in one batch.
+pub struct PreparedCodecBatchRequest<'a, G: FrameGenerator, D: CodecDecoder> {
+    /// Prepared text, generator, and cancellation for this row.
+    pub request: PreparedBatchRequest<G>,
+    /// Decoder borrowed exclusively until this blocking batch call returns.
+    pub decoder: &'a mut D,
+    /// Independent packet schedule in `1..=MAX_CODEC_PACKET_FRAMES`.
+    pub packet_frames: usize,
+}
+
 impl TtsEngine {
+    /// Stream prepared requests through both generator and codec cohort hooks.
+    ///
+    /// This typed companion to [`Self::synthesize_prepared_pcm_batch_to`] retains
+    /// `D` so ready packets can call [`CodecDecoder::decode_packets`]. Each
+    /// generation quantum dispatches its full or final partial packets together,
+    /// without waiting for equal packet lengths. A backend may share operations
+    /// across compatible decoders; the default hook still executes serially.
+    /// No throughput improvement is implied merely by using this API.
+    ///
+    /// All admission, callback, cancellation, per-row error, and cleanup rules
+    /// of the dynamic API apply. Buffering stays bounded to one code/PCM packet
+    /// per request. Decoding a cohort never permits a failed, cancelled, expired,
+    /// or malformed row to deliver audio, and healthy peers continue. A frame
+    /// that fills a packet earns its budget only after that packet's callback
+    /// succeeds and the original deadline is checked.
+    ///
+    /// ```no_run
+    /// use ftts_core::{
+    ///     CodecDecoder, EngineError, FrameGenerator, PcmSynthesisResult,
+    ///     PreparedCodecBatchRequest, TtsEngine, batching::BatchSchedulerConfig,
+    /// };
+    ///
+    /// fn render<G: FrameGenerator, D: CodecDecoder>(
+    ///     engine: &TtsEngine,
+    ///     requests: Vec<PreparedCodecBatchRequest<'_, G, D>>,
+    /// ) -> Result<Vec<Result<PcmSynthesisResult, EngineError>>, EngineError> {
+    ///     engine.synthesize_prepared_codec_batch_to(
+    ///         requests, BatchSchedulerConfig::default(),
+    ///         |request_index, samples, frames| {
+    ///             // Route each bounded packet to its own writer or transport.
+    ///             let _ = (request_index, samples, frames);
+    ///             Ok(())
+    ///         },
+    ///     )
+    /// }
+    /// ```
+    pub fn synthesize_prepared_codec_batch_to<G: FrameGenerator, D: CodecDecoder>(
+        &self,
+        requests: Vec<PreparedCodecBatchRequest<'_, G, D>>,
+        config: BatchSchedulerConfig,
+        consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
+    ) -> Result<Vec<Result<PcmSynthesisResult, EngineError>>, EngineError> {
+        let callback = std::cell::RefCell::new(consume_pcm);
+        let requests = requests.into_iter().enumerate().map(|(index, row)| {
+            let callback = &callback;
+            let consumer = PcmConsumer::new(
+                row.decoder,
+                row.packet_frames,
+                &|_| {},
+                move |pcm, frames| callback.borrow_mut()(index, pcm, frames),
+            )
+            .and_then(CodecBatchConsumer::new);
+            (row.request, consumer)
+        });
+        self.run_prepared_batch(requests, config, |synthesis, consumer| PcmSynthesisResult {
+            synthesis,
+            sample_count: consumer.0.sample_count,
+            packet_count: consumer.0.packet_count,
+        })
+    }
+
     /// Stream a prepared multi-request batch directly to native-rate PCM.
     ///
     /// Uses the same cohort hook and exclusive engine lease as
@@ -291,7 +435,44 @@ pub(super) trait FrameConsumer {
         Ok(())
     }
 
+    /// Deliver one scheduling quantum, preserving serial behavior by default.
+    /// PCM consumers with concrete decoders may stage its ready packets together.
+    fn consume_batch(rows: &mut [ConsumerBatchRow<'_, Self>])
+    where
+        Self: Sized,
+    {
+        for row in rows {
+            row.result = (|| {
+                (row.checkpoint)()?;
+                for frame in std::mem::take(&mut row.frames) {
+                    (row.checkpoint)()?;
+                    let delivery = row.consumer.consume(frame, row.checkpoint);
+                    // Late delivery must not extend its own rolling deadline.
+                    (row.checkpoint)()?;
+                    delivery?;
+                    row.delivered_frames.set(row.delivered_frames.get() + 1);
+                }
+                if row.flush {
+                    let flushed = row.consumer.flush(row.checkpoint);
+                    (row.checkpoint)().and(flushed)?;
+                }
+                Ok(())
+            })();
+        }
+    }
+
     fn end(&mut self) {}
+}
+
+/// Disjoint request state borrowed for one consumer cohort. A counter cell lets
+/// checkpoints see only frame credits already earned by successful delivery.
+pub(super) struct ConsumerBatchRow<'a, C> {
+    pub(super) consumer: &'a mut C,
+    pub(super) frames: Vec<CodeFrame>,
+    pub(super) flush: bool,
+    pub(super) checkpoint: &'a dyn Fn() -> Result<(), EngineError>,
+    pub(super) delivered_frames: &'a std::cell::Cell<u64>,
+    pub(super) result: Result<(), EngineError>,
 }
 
 impl<F: FnMut(CodeFrame) -> Result<(), GenerationError>> FrameConsumer for F {
@@ -349,8 +530,8 @@ impl Drop for ConsumerGuard<'_> {
     }
 }
 
-struct PcmConsumer<'a, F> {
-    decoder: &'a mut dyn CodecDecoder,
+struct PcmConsumer<'a, F, D: CodecDecoder + ?Sized = dyn CodecDecoder + 'a> {
+    decoder: &'a mut D,
     observer: &'a dyn SynthesisObserver,
     consume_pcm: F,
     packet_frames: usize,
@@ -366,9 +547,11 @@ struct PcmConsumer<'a, F> {
     started: bool,
 }
 
-impl<'a, F: FnMut(&[f32], usize) -> Result<(), GenerationError>> PcmConsumer<'a, F> {
+impl<'a, F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder + ?Sized>
+    PcmConsumer<'a, F, D>
+{
     fn new(
-        decoder: &'a mut dyn CodecDecoder,
+        decoder: &'a mut D,
         packet_frames: usize,
         observer: &'a dyn SynthesisObserver,
         consume_pcm: F,
@@ -430,6 +613,13 @@ impl<'a, F: FnMut(&[f32], usize) -> Result<(), GenerationError>> PcmConsumer<'a,
         self.decoder
             .decode_packet(&self.codes, self.buffered_frames, &mut self.pcm, checkpoint)?;
         checkpoint()?;
+        self.deliver(checkpoint)
+    }
+
+    fn deliver(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let expected = self.buffered_frames * SAMPLES_PER_FRAME;
         if self.pcm.len() != expected {
             return Err(pcm_error(format!(
@@ -455,9 +645,29 @@ impl<'a, F: FnMut(&[f32], usize) -> Result<(), GenerationError>> PcmConsumer<'a,
         self.buffered_frames = 0;
         Ok(())
     }
+
+    fn buffer_frame(&mut self, frame: CodeFrame) -> Result<(), EngineError> {
+        if frame.codes.len() != self.code_groups {
+            return Err(pcm_error(format!(
+                "generated frame contains {} codes; codec requires {}",
+                frame.codes.len(),
+                self.code_groups,
+            )));
+        }
+        if self.buffered_frames == self.packet_frames {
+            return Err(pcm_error(
+                "a ready codec packet must be decoded before buffering another frame",
+            ));
+        }
+        self.codes.extend_from_slice(&frame.codes);
+        self.buffered_frames += 1;
+        Ok(())
+    }
 }
 
-impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>> FrameConsumer for PcmConsumer<'_, F> {
+impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder + ?Sized> FrameConsumer
+    for PcmConsumer<'_, F, D>
+{
     fn buffer_bytes(&self) -> u64 {
         self.buffer_bytes
     }
@@ -481,15 +691,7 @@ impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>> FrameConsumer for P
         frame: CodeFrame,
         checkpoint: &dyn Fn() -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        if frame.codes.len() != self.code_groups {
-            return Err(pcm_error(format!(
-                "generated frame contains {} codes; codec requires {}",
-                frame.codes.len(),
-                self.code_groups,
-            )));
-        }
-        self.codes.extend_from_slice(&frame.codes);
-        self.buffered_frames += 1;
+        self.buffer_frame(frame)?;
         if self.buffered_frames == self.packet_frames {
             self.emit(checkpoint)?;
         }
@@ -510,17 +712,155 @@ impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>> FrameConsumer for P
 
 // Owned by a live batch row or by the singleton facade. End even after a
 // partial begin or a callback unwind, while its engine lease is still held.
-impl<F> Drop for PcmConsumer<'_, F> {
+impl<F, D: CodecDecoder + ?Sized> Drop for PcmConsumer<'_, F, D> {
     fn drop(&mut self) {
         self.end_decoder();
     }
 }
 
-impl<F> PcmConsumer<'_, F> {
+impl<F, D: CodecDecoder + ?Sized> PcmConsumer<'_, F, D> {
     fn end_decoder(&mut self) {
         if std::mem::take(&mut self.started) {
             self.decoder.end_utterance();
         }
+    }
+}
+
+/// Retain the decoder type without changing singleton or erased-decoder paths.
+struct CodecBatchConsumer<'a, F, D: CodecDecoder>(PcmConsumer<'a, F, D>);
+
+impl<'a, F, D: CodecDecoder> CodecBatchConsumer<'a, F, D> {
+    fn new(mut consumer: PcmConsumer<'a, F, D>) -> Result<Self, EngineError> {
+        consumer.buffer_bytes = consumer
+            .buffer_bytes
+            .checked_add(
+                consumer
+                    .decoder
+                    .batch_packet_scratch_bytes(consumer.packet_frames),
+            )
+            .ok_or(EngineError::ResourceAdmission(
+                crate::admission::AdmissionRejection::Overflow {
+                    term: "codec cohort scratch",
+                },
+            ))?;
+        Ok(Self(consumer))
+    }
+}
+
+impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder> FrameConsumer
+    for CodecBatchConsumer<'_, F, D>
+{
+    fn buffer_bytes(&self) -> u64 {
+        self.0.buffer_bytes
+    }
+
+    fn begin(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.0.begin(checkpoint)
+    }
+
+    fn consume(
+        &mut self,
+        frame: CodeFrame,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.0.consume(frame, checkpoint)
+    }
+
+    fn flush(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.0.flush(checkpoint)
+    }
+
+    fn consume_batch(rows: &mut [ConsumerBatchRow<'_, Self>]) {
+        let mut pending = vec![(0_u64, None); rows.len()];
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.result = (|| {
+                (row.checkpoint)()?;
+                for frame in std::mem::take(&mut row.frames) {
+                    (row.checkpoint)()?;
+                    let buffered = row.consumer.0.buffer_frame(frame);
+                    (row.checkpoint)()?;
+                    buffered?;
+                    if row.consumer.0.buffered_frames == row.consumer.0.packet_frames {
+                        // The frame that fills the packet earns no time until
+                        // decoding, callback, and the original checkpoint pass.
+                        pending[index].0 += 1;
+                    } else {
+                        row.delivered_frames.set(row.delivered_frames.get() + 1);
+                    }
+                }
+                Ok(())
+            })();
+        }
+
+        let mut indices = Vec::new();
+        let mut packets = Vec::new();
+        for (index, row) in rows.iter_mut().enumerate() {
+            let consumer = &mut row.consumer.0;
+            if row.result.is_err()
+                || consumer.buffered_frames == 0
+                || (!row.flush && consumer.buffered_frames != consumer.packet_frames)
+            {
+                continue;
+            }
+            if let Err(error) = (row.checkpoint)() {
+                row.result = Err(error);
+                continue;
+            }
+            consumer.pcm.clear();
+            indices.push(index);
+            packets.push(CodecPacket {
+                decoder: &mut *consumer.decoder,
+                codes: &consumer.codes,
+                frames: consumer.buffered_frames,
+                output: &mut consumer.pcm,
+                checkpoint: row.checkpoint,
+            });
+        }
+        let mut decoded: Vec<_> = packets
+            .iter()
+            .map(|_| {
+                Err(pcm_error(
+                    "codec batch hook did not report a packet outcome",
+                ))
+            })
+            .collect();
+        if !packets.is_empty() {
+            D::decode_packets(&mut packets, &mut decoded);
+        }
+        drop(packets);
+
+        for (index, decoded) in indices.into_iter().zip(decoded) {
+            pending[index].1 = Some(decoded);
+        }
+        for (row, (credits, decoded)) in rows.iter_mut().zip(pending) {
+            if row.result.is_err() {
+                continue;
+            }
+            row.result = (|| {
+                // Peer codec work and earlier callbacks count toward every live
+                // row's deadline, including an empty EOS or a buffered partial.
+                (row.checkpoint)()?;
+                if let Some(decoded) = decoded {
+                    decoded?;
+                    let delivered = row.consumer.0.deliver(row.checkpoint);
+                    (row.checkpoint)()?;
+                    delivered?;
+                    row.delivered_frames
+                        .set(row.delivered_frames.get() + credits);
+                }
+                Ok(())
+            })();
+        }
+    }
+
+    fn end(&mut self) {
+        self.0.end_decoder();
     }
 }
 
@@ -803,6 +1143,548 @@ mod tests {
             packet_frames,
             CancellationToken::new(),
         )
+    }
+
+    struct BatchDecoder<'a> {
+        inner: Decoder,
+        index: usize,
+        cohorts: &'a std::cell::RefCell<Vec<Vec<(usize, usize)>>>,
+        batch_scratch: u64,
+        omit_outcome: bool,
+        panic_batch: bool,
+    }
+
+    impl CodecDecoder for BatchDecoder<'_> {
+        fn codes_per_frame(&self) -> usize {
+            self.inner.codes_per_frame()
+        }
+
+        fn packet_scratch_bytes(&self, frames: usize) -> u64 {
+            self.inner.packet_scratch_bytes(frames)
+        }
+
+        fn batch_packet_scratch_bytes(&self, _: usize) -> u64 {
+            self.batch_scratch
+        }
+
+        fn begin_utterance(
+            &mut self,
+            checkpoint: &dyn Fn() -> Result<(), EngineError>,
+        ) -> Result<(), EngineError> {
+            self.inner.begin_utterance(checkpoint)
+        }
+
+        fn decode_packet(
+            &mut self,
+            _: &[u32],
+            _: usize,
+            _: &mut Vec<f32>,
+            _: &dyn Fn() -> Result<(), EngineError>,
+        ) -> Result<(), EngineError> {
+            panic!("a typed codec batch must reach the concrete cohort override")
+        }
+
+        fn decode_packets(
+            packets: &mut [CodecPacket<'_, Self>],
+            outputs: &mut [Result<(), EngineError>],
+        ) {
+            assert_eq!(packets.len(), outputs.len());
+            assert!(
+                !packets.is_empty(),
+                "empty cohorts must not dispatch codec work"
+            );
+            packets[0].decoder.cohorts.borrow_mut().push(
+                packets
+                    .iter()
+                    .map(|packet| (packet.decoder.index, packet.frames))
+                    .collect(),
+            );
+            for (packet, output) in packets.iter_mut().zip(outputs) {
+                assert!(!packet.decoder.panic_batch, "codec cohort panicked");
+                if !packet.decoder.omit_outcome {
+                    *output = (packet.checkpoint)().and_then(|()| {
+                        packet.decoder.inner.decode_packet(
+                            packet.codes,
+                            packet.frames,
+                            packet.output,
+                            packet.checkpoint,
+                        )
+                    });
+                }
+            }
+        }
+
+        fn end_utterance(&mut self) {
+            self.inner.end_utterance();
+        }
+    }
+
+    fn codec_batch_request<D: CodecDecoder>(
+        generator: Generator,
+        decoder: &mut D,
+        packet_frames: usize,
+        cancellation: CancellationToken,
+    ) -> PreparedCodecBatchRequest<'_, Generator, D> {
+        PreparedCodecBatchRequest {
+            request: PreparedBatchRequest {
+                prepared: Preparer::default()
+                    .prepare("test", &NormalizationOptions::default())
+                    .unwrap(),
+                generator,
+                cancellation,
+            },
+            decoder,
+            packet_frames,
+        }
+    }
+
+    #[test]
+    fn codec_batch_dispatches_ragged_full_and_final_packets_with_singleton_pcm() {
+        let engine = TtsEngine::new(config(5)).unwrap();
+        let totals = [3, 8, 2, 0];
+        for schedules in [[4, 2, 1, 7], [1, 4, 7, 2]] {
+            let cohorts = std::cell::RefCell::new(Vec::new());
+            let mut decoders: Vec<_> = (0..totals.len())
+                .map(|index| BatchDecoder {
+                    inner: Decoder::default(),
+                    index,
+                    cohorts: &cohorts,
+                    batch_scratch: 0,
+                    omit_outcome: false,
+                    panic_batch: false,
+                })
+                .collect();
+            let requests = decoders
+                .iter_mut()
+                .enumerate()
+                .map(|(index, decoder)| {
+                    codec_batch_request(
+                        Generator::new(totals[index]),
+                        decoder,
+                        schedules[index],
+                        CancellationToken::new(),
+                    )
+                })
+                .collect();
+            let mut audio = totals.map(|_| Vec::new());
+            let results = engine
+                .synthesize_prepared_codec_batch_to(
+                    requests,
+                    Default::default(),
+                    |index, samples, frames| {
+                        assert!(frames <= schedules[index]);
+                        assert_eq!(samples.len(), frames * SAMPLES_PER_FRAME);
+                        audio[index].extend_from_slice(samples);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            for index in 0..totals.len() {
+                let mut expected = Vec::new();
+                let reference = run(
+                    &engine,
+                    &mut Generator::new(totals[index]),
+                    &mut Decoder::default(),
+                    schedules[index],
+                    &CancellationToken::new(),
+                    &|_| {},
+                    |pcm, _| {
+                        expected.extend_from_slice(pcm);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(results[index], Ok(reference));
+                assert_eq!(audio[index], expected);
+                assert_eq!(
+                    (decoders[index].inner.begins, decoders[index].inner.ends),
+                    (1, 1)
+                );
+            }
+            let cohorts = cohorts.borrow();
+            assert!(cohorts.iter().any(|cohort| cohort.len() > 1));
+            assert!(
+                cohorts
+                    .iter()
+                    .flatten()
+                    .all(|&(index, frames)| index != 3 && frames > 0)
+            );
+            if schedules == [4, 2, 1, 7] {
+                assert!(cohorts.contains(&vec![(0, 3), (1, 2)]), "{cohorts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn codec_batch_keeps_default_decoder_implementations_source_compatible() {
+        let engine = TtsEngine::new(config(5)).unwrap();
+        let mut decoder = Decoder::default();
+        let request =
+            codec_batch_request(Generator::new(3), &mut decoder, 2, CancellationToken::new());
+        let mut delivered = 0;
+        let results = engine
+            .synthesize_prepared_codec_batch_to(
+                vec![request],
+                Default::default(),
+                |_, _, frames| {
+                    delivered += frames;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(delivered, 3);
+        assert_eq!(decoder.packets, [2, 1]);
+        assert_eq!(results[0].as_ref().unwrap().packet_count, 2);
+        assert_eq!((decoder.begins, decoder.ends), (1, 1));
+    }
+
+    #[test]
+    fn codec_batch_isolates_failed_omitted_malformed_and_cancelled_rows() {
+        let engine = TtsEngine::new(config(5)).unwrap();
+        for cancelled_packet_frames in [1, 4] {
+            let cancelled = CancellationToken::new();
+            let cohorts = std::cell::RefCell::new(Vec::new());
+            let mut decoders: Vec<_> = (0..8)
+                .map(|index| BatchDecoder {
+                    inner: Decoder {
+                        fail_decode_at: (index == 1).then_some(1),
+                        invalid_output: if index == 2 { 2 } else { 0 },
+                        fail_begin: index == 7,
+                        ..Decoder::default()
+                    },
+                    index,
+                    cohorts: &cohorts,
+                    batch_scratch: 0,
+                    omit_outcome: index == 3,
+                    panic_batch: false,
+                })
+                .collect();
+            let requests = decoders
+                .iter_mut()
+                .enumerate()
+                .map(|(index, decoder)| {
+                    codec_batch_request(
+                        Generator::new(3),
+                        decoder,
+                        if index == 4 {
+                            cancelled_packet_frames
+                        } else {
+                            1
+                        },
+                        if index == 4 {
+                            cancelled.clone()
+                        } else {
+                            CancellationToken::new()
+                        },
+                    )
+                })
+                .collect();
+            let mut delivered = [0; 8];
+            let results = engine
+                .synthesize_prepared_codec_batch_to(
+                    requests,
+                    Default::default(),
+                    |index, _, frames| {
+                        if index == 0 {
+                            cancelled.cancel();
+                        }
+                        if index == 5 {
+                            return Err(GenerationError::new("sink failed"));
+                        }
+                        delivered[index] += frames;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(results[0].is_ok());
+            assert_eq!(results[1], Err(pcm_error("decoder failed")));
+            assert_eq!(
+                results[2],
+                Err(pcm_error(
+                    "codec returned a non-finite sample at packet index 0"
+                ))
+            );
+            assert_eq!(
+                results[3],
+                Err(pcm_error(
+                    "codec batch hook did not report a packet outcome"
+                ))
+            );
+            assert_eq!(results[4], Err(EngineError::Cancelled));
+            assert_eq!(results[5], Err(pcm_error("sink failed")));
+            assert!(results[6].is_ok());
+            assert_eq!(results[7], Err(pcm_error("reference prime failed")));
+            assert_eq!(delivered, [3, 0, 0, 0, 0, 0, 3, 0]);
+            if cancelled_packet_frames == 4 {
+                assert!(
+                    decoders[4].inner.packets.is_empty(),
+                    "cancelled partial codes must be discarded"
+                );
+            } else {
+                assert_eq!(
+                    decoders[4].inner.packets,
+                    [1],
+                    "already decoded PCM must not reach its cancelled callback"
+                );
+            }
+            assert!(
+                decoders
+                    .iter()
+                    .all(|decoder| { decoder.inner.ends == 1 && !decoder.inner.active })
+            );
+        }
+    }
+
+    #[test]
+    fn codec_batch_checks_empty_eos_and_buffered_peers_after_callbacks() {
+        let engine = TtsEngine::new(config(5)).unwrap();
+        let cancelled = CancellationToken::new();
+        let cohorts = std::cell::RefCell::new(Vec::new());
+        let totals = [1, 0, 3];
+        let mut decoders: Vec<_> = (0..totals.len())
+            .map(|index| BatchDecoder {
+                inner: Decoder::default(),
+                index,
+                cohorts: &cohorts,
+                batch_scratch: 0,
+                omit_outcome: false,
+                panic_batch: false,
+            })
+            .collect();
+        let requests = decoders
+            .iter_mut()
+            .enumerate()
+            .map(|(index, decoder)| {
+                codec_batch_request(
+                    Generator::new(totals[index]),
+                    decoder,
+                    if index == 0 { 1 } else { 4 },
+                    if index == 0 {
+                        CancellationToken::new()
+                    } else {
+                        cancelled.clone()
+                    },
+                )
+            })
+            .collect();
+        let mut delivered = Vec::new();
+        let results = engine
+            .synthesize_prepared_codec_batch_to(requests, Default::default(), |index, _, _| {
+                delivered.push(index);
+                cancelled.cancel();
+                Ok(())
+            })
+            .unwrap();
+        assert!(results[0].is_ok());
+        assert_eq!(
+            results[1],
+            Err(EngineError::Cancelled),
+            "empty EOS must check after peer delivery"
+        );
+        assert_eq!(
+            results[2],
+            Err(EngineError::Cancelled),
+            "buffered codes must be discarded"
+        );
+        assert_eq!(delivered, [0]);
+        assert_eq!(*cohorts.borrow(), [vec![(0, 1)]]);
+        assert!(
+            decoders[1..]
+                .iter()
+                .all(|decoder| decoder.inner.packets.is_empty())
+        );
+        assert!(
+            decoders
+                .iter()
+                .all(|decoder| decoder.inner.ends == 1 && !decoder.inner.active)
+        );
+    }
+
+    #[test]
+    fn codec_batch_admits_retained_scratch_before_prefill_and_decoder_begin() {
+        let mut settings = config(5);
+        let base = settings.admission.admit(2).unwrap();
+        let schedules = [1, 4];
+        let retained = [101, 203];
+        let total = base.weights_resident_bytes
+            + 2 * (base.predicted_peak_bytes - base.weights_resident_bytes)
+            + schedules
+                .iter()
+                .zip(retained)
+                .map(|(frames, scratch)| {
+                    (frames * (2 * size_of::<u32>() + SAMPLES_PER_FRAME * size_of::<f32>())) as u64
+                        + 13
+                        + scratch
+                })
+                .sum::<u64>();
+        settings.admission.budget_bytes = total - 1;
+        for should_fit in [false, true] {
+            let engine = TtsEngine::new(settings.clone()).unwrap();
+            let prefill_calls = Arc::new(AtomicUsize::new(0));
+            let cohorts = std::cell::RefCell::new(Vec::new());
+            let mut decoders: Vec<_> = retained
+                .iter()
+                .enumerate()
+                .map(|(index, &scratch)| BatchDecoder {
+                    inner: Decoder {
+                        scratch: 13,
+                        ..Decoder::default()
+                    },
+                    index,
+                    cohorts: &cohorts,
+                    batch_scratch: scratch,
+                    omit_outcome: false,
+                    panic_batch: false,
+                })
+                .collect();
+            let requests = decoders
+                .iter_mut()
+                .enumerate()
+                .map(|(index, decoder)| {
+                    let mut generator = Generator::new(2);
+                    generator.begin_calls = Some(Arc::clone(&prefill_calls));
+                    codec_batch_request(
+                        generator,
+                        decoder,
+                        schedules[index],
+                        CancellationToken::new(),
+                    )
+                })
+                .collect();
+            let result = engine.synthesize_prepared_codec_batch_to(
+                requests,
+                Default::default(),
+                |_, _, _| Ok(()),
+            );
+            if should_fit {
+                assert!(result.unwrap().iter().all(Result::is_ok));
+                assert_eq!(prefill_calls.load(Ordering::Relaxed), 2);
+                assert!(
+                    decoders
+                        .iter()
+                        .all(|decoder| decoder.inner.begins == 1 && decoder.inner.ends == 1)
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Err(EngineError::BatchResourceAdmission {
+                        predicted_peak_bytes: total,
+                        budget_bytes: total - 1,
+                    })
+                );
+                assert_eq!(prefill_calls.load(Ordering::Relaxed), 0);
+                assert!(cohorts.borrow().is_empty());
+                assert!(
+                    decoders
+                        .iter()
+                        .all(|decoder| decoder.inner.begins == 0 && decoder.inner.ends == 0)
+                );
+            }
+            settings.admission.budget_bytes += 1;
+        }
+    }
+
+    #[test]
+    fn codec_batch_cannot_credit_the_current_frame_before_its_callback_checkpoint() {
+        let cohorts = std::cell::RefCell::new(Vec::new());
+        let mut decoder = BatchDecoder {
+            inner: Decoder::default(),
+            index: 0,
+            cohorts: &cohorts,
+            batch_scratch: 0,
+            omit_outcome: false,
+            panic_batch: false,
+        };
+        let credits = std::cell::Cell::new(0);
+        let expired = std::cell::Cell::new(false);
+        let checkpoint = || {
+            if expired.get() && credits.get() == 0 {
+                Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+            } else {
+                Ok(())
+            }
+        };
+        let mut consumer = CodecBatchConsumer::new(
+            PcmConsumer::new(&mut decoder, 1, &|_| {}, |_, _| {
+                expired.set(true);
+                Ok(())
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        consumer.begin(&checkpoint).unwrap();
+        let mut rows = [ConsumerBatchRow {
+            consumer: &mut consumer,
+            frames: vec![CodeFrame { codes: vec![1, 1] }],
+            flush: false,
+            checkpoint: &checkpoint,
+            delivered_frames: &credits,
+            result: Ok(()),
+        }];
+        CodecBatchConsumer::consume_batch(&mut rows);
+        assert_eq!(
+            rows[0].result,
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+        );
+        assert_eq!(credits.get(), 0);
+    }
+
+    #[test]
+    fn codec_batch_unwind_ends_every_decoder_while_the_engine_lease_is_held() {
+        let engine = Arc::new(TtsEngine::new(config(5)).unwrap());
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let cohorts = std::cell::RefCell::new(Vec::new());
+        let mut decoders: Vec<_> = (0..2)
+            .map(|index| {
+                let engine = Arc::clone(&engine);
+                let cleanups = Arc::clone(&cleanups);
+                BatchDecoder {
+                    inner: Decoder {
+                        on_end: Some(Box::new(move || {
+                            assert_eq!(
+                                engine.synthesize_prepared_batch_to::<Generator>(
+                                    Vec::new(),
+                                    Default::default(),
+                                    |_, _| Ok(()),
+                                ),
+                                Err(EngineError::Busy)
+                            );
+                            cleanups.fetch_add(1, Ordering::Relaxed);
+                        })),
+                        ..Decoder::default()
+                    },
+                    index,
+                    cohorts: &cohorts,
+                    batch_scratch: 0,
+                    omit_outcome: false,
+                    panic_batch: index == 0,
+                }
+            })
+            .collect();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let requests = decoders
+                .iter_mut()
+                .map(|decoder| {
+                    codec_batch_request(Generator::new(1), decoder, 4, CancellationToken::new())
+                })
+                .collect();
+            let _ = engine.synthesize_prepared_codec_batch_to(
+                requests,
+                Default::default(),
+                |_, _, _| Ok(()),
+            );
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(cleanups.load(Ordering::Relaxed), 2);
+        assert!(
+            engine
+                .synthesize_prepared_batch_to::<Generator>(
+                    Vec::new(),
+                    Default::default(),
+                    |_, _| Ok(()),
+                )
+                .is_ok()
+        );
     }
 
     #[test]

@@ -2839,6 +2839,52 @@ impl CodecCheckpoint {
         )
     }
 
+    /// Additional per-row scratch retained by shared codec execution, beyond the caller's code
+    /// and PCM buffers. This allocation-free bound covers two activation buffers at the largest
+    /// configured waveform expansion. Weights, causal histories and operator-local temporaries
+    /// remain separate. Overflow returns `u64::MAX` for admission to refuse.
+    #[must_use]
+    pub fn batch_packet_scratch_bytes(&self, packet_frames: usize) -> u64 {
+        // Layer contents do not change activation geometry; avoid constructing borrowed layer
+        // views while admission is estimating memory.
+        let weights = self.decoder_weights(&[]);
+        crate::codec::codec_batch_buffer_elements(self.config, &weights, packet_frames)
+            .and_then(|elements| elements.checked_mul(2 * size_of::<f32>()))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Decode ready packets together, visiting each existing codec stage across streams before
+    /// advancing to the next. Packet sizes and causal histories may differ. Every kernel keeps
+    /// its original single-packet dimensions and arithmetic, and each row has its own outcome.
+    ///
+    /// Checkpoints run between stages and transformer steps. A failed or interrupted row loses
+    /// its unpublished PCM and causal state without stopping its peers. Diagnostic taps select
+    /// serial execution to keep their unlabelled traces readable.
+    ///
+    /// # Panics
+    ///
+    /// If `outcomes` does not have exactly one entry for each packet.
+    pub fn stream_push_batch<E: From<CodecError>>(
+        &self,
+        packets: &mut [crate::codec::CodecBatchPacket<'_, E>],
+        outcomes: &mut [Result<(), E>],
+    ) {
+        let layers: Vec<CodecTransformerLayerWeights<'_>> =
+            self.layers.iter().map(OwnedCodecLayer::borrow).collect();
+        let weights = self.decoder_weights(&layers);
+        for packet in packets.iter_mut() {
+            packet.state.bind_execution_weights(&self.execution_weights);
+        }
+        crate::codec::push_codec_batch_checked(
+            self.config,
+            self.quantizer(),
+            &weights,
+            packets,
+            outcomes,
+        );
+    }
+
     /// Decode `frames` frame-major 16-code groups to mono 24 kHz `f32` PCM.
     ///
     /// # Errors

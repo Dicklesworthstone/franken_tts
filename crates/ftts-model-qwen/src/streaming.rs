@@ -8,6 +8,10 @@
 //! Packet conversion scratch is reported to core admission. Loaded weights,
 //! persistent convolution state, and temporary model activations still require
 //! the caller's configured/measured memory policy; this is not an RSS guarantee.
+//! The typed [`ftts_core::TtsEngine::synthesize_prepared_codec_batch_to`] facade
+//! also reserves the retained cohort activation buffers before initialization.
+//! Its decoder hook groups rows borrowing the same checkpoint and runs the
+//! original packet shapes stage by stage, with independent causal histories.
 //!
 //! ```no_run
 //! use ftts_core::{
@@ -43,11 +47,11 @@
 
 use std::ops::ControlFlow;
 
-use ftts_core::{CodecDecoder, EngineError, GenerationError};
+use ftts_core::{CodecDecoder, CodecPacket, EngineError, GenerationError};
 
 use crate::{
     checkpoint::CodecCheckpoint,
-    codec::{CODEBOOK_SIZE, CODEC_GROUPS, CodecStreamingState},
+    codec::{CODEBOOK_SIZE, CODEC_GROUPS, CodecBatchPacket, CodecStreamingState},
 };
 
 /// Codec history corresponding to the request's explicitly selected clone mode.
@@ -136,6 +140,10 @@ impl CodecDecoder for QwenStreamingDecoder<'_> {
             .saturating_mul(size_of::<i32>() as u64)
     }
 
+    fn batch_packet_scratch_bytes(&self, packet_frames: usize) -> u64 {
+        self.codec.batch_packet_scratch_bytes(packet_frames)
+    }
+
     fn begin_utterance(
         &mut self,
         checkpoint: &dyn Fn() -> Result<(), EngineError>,
@@ -190,6 +198,79 @@ impl CodecDecoder for QwenStreamingDecoder<'_> {
             self.end_utterance();
         }
         result
+    }
+
+    fn decode_packets(
+        packets: &mut [CodecPacket<'_, Self>],
+        outputs: &mut [Result<(), EngineError>],
+    ) {
+        assert_eq!(packets.len(), outputs.len());
+        // Reject malformed or unbegun rows before any shared codec stage can
+        // mutate their state. Conversion scratch was included in admission.
+        for (packet, output) in packets.iter_mut().zip(outputs.iter_mut()) {
+            packet.output.clear();
+            *output = (packet.checkpoint)().and_then(|()| {
+                validate_codes(
+                    packet.codes,
+                    packet.frames,
+                    ftts_core::audio::MAX_CODEC_PACKET_FRAMES,
+                )?;
+                if packet.decoder.state.is_none() {
+                    return Err(codec_error(
+                        "codec decoding requires a successfully begun utterance",
+                    ));
+                }
+                copy_codes(packet.codes, &mut packet.decoder.codes)
+            });
+            if output.is_err() {
+                packet.decoder.end_utterance();
+            }
+        }
+
+        let mut dispatched = vec![false; packets.len()];
+        for first in 0..packets.len() {
+            if dispatched[first] || outputs[first].is_err() {
+                continue;
+            }
+            let codec = packets[first].decoder.codec;
+            let mut indices = Vec::new();
+            let mut cohort = Vec::new();
+            for (index, packet) in packets.iter_mut().enumerate() {
+                if dispatched[index]
+                    || outputs[index].is_err()
+                    || !std::ptr::eq(codec, packet.decoder.codec)
+                {
+                    continue;
+                }
+                dispatched[index] = true;
+                indices.push(index);
+                cohort.push(CodecBatchPacket {
+                    state: packet
+                        .decoder
+                        .state
+                        .as_mut()
+                        .expect("validated codec state"),
+                    codes: &packet.decoder.codes,
+                    frames: packet.frames,
+                    output: &mut *packet.output,
+                    checkpoint: packet.checkpoint,
+                });
+            }
+            let mut outcomes: Vec<_> = cohort
+                .iter()
+                .map(|_| Err(codec_error("codec cohort did not report a packet outcome")))
+                .collect();
+            codec.stream_push_batch(&mut cohort, &mut outcomes);
+            drop(cohort);
+            for (index, outcome) in indices.into_iter().zip(outcomes) {
+                let packet = &mut packets[index];
+                outputs[index] = (packet.checkpoint)().and(outcome);
+                if outputs[index].is_err() {
+                    packet.output.clear();
+                    packet.decoder.end_utterance();
+                }
+            }
+        }
     }
 
     fn end_utterance(&mut self) {

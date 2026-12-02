@@ -25,6 +25,7 @@
 //! identical to running that stream alone in isolation.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
     sync::mpsc::Receiver,
     time::{Duration, Instant},
@@ -452,7 +453,7 @@ struct BatchProgress {
     id: StreamId,
     cancellation: CancellationToken,
     started: Instant,
-    delivered_frames: u64,
+    delivered_frames: Cell<u64>,
     frame_limit: u64,
     prepared_token_count: usize,
     normalization: NormalizationTraceSummary,
@@ -466,7 +467,7 @@ impl BatchProgress {
         let deadline = engine
             .config
             .synthesis_frame_budget
-            .checked_mul(u32::try_from(self.delivered_frames).unwrap_or(u32::MAX))
+            .checked_mul(u32::try_from(self.delivered_frames.get()).unwrap_or(u32::MAX))
             .and_then(|earned| earned.checked_add(engine.config.synthesis_stage_budget))
             .unwrap_or(Duration::MAX);
         if self.started.elapsed() > deadline {
@@ -481,7 +482,7 @@ impl BatchProgress {
             frame_limit: self.frame_limit,
             utterance_start: UtteranceStart::Fresh,
             normalization: self.normalization,
-            generated_frames: self.delivered_frames,
+            generated_frames: self.delivered_frames.get(),
             code_frames: Vec::new(),
             prepared_token_count: self.prepared_token_count,
         }
@@ -1098,7 +1099,7 @@ impl TtsEngine {
                 id,
                 cancellation,
                 started,
-                delivered_frames: 0,
+                delivered_frames: Cell::new(0),
                 frame_limit: admission.plan.predicted_max_frames,
                 prepared_token_count: prepared.token_ids.len(),
                 normalization: prepared.normalization_trace.summary(),
@@ -1136,8 +1137,9 @@ impl TtsEngine {
                     "fresh batch requests have no runnable scheduling work",
                 ))),
             };
+            let mut deliveries: Vec<_> = (0..count).map(|_| None).collect();
             for (index, slot) in live.iter_mut().enumerate() {
-                let Some((mut progress, mut consumer)) = slot.take() else {
+                let Some((progress, _)) = slot.as_ref() else {
                     continue;
                 };
                 let outcome = (|| {
@@ -1151,16 +1153,7 @@ impl TtsEngine {
                     let frames = scheduler.take_frames(progress.id).ok_or_else(|| {
                         EngineError::Generation(GenerationError::new("batch stream disappeared"))
                     })?;
-                    for frame in frames {
-                        progress.checkpoint(self)?;
-                        let delivery = consumer.consume(frame, &|| progress.checkpoint(self));
-                        // Cancellation/expiry has the same priority as after a model
-                        // step. Late delivery cannot extend its own deadline.
-                        progress.checkpoint(self)?;
-                        delivery?;
-                        progress.delivered_frames += 1;
-                    }
-                    match scheduler.stream_status(progress.id) {
+                    let reason = match scheduler.stream_status(progress.id) {
                         Some(StreamStatus::Finished) => Ok(Some(StopReason::EndOfSpeech)),
                         Some(StreamStatus::FrameCapReached) => {
                             Ok(Some(StopReason::FrameCapReached))
@@ -1175,20 +1168,80 @@ impl TtsEngine {
                         Some(StreamStatus::Failed) | None => Err(EngineError::Generation(
                             GenerationError::new("batch stream has no recorded terminal outcome"),
                         )),
-                    }
+                    }?;
+                    Ok((frames, reason))
                 })();
                 match outcome {
-                    Ok(Some(reason)) => {
-                        retire_batch_request(&mut scheduler, progress.id);
-                        let checkpoint = || progress.checkpoint(self);
-                        let flushed = consumer.flush(&checkpoint);
-                        results[index] = Some(
-                            checkpoint()
-                                .and(flushed)
-                                .map(|()| finish(progress.complete(reason), &consumer)),
-                        );
+                    Ok((frames, reason)) => {
+                        // Retire terminal generation before codec work, retaining
+                        // only the bounded final code packet and decoder state.
+                        if reason.is_some() {
+                            retire_batch_request(&mut scheduler, progress.id);
+                        }
+                        deliveries[index] = Some((frames, reason));
                     }
-                    Ok(None) => *slot = Some((progress, consumer)),
+                    Err(error) => {
+                        retire_batch_request(&mut scheduler, progress.id);
+                        results[index] = Some(Err(error));
+                        *slot = None;
+                    }
+                }
+            }
+
+            // Borrow each progress record separately from its consumer so a
+            // concrete codec cohort can advance independent states in one call.
+            // The cells expose only earned frame credits to the checkpoints.
+            let mut bindings: Vec<_> = live
+                .iter_mut()
+                .zip(deliveries)
+                .enumerate()
+                .filter_map(|(index, (slot, delivery))| {
+                    let (progress, consumer) = slot.as_mut()?;
+                    let (frames, reason) = delivery?;
+                    Some((index, &*progress, consumer, frames, reason))
+                })
+                .collect();
+            let checkpoints: Vec<_> = bindings
+                .iter()
+                .map(|(_, progress, _, _, _)| {
+                    let progress = *progress;
+                    move || progress.checkpoint(self)
+                })
+                .collect();
+            let mut rows: Vec<_> = bindings
+                .iter_mut()
+                .zip(&checkpoints)
+                .map(|((_, progress, consumer, frames, reason), checkpoint)| {
+                    crate::pcm::ConsumerBatchRow {
+                        consumer: &mut **consumer,
+                        frames: std::mem::take(frames),
+                        flush: reason.is_some(),
+                        checkpoint,
+                        delivered_frames: &progress.delivered_frames,
+                        result: Err(EngineError::Generation(GenerationError::new(
+                            "batch consumer did not report a delivery outcome",
+                        ))),
+                    }
+                })
+                .collect();
+            C::consume_batch(&mut rows);
+            let outcomes: Vec<_> = rows.into_iter().map(|row| row.result).collect();
+            drop(checkpoints);
+            let completed: Vec<_> = bindings
+                .into_iter()
+                .map(|(index, _, _, _, reason)| (index, reason))
+                .collect();
+            for ((index, reason), outcome) in completed.into_iter().zip(outcomes) {
+                let (progress, consumer) = live[index]
+                    .take()
+                    .expect("a borrowed batch consumer must remain live");
+                match outcome {
+                    Ok(()) => match reason {
+                        Some(reason) => {
+                            results[index] = Some(Ok(finish(progress.complete(reason), &consumer)));
+                        }
+                        None => live[index] = Some((progress, consumer)),
+                    },
                     Err(error) => {
                         retire_batch_request(&mut scheduler, progress.id);
                         results[index] = Some(Err(error));

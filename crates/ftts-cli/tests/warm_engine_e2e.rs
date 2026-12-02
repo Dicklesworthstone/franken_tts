@@ -476,4 +476,73 @@ fn prepared_voice_batch_matches_each_speakers_serial_pcm() {
             "PCM differs for speaker {i}"
         );
     }
+
+    // A consumer can refuse one voice's packet after the shared codec step.
+    // That failure must not alter the other voice's causal history or allow any
+    // subsequent callbacks for the failed row. Reverse the speakers so routing
+    // cannot accidentally depend on the compacted indices of the first batch.
+    let refused = ftts_core::GenerationError::new("audition output was closed");
+    let mut callback_counts = [0_u64; 2];
+    let mut survivor_pcm = Vec::new();
+    let failed = synth::synthesize_prepared_xvectors_to(
+        &model,
+        &engine,
+        &plan,
+        &[&speakers[1], &speakers[0]],
+        7,
+        &token,
+        1,
+        |index, samples, frames| {
+            assert_eq!(frames, 1);
+            callback_counts[index] += 1;
+            if index == 0 {
+                return Err(refused.clone());
+            }
+            survivor_pcm.extend_from_slice(samples);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(failed[0], Err(ftts_core::EngineError::Generation(refused)));
+    assert_eq!(
+        callback_counts[0], 1,
+        "failed output received another packet"
+    );
+    let survivor = failed[1].as_ref().unwrap();
+    assert_eq!(survivor.packet_count, callback_counts[1]);
+    assert_eq!(survivor.synthesis, results[0].as_ref().unwrap().synthesis);
+    assert!(same_samples(&survivor_pcm, &pcm[0]));
+
+    // Reusing the same loaded model, plan and engine after the failure must
+    // rebuild both request-local decoder histories, including the failed one.
+    // Two-frame packets also exercise a different grouping from the first run.
+    let mut retried_pcm = [Vec::new(), Vec::new()];
+    let retried = synth::synthesize_prepared_xvectors_to(
+        &model,
+        &engine,
+        &plan,
+        &[&speakers[1], &speakers[0]],
+        7,
+        &token,
+        2,
+        |index, samples, frames| {
+            assert!((1..=2).contains(&frames));
+            retried_pcm[index].extend_from_slice(samples);
+            Ok(())
+        },
+    )
+    .unwrap();
+    for (index, original) in [2, 0].into_iter().enumerate() {
+        let retried = retried[index].as_ref().unwrap();
+        assert_eq!(
+            retried.synthesis,
+            results[original].as_ref().unwrap().synthesis
+        );
+        assert_eq!(retried.sample_count, retried_pcm[index].len() as u64);
+        assert_eq!(
+            retried.packet_count,
+            retried.synthesis.generated_frames.div_ceil(2)
+        );
+        assert!(same_samples(&retried_pcm[index], &pcm[original]));
+    }
 }
