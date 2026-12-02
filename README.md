@@ -106,6 +106,22 @@ Design, phone-vs-Mac arithmetic, and memory strategy live in `docs/IOS_APP_PLAN.
 build instructions in `ios/README.md`. No speed figure is claimed until one is measured
 on A18-class hardware.
 
+Voice Lab's **Voices at once** control selects one, two, or three x-vector voices
+per shared execution cohort; one remains the default. Each voice keeps its own
+generation state and result, and failed previews leave successful peers available.
+A cohort retains its previews until that cohort finishes, trading additional memory
+for shared model execution. Reference-conditioned voices still run individually.
+Shared cohort timings are not presented as singleton latency estimates.
+
+Native clients can opt into `ftts_synthesize_many_batched_with_progress` from
+`crates/ftts-ffi/include/ftts_ffi.h`. It accepts 1–64 voices per call, cohorts of
+1–6, per-voice result and failure callbacks, and an optional out-of-band cancellation
+token. Callbacks retain the original voice index. Truncated, empty, or malformed
+previews report failure rather than a completed voice. The retained sample payload
+is bounded to 128 MiB per cohort, excluding allocator overhead and model state;
+stop reasons, delivery counts, and cancellation remain explicit. Existing serial
+entry points remain available.
+
 ## Try it in your browser
 
 **[frankentts.com](https://frankentts.com)** (also [frankentts.pages.dev](https://frankentts.pages.dev)) runs the whole pipeline as WebAssembly — type, pick a voice, clone your own by reading a half-minute script into the mic, listen, download. Nothing you type or record leaves the tab: the model downloads once (~1.77 GB — the artifact plus only the decoder half of the codec checkpoint; the encoder side is enrollment weight the browser never reads), resumable and SHA-256-verified into browser storage, and inference is local. Honest speed note: the single-threaded wasm build ran ~0.2–0.3× real time; with codec decode fanned across a worker team the spike receipt measured ~0.4× (`frankentts-kkuq`), and this repo's own Chromium gate currently measures ≈0.5× on the threaded build — a five-second line takes about ten seconds with a progress bar. Browser threads everywhere + relaxed-SIMD int8 dot are the tracked path to real time. Desktop browsers only (~3.5 GB peak memory). The site lives in `site/`; the bindings in `cra…

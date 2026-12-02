@@ -163,9 +163,48 @@ int32_t ftts_synthesize_many_with_progress(
     size_t speaker_len, size_t voice_count, uint64_t seed,
     FttsVoiceProgressFn on_progress, FttsVoiceResultFn on_voice, void *ctx);
 
+/* Explicit shared-cohort comparison. The serial entrypoint above remains the
+ * lowest-memory default. Choose batch_size 1–6; voice_count must be 1–64 and
+ * speaker_len must equal voice_count * FTTS_SPEAKER_WIDTH.
+ *
+ * Shared generator/codec operations retain separate causal histories and samplers.
+ * One failed/truncated/empty voice does not discard healthy peers. Every settled
+ * row reaches exactly one of on_voice/on_failure with its original index, in input
+ * order within its cohort. Both callbacks are required; progress may be NULL.
+ * A global validation/admission failure can return before all rows settle.
+ *
+ * Returns 0 only when every voice completed, 1 after any failure (with a summary
+ * from ftts_last_error_message), or FTTS_SYNTH_CANCELLED. A nonzero callback verdict
+ * cancels all remaining work/delivery. An optional live cancellation handle also
+ * works before the first packet. Keep it alive until return.
+ *
+ * PCM is unchanged mono 24 kHz f32. One cohort divides a 128 MiB sample-payload
+ * budget equally among its voices; a voice exceeding its share fails without
+ * publishing a partial take. Allocator overhead is excluded. Model/KV admission
+ * is separate; this is not a process-RSS cap.
+ * Progress reports actual codec packets with total=0 when unknown. Per-row profile
+ * JSON has event="voice_cohort_profile", scope="shared_cohort", cohort_wall_ms,
+ * cohort_first_voice, cohort_voice_count, frames, and sample_count. It deliberately
+ * has no singleton stage timings; shared wall time must not be summed over voices.
+ * No speed improvement is implied by selecting a larger cohort.
+ *
+ * All callbacks obey the same prompt-return, lifetime and non-reentrancy rules
+ * above. Failure messages are borrowed UTF-8 strings valid only in the callback. */
+#define FTTS_MAX_VOICE_BATCH_SIZE 6
+#define FTTS_MAX_COMPARISON_VOICES 64
+#define FTTS_VOICE_BATCH_PCM_BYTES (128u * 1024u * 1024u)
+typedef int32_t (*FttsVoiceFailureFn)(void *ctx, size_t voice_index,
+                                      const char *message);
+int32_t ftts_synthesize_many_batched_with_progress(
+    FttsEngine *engine, const char *text, const float *speakers,
+    size_t speaker_len, size_t voice_count, uint64_t seed, size_t batch_size,
+    FttsVoiceProgressFn on_progress, FttsVoiceResultFn on_voice,
+    FttsVoiceFailureFn on_failure, void *ctx, const FttsCancellation *handle);
+
 /* JSON attribution for the most recent successful synthesis. The pointer remains valid
  * until the next successful synthesis or engine close. Durations are milliseconds;
- * codec_active_ms overlaps generation_ms because codec decode runs concurrently. */
+ * codec_active_ms overlaps generation_ms because codec decode runs concurrently.
+ * Batched comparison instead publishes the shared-cohort schema documented above. */
 const char *ftts_last_synthesis_profile_json(const FttsEngine *engine);
 
 /* Releases a buffer from ftts_synthesize. len must be the returned length. */

@@ -401,6 +401,110 @@ private final class MultiVoiceCallbackBox: EngineCancellationTarget, @unchecked 
     }
 }
 
+/// A comparison cohort can fail one row while delivering the others. Keep its
+/// cancellation token alive until native work and every borrowed callback return.
+private final class BatchedVoiceCallbackBox: EngineCancellationTarget, @unchecked Sendable {
+    private let stateLock = NSLock()
+    private let publicationLock = NSLock()
+    private var cancellationRequested = false
+    private var settledIndices: Set<Int> = []
+    private var failedRows = 0
+    private var callbackFailure: String?
+    private let expectedRows: Int
+    let cancellation: OpaquePointer
+
+    private let publishProgress: @Sendable (Int, EngineProgress) -> Void
+    private let publishVoice: @Sendable (Int, SynthesisOutput) -> Void
+    private let publishFailure: (@Sendable (Int, String) -> Void)?
+
+    init(
+        expectedRows: Int,
+        publishProgress: @escaping @Sendable (Int, EngineProgress) -> Void,
+        publishVoice: @escaping @Sendable (Int, SynthesisOutput) -> Void,
+        publishFailure: (@Sendable (Int, String) -> Void)?
+    ) throws {
+        guard let token = ftts_cancellation_new() else {
+            throw EngineError.lastFromNative()
+        }
+        cancellation = token
+        self.expectedRows = expectedRows
+        self.publishProgress = publishProgress
+        self.publishVoice = publishVoice
+        self.publishFailure = publishFailure
+    }
+
+    deinit { ftts_cancellation_free(cancellation) }
+
+    var settledCount: Int {
+        publicationLock.lock()
+        defer { publicationLock.unlock() }
+        return settledIndices.count
+    }
+
+    var failureCount: Int {
+        publicationLock.lock()
+        defer { publicationLock.unlock() }
+        return failedRows
+    }
+
+    var failureDescription: String? {
+        publicationLock.lock()
+        defer { publicationLock.unlock() }
+        return callbackFailure
+    }
+
+    func requestCancellation() {
+        stateLock.lock()
+        cancellationRequested = true
+        stateLock.unlock()
+        ftts_cancellation_request(cancellation)
+    }
+
+    func callbackVerdict() -> Int32 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cancellationRequested ? 1 : 0
+    }
+
+    private func publish(index: Int, finishesVoice: Bool, _ body: () -> Void) -> Int32 {
+        publicationLock.lock()
+        guard callbackVerdict() == 0 else {
+            publicationLock.unlock()
+            return 1
+        }
+        guard (0..<expectedRows).contains(index),
+              !finishesVoice || settledIndices.insert(index).inserted
+        else {
+            callbackFailure = "native comparison returned an invalid or duplicate voice index"
+            publicationLock.unlock()
+            requestCancellation()
+            return 1
+        }
+        body()
+        publicationLock.unlock()
+        return callbackVerdict()
+    }
+
+    func publishAndReturnVerdict(index: Int, progress: EngineProgress) -> Int32 {
+        publish(index: index, finishesVoice: false) {
+            publishProgress(index, progress)
+        }
+    }
+
+    func publishAndReturnVerdict(index: Int, output: SynthesisOutput) -> Int32 {
+        publish(index: index, finishesVoice: true) {
+            publishVoice(index, output)
+        }
+    }
+
+    func publishAndReturnVerdict(index: Int, message: String) -> Int32 {
+        publish(index: index, finishesVoice: true) {
+            publishFailure?(index, message)
+            failedRows += 1
+        }
+    }
+}
+
 /// Owns copies of borrowed native packets and forwards them synchronously to a sink.
 /// Cancellation must never wait for the sink: it can be blocked on playback capacity.
 private final class StreamingPacketBox: EngineCancellationTarget, @unchecked Sendable {
@@ -536,6 +640,40 @@ private let nativeMultiVoiceResultCallback: @convention(c) (
         profile: profile
     )
     return box.publishAndReturnVerdict(index: voiceIndex, output: output)
+}
+
+private let nativeBatchedVoiceProgressCallback: @convention(c) (
+    UnsafeMutableRawPointer?, Int, UnsafePointer<FttsProgressEvent>?
+) -> Int32 = { context, voiceIndex, eventPointer in
+    guard let context, let eventPointer else { return 0 }
+    let box = Unmanaged<BatchedVoiceCallbackBox>.fromOpaque(context).takeUnretainedValue()
+    if let progress = EngineProgress(eventPointer.pointee) {
+        return box.publishAndReturnVerdict(index: voiceIndex, progress: progress)
+    }
+    return box.callbackVerdict()
+}
+
+private let nativeBatchedVoiceResultCallback: @convention(c) (
+    UnsafeMutableRawPointer?, Int, UnsafePointer<Float>?, Int, UnsafePointer<CChar>?
+) -> Int32 = { context, voiceIndex, pcmPointer, length, _ in
+    guard let context, let pcmPointer, length > 0 else { return 1 }
+    let box = Unmanaged<BatchedVoiceCallbackBox>.fromOpaque(context).takeUnretainedValue()
+    // Cohort timings describe shared work and cannot populate a singleton profile.
+    let output = SynthesisOutput(
+        pcm: Array(UnsafeBufferPointer(start: pcmPointer, count: length)),
+        profile: nil
+    )
+    return box.publishAndReturnVerdict(index: voiceIndex, output: output)
+}
+
+private let nativeBatchedVoiceFailureCallback: @convention(c) (
+    UnsafeMutableRawPointer?, Int, UnsafePointer<CChar>?
+) -> Int32 = { context, voiceIndex, messagePointer in
+    guard let context, let messagePointer else { return 1 }
+    let box = Unmanaged<BatchedVoiceCallbackBox>.fromOpaque(context).takeUnretainedValue()
+    return box.publishAndReturnVerdict(
+        index: voiceIndex, message: String(cString: messagePointer)
+    )
 }
 
 private let nativeStreamingPacketCallback: @convention(c) (
@@ -824,16 +962,23 @@ actor Engine {
     /// Compare the same utterance and seed across every supplied voice. Vector-only
     /// comparisons share one native text preparation; imported reference-conditioned
     /// voices retain their individual transcript and codec prefix for each decode.
+    /// An explicit batchSize of 2–6 shares generator/codec work within bounded
+    /// cohorts. Results arrive when the cohort settles; memory use and latency
+    /// differ from the default serial path, without a guaranteed speed improvement.
     func synthesizeMany(
         text: String,
         voices: [MultiVoiceSynthesisInput],
         seed: UInt64,
         language: SynthesisLanguage = .english,
+        batchSize: Int = 1,
         onProgress: @escaping @Sendable (Int, EngineProgress) -> Void = { _, _ in },
         onFailure: (@Sendable (Int, String) -> Void)? = nil,
         onVoice: @escaping @Sendable (Int, SynthesisOutput) -> Void
     ) throws {
         guard !Task.isCancelled else { throw EngineError.cancelled }
+        guard (1...Int(FTTS_MAX_VOICE_BATCH_SIZE)).contains(batchSize) else {
+            throw EngineError.native("comparison group size must be between 1 and \(FTTS_MAX_VOICE_BATCH_SIZE)")
+        }
         guard !text.utf8.contains(0) else {
             throw EngineError.native("utterance contains an unsupported NUL character")
         }
@@ -872,6 +1017,14 @@ actor Engine {
             return
         }
 
+        if batchSize > 1 {
+            try synthesizeManyBatched(
+                handle: handle, text: text, voices: voices, seed: seed, batchSize: batchSize,
+                onProgress: onProgress, onFailure: onFailure, onVoice: onVoice
+            )
+            return
+        }
+
         let flatSpeakers = voices.flatMap(\.speaker)
         var next = 0
         while next < voices.count {
@@ -902,6 +1055,54 @@ actor Engine {
             guard voices.indices.contains(failed) else { throw error }
             onFailure(failed, error.localizedDescription)
             next = failed + 1
+        }
+    }
+
+    private func synthesizeManyBatched(
+        handle: OpaquePointer,
+        text: String,
+        voices: [MultiVoiceSynthesisInput],
+        seed: UInt64,
+        batchSize: Int,
+        onProgress: @escaping @Sendable (Int, EngineProgress) -> Void,
+        onFailure: (@Sendable (Int, String) -> Void)?,
+        onVoice: @escaping @Sendable (Int, SynthesisOutput) -> Void
+    ) throws {
+        let callLimit = Int(FTTS_MAX_COMPARISON_VOICES)
+        for first in stride(from: 0, to: voices.count, by: callLimit) {
+            try Task.checkCancellation()
+            let end = min(voices.count, first + callLimit)
+            let count = end - first
+            let flatSpeakers = voices[first..<end].flatMap(\.speaker)
+            let callback = try BatchedVoiceCallbackBox(
+                expectedRows: count,
+                publishProgress: { onProgress(first + $0, $1) },
+                publishVoice: { onVoice(first + $0, $1) },
+                publishFailure: { onFailure?(first + $0, $1) }
+            )
+            try cancellationController.begin(callback)
+            defer { cancellationController.end(callback) }
+            let context = Unmanaged.passUnretained(callback).toOpaque()
+            let code = flatSpeakers.withUnsafeBufferPointer { speakers in
+                ftts_synthesize_many_batched_with_progress(
+                    handle, text, speakers.baseAddress, speakers.count, count, seed, batchSize,
+                    nativeBatchedVoiceProgressCallback, nativeBatchedVoiceResultCallback,
+                    nativeBatchedVoiceFailureCallback, context, callback.cancellation
+                )
+            }
+            if let failure = callback.failureDescription { throw EngineError.native(failure) }
+            if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
+            try Task.checkCancellation()
+            if code != 0 {
+                let error = EngineError.lastFromNative()
+                // A row failure is already reported, and all healthy peers are
+                // delivered. A global failure leaves rows unsettled and must throw.
+                guard onFailure != nil, callback.settledCount == count,
+                      callback.failureCount > 0
+                else { throw error }
+            } else if callback.settledCount != count {
+                throw EngineError.native("native comparison returned incomplete voice results")
+            }
         }
     }
 

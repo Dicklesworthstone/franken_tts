@@ -131,6 +131,7 @@ final class VoiceComparisonSession {
     let model: LabModel
     let candidates: [VoiceComparisonCandidate]
     var excerpt: String
+    var batchSize = 1
     fileprivate var status: [String: VoiceComparisonStatus] = [:]
     var results: [String: VoiceComparisonResult] = [:]
     var favorites: Set<String>
@@ -261,6 +262,7 @@ final class VoiceComparisonSession {
         let text = excerpt
         let seed = model.seed
         let language = model.synthesisLanguage
+        let batchSize = batchSize
         let lifecycleToken = model.nextEngineLifecycleToken()
         let progressRelay = progressRelay
         UIApplication.shared.isIdleTimerDisabled = true
@@ -308,6 +310,7 @@ final class VoiceComparisonSession {
                 ) { indices, inputs in
                     try await self.model.engine.synthesizeMany(
                         text: text, voices: inputs, seed: seed, language: language,
+                        batchSize: batchSize,
                         onProgress: { row, event in
                             progressRelay.offer(index: indices[row], event: event, runID: thisRun)
                         },
@@ -479,7 +482,7 @@ final class VoiceComparisonSession {
         let current = status[candidates[index].id]
         guard current == .waiting || current == .forging else { return }
         if activeIndex != index {
-            if let old = activeIndex,
+            if batchSize == 1, let old = activeIndex,
                candidates.indices.contains(old),
                status[candidates[old].id] == .forging
             {
@@ -510,7 +513,7 @@ final class VoiceComparisonSession {
         let candidate = candidates[index]
         status[candidate.id] = .mastering
         completedCount += 1
-        if let profile = output.profile {
+        if batchSize == 1, let profile = output.profile {
             observedVoiceSeconds += profile.totalMs / 1_000
             profiledCount += 1
             let average = observedVoiceSeconds / Double(profiledCount)
@@ -729,6 +732,29 @@ struct VoiceComparisonView: View {
                 )
                 .font(.caption)
                 .foregroundStyle(Lab.textSecondary)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    LabLabel(text: "Voices at once")
+                    Picker(
+                        "Voices at once",
+                        selection: Binding(
+                            get: { session.batchSize },
+                            set: { session.batchSize = $0 }
+                        )
+                    ) {
+                        Text("1").tag(1)
+                        Text("2").tag(2)
+                        Text("3").tag(3)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(session.isRunning)
+                    .accessibilityIdentifier("voiceLabBatchSize")
+                    Text(
+                        "One voice uses less memory. Groups hold their previews until the group finishes. Reference voices still run individually."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(Lab.textSecondary)
+                }
 
                 HStack(spacing: 10) {
                     Button {
