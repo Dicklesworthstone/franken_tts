@@ -10,7 +10,8 @@
 //! 2. **The RIFF header's two length fields.** They must describe the bytes actually present. A
 //!    header claiming more data than the file holds is corrupt, and players disagree about how to
 //!    fail on it, so [`WavWriter::finish`] patches both from the real sample count. The same rule
-//!    is what makes a disk-full partial file still playable.
+//!    is what makes a disk-full partial file still playable when its payload ends on a complete
+//!    sample. A failed write that leaves half a PCM16 sample is explicitly refused at finalization.
 //!
 //! # Format
 //!
@@ -385,6 +386,10 @@ pub struct WavWriter<W: Write + Seek> {
     sink: Option<W>,
     sample_rate: u32,
     samples_written: usize,
+    /// An odd accepted byte count leaves half a PCM16 sample in the sink. A later
+    /// short write in the same call may complete it; after an error, further writes
+    /// and finalization must fail because generic `Write + Seek` cannot truncate it.
+    incomplete_sample: bool,
     /// Samples withheld from the file so the end-of-utterance trim can still see them.
     ///
     /// Writing is delayed by at most the holdback window, which is why this is opt-in: for a
@@ -411,6 +416,7 @@ impl<W: Write + Seek> WavWriter<W> {
             sink: Some(sink),
             sample_rate,
             samples_written: 0,
+            incomplete_sample: false,
             holdback: None,
             speech_level: 0.0,
         })
@@ -440,9 +446,11 @@ impl<W: Write + Seek> WavWriter<W> {
     ///
     /// # Errors
     ///
-    /// If the sink rejects the write. The count of samples already accepted stays accurate, so a
-    /// later [`WavWriter::finish`] still describes the file truthfully.
+    /// If the sink rejects the write. Complete samples accepted before that error remain counted,
+    /// so a later [`WavWriter::finish`] describes that prefix truthfully. If the write ends halfway
+    /// through a PCM16 sample, subsequent writes and finalization are refused.
     pub fn write_samples(&mut self, pcm: &[f32]) -> io::Result<()> {
+        self.require_sample_boundary()?;
         // With trimming armed, keep the newest holdback window back and emit only what has
         // aged out. Those held samples are the only ones the trim can ever remove, so nothing that
         // reaches the file here can need taking back.
@@ -463,8 +471,7 @@ impl<W: Write + Seek> WavWriter<W> {
 
     /// Writes samples straight to the sink, bypassing the hold-back.
     fn write_through(&mut self, pcm: &[f32]) -> io::Result<()> {
-        // Buffer the packet so one short write cannot leave half a sample in the file, which
-        // would desynchronise every subsequent frame by one byte.
+        self.require_sample_boundary()?;
         let mut bytes = Vec::with_capacity(pcm.len() * 2);
         for sample in pcm {
             bytes.extend_from_slice(&sample_to_i16(*sample).to_le_bytes());
@@ -473,12 +480,43 @@ impl<W: Write + Seek> WavWriter<W> {
             .sink
             .as_mut()
             .ok_or_else(|| io::Error::other("WavWriter already finished"))?;
-        sink.write_all(&bytes)?;
-        self.samples_written += pcm.len();
+        // `write_all` hides how many bytes landed before an error. Count each accepted
+        // prefix so a recoverable, sample-aligned disk-full write can still be finalized.
+        // Track parity between short writes: an interrupted call can otherwise leave one
+        // byte that would shift every subsequent sample and evade the final header count.
+        let mut remaining = bytes.as_slice();
+        while !remaining.is_empty() {
+            match sink.write(remaining) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write the remaining WAV sample payload",
+                    ));
+                }
+                Ok(written) => {
+                    let accepted = written + usize::from(self.incomplete_sample);
+                    self.samples_written += accepted / 2;
+                    self.incomplete_sample = accepted % 2 != 0;
+                    remaining = &remaining[written..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 
-    /// Samples accepted so far.
+    fn require_sample_boundary(&self) -> io::Result<()> {
+        if self.incomplete_sample {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a failed WAV write left an incomplete PCM16 sample; cannot safely finalize or append",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Complete samples accepted so far, including a prefix of a failed packet.
     #[must_use]
     pub const fn samples_written(&self) -> usize {
         self.samples_written
@@ -497,7 +535,8 @@ impl<W: Write + Seek> WavWriter<W> {
     ///
     /// # Errors
     ///
-    /// If seeking back to the header, rewriting it, or flushing fails.
+    /// If seeking back to the header, rewriting it, or flushing fails, or a failed payload write
+    /// left an incomplete PCM16 sample.
     pub fn finish(self) -> io::Result<W> {
         self.finish_reporting().map(|(sink, _)| sink)
     }
@@ -506,7 +545,8 @@ impl<W: Write + Seek> WavWriter<W> {
     ///
     /// # Errors
     ///
-    /// Returns a write or seek error if the held samples or header cannot be committed.
+    /// Returns a write or seek error if the held samples or header cannot be committed, or refuses
+    /// an incomplete PCM16 sample left by a failed payload write.
     pub fn finish_partial_reporting(mut self) -> io::Result<(W, usize)> {
         if let Some(pending) = self.holdback.take() {
             self.write_through(&pending)?;
@@ -523,7 +563,8 @@ impl<W: Write + Seek> WavWriter<W> {
     ///
     /// # Errors
     ///
-    /// If flushing the held tail, seeking back to the header, rewriting it, or flushing fails.
+    /// If flushing the held tail, seeking back to the header, rewriting it, or flushing fails, or
+    /// a failed payload write left an incomplete PCM16 sample.
     pub fn finish_reporting(mut self) -> io::Result<(W, usize)> {
         // Release the held tail, minus whatever the detector identifies as the model's end-of-
         // utterance noise. Done before the header is patched so the length describes what landed.
@@ -550,6 +591,7 @@ impl<W: Write + Seek> WavWriter<W> {
     }
 
     fn finalize_header(&mut self) -> io::Result<()> {
+        self.require_sample_boundary()?;
         let header = wav_header(self.sample_rate, self.samples_written);
         let Some(sink) = self.sink.as_mut() else {
             return Ok(());
@@ -567,7 +609,8 @@ impl<W: Write + Seek> Drop for WavWriter<W> {
     /// A dropped writer means an abnormal end — a panic, an early return, a cancelled run. Leaving
     /// the provisional zero-length header would make the file claim it contains no audio while
     /// holding a megabyte of it. The error is deliberately swallowed because `Drop` cannot report,
-    /// which is exactly why `finish` exists and should be called explicitly.
+    /// which is exactly why `finish` exists and should be called explicitly. An incomplete PCM16
+    /// sample cannot be repaired through generic `Write + Seek` and is left unfinalized.
     fn drop(&mut self) {
         // `finish` takes the sink, so a still-present sink means an abnormal end.
         if self.sink.is_some() {
@@ -726,6 +769,169 @@ mod tests {
         let declared = u32::from_le_bytes(file[40..44].try_into().expect("data size"));
         assert_eq!(declared, 960 * 2);
         assert_eq!(file.len(), WAV_HEADER_BYTES + 960 * 2);
+    }
+
+    #[derive(Debug)]
+    enum WriteAction {
+        Accept(usize),
+        Error(io::ErrorKind),
+        Zero,
+    }
+
+    /// A real seekable byte sink whose writes accept scripted prefixes before an
+    /// injected fault. After the script it recovers, allowing header repair.
+    #[derive(Debug)]
+    struct FaultWriter {
+        bytes: Cursor<Vec<u8>>,
+        actions: std::collections::VecDeque<WriteAction>,
+    }
+
+    impl FaultWriter {
+        fn with_payload_actions(actions: impl IntoIterator<Item = WriteAction>) -> Self {
+            Self {
+                bytes: Cursor::new(Vec::new()),
+                actions: std::iter::once(WriteAction::Accept(WAV_HEADER_BYTES))
+                    .chain(actions)
+                    .collect(),
+            }
+        }
+    }
+
+    impl Write for FaultWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match self.actions.pop_front() {
+                Some(WriteAction::Accept(limit)) => {
+                    self.bytes.write(&bytes[..bytes.len().min(limit)])
+                }
+                Some(WriteAction::Error(kind)) => Err(io::Error::new(kind, "injected write fault")),
+                Some(WriteAction::Zero) => Ok(0),
+                None => self.bytes.write(bytes),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.bytes.flush()
+        }
+    }
+
+    impl Seek for FaultWriter {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(position)
+        }
+    }
+
+    #[test]
+    fn wav_short_writes_and_interrupts_preserve_every_sample() {
+        let pcm = [0.25, -0.75, 1.0, 0.0];
+        let sink = FaultWriter::with_payload_actions([
+            WriteAction::Accept(1),
+            WriteAction::Error(io::ErrorKind::Interrupted),
+            WriteAction::Accept(2),
+            WriteAction::Accept(2),
+            WriteAction::Error(io::ErrorKind::Interrupted),
+            WriteAction::Accept(1),
+        ]);
+        let mut writer = WavWriter::new(sink, SAMPLE_RATE_HZ).unwrap();
+        writer.write_samples(&pcm).unwrap();
+        assert_eq!(writer.samples_written(), pcm.len());
+        let (sink, samples) = writer.finish_reporting().unwrap();
+        assert_eq!(samples, pcm.len());
+        assert_eq!(sink.bytes.into_inner(), encode_wav(&pcm, SAMPLE_RATE_HZ));
+    }
+
+    #[test]
+    fn wav_even_partial_write_finalizes_the_accepted_prefix() {
+        let first = [0.25, -0.75];
+        let next = [1.0, 0.0, -0.5];
+        for partial_finish in [false, true] {
+            let sink = FaultWriter::with_payload_actions([
+                WriteAction::Accept(4),
+                WriteAction::Accept(2),
+                WriteAction::Error(io::ErrorKind::Other),
+            ]);
+            let mut writer = WavWriter::new(sink, SAMPLE_RATE_HZ).unwrap();
+            writer.write_samples(&first).unwrap();
+            let error = writer.write_samples(&next).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(writer.samples_written(), 3);
+            let (sink, samples) = if partial_finish {
+                writer.finish_partial_reporting().unwrap()
+            } else {
+                writer.finish_reporting().unwrap()
+            };
+            assert_eq!(samples, 3);
+            assert_eq!(
+                sink.bytes.into_inner(),
+                encode_wav(&[first[0], first[1], next[0]], SAMPLE_RATE_HZ),
+                "the header, file length and PCM must describe every accepted complete sample"
+            );
+        }
+    }
+
+    #[test]
+    fn wav_odd_partial_write_refuses_further_writes_and_all_finalizers() {
+        for finalizer in 0..3 {
+            let mut sink = FaultWriter::with_payload_actions([
+                WriteAction::Accept(4),
+                WriteAction::Accept(3),
+                WriteAction::Error(io::ErrorKind::Other),
+            ]);
+            let mut writer = WavWriter::new(&mut sink, SAMPLE_RATE_HZ).unwrap();
+            writer.write_samples(&[0.25, -0.75]).unwrap();
+            assert_eq!(
+                writer.write_samples(&[1.0, 0.0, -0.5]).unwrap_err().kind(),
+                io::ErrorKind::Other
+            );
+            assert_eq!(writer.samples_written(), 3);
+            assert_eq!(
+                writer.write_samples(&[0.5]).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "a later packet cannot shift every sample by one byte"
+            );
+            let result = match finalizer {
+                0 => writer.finish().map(|_| ()),
+                1 => writer.finish_reporting().map(|_| ()),
+                _ => writer.finish_partial_reporting().map(|_| ()),
+            };
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            let bytes = sink.bytes.into_inner();
+            assert_eq!(bytes.len(), WAV_HEADER_BYTES + 7);
+            assert_eq!(
+                &bytes[..WAV_HEADER_BYTES],
+                &wav_header(SAMPLE_RATE_HZ, 0),
+                "neither explicit finalization nor Drop may certify an incomplete payload"
+            );
+        }
+    }
+
+    #[test]
+    fn wav_write_zero_reports_only_complete_accepted_samples() {
+        let pcm = [0.25, -0.75, 1.0, 0.0];
+        for prefix_bytes in 0..=3 {
+            let mut actions = Vec::new();
+            if prefix_bytes != 0 {
+                actions.push(WriteAction::Accept(prefix_bytes));
+            }
+            actions.push(WriteAction::Zero);
+            let mut sink = FaultWriter::with_payload_actions(actions);
+            let mut writer = WavWriter::new(&mut sink, SAMPLE_RATE_HZ).unwrap();
+            assert_eq!(
+                writer.write_samples(&pcm).unwrap_err().kind(),
+                io::ErrorKind::WriteZero
+            );
+            assert_eq!(writer.samples_written(), prefix_bytes / 2);
+            let result = writer.finish_reporting().map(|(_, samples)| samples);
+            if prefix_bytes % 2 == 0 {
+                assert_eq!(result.unwrap(), prefix_bytes / 2);
+                assert_eq!(
+                    sink.bytes.into_inner(),
+                    encode_wav(&pcm[..prefix_bytes / 2], SAMPLE_RATE_HZ)
+                );
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(sink.bytes.get_ref().len(), WAV_HEADER_BYTES + prefix_bytes);
+            }
+        }
     }
 
     #[test]
