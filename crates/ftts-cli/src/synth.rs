@@ -245,17 +245,10 @@ impl ModelBundle {
 /// Directory metadata selects the codec source without hashing gigabytes during path resolution.
 /// This is only a hint: both loaders verify the selected artifact's section digests before using
 /// any weights. Invalid main artifacts are still selected as the main model and fail at hydration.
-fn canonical_contains_codec(path: &Path, class: ftts_artifacts::fttsq::AccessClass) -> bool {
-    let Ok(mapping) = ftts_kernels::mmap::MappedFile::open(path) else {
-        return false;
-    };
-    let Ok(reader) = ftts_artifacts::fttsq::FttsqReader::parse_directory(mapping.as_slice()) else {
-        return false;
-    };
-    reader
-        .sections()
-        .iter()
-        .any(|section| section.access_class == class)
+fn canonical_codec_presence(path: &Path, class: ftts_artifacts::fttsq::AccessClass) -> Option<bool> {
+    let mapping = ftts_kernels::mmap::MappedFile::open(path).ok()?;
+    let reader = ftts_artifacts::fttsq::FttsqReader::parse_directory(mapping.as_slice()).ok()?;
+    Some(reader.sections().iter().any(|section| section.access_class == class))
 }
 
 fn select_codec_source(
@@ -263,14 +256,20 @@ fn select_codec_source(
     canonical_main: Option<&Path>,
     class: ftts_artifacts::fttsq::AccessClass,
 ) -> PathBuf {
-    if let Some(path) = canonical_main.filter(|path| canonical_contains_codec(path, class)) {
+    if let Some(path) = canonical_main.filter(|path| canonical_codec_presence(path, class) == Some(true)) {
         return path.to_path_buf();
     }
     let canonical_codec = root.join("speech_tokenizer/model.fttsq");
-    if canonical_codec.is_file() {
+    let raw_codec = root.join("speech_tokenizer/model.safetensors");
+    // A valid sidecar may contain only one direction. When both formats exist,
+    // use the raw checkpoint for the other direction. An unreadable canonical
+    // directory still goes to the normal artifact loader for an explicit error.
+    if canonical_codec.is_file()
+        && (!raw_codec.is_file() || canonical_codec_presence(&canonical_codec, class) != Some(false))
+    {
         canonical_codec
     } else {
-        root.join("speech_tokenizer/model.safetensors")
+        raw_codec
     }
 }
 
@@ -4301,6 +4300,28 @@ mod tests {
             }
             writer.write_to_path(path).unwrap();
         };
+
+        for (label, name, class) in [
+            ("sidecar-decoder", "decoder", AccessClass::HotCodecDecoder),
+            ("sidecar-encoder", "encoder", AccessClass::EnrollmentCodecEncoder),
+        ] {
+            let dir = model_bundle_fixture(label, &["model.safetensors"]);
+            let sidecar = dir.join("speech_tokenizer/model.fttsq");
+            let raw = dir.join("speech_tokenizer/model.safetensors");
+            write_codec(&sidecar, &[(name, class)]);
+            let synthesis = ModelBundle::resolve(&dir).unwrap();
+            let enrollment = ModelBundle::resolve_for_enrollment(&dir).unwrap();
+            if class == AccessClass::HotCodecDecoder {
+                assert_eq!(synthesis.codec, sidecar);
+                assert_eq!(enrollment.codec, raw);
+            } else {
+                assert_eq!(synthesis.codec, raw);
+                assert_eq!(enrollment.codec, sidecar);
+            }
+            fs::write(&sidecar, b"bad directory").unwrap();
+            assert_eq!(ModelBundle::resolve(&dir).unwrap().codec, sidecar);
+            assert_eq!(ModelBundle::resolve_for_enrollment(&dir).unwrap().codec, sidecar);
+        }
 
         for (label, embedded_section, embedded_class) in [
             ("decoder-only-main", "decoder", AccessClass::HotCodecDecoder),
