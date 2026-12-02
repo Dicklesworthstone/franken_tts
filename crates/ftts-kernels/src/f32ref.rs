@@ -877,27 +877,33 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, rows: usize, dim: usize, ou
 /// contraction, lane order, or libm variance can reach it. Non-normal inputs fall back to the
 /// f64 path; speech never produces them.
 fn rms_scale_fixed_point_exact(src: &[f32], eps: f32) -> f32 {
-    let mut terms: Vec<(u64, i32)> = Vec::with_capacity(src.len());
+    // First find the alignment exponent. A second pass over the same small
+    // row avoids materializing a mantissa/exponent pair for every channel.
+    let mut max_exponent = 0;
     for &value in src {
-        let bits = value.to_bits();
-        if bits & 0x7fff_ffff == 0 {
-            continue; // ±0 contributes nothing.
+        let magnitude = value.to_bits() & 0x7fff_ffff;
+        if magnitude == 0 {
+            continue;
         }
-        let exponent_field = ((bits >> 23) & 0xff) as i32;
-        let mantissa = u64::from((bits & 0x007f_ffff) | 0x0080_0000);
-        if exponent_field == 0 || exponent_field == 0xff {
-            return rms_scale_f64(src, eps); // Subnormal/inf/nan: outside the envelope.
+        let exponent = magnitude >> 23;
+        if exponent == 0 || exponent == 0xff {
+            return rms_scale_f64(src, eps);
         }
-        terms.push((mantissa * mantissa, 2 * (exponent_field - 150)));
+        max_exponent = max_exponent.max(exponent);
     }
-    let max_e2 = terms.iter().map(|term| term.1).max().unwrap_or(0);
+    let max_e2 = 2 * (max_exponent as i32 - 150);
     let mut acc: u128 = 0;
-    for &(m2, e2) in &terms {
-        let shift = u32::try_from(max_e2 - e2).unwrap_or(u32::MAX);
-        if shift > 100 {
-            return rms_scale_f64(src, eps); // Exponent spread beyond exact alignment.
+    for &value in src {
+        let magnitude = value.to_bits() & 0x7fff_ffff;
+        if magnitude == 0 {
+            continue;
         }
-        acc += u128::from(m2) >> shift;
+        let shift = 2 * (max_exponent - (magnitude >> 23));
+        if shift > 100 {
+            return rms_scale_f64(src, eps);
+        }
+        let mantissa = u64::from((magnitude & 0x007f_ffff) | 0x0080_0000);
+        acc += u128::from(mantissa * mantissa) >> shift;
     }
     let sum = acc as f64 * 2f64.powi(max_e2);
     let mean = if src.is_empty() {

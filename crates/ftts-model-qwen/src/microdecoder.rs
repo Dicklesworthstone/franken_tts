@@ -789,18 +789,11 @@ pub fn layer_step_q8_into(
     })
 }
 
-/// [`rms_norm`] writing into a caller-provided buffer instead of allocating.
-///
-/// Same arithmetic, same order: sum of squares left to right, one reciprocal square root, then
-/// `v * scale * w` per element.
+/// Normalize one row under the same arithmetic policy as the verifier. Keeping
+/// private f32 reductions here made strict sequential decoding and speculative
+/// verification disagree before the first quantized projection.
 fn rms_norm_into(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
-    assert_eq!(x.len(), weight.len(), "rms_norm weight width mismatch");
-    assert_eq!(x.len(), out.len(), "rms_norm output width mismatch");
-    let mean_square = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-    let scale = 1.0 / (mean_square + eps).sqrt();
-    for ((slot, v), w) in out.iter_mut().zip(x).zip(weight) {
-        *slot = v * scale * w;
-    }
+    ftts_kernels::f32ref::rms_norm(x, weight, eps, 1, x.len(), out);
 }
 
 /// [`layer_step_q8`] over all [`FRAME_POSITIONS`] positions with the four projections hoisted
@@ -842,11 +835,15 @@ pub fn layer_block_q8(
     let qkv_width = q_width + 2 * kv_width;
 
     // Hoisted dispatch 1 of 4: Q‖K‖V for every position in one pass over the fused matrix.
-    let mut normed = Vec::with_capacity(FRAME_POSITIONS * width);
-    for position in 0..FRAME_POSITIONS {
-        let row = &hidden[position * width..(position + 1) * width];
-        normed.extend_from_slice(&rms_norm(row, weights.input_norm, config.rms_eps));
-    }
+    let mut normed = vec![0.0_f32; hidden.len()];
+    ftts_kernels::f32ref::rms_norm(
+        hidden,
+        weights.input_norm,
+        config.rms_eps,
+        FRAME_POSITIONS,
+        width,
+        &mut normed,
+    );
     let mut qkv = vec![0.0_f32; FRAME_POSITIONS * qkv_width];
     quant_linear(mode, &normed, &quant.qkv, None, FRAME_POSITIONS, &mut qkv);
 
@@ -854,30 +851,23 @@ pub fn layer_block_q8(
     // single frame cache, so the reduction order the reference defines is preserved exactly.
     let mut state = FrameKvState::new(config);
     let mut context = vec![0.0_f32; FRAME_POSITIONS * q_width];
-    for position in 0..FRAME_POSITIONS {
-        let row = &qkv[position * qkv_width..(position + 1) * qkv_width];
-        let mut q = row[..q_width].to_vec();
-        let mut k = row[q_width..q_width + kv_width].to_vec();
-        let v = row[q_width + kv_width..].to_vec();
+    let mut normed_head = vec![0.0_f32; config.head_dim];
+    let mut scores = Vec::with_capacity(FRAME_POSITIONS);
+    for (position, row) in qkv.chunks_exact_mut(qkv_width).enumerate() {
+        let (q, kv) = row.split_at_mut(q_width);
+        let (k, v) = kv.split_at_mut(kv_width);
         let (cos, sin) = rope.row(position);
-
-        for head in 0..config.num_q_heads {
-            let span = head * config.head_dim..(head + 1) * config.head_dim;
-            let normed_head = rms_norm(&q[span.clone()], weights.q_norm, config.rms_eps);
-            q[span.clone()].copy_from_slice(&normed_head);
-            apply_rope_row(&mut q[span], cos, sin);
+        for (heads, weight) in [(&mut *q, weights.q_norm), (&mut *k, weights.k_norm)] {
+            for head in heads.chunks_exact_mut(config.head_dim) {
+                rms_norm_into(head, weight, config.rms_eps, &mut normed_head);
+                head.copy_from_slice(&normed_head);
+                apply_rope_row(head, cos, sin);
+            }
         }
-        for head in 0..config.num_kv_heads {
-            let span = head * config.head_dim..(head + 1) * config.head_dim;
-            let normed_head = rms_norm(&k[span.clone()], weights.k_norm, config.rms_eps);
-            k[span.clone()].copy_from_slice(&normed_head);
-            apply_rope_row(&mut k[span], cos, sin);
-        }
-        state.push(&k, &v);
+        state.push(k, v);
 
         let out = &mut context[position * q_width..(position + 1) * q_width];
-        let mut scores_buf = Vec::new();
-        attend_one_position(config, &q, &state, out, &mut scores_buf);
+        attend_one_position(config, q, &state, out, &mut scores);
     }
 
     // Hoisted dispatches 2, 3 and 4: output projection, fused SwiGLU gate‖up, and down.
@@ -896,11 +886,14 @@ pub fn layer_block_q8(
         .map(|(h, a)| h + a)
         .collect();
 
-    let mut normed = Vec::with_capacity(FRAME_POSITIONS * width);
-    for position in 0..FRAME_POSITIONS {
-        let row = &residual[position * width..(position + 1) * width];
-        normed.extend_from_slice(&rms_norm(row, weights.post_attention_norm, config.rms_eps));
-    }
+    ftts_kernels::f32ref::rms_norm(
+        &residual,
+        weights.post_attention_norm,
+        config.rms_eps,
+        FRAME_POSITIONS,
+        width,
+        &mut normed,
+    );
     let mut gate_up = vec![0.0_f32; FRAME_POSITIONS * 2 * config.intermediate_size];
     quant_linear(
         mode,
@@ -2439,8 +2432,7 @@ impl ResidualBatchScratch {
 
         resize_filled(&mut scratch.normed, count * hidden);
         for (row, normed) in rows.iter().zip(scratch.normed.chunks_exact_mut(hidden)) {
-            // Keep the Q8 singleton's reduction, including its behavior under
-            // the optional canonical-normalization switch.
+            // Share the row reduction with singleton and verifier execution.
             rms_norm_into(
                 &row.scratch.hidden_buf,
                 weights.input_norm,
@@ -3794,6 +3786,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Canonical arithmetic is process-wide. Exercise the actual public switch in a
+    /// separate test process, comparing the full blocked output with every singleton position.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn strict_q8_verifier_matches_sequential_layers() {
+        if std::env::var_os("FTTS_TEST_STRICT_Q8_VERIFIER_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "microdecoder::tests::strict_q8_verifier_matches_sequential_layers",
+                ])
+                .env("FTTS_TEST_STRICT_Q8_VERIFIER_CHILD", "1")
+                .env("FTTS_CANONICAL_NORM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        assert!(ftts_kernels::f32ref::canonical_norm_requested());
+        // A left-to-right f32 sum loses each of the 255 unit squares after
+        // 4096². The canonical accumulator retains them, so the row catches
+        // a bypass even on hosts where an int8 projection hides the difference.
+        let mut row = [1.0; 256];
+        row[0] = 4096.0;
+        let weight = [1.0; 256];
+        let mut normalized = [0.0; 256];
+        rms_norm_into(&row, &weight, 1e-6, &mut normalized);
+        let expected =
+            (1.0 / (((4096_f64.powi(2) + 255.0) / 256.0) + f64::from(1e-6_f32)).sqrt()) as f32;
+        assert_eq!(normalized[1].to_bits(), expected.to_bits());
+        microdecoder_block_matches_sequential_q8_bit_for_bit();
     }
 
     /// Wall-clock rows comparing the blocked seq-16 schedule against fifteen per-position layer
