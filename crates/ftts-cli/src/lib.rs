@@ -21,6 +21,7 @@ pub mod style;
 pub mod synth;
 pub mod talk;
 mod talk_transport;
+pub mod telephony;
 mod transcript_verifier;
 
 pub use error::{FttsError, FttsExitCode};
@@ -1557,6 +1558,7 @@ fn run_talk_command(
         cli.seed.unwrap_or(0),
         args.language,
         args.icl,
+        args.format,
     )
 }
 
@@ -1580,7 +1582,11 @@ struct TalkArgs {
     /// Model directory (defaults to the standard cache location).
     #[arg(long, value_name = "DIR")]
     model: Option<PathBuf>,
-    /// Write session PCM here (file or FIFO). Default on Unix: inherited fd 3.
+    /// Audio encoding: native 24 kHz PCM or 8 kHz G.711 mu-law in 160-byte packets.
+    #[arg(long, value_enum, default_value_t = talk::TalkAudioFormat::S16le)]
+    format: talk::TalkAudioFormat,
+
+    /// Write session audio here (file or FIFO). Default on Unix: inherited fd 3.
     /// Required on Windows, where fd inheritance does not exist.
     #[arg(long, value_name = "PATH")]
     pcm_out: Option<PathBuf>,
@@ -5533,6 +5539,28 @@ mod tests {
                 assert_eq!(delivered, [1, 2, 3]);
             }
         }
+    }
+
+    #[test]
+    fn talk_audio_format_defaults_to_native_pcm_and_accepts_telephony() {
+        for (arguments, expected) in [
+            (vec!["ftts", "talk"], talk::TalkAudioFormat::S16le),
+            (
+                vec!["ftts", "talk", "--format", "s16le"],
+                talk::TalkAudioFormat::S16le,
+            ),
+            (
+                vec!["ftts", "talk", "--format", "mulaw-8khz"],
+                talk::TalkAudioFormat::Mulaw8Khz,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            let Command::Talk(args) = cli.command else {
+                panic!("talk args")
+            };
+            assert_eq!(args.format, expected);
+        }
+        assert!(Cli::try_parse_from(["ftts", "talk", "--format", "mulaw-24khz"]).is_err());
     }
 
     #[test]

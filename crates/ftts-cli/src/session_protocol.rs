@@ -419,7 +419,7 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 name: "pcm",
                 ty: "object",
                 required: true,
-                summary: "audio shape: {format: \"s16le\", rate: 24000, channels: 1}",
+                summary: "negotiated audio shape: s16le/24000 Hz or mulaw-8khz/8000 Hz; mono; mu-law also declares packet_samples=160, packet_bytes=160, packet_ms=20",
             },
             FieldSpec {
                 name: "pid",
@@ -507,7 +507,7 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
         name: "audio",
         kind: Kind::Stream,
         stream: Stream::Events,
-        summary: "one packet of PCM was handed to the audio channel",
+        summary: "one encoded audio packet was written and flushed to the audio channel",
         fields: &[
             CONTEXT,
             FieldSpec {
@@ -521,7 +521,7 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 ty: "u64",
                 required: true,
                 summary: "cumulative offset of this packet's first byte in the session-global \
-                          PCM stream",
+                          audio stream",
             },
             FieldSpec {
                 name: "bytes",
@@ -533,13 +533,25 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 name: "frames",
                 ty: "u64",
                 required: true,
-                summary: "80 ms codec frames the packet carries",
+                summary: "80 ms model frames completed by this packet; mu-law packets may complete zero frames",
             },
             FieldSpec {
                 name: "frame_index",
                 ty: "u64",
                 required: true,
-                summary: "index of the packet's first frame within its utterance",
+                summary: "index of the 80 ms model frame containing the packet's first sample",
+            },
+            FieldSpec {
+                name: "samples",
+                ty: "u64",
+                required: false,
+                summary: "mu-law only: valid 8 kHz samples in this packet, excluding terminal padding",
+            },
+            FieldSpec {
+                name: "sample_index",
+                ty: "u64",
+                required: false,
+                summary: "mu-law only: index of this packet's first 8 kHz sample within its utterance",
             },
             FieldSpec {
                 name: "ttfa_ms",
@@ -617,7 +629,7 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
         name: "speak_cancelled",
         kind: Kind::Stream,
         stream: Stream::Events,
-        summary: "frame-boundary stop with a truncation receipt",
+        summary: "stop with a receipt for delivered audio; mu-law may end within an 80 ms model frame",
         fields: &[
             CONTEXT,
             FieldSpec {
@@ -630,7 +642,7 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 name: "frames_delivered",
                 ty: "u64",
                 required: true,
-                summary: "codec frames delivered before the stop",
+                summary: "complete 80 ms model frames delivered before the stop",
             },
             FieldSpec {
                 name: "audio_ms",
@@ -643,7 +655,7 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 ty: "u64",
                 required: true,
                 summary: "UPPER BOUND: target tokens available to the model at the delivered \
-                          frames, including target tokens supplied during ICL prefill. The \
+                          frames, including partial frames, mu-law filter lookahead and ICL prefill. The \
                           audio may end mid-way through this prefix",
             },
             FieldSpec {
@@ -770,7 +782,7 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 name: "audio_contract",
                 ty: "string",
                 required: true,
-                summary: "how PCM reaches the client and how it is sequenced",
+                summary: "how encoded audio reaches the client and how it is sequenced",
             },
             FieldSpec {
                 name: "seed_derivation",
@@ -1051,8 +1063,12 @@ pub fn session_schema_document(environment_variables: &[&str]) -> Value {
     object.insert(
         "audio_contract".to_owned(),
         json!(
-            "raw PCM s16le mono 24 kHz on a separate channel; nothing but PCM ever appears \
-               there; audio events' byte_offset/bytes are the sequencing authority"
+            "raw mono audio on a separate channel, negotiated by session_start.pcm: \
+               s16le at 24 kHz by default, or --format mulaw-8khz for G.711 mu-law at \
+               8 kHz in 160-byte 20 ms packets; audio events' byte_offset/bytes sequence \
+               the session-global stream; mu-law samples/sample_index count 8 kHz samples, \
+               while frames/frame_index count completed/containing 80 ms model frames; \
+               packets are flushed as available, without real-time pacing or transport headers"
         ),
     );
     object.insert(

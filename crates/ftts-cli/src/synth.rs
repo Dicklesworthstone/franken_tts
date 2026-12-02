@@ -2221,6 +2221,10 @@ pub fn last_synthesis_profile() -> SynthesisProfile {
 /// control for live consumers, not a hazard. A `deliver` error ends the run: the worker
 /// carries it to its join exactly like a codec failure, and the engine loop aborts on the
 /// closed frame channel.
+///
+/// After the codec worker has joined successfully, [`Self::finish`] runs on the calling
+/// thread to release a stateful output stage's delayed samples. Failed or cancelled runs
+/// never call it. No sink method runs concurrently with another sink method.
 pub trait PcmPacketSink: Send {
     /// Whether the caller also needs a full waveform in [`SynthesizedAudio::pcm`].
     /// A streaming consumer can disable this copy and still receive every packet.
@@ -2234,6 +2238,21 @@ pub trait PcmPacketSink: Send {
     ///
     /// Any error aborts the synthesis run; the whole-utterance buffer is not returned.
     fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), FttsError>;
+
+    /// Finalizes a successful stream after the codec worker has joined.
+    ///
+    /// The default has no delayed output. Stateful format adapters may flush their final
+    /// samples here. A failed or cancelled synthesis leaves its buffered tail undelivered;
+    /// callers must drop or explicitly reset that adapter before starting another utterance.
+    /// This runs on the synthesis caller's thread, with cancellation checked before and
+    /// after the call. A blocking consumer should also honor cancellation while it waits.
+    ///
+    /// # Errors
+    ///
+    /// A final write or encoding failure fails the synthesis instead of reporting success.
+    fn finish(&mut self) -> Result<(), FttsError> {
+        Ok(())
+    }
 }
 
 fn deliver_pcm_packet(
@@ -2252,11 +2271,28 @@ fn deliver_pcm_packet(
     Ok(())
 }
 
+/// The scope has joined every codec task before this final delivery decision. Keeping the
+/// outcome and sink together prevents a failed worker or cancelled request flushing a tail.
+fn finish_pcm_delivery<T>(
+    outcome: Result<T, FttsError>,
+    sink: &mut Option<&mut dyn PcmPacketSink>,
+    cancellation: &CancellationToken,
+) -> Result<T, FttsError> {
+    let value = outcome?;
+    cancellation.checkpoint().map_err(engine_error)?;
+    if let Some(sink) = sink {
+        sink.finish()?;
+    }
+    cancellation.checkpoint().map_err(engine_error)?;
+    Ok(value)
+}
+
 /// Run one utterance end to end: text, codes, PCM.
 ///
 /// `pcm_sink`, when present, receives every decoded packet during synthesis (see
 /// [`PcmPacketSink`]). The result also includes the completed waveform unless the sink
-/// opts out through [`PcmPacketSink::retain_pcm`].
+/// opts out through [`PcmPacketSink::retain_pcm`]. A successful return includes the sink's
+/// finalization; an error or cancellation never flushes a stateful sink's delayed tail.
 ///
 /// `packet_frames` is the codec packet size in 80 ms frames — an execution-policy
 /// parameter (profiles: interactive→1, balanced/strict→4), never silently equated with
@@ -2502,7 +2538,7 @@ fn synthesize_inner(
     observer: &dyn SynthesisObserver,
     packet_frames: usize,
     text_feed: Option<&ftts_core::BoundedReceiver<ftts_core::TextControl>>,
-    pcm_sink: Option<&mut dyn PcmPacketSink>,
+    mut pcm_sink: Option<&mut dyn PcmPacketSink>,
 ) -> Result<SynthesizedAudio, FttsError> {
     LAST_SYNTHESIS_PROFILE.with(|slot| slot.set(SynthesisProfile::EMPTY));
     cancellation
@@ -2712,7 +2748,7 @@ fn synthesize_inner(
         std::sync::mpsc::sync_channel::<ftts_core::CodeFrame>(frame_queue_capacity);
     let codec = &model.codec;
     let synthesis_started = Instant::now();
-    let (result, decoded, generation, codec_backpressure, codec_tail) = std::thread::scope(
+    let outcome = std::thread::scope(
         |scope| -> Result<
             (
                 ftts_core::SynthesisResult,
@@ -2723,7 +2759,7 @@ fn synthesize_inner(
             ),
             FttsError,
         > {
-            let mut pcm_sink = pcm_sink;
+            let pcm_sink = &mut pcm_sink;
             let worker = scope.spawn(move || -> Result<DecodedAudio, FttsError> {
                 let codec_user_initiated_qos = codec_user_initiated_qos
                     && ftts_kernels::team::request_user_initiated_qos_for_current_thread();
@@ -2800,7 +2836,7 @@ fn synthesize_inner(
                         codec_active += codec_started.elapsed();
                         outcome?;
                         emit_packet(
-                            &mut pcm_sink,
+                            pcm_sink,
                             &mut pcm,
                             &packet_pcm,
                             buffered_frames,
@@ -2819,7 +2855,7 @@ fn synthesize_inner(
                     codec_active += codec_started.elapsed();
                     outcome?;
                     emit_packet(
-                        &mut pcm_sink,
+                        pcm_sink,
                         &mut pcm,
                         &packet_pcm,
                         buffered_frames,
@@ -2884,21 +2920,22 @@ fn synthesize_inner(
             match (result, worker_outcome) {
                 (_, Err(worker_error)) => Err(worker_error),
                 (Err(engine_failure), Ok(_)) => Err(engine_failure),
+                (Ok(result), Ok(_)) if result.generated_frames == 0 => {
+                    Err(FttsError::Generic(
+                        "the talker stopped before emitting a frame; there is no audio to write. This is a \
+                         model or prompt problem, not an output problem — check the speaker vector and the \
+                         text"
+                            .to_owned(),
+                    ))
+                }
                 (Ok(result), Ok(decoded)) => {
                     Ok((result, decoded, generation, codec_backpressure, codec_tail))
                 }
             }
         },
-    )?;
-
-    if result.generated_frames == 0 {
-        return Err(FttsError::Generic(
-            "the talker stopped before emitting a frame; there is no audio to write. This is a \
-             model or prompt problem, not an output problem — check the speaker vector and the \
-             text"
-                .to_owned(),
-        ));
-    }
+    );
+    let (result, decoded, generation, codec_backpressure, codec_tail) =
+        finish_pcm_delivery(outcome, &mut pcm_sink, cancellation)?;
 
     let timings = generator.timings();
     let profile = SynthesisProfile {
@@ -3225,6 +3262,7 @@ pub fn generation_error(message: &str) -> GenerationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn live_packets_can_be_consumed_without_allocating_a_waveform() {
@@ -3257,6 +3295,122 @@ mod tests {
             } else {
                 assert_eq!(waveform.capacity(), 0);
             }
+        }
+    }
+
+    #[test]
+    fn successful_pcm_delivery_finishes_after_worker_join_on_the_calling_thread() {
+        struct Sink {
+            calls: Arc<std::sync::Mutex<Vec<(&'static str, std::thread::ThreadId)>>>,
+        }
+        impl PcmPacketSink for Sink {
+            fn deliver(&mut self, _: &[f32], _: usize) -> Result<(), FttsError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("deliver", std::thread::current().id()));
+                Ok(())
+            }
+
+            fn finish(&mut self) -> Result<(), FttsError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("finish", std::thread::current().id()));
+                Ok(())
+            }
+        }
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = Sink {
+            calls: Arc::clone(&calls),
+        };
+        let mut target: Option<&mut dyn PcmPacketSink> = Some(&mut sink);
+        let outcome = std::thread::scope(|scope| {
+            let target = &mut target;
+            scope
+                .spawn(move || target.as_mut().unwrap().deliver(&[0.25; 1920], 1))
+                .join()
+                .unwrap()
+        });
+        finish_pcm_delivery(outcome, &mut target, &CancellationToken::new()).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "deliver");
+        assert_eq!(calls[1], ("finish", std::thread::current().id()));
+        assert_ne!(calls[0].1, calls[1].1);
+    }
+
+    #[test]
+    fn failed_or_cancelled_pcm_delivery_never_finalizes_a_pending_tail() {
+        struct Sink(usize);
+        impl PcmPacketSink for Sink {
+            fn deliver(&mut self, _: &[f32], _: usize) -> Result<(), FttsError> {
+                Ok(())
+            }
+
+            fn finish(&mut self) -> Result<(), FttsError> {
+                self.0 += 1;
+                Ok(())
+            }
+        }
+        let cancellation = CancellationToken::new();
+        let mut sink = Sink(0);
+        let failure = finish_pcm_delivery::<()>(
+            Err(FttsError::Generic("codec failed".to_owned())),
+            &mut Some(&mut sink),
+            &cancellation,
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("codec failed"));
+        assert_eq!(sink.0, 0);
+        cancellation.cancel();
+        assert_eq!(
+            finish_pcm_delivery(Ok(()), &mut Some(&mut sink), &cancellation)
+                .unwrap_err()
+                .exit_code(),
+            crate::error::FttsExitCode::Cancelled,
+        );
+        assert_eq!(sink.0, 0);
+    }
+
+    #[test]
+    fn final_pcm_sink_failure_or_cancellation_cannot_become_a_success() {
+        struct Sink {
+            fail: bool,
+            cancel: CancellationToken,
+        }
+        impl PcmPacketSink for Sink {
+            fn deliver(&mut self, _: &[f32], _: usize) -> Result<(), FttsError> {
+                Ok(())
+            }
+
+            fn finish(&mut self) -> Result<(), FttsError> {
+                if self.fail {
+                    Err(FttsError::SessionTransport(
+                        "final packet failed".to_owned(),
+                    ))
+                } else {
+                    self.cancel.cancel();
+                    Ok(())
+                }
+            }
+        }
+        for fail in [true, false] {
+            let cancellation = CancellationToken::new();
+            let mut sink = Sink {
+                fail,
+                cancel: cancellation.clone(),
+            };
+            let error =
+                finish_pcm_delivery(Ok(()), &mut Some(&mut sink), &cancellation).unwrap_err();
+            assert_eq!(
+                error.exit_code(),
+                if fail {
+                    crate::error::FttsExitCode::SessionTransport
+                } else {
+                    crate::error::FttsExitCode::Cancelled
+                },
+            );
         }
     }
 

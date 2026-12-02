@@ -2,11 +2,14 @@
 //!
 //! One process holds the warm model for a whole spoken exchange: NDJSON ops arrive on
 //! stdin, schema-v2 events leave on stdout (the frozen `session_protocol` vocabulary),
-//! and raw mono s16le 24 kHz PCM flows on a SEPARATE channel — `/dev/fd/3` when the
+//! and raw mono audio flows on a SEPARATE channel — `/dev/fd/3` when the
 //! spawner inherited fd 3 open (Unix), else `--pcm-out <path|fifo>`. PCM never
 //! interleaves with NDJSON anywhere; the audio channel carries one continuous
 //! session-global byte stream, silence between utterances is the ABSENCE of writes,
 //! and `audio` events' `byte_offset`/`bytes` are the cross-channel sequencing truth.
+//! The default is s16le at 24 kHz. `--format mulaw-8khz` emits G.711 mu-law in
+//! 160-byte, 20 ms packets, with output-sample offsets in each `audio` event.
+//! Packet duration is not wall-clock pacing: the model still generates 80 ms frames.
 //!
 //! # Thread topology (one parallel owner, bounded channels only)
 //!
@@ -54,6 +57,7 @@ use crate::session_protocol::{
 };
 use crate::synth::{self, LoadedModel, PcmPacketSink};
 use crate::talk_transport::{self, Transport, TransportError};
+use ftts_core::telephony::{MULAW_FRAME_SAMPLES, MULAW_LOOKAHEAD_SAMPLES, MULAW_SAMPLE_RATE_HZ};
 use ftts_core::{
     BoundedSender, CancellationToken, SynthesisEvent, SynthesisRequest, TextControl, TextPreparer,
     TtsEngine, text_control_queue,
@@ -65,8 +69,8 @@ use ftts_model_qwen::tokenizer::QwenTokenizer;
 const PACKET_FRAMES: usize = 1;
 /// Retry pending finish controls even when no further client operations arrive.
 const ROUTER_POLL: Duration = Duration::from_millis(10);
-/// Decoded packets in flight between the codec worker and the PCM writer (one frame
-/// each under the interactive packet size — a small, deliberate delivery lead).
+/// Audio packets in flight between the codec worker and writer: 80 ms native PCM
+/// packets or 20 ms mu-law packets. Both formats have bounded delivery lead.
 const PCM_QUEUE_PACKETS: usize = 32;
 /// Event-line queue to the stdout owner.
 const EVENT_QUEUE_LINES: usize = 256;
@@ -74,6 +78,43 @@ const EVENT_QUEUE_LINES: usize = 256;
 const ROUTER_QUEUE_MESSAGES: usize = 16;
 /// A detached process-stdio reader/writer must never overlap a later session.
 static TALK_STDIO_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+/// Encoding negotiated once for the session's separate audio channel.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum TalkAudioFormat {
+    /// Signed little-endian 16-bit PCM, mono, at the codec's native 24 kHz.
+    #[default]
+    S16le,
+    /// G.711 mu-law, mono, 8 kHz, in 160-byte (20 ms) packets.
+    #[value(name = "mulaw-8khz")]
+    Mulaw8Khz,
+}
+
+impl TalkAudioFormat {
+    fn descriptor(self) -> Value {
+        match self {
+            Self::S16le => json!({"format": "s16le", "rate": 24_000, "channels": 1}),
+            Self::Mulaw8Khz => json!({
+                "format": "mulaw-8khz", "rate": MULAW_SAMPLE_RATE_HZ, "channels": 1,
+                "packet_samples": MULAW_FRAME_SAMPLES, "packet_bytes": MULAW_FRAME_SAMPLES,
+                "packet_ms": 20,
+            }),
+        }
+    }
+}
+
+/// Model packets and transport packets have distinct units. A mu-law packet is
+/// one quarter of an 80 ms model frame; its samples exclude terminal silence padding.
+enum AudioPacket {
+    Pcm {
+        samples: Vec<f32>,
+        frames: usize,
+    },
+    Mulaw {
+        bytes: [u8; MULAW_FRAME_SAMPLES],
+        samples: usize,
+    },
+}
 
 fn transport_error(error: TransportError) -> FttsError {
     match error {
@@ -96,8 +137,7 @@ enum PcmJob {
     Audio {
         context: String,
         utterance: u64,
-        samples: Vec<f32>,
-        frames: usize,
+        packet: AudioPacket,
         /// Start clock carried only by the first packet; the writer measures delivery.
         utterance_started: Option<Instant>,
     },
@@ -479,6 +519,29 @@ impl PcmPacketSink for QueueSink {
     }
 
     fn deliver(&mut self, samples: &[f32], frames: usize) -> Result<(), FttsError> {
+        self.send_packet(AudioPacket::Pcm {
+            samples: samples.to_vec(),
+            frames,
+        })
+    }
+}
+
+impl QueueSink {
+    fn with_format(mut self, format: TalkAudioFormat) -> Box<dyn PcmPacketSink> {
+        match format {
+            TalkAudioFormat::S16le => Box::new(self),
+            TalkAudioFormat::Mulaw8Khz => Box::new(crate::telephony::MulawPacketSink::new(
+                move |bytes, samples| {
+                    self.send_packet(AudioPacket::Mulaw {
+                        bytes: *bytes,
+                        samples,
+                    })
+                },
+            )),
+        }
+    }
+
+    fn send_packet(&mut self, packet: AudioPacket) -> Result<(), FttsError> {
         let utterance_started = (!self.first_sent).then_some(self.started);
         self.transport
             .send(
@@ -486,8 +549,7 @@ impl PcmPacketSink for QueueSink {
                 PcmJob::Audio {
                     context: self.context.clone(),
                     utterance: self.utterance,
-                    samples: samples.to_vec(),
-                    frames,
+                    packet,
                     utterance_started,
                 },
                 || self.cancellation.is_cancelled(),
@@ -519,6 +581,12 @@ struct DeliveryLedger {
     session_bytes: AtomicU64,
     /// Frames of the CURRENT utterance actually written to the audio channel.
     utterance_frames: AtomicU64,
+    /// Actual delivered duration, including a cancelled partial model frame.
+    utterance_audio_ms: AtomicU64,
+    /// Source model frames that may contribute to delivered audio, including
+    /// a partial frame and the telephony FIR's lookahead. This is a text-prefix
+    /// upper bound, distinct from fully delivered 80 ms frames.
+    utterance_text_frames: AtomicU64,
     /// The CURRENT utterance's delivery TTFA in ms (u64::MAX until the first packet
     /// lands). Same clock as the first `audio` event's `ttfa_ms`, so `speak_complete`
     /// reports the number the orchestrator already saw — one basis, no confusion.
@@ -530,6 +598,8 @@ impl Default for DeliveryLedger {
         Self {
             session_bytes: AtomicU64::new(0),
             utterance_frames: AtomicU64::new(0),
+            utterance_audio_ms: AtomicU64::new(0),
+            utterance_text_frames: AtomicU64::new(0),
             utterance_ttfa_ms: AtomicU64::new(u64::MAX),
         }
     }
@@ -808,12 +878,12 @@ fn pcm_writer_loop(
     let transport = events.transport.clone();
     // At most one utterance is active; its successful fence retires this counter.
     let mut frame_index = 0_u64;
+    let mut sample_index = 0_u64;
     while let Some(job) = transport.receive(&packets)? {
         let PcmJob::Audio {
             context,
             utterance,
-            samples,
-            frames,
+            packet,
             utterance_started,
         } = job
         else {
@@ -823,17 +893,34 @@ fn pcm_writer_loop(
                     transport.fail(format!("PCM drain acknowledgement failed: {error}"))
                 })?;
                 frame_index = 0;
+                sample_index = 0;
             }
             continue;
         };
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for sample in &samples {
-            bytes.extend_from_slice(&ftts_core::audio::sample_to_i16(*sample).to_le_bytes());
-        }
+        let mut pcm_bytes = Vec::new();
+        let (bytes, frames, output_samples) = match &packet {
+            AudioPacket::Pcm { samples, frames } => {
+                pcm_bytes.reserve(samples.len() * 2);
+                for sample in samples {
+                    pcm_bytes
+                        .extend_from_slice(&ftts_core::audio::sample_to_i16(*sample).to_le_bytes());
+                }
+                (pcm_bytes.as_slice(), *frames as u64, None)
+            }
+            AudioPacket::Mulaw { bytes, samples } => {
+                // The first three 20 ms packets each complete zero model frames.
+                // Text-prefix bounds also include partial frames and FIR support.
+                let samples = *samples as u64;
+                let samples_per_model_frame = u64::from(MULAW_SAMPLE_RATE_HZ) * 80 / 1000;
+                let frames = (sample_index + samples) / samples_per_model_frame
+                    - sample_index / samples_per_model_frame;
+                (bytes.as_slice(), frames, Some(samples))
+            }
+        };
         let offset_before = ledger.session_bytes.load(Ordering::Relaxed);
         // Written PCM precedes accounting, which precedes the audio event and fence.
         // A timed-out OS write may return late; write_chunk refuses late success.
-        transport.write_chunk(&mut audio, &bytes, "PCM write")?;
+        transport.write_chunk(&mut audio, bytes, "PCM write")?;
         // Measure the first packet after the OS write and flush settle. Queueing or
         // producing samples earlier is not delivery to the conversation's consumer.
         let ttfa_ms = utterance_started
@@ -841,9 +928,33 @@ fn pcm_writer_loop(
         ledger
             .session_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        ledger
-            .utterance_frames
-            .fetch_add(frames as u64, Ordering::Relaxed);
+        ledger.utterance_frames.fetch_add(frames, Ordering::Relaxed);
+        if let Some(samples) = output_samples {
+            let delivered_samples = sample_index + samples;
+            ledger.utterance_audio_ms.store(
+                delivered_samples * 1000 / u64::from(MULAW_SAMPLE_RATE_HZ),
+                Ordering::Relaxed,
+            );
+            // Output sample n is centred on input sample 3*n and can include
+            // LOOKAHEAD samples after it. Even a complete 80 ms output frame
+            // may therefore contain some of the *next* target token. Count
+            // the exclusive end of that input support, never just output time.
+            let source_samples = (delivered_samples - 1)
+                * u64::from(ftts_core::audio::SAMPLE_RATE_HZ / MULAW_SAMPLE_RATE_HZ)
+                + MULAW_LOOKAHEAD_SAMPLES as u64
+                + 1;
+            ledger.utterance_text_frames.store(
+                source_samples.div_ceil(ftts_core::audio::SAMPLES_PER_FRAME as u64),
+                Ordering::Relaxed,
+            );
+        } else {
+            ledger
+                .utterance_audio_ms
+                .fetch_add(frames * 80, Ordering::Relaxed);
+            ledger
+                .utterance_text_frames
+                .fetch_add(frames, Ordering::Relaxed);
+        }
         if let Some(ttfa_ms) = ttfa_ms {
             ledger.utterance_ttfa_ms.store(ttfa_ms, Ordering::Relaxed);
         }
@@ -852,12 +963,17 @@ fn pcm_writer_loop(
         event.insert("utterance".to_owned(), json!(utterance));
         event.insert("byte_offset".to_owned(), json!(offset_before));
         event.insert("bytes".to_owned(), json!(bytes.len() as u64));
-        event.insert("frames".to_owned(), json!(frames as u64));
+        event.insert("frames".to_owned(), json!(frames));
         event.insert("frame_index".to_owned(), json!(frame_index));
+        if let Some(samples) = output_samples {
+            event.insert("samples".to_owned(), json!(samples));
+            event.insert("sample_index".to_owned(), json!(sample_index));
+            sample_index += samples;
+        }
         if let Some(ttfa_ms) = ttfa_ms {
             event.insert("ttfa_ms".to_owned(), json!(ttfa_ms));
         }
-        frame_index += frames as u64;
+        frame_index += frames;
         emit(&events, event, false).map_err(|error| transport.fail(error.to_string()))?;
     }
     Ok(())
@@ -873,6 +989,7 @@ pub fn run_talk(
     normalization: ftts_core::NormalizationOptions,
     default_context_seed: u64,
     language: ftts_core::SynthesisLanguage,
+    format: TalkAudioFormat,
 ) -> Result<(), FttsError> {
     run_talk_with_conditioning(
         bundle,
@@ -882,9 +999,11 @@ pub fn run_talk(
         default_context_seed,
         language,
         false,
+        format,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_talk_with_conditioning(
     bundle: &synth::ModelBundle,
     pcm_out: Option<&PathBuf>,
@@ -893,6 +1012,7 @@ pub(crate) fn run_talk_with_conditioning(
     default_context_seed: u64,
     language: ftts_core::SynthesisLanguage,
     report_conditioning: bool,
+    format: TalkAudioFormat,
 ) -> Result<(), FttsError> {
     talk_transport::claim_stdio(&TALK_STDIO_CLAIMED).map_err(transport_error)?;
     let transport = Transport::new(talk_transport::STALL_TIMEOUT);
@@ -1006,7 +1126,7 @@ pub(crate) fn run_talk_with_conditioning(
                     first_sent: false,
                     cancellation: job.cancellation.clone(),
                     transport: synth_transport.clone(),
-                };
+                }.with_format(format);
                 // No observer lock spans transport waits. Underrun progress may be
                 // shed; admission receipts added by other observers are lifecycle data.
                 let observer_events = synth_events.clone();
@@ -1069,7 +1189,7 @@ pub(crate) fn run_talk_with_conditioning(
                     &observer,
                     PACKET_FRAMES,
                     job.live_text.then_some(&job.feed_rx),
-                    Some(&mut sink),
+                    Some(sink.as_mut()),
                 );
                 // No engine consumes further controls after synthesis returns. Close
                 // the feed before PCM drain so later appends are refused immediately.
@@ -1132,6 +1252,7 @@ pub(crate) fn run_talk_with_conditioning(
             &normalization,
             language,
             report_conditioning,
+            format,
             voices,
             default_context_seed,
             &router_rx,
@@ -1236,6 +1357,7 @@ fn route(
     normalization: &ftts_core::NormalizationOptions,
     language: ftts_core::SynthesisLanguage,
     report_conditioning: bool,
+    format: TalkAudioFormat,
     voices: &dyn Fn(&str) -> Result<synth::VoiceConditioning, FttsError>,
     default_context_seed: u64,
     inbox: &Receiver<RouterIn>,
@@ -1260,10 +1382,7 @@ fn route(
             "f32-reference"
         }),
     );
-    start.insert(
-        "pcm".to_owned(),
-        json!({"format": "s16le", "rate": 24_000, "channels": 1}),
-    );
+    start.insert("pcm".to_owned(), format.descriptor());
     start.insert("pid".to_owned(), json!(std::process::id()));
     emit(events, start, false)?;
 
@@ -1899,6 +2018,8 @@ fn route(
                                     utterance.request_finish();
                                 }
                                 ledger.utterance_frames.store(0, Ordering::Relaxed);
+                                ledger.utterance_audio_ms.store(0, Ordering::Relaxed);
+                                ledger.utterance_text_frames.store(0, Ordering::Relaxed);
                                 ledger.utterance_ttfa_ms.store(u64::MAX, Ordering::Relaxed);
                                 jobs.send(SpeakJob {
                                     context: context_name.clone(),
@@ -2103,13 +2224,17 @@ fn finish_utterance(
         }
         UtteranceOutcome::Cancelled => {
             let frames_delivered = ledger.utterance_frames.load(Ordering::Relaxed);
+            let audio_ms = ledger.utterance_audio_ms.load(Ordering::Relaxed);
             let mut object = SessionEvent::SpeakCancelled.object(sid, next_seq());
             object.insert("context".to_owned(), json!(context));
             object.insert("utterance".to_owned(), json!(utterance));
             object.insert("frames_delivered".to_owned(), json!(frames_delivered));
-            object.insert("audio_ms".to_owned(), json!(frames_delivered * 80));
+            object.insert("audio_ms".to_owned(), json!(audio_ms));
+            // Include partial model frames and the telephony filter's source
+            // support, even where output duration ends on an 80 ms boundary.
+            let text_frames = ledger.utterance_text_frames.load(Ordering::Relaxed);
             let prefix = state
-                .map(|active| spoken_prefix(tokenizer, active, frames_delivered))
+                .map(|active| spoken_prefix(tokenizer, active, text_frames))
                 .unwrap_or_else(|| Ok((0, String::new())));
             let (spoken_tokens, spoken_text) = match prefix {
                 Ok(prefix) => prefix,
@@ -3009,6 +3134,7 @@ mod tests {
                 &normalization,
                 ftts_core::SynthesisLanguage::English,
                 true,
+                TalkAudioFormat::S16le,
                 &voices,
                 0,
                 &router_rx,
@@ -3637,10 +3763,331 @@ mod tests {
         PcmJob::Audio {
             context: "test".to_owned(),
             utterance,
-            samples: vec![0.5, -0.5],
-            frames: 1,
+            packet: AudioPacket::Pcm {
+                samples: vec![0.5, -0.5],
+                frames: 1,
+            },
             utterance_started: Some(Instant::now()),
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedPackets {
+        packets: Arc<Mutex<Vec<Vec<u8>>>>,
+        flushes: Arc<AtomicU64>,
+    }
+
+    impl Write for CapturedPackets {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.packets.lock().unwrap().push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn mulaw_queue_sink(
+        queue: SyncSender<PcmJob>,
+        utterance: u64,
+        cancellation: CancellationToken,
+        transport: &Transport,
+    ) -> Box<dyn PcmPacketSink> {
+        QueueSink {
+            queue,
+            context: "test".to_owned(),
+            utterance,
+            started: Instant::now(),
+            first_sent: false,
+            cancellation,
+            transport: transport.clone(),
+        }
+        .with_format(TalkAudioFormat::Mulaw8Khz)
+    }
+
+    #[test]
+    fn mulaw_session_streams_twenty_ms_packets_and_resets_between_utterances() {
+        let transport = Transport::new(Duration::from_secs(2));
+        let (events, event_rx) = test_events(&transport, 16);
+        let (pcm_tx, pcm_rx) = sync_channel(4);
+        let ledger = Arc::new(DeliveryLedger::default());
+        let output = CapturedPackets::default();
+        let captured = output.clone();
+        let writer_ledger = Arc::clone(&ledger);
+        let writer = transport.spawn_worker("test mu-law writer", move || {
+            pcm_writer_loop(
+                output,
+                pcm_rx,
+                events,
+                writer_ledger,
+                Arc::new(AtomicU64::new(0)),
+                "test-session".to_owned(),
+            )
+        });
+        let samples: Vec<f32> = (0..ftts_core::audio::SAMPLES_PER_FRAME)
+            .map(|index| (index as f32 * std::f32::consts::TAU / 24.0).sin() * 0.5)
+            .collect();
+        for utterance in 0..2 {
+            ledger.utterance_frames.store(0, Ordering::Relaxed);
+            ledger.utterance_audio_ms.store(0, Ordering::Relaxed);
+            ledger.utterance_text_frames.store(0, Ordering::Relaxed);
+            ledger.utterance_ttfa_ms.store(u64::MAX, Ordering::Relaxed);
+            let mut sink = mulaw_queue_sink(
+                pcm_tx.clone(),
+                utterance,
+                CancellationToken::new(),
+                &transport,
+            );
+            assert!(!sink.retain_pcm());
+            sink.deliver(&samples, 1).unwrap();
+            // Three phone packets arrive before utterance completion. The final
+            // 20 ms needs the FIR's bounded lookahead, supplied at finish.
+            let mut emitted: Vec<_> = (0..3)
+                .map(|_| event_rx.recv_timeout(Duration::from_secs(2)).unwrap())
+                .collect();
+            assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), 0);
+            assert_eq!(ledger.utterance_audio_ms.load(Ordering::Relaxed), 60);
+            sink.finish().unwrap();
+            drain_pcm(&pcm_tx, &transport).unwrap();
+            emitted.push(event_rx.try_recv().unwrap());
+            assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), 1);
+            assert_eq!(ledger.utterance_audio_ms.load(Ordering::Relaxed), 80);
+            assert_eq!(
+                ledger.session_bytes.load(Ordering::Relaxed),
+                (utterance + 1) * 640
+            );
+            for (index, event) in emitted.iter().enumerate() {
+                assert_eq!(event["bytes"], 160);
+                assert_eq!(event["samples"], 160);
+                assert_eq!(event["sample_index"], index * 160);
+                assert_eq!(event["byte_offset"], utterance * 640 + index as u64 * 160);
+                assert_eq!(event["frames"], u64::from(index == 3));
+                assert_eq!(event["frame_index"], 0);
+                assert_eq!(event.contains_key("ttfa_ms"), index == 0);
+                let problems =
+                    crate::session_protocol::validate_session_event(&Value::Object(event.clone()));
+                assert!(problems.is_empty(), "{problems:?}");
+            }
+            let complete = finish_utterance(
+                "test-session",
+                &test_tokenizer(),
+                None,
+                "test",
+                utterance,
+                UtteranceOutcome::Complete {
+                    frames: 1,
+                    ttfa_ms: None,
+                    elapsed_ms: 100,
+                },
+                &ledger,
+                &|| 0,
+            );
+            assert_eq!(complete["audio_ms"], 80);
+            assert_eq!(complete["ttfa_ms"], emitted[0]["ttfa_ms"]);
+        }
+        drop(pcm_tx);
+        transport.join_worker(writer, "test mu-law writer").unwrap();
+        let packets = captured.packets.lock().unwrap();
+        assert_eq!(packets.len(), 8);
+        assert!(packets.iter().all(|packet| packet.len() == 160));
+        assert_eq!(
+            packets[..4],
+            packets[4..],
+            "filter history must not leak into the next utterance"
+        );
+        assert_eq!(captured.flushes.load(Ordering::Relaxed), 8);
+        assert_eq!(
+            TalkAudioFormat::Mulaw8Khz.descriptor(),
+            json!({
+                "format": "mulaw-8khz", "rate": 8000, "channels": 1,
+                "packet_samples": 160, "packet_bytes": 160, "packet_ms": 20,
+            })
+        );
+        assert_eq!(
+            TalkAudioFormat::default().descriptor(),
+            json!({
+                "format": "s16le", "rate": 24000, "channels": 1,
+            })
+        );
+    }
+
+    #[test]
+    fn mulaw_barge_in_counts_delivered_twenty_ms_prefixes_and_discards_filter_tail() {
+        struct CancelOnFlush {
+            output: CapturedPackets,
+            cancellation: CancellationToken,
+            after: u64,
+            flushed: SyncSender<()>,
+        }
+        impl Write for CancelOnFlush {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.output.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.output.flush()?;
+                if self.output.flushes.load(Ordering::Relaxed) == self.after {
+                    self.cancellation.cancel();
+                }
+                self.flushed.try_send(()).map_err(std::io::Error::other)
+            }
+        }
+        for accepted in 1..=4_u64 {
+            let transport = Transport::new(Duration::from_secs(2));
+            let (events, event_rx) = test_events(&transport, 8);
+            let (pcm_tx, pcm_rx) = sync_channel(1);
+            // A test-only flush acknowledgement ensures cancellation precedes
+            // the next send attempt. A rendezvous queue alone cannot do this:
+            // the token check could race with the following queue handoff.
+            let (flushed_tx, flushed_rx) = sync_channel(1);
+            let cancellation = CancellationToken::new();
+            let ledger = Arc::new(DeliveryLedger::default());
+            let captured = CapturedPackets::default();
+            let audio = CancelOnFlush {
+                output: captured.clone(),
+                cancellation: cancellation.clone(),
+                after: accepted,
+                flushed: flushed_tx,
+            };
+            let writer_ledger = Arc::clone(&ledger);
+            let writer = transport.spawn_worker("test cancelled mu-law writer", move || {
+                pcm_writer_loop(
+                    audio,
+                    pcm_rx,
+                    events,
+                    writer_ledger,
+                    Arc::new(AtomicU64::new(0)),
+                    "test-session".to_owned(),
+                )
+            });
+            let mut queue_sink = QueueSink {
+                queue: pcm_tx.clone(),
+                context: "test".to_owned(),
+                utterance: 0,
+                started: Instant::now(),
+                first_sent: false,
+                cancellation,
+                transport: transport.clone(),
+            };
+            let mut sink = crate::telephony::MulawPacketSink::new(move |bytes, samples| {
+                queue_sink.send_packet(AudioPacket::Mulaw {
+                    bytes: *bytes,
+                    samples,
+                })?;
+                flushed_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|error| {
+                        FttsError::SessionTransport(format!("test flush acknowledgement: {error}"))
+                    })?;
+                Ok(())
+            });
+            // Four packets use source samples from the second model frame.
+            // With one source frame, cancellation after three also exercises
+            // refusal of the final filter flush.
+            let input_frames = if accepted == 4 { 2 } else { 1 };
+            let result = sink
+                .deliver(
+                    &vec![0.25; input_frames * ftts_core::audio::SAMPLES_PER_FRAME],
+                    input_frames,
+                )
+                .and_then(|()| sink.finish());
+            assert_eq!(result.unwrap_err().exit_code(), FttsExitCode::Cancelled);
+            drain_pcm(&pcm_tx, &transport).unwrap();
+            assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), accepted * 160);
+            assert_eq!(
+                ledger.utterance_frames.load(Ordering::Relaxed),
+                accepted / 4
+            );
+            assert_eq!(
+                ledger.utterance_audio_ms.load(Ordering::Relaxed),
+                accepted * 20
+            );
+            let expected_tokens = if accepted == 4 { 2 } else { 1 };
+            assert_eq!(
+                ledger.utterance_text_frames.load(Ordering::Relaxed),
+                expected_tokens
+            );
+            let (mut active, _feed) = active_with_feed();
+            active.text_ledger =
+                Arc::new(Mutex::new(SessionTextLedger::new(vec![0, 1], 10).unwrap()));
+            let receipt = finish_utterance(
+                "test-session",
+                &test_tokenizer(),
+                Some(&active),
+                "test",
+                0,
+                UtteranceOutcome::Cancelled,
+                &ledger,
+                &|| 0,
+            );
+            assert_eq!(receipt["frames_delivered"], accepted / 4);
+            assert_eq!(receipt["audio_ms"], accepted * 20);
+            assert_eq!(
+                receipt["text_spoken_tokens"], expected_tokens,
+                "a token mixed into a partial frame or FIR lookahead belongs in the upper bound"
+            );
+            assert_eq!(
+                receipt["spoken_text"],
+                if accepted == 4 { "ab" } else { "a" }
+            );
+            assert_eq!(event_rx.try_iter().count() as u64, accepted);
+            drop(sink);
+            drop(pcm_tx);
+            transport
+                .join_worker(writer, "test cancelled mu-law writer")
+                .unwrap();
+            assert_eq!(captured.packets.lock().unwrap().len() as u64, accepted);
+        }
+    }
+
+    #[test]
+    fn mulaw_write_failure_keeps_only_acknowledged_packet_counts() {
+        struct FailSecondPacket(CapturedPackets);
+        impl Write for FailSecondPacket {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !self.0.packets.lock().unwrap().is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "phone output closed",
+                    ));
+                }
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let transport = Transport::new(Duration::from_secs(2));
+        let (events, event_rx) = test_events(&transport, 8);
+        let (pcm_tx, pcm_rx) = sync_channel(4);
+        let ledger = Arc::new(DeliveryLedger::default());
+        let captured = CapturedPackets::default();
+        let output = FailSecondPacket(captured.clone());
+        let writer_ledger = Arc::clone(&ledger);
+        let writer = transport.spawn_worker("test failed mu-law writer", move || {
+            pcm_writer_loop(
+                output,
+                pcm_rx,
+                events,
+                writer_ledger,
+                Arc::new(AtomicU64::new(0)),
+                "test-session".to_owned(),
+            )
+        });
+        let mut sink = mulaw_queue_sink(pcm_tx.clone(), 0, CancellationToken::new(), &transport);
+        let _ = sink.deliver(&vec![0.25; ftts_core::audio::SAMPLES_PER_FRAME], 1);
+        assert!(drain_pcm(&pcm_tx, &transport).is_err());
+        assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), 160);
+        assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.utterance_audio_ms.load(Ordering::Relaxed), 20);
+        assert_eq!(event_rx.try_iter().count(), 1);
+        assert!(
+            transport
+                .join_worker(writer, "test failed mu-law writer")
+                .is_err()
+        );
+        assert_eq!(captured.packets.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -3667,6 +4114,8 @@ mod tests {
         drain_pcm(&pcm_tx, &transport).unwrap();
         assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), 4);
         assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(ledger.utterance_audio_ms.load(Ordering::Relaxed), 80);
+        assert_eq!(ledger.utterance_text_frames.load(Ordering::Relaxed), 1);
         let first = event_rx.try_recv().unwrap();
         assert_eq!(
             first["ttfa_ms"],
@@ -3677,6 +4126,8 @@ mod tests {
 
         // The router resets utterance counters only after this same drain contract.
         ledger.utterance_frames.store(0, Ordering::Relaxed);
+        ledger.utterance_audio_ms.store(0, Ordering::Relaxed);
+        ledger.utterance_text_frames.store(0, Ordering::Relaxed);
         pcm_tx.send(test_audio(1)).unwrap();
         drain_pcm(&pcm_tx, &transport).unwrap();
         let second = event_rx.try_recv().unwrap();
@@ -3685,6 +4136,8 @@ mod tests {
         assert_eq!(second["byte_offset"], json!(4));
         assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), 8);
         assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(ledger.utterance_audio_ms.load(Ordering::Relaxed), 80);
+        assert_eq!(ledger.utterance_text_frames.load(Ordering::Relaxed), 1);
         assert_eq!(captured.0.lock().unwrap().len(), 8);
 
         drop(pcm_tx);

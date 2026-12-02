@@ -318,6 +318,57 @@ process after a transport failure; an OS write already in progress may remain
 blocked until the process exits. Idle input and model loading are not subject to
 this output deadline. Event sequence numbers follow their order on stdout.
 
+### Stream phone-ready G.711 audio
+
+Select native telephony output when starting a conversation:
+
+```bash
+ftts talk --format mulaw-8khz --pcm-out call.ulaw
+```
+
+The separate audio channel now carries **mono 8 kHz G.711 mu-law**, written and
+flushed in **160-byte, 20 ms packets**. The same format works on inherited fd 3
+when `--pcm-out` is omitted. Send the usual `open` and `say` operations on stdin,
+keep stdin open during the conversation, and drain stdout events alongside audio.
+The stream is headerless: the caller supplies its phone transport's framing and
+pacing. Pipes can split or combine writes, so readers should assemble 160 bytes
+per packet. The default `--format s16le` remains mono 24 kHz PCM.
+
+`session_start.pcm` declares the negotiated format:
+
+```json
+{"format":"mulaw-8khz","rate":8000,"channels":1,"packet_samples":160,"packet_bytes":160,"packet_ms":20}
+```
+
+Each mu-law `audio` event reports `bytes:160`, `samples:160`, and an utterance-local
+`sample_index` at 8 kHz. Its `byte_offset` stays session-global. `frames` counts
+**completed 80 ms model frames**, so the first four phone packets report
+`0, 0, 0, 1`; `frame_index` identifies the model frame containing the packet's
+first sample. On cancellation, `audio_ms` includes delivered partial model frames,
+while `frames_delivered` counts only complete ones. The spoken-text estimate
+remains an upper bound and includes the filter's lookahead into a later frame.
+
+Conversion runs entirely in Rust after native codec decoding: a stateful
+193-tap polyphase FIR decimates 24 kHz to 8 kHz, then G.711 companding produces
+the bytes. Its 4 ms lookahead is compensated in the sample timeline; successful
+completion flushes the delayed samples without extending the utterance. Errors
+and cancellation discard pending conversion state. Twenty milliseconds describes
+the packet's audio duration: the model still generates 80 ms frames, and packets
+are delivered as available. This option does not change inference cadence or
+promise a 20 ms response time.
+
+Embedding callers can use `ftts_cli::telephony::MulawPacketSink` as a
+`synth::PcmPacketSink`. Its blocking callback receives `(&[u8; 160], valid_samples)`,
+provides backpressure, and can return an error to stop synthesis. Pass a fresh
+adapter as `Some(&mut sink)` to `synth::synthesize`; successful synthesis finalizes
+it automatically, and no whole-utterance PCM buffer is retained. For a custom
+native PCM producer, `ftts_core::telephony::Mulaw8KhzEncoder` accepts arbitrary
+chunk boundaries and exposes explicit `push`, `finish`, and `reset` operations.
+
+The `telephony_mulaw_8khz` listening-panel instance compares both systems after
+the same phone channel, using the existing naturalness and WER margins. See
+[the telephony panel instructions](docs/CONFORMANCE_AND_LISTENING.md#telephony-output-profile).
+
 ### Give an explicit pronunciation
 
 Use repeatable `--pronounce SURFACE=SPOKEN` rules with `--normalize locale-aware`
