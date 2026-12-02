@@ -44,6 +44,10 @@ pub const BITS_PER_SAMPLE: u16 = 16;
 /// Bytes in a canonical 44-byte RIFF/WAVE header for uncompressed PCM.
 pub const WAV_HEADER_BYTES: usize = 44;
 
+// RIFF stores the file length minus eight in a u32, including the remaining
+// 36 header bytes. Reserve those bytes rather than only checking the data chunk.
+const MAX_WAV_SAMPLES: usize = (u32::MAX as usize - (WAV_HEADER_BYTES - 8)) / 2;
+
 /// Samples produced by `frames` codec frames.
 #[must_use]
 pub const fn samples_for_frames(frames: usize) -> usize {
@@ -448,9 +452,13 @@ impl<W: Write + Seek> WavWriter<W> {
     ///
     /// If the sink rejects the write. Complete samples accepted before that error remain counted,
     /// so a later [`WavWriter::finish`] describes that prefix truthfully. If the write ends halfway
-    /// through a PCM16 sample, subsequent writes and finalization are refused.
+    /// through a PCM16 sample, subsequent writes and finalization are refused. Packets exceeding
+    /// the 32-bit RIFF size limit are rejected before accepting or buffering any of their samples.
     pub fn write_samples(&mut self, pcm: &[f32]) -> io::Result<()> {
         self.require_sample_boundary()?;
+        // Reserve the untrimmed tail as well: cancellation must be able to flush
+        // every accepted sample, even if clean completion might have removed noise.
+        self.require_capacity(pcm.len())?;
         // With trimming armed, keep the newest holdback window back and emit only what has
         // aged out. Those held samples are the only ones the trim can ever remove, so nothing that
         // reaches the file here can need taking back.
@@ -472,6 +480,7 @@ impl<W: Write + Seek> WavWriter<W> {
     /// Writes samples straight to the sink, bypassing the hold-back.
     fn write_through(&mut self, pcm: &[f32]) -> io::Result<()> {
         self.require_sample_boundary()?;
+        self.require_capacity(pcm.len())?;
         let mut bytes = Vec::with_capacity(pcm.len() * 2);
         for sample in pcm {
             bytes.extend_from_slice(&sample_to_i16(*sample).to_le_bytes());
@@ -516,6 +525,21 @@ impl<W: Write + Seek> WavWriter<W> {
         Ok(())
     }
 
+    fn require_capacity(&self, additional_samples: usize) -> io::Result<()> {
+        let buffered = self.holdback.as_ref().map_or(0, Vec::len);
+        let total = self
+            .samples_written
+            .checked_add(buffered)
+            .and_then(|samples| samples.checked_add(additional_samples));
+        if total.is_none_or(|samples| samples > MAX_WAV_SAMPLES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAV would exceed its 32-bit RIFF size limit; split the recording into multiple files",
+            ));
+        }
+        Ok(())
+    }
+
     /// Complete samples accepted so far, including a prefix of a failed packet.
     #[must_use]
     pub const fn samples_written(&self) -> usize {
@@ -554,6 +578,46 @@ impl<W: Write + Seek> WavWriter<W> {
         self.finish_reporting()
     }
 
+    /// Finish one independent utterance while keeping the WAV open for the next.
+    ///
+    /// Releases the held tail using the same noise detector as [`Self::finish`],
+    /// preserves the trimming configuration, and resets the speech-level reference
+    /// for the next utterance. Returns the cumulative number of samples actually
+    /// written across all utterances. Repeated calls without more samples are inert.
+    /// The file's header is finalized by [`Self::finish`] or on drop.
+    ///
+    /// Call this only after a clean utterance end. For a cancelled or failed final
+    /// utterance, [`Self::finish_partial_reporting`] preserves its held samples.
+    ///
+    /// # Errors
+    ///
+    /// Returns an output error if the tail cannot be written or a previous failed
+    /// write left an incomplete PCM16 sample. Accepted complete samples remain
+    /// counted; unwritten tail samples are not retried by a later finalization.
+    pub fn finish_utterance(&mut self) -> io::Result<usize> {
+        self.require_sample_boundary()?;
+        let level = self.speech_level;
+        self.speech_level = 0.0;
+        if let Some(mut pending) = self.holdback.take() {
+            // Preserve genuine sub-epsilon silence after the audible noise run.
+            // This is the same pair of writes used by whole-file finalization.
+            let noise = trailing_noise_range_relative_to(&pending, self.sample_rate, level);
+            let result = self.write_through(&pending[..noise.start]).and_then(|()| {
+                if noise.end < pending.len() {
+                    self.write_through(&pending[noise.end..])
+                } else {
+                    Ok(())
+                }
+            });
+            // Retain the allocation and trimming mode even after a failed write,
+            // but never replay a tail whose accepted prefix was already counted.
+            pending.clear();
+            self.holdback = Some(pending);
+            result?;
+        }
+        Ok(self.samples_written)
+    }
+
     /// As [`WavWriter::finish`], also reporting how many samples the file actually contains.
     ///
     /// Callers that publish a sample count need this rather than their own tally: tail trimming
@@ -566,21 +630,8 @@ impl<W: Write + Seek> WavWriter<W> {
     /// If flushing the held tail, seeking back to the header, rewriting it, or flushing fails, or
     /// a failed payload write left an incomplete PCM16 sample.
     pub fn finish_reporting(mut self) -> io::Result<(W, usize)> {
-        // Release the held tail, minus whatever the detector identifies as the model's end-of-
-        // utterance noise. Done before the header is patched so the length describes what landed.
-        if let Some(pending) = self.holdback.take() {
-            // The noise run ends at the last AUDIBLE sample; sub-epsilon silence after
-            // it is genuine model output and is kept, per the detector's contract.
-            // Removing `count` samples from the buffer's literal end instead kept the
-            // audible artifact and deleted the harmless silence whenever the burst was
-            // followed by a quiet tail — the live shape that motivated this feature.
-            let noise =
-                trailing_noise_range_relative_to(&pending, self.sample_rate, self.speech_level);
-            self.write_through(&pending[..noise.start])?;
-            if noise.end < pending.len() {
-                self.write_through(&pending[noise.end..])?;
-            }
-        }
+        self.finish_utterance()?;
+        self.holdback = None;
         self.finalize_header()?;
         let written = self.samples_written;
         let sink = self
@@ -592,6 +643,7 @@ impl<W: Write + Seek> WavWriter<W> {
 
     fn finalize_header(&mut self) -> io::Result<()> {
         self.require_sample_boundary()?;
+        self.require_capacity(0)?;
         let header = wav_header(self.sample_rate, self.samples_written);
         let Some(sink) = self.sink.as_mut() else {
             return Ok(());
@@ -865,6 +917,110 @@ mod tests {
                 encode_wav(&[first[0], first[1], next[0]], SAMPLE_RATE_HZ),
                 "the header, file length and PCM must describe every accepted complete sample"
             );
+        }
+    }
+
+    #[test]
+    fn failed_utterance_tail_is_not_replayed_by_later_finalization() {
+        let sink = FaultWriter::with_payload_actions([
+            WriteAction::Accept(2),
+            WriteAction::Error(io::ErrorKind::Other),
+        ]);
+        let mut writer = WavWriter::new_trimming_tail(sink, SAMPLE_RATE_HZ).unwrap();
+        writer.write_samples(&[0.25, -0.75, 0.5]).unwrap();
+        assert_eq!(writer.samples_written(), 0, "samples are still held");
+        assert_eq!(
+            writer.finish_utterance().unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(writer.samples_written(), 1);
+        assert!(writer.holdback.as_ref().is_some_and(Vec::is_empty));
+        let (sink, written) = writer.finish_partial_reporting().unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(sink.bytes.into_inner(), encode_wav(&[0.25], SAMPLE_RATE_HZ));
+    }
+
+    /// Models a large file without retaining its payload or allocating gigabytes.
+    #[derive(Default)]
+    struct SparseWav {
+        position: u64,
+        length: u64,
+        header: Vec<u8>,
+        write_calls: usize,
+    }
+
+    impl Write for SparseWav {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.write_calls += 1;
+            if self.position < WAV_HEADER_BYTES as u64 {
+                self.header.resize(WAV_HEADER_BYTES, 0);
+                let start = self.position as usize;
+                let retained = bytes.len().min(WAV_HEADER_BYTES - start);
+                self.header[start..start + retained].copy_from_slice(&bytes[..retained]);
+            }
+            self.position += bytes.len() as u64;
+            self.length = self.length.max(self.position);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for SparseWav {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.position = match position {
+                SeekFrom::Start(position) => Some(position),
+                SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+                SeekFrom::End(offset) => self.length.checked_add_signed(offset),
+            }
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid sparse seek"))?;
+            Ok(self.position)
+        }
+    }
+
+    #[test]
+    fn riff_limit_reserves_the_complete_tail_before_accepting_a_packet() {
+        for trimming in [false, true] {
+            let mut writer = if trimming {
+                WavWriter::new_trimming_tail(SparseWav::default(), SAMPLE_RATE_HZ)
+            } else {
+                WavWriter::new(SparseWav::default(), SAMPLE_RATE_HZ)
+            }
+            .unwrap();
+            writer.samples_written = MAX_WAV_SAMPLES - 2;
+            let prefix_length = WAV_HEADER_BYTES as u64 + writer.samples_written as u64 * 2;
+            let sink = writer.sink.as_mut().unwrap();
+            sink.position = prefix_length;
+            sink.length = prefix_length;
+
+            writer.write_samples(&[0.25, -0.25]).unwrap();
+            let written = writer.samples_written;
+            let buffered = writer.holdback.clone();
+            let write_calls = writer.sink.as_ref().unwrap().write_calls;
+            let level = writer.speech_level;
+            assert_eq!(
+                writer.write_samples(&[0.5]).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                writer.require_capacity(usize::MAX).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(writer.samples_written, written);
+            assert_eq!(writer.holdback, buffered);
+            assert_eq!(writer.speech_level, level);
+            assert_eq!(writer.sink.as_ref().unwrap().write_calls, write_calls);
+
+            // Even an interrupted run can commit all previously accepted samples.
+            let (sink, samples) = writer.finish_partial_reporting().unwrap();
+            assert_eq!(samples, MAX_WAV_SAMPLES);
+            assert_eq!(sink.length, WAV_HEADER_BYTES as u64 + samples as u64 * 2);
+            let riff_bytes = u32::from_le_bytes(sink.header[4..8].try_into().unwrap());
+            let data_bytes = u32::from_le_bytes(sink.header[40..44].try_into().unwrap());
+            assert_eq!(u64::from(riff_bytes), sink.length - 8);
+            assert_eq!(u64::from(data_bytes), samples as u64 * 2);
         }
     }
 
@@ -1146,6 +1302,118 @@ mod holdback_tests {
             writer.write_samples(packet).expect("write");
         }
         writer.finish().expect("finish").into_inner()
+    }
+
+    fn noisy_utterance(level: f32, noise_level: f32) -> Vec<f32> {
+        let mut pcm = tone(24_000, level);
+        pcm.extend((0..2_400).map(|i| {
+            if i % 2 == 0 {
+                noise_level
+            } else {
+                -noise_level
+            }
+        }));
+        pcm.extend(std::iter::repeat_n(1.0e-6, 2_400));
+        pcm
+    }
+
+    #[test]
+    fn utterance_boundaries_match_separately_finalized_payloads_and_reset_levels() {
+        let utterances = [
+            noisy_utterance(0.6, 0.02),
+            // This ending is too loud relative to its OWN speech to remove. The
+            // first utterance's higher level must not carry across the boundary.
+            noisy_utterance(0.04, 0.02),
+            noisy_utterance(0.3, 0.005),
+        ];
+        let separate: Vec<Vec<u8>> = utterances
+            .iter()
+            .map(|pcm| write(pcm, true, SAMPLES_PER_FRAME))
+            .collect();
+        assert_eq!(
+            separate[1].len(),
+            WAV_HEADER_BYTES + utterances[1].len() * 2
+        );
+        assert!(separate[0].len() < WAV_HEADER_BYTES + utterances[0].len() * 2);
+        assert!(separate[2].len() < WAV_HEADER_BYTES + utterances[2].len() * 2);
+
+        let mut writer =
+            WavWriter::new_trimming_tail(Cursor::new(Vec::new()), SAMPLE_RATE_HZ).unwrap();
+        let mut expected_payload = Vec::new();
+        for (index, pcm) in utterances.iter().enumerate() {
+            for packet in pcm.chunks(SAMPLES_PER_FRAME) {
+                writer.write_samples(packet).unwrap();
+            }
+            expected_payload.extend_from_slice(&separate[index][WAV_HEADER_BYTES..]);
+            if index + 1 < utterances.len() {
+                let count = writer.finish_utterance().unwrap();
+                assert_eq!(count, expected_payload.len() / 2);
+                assert_eq!(
+                    writer.finish_utterance().unwrap(),
+                    count,
+                    "empty boundary is inert"
+                );
+                assert!(writer.holdback.as_ref().is_some_and(Vec::is_empty));
+                assert_eq!(writer.speech_level, 0.0);
+            }
+        }
+        let (sink, written) = writer.finish_reporting().unwrap();
+        let bytes = sink.into_inner();
+        assert_eq!(&bytes[WAV_HEADER_BYTES..], expected_payload);
+        assert_eq!(written, expected_payload.len() / 2);
+        assert_eq!(
+            &bytes[..WAV_HEADER_BYTES],
+            &wav_header(SAMPLE_RATE_HZ, written)
+        );
+    }
+
+    #[test]
+    fn cancellation_after_a_completed_utterance_keeps_the_current_tail_untrimmed() {
+        let first = noisy_utterance(0.6, 0.02);
+        let interrupted = noisy_utterance(0.5, 0.01);
+        let first_file = write(&first, true, SAMPLES_PER_FRAME);
+        let partial_file = write(&interrupted, false, SAMPLES_PER_FRAME);
+        let expected_payload = [
+            &first_file[WAV_HEADER_BYTES..],
+            &partial_file[WAV_HEADER_BYTES..],
+        ]
+        .concat();
+        for explicit in [false, true] {
+            let mut sink = Cursor::new(Vec::new());
+            {
+                let mut writer = WavWriter::new_trimming_tail(&mut sink, SAMPLE_RATE_HZ).unwrap();
+                for packet in first.chunks(SAMPLES_PER_FRAME) {
+                    writer.write_samples(packet).unwrap();
+                }
+                writer.finish_utterance().unwrap();
+                for packet in interrupted.chunks(SAMPLES_PER_FRAME) {
+                    writer.write_samples(packet).unwrap();
+                }
+                if explicit {
+                    let (_, written) = writer.finish_partial_reporting().unwrap();
+                    assert_eq!(written, expected_payload.len() / 2);
+                }
+            }
+            let bytes = sink.into_inner();
+            assert_eq!(&bytes[WAV_HEADER_BYTES..], expected_payload);
+            assert_eq!(
+                &bytes[..WAV_HEADER_BYTES],
+                &wav_header(SAMPLE_RATE_HZ, expected_payload.len() / 2)
+            );
+        }
+    }
+
+    #[test]
+    fn an_untrimmed_writer_preserves_all_samples_across_utterance_boundaries() {
+        let mut writer = WavWriter::new(Cursor::new(Vec::new()), SAMPLE_RATE_HZ).unwrap();
+        writer.write_samples(&[0.1, 0.5]).unwrap();
+        assert_eq!(writer.finish_utterance().unwrap(), 2);
+        writer.write_samples(&[-0.5, -0.1]).unwrap();
+        assert_eq!(writer.finish_utterance().unwrap(), 4);
+        assert_eq!(
+            writer.finish().unwrap().into_inner(),
+            encode_wav(&[0.1, 0.5, -0.5, -0.1], SAMPLE_RATE_HZ)
+        );
     }
 
     /// Audio with no artifact must survive the hold-back path completely unchanged — same bytes,
