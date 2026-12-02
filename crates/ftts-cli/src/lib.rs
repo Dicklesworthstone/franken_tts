@@ -3245,7 +3245,7 @@ fn run_say_events(
         samples * u64::from(ftts_core::audio::BITS_PER_SAMPLE / 8)
     };
     if clean_completion && let Some(plan) = &output_plan {
-        plan.finalize()?;
+        plan.finalize(cancel)?;
     }
     emit_stage(run, emit, "output", "end", &mut seq)?;
 
@@ -3474,8 +3474,8 @@ impl OutputPlan {
         }
     }
 
-    /// Encodes the staged WAV into the requested container and removes the staging file.
-    fn finalize(&self) -> Result<(), FttsError> {
+    /// Encodes the staged WAV, preserving it if cancellation interrupts the encoder.
+    fn finalize(&self, cancel: &CancelState) -> Result<(), FttsError> {
         if matches!(self.format, OutputFormat::Wav | OutputFormat::Mulaw8Khz) {
             return Ok(());
         }
@@ -3560,9 +3560,12 @@ impl OutputPlan {
 
         let mut tried = Vec::new();
         for (tool, arguments) in attempts {
+            if cancel.was_tripped() {
+                return Err(self.encoding_cancelled());
+            }
             // `tool` is always one of the fixed string literals in `attempts` above — a
             // compile-time allowlist. User-controlled data (the two paths) enters only as argv.
-            match std::process::Command::new(tool).args(arguments).status() {
+            match std::process::Command::new(tool).args(arguments).spawn() {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     tried.push(*tool);
                 }
@@ -3573,20 +3576,11 @@ impl OutputPlan {
                         self.wav_path.display()
                     )));
                 }
-                Ok(status) if status.success() => {
-                    // The staging WAV is an intermediate this run created; the requested artifact
-                    // now exists, so the intermediate is removed.
-                    let _ = fs::remove_file(&self.wav_path);
-                    return Ok(());
-                }
-                Ok(status) => {
-                    return Err(FttsError::Generic(format!(
-                        "audio encoder `{tool}` exited with {status}; the synthesized WAV is \
-                         preserved at {}",
-                        self.wav_path.display()
-                    )));
-                }
+                Ok(mut child) => return self.finish_encoder(tool, &mut child, cancel),
             }
+        }
+        if cancel.was_tripped() {
+            return Err(self.encoding_cancelled());
         }
         Err(FttsError::Generic(format!(
             "no system audio encoder found for {} (tried: {}); install one or use a .wav output. \
@@ -3595,6 +3589,82 @@ impl OutputPlan {
             tried.join(", "),
             self.wav_path.display()
         )))
+    }
+
+    fn encoding_cancelled(&self) -> FttsError {
+        FttsError::Cancelled(format!(
+            "cancelled during audio encoding; the synthesized WAV is preserved at {}",
+            self.wav_path.display()
+        ))
+    }
+
+    fn finish_encoder(
+        &self,
+        tool: &str,
+        child: &mut std::process::Child,
+        cancel: &CancelState,
+    ) -> Result<(), FttsError> {
+        loop {
+            if cancel.was_tripped() {
+                let error = self.encoding_cancelled();
+                return Err(match stop_encoder(child) {
+                    Some(detail) => error.with_detail(&detail),
+                    None => error,
+                });
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // A signal racing the final poll still keeps the recoverable WAV.
+                    if cancel.was_tripped() {
+                        return Err(self.encoding_cancelled());
+                    }
+                    if status.success() {
+                        // The requested artifact now exists; remove only this run's staging WAV.
+                        let _ = fs::remove_file(&self.wav_path);
+                        return Ok(());
+                    }
+                    return Err(FttsError::Generic(format!(
+                        "audio encoder `{tool}` exited with {status}; the synthesized WAV is \
+                         preserved at {}",
+                        self.wav_path.display()
+                    )));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(error) => {
+                    let error = FttsError::Generic(format!(
+                        "cannot wait for audio encoder `{tool}`: {error}; the synthesized WAV is \
+                         preserved at {}",
+                        self.wav_path.display()
+                    ));
+                    return Err(match stop_encoder(child) {
+                        Some(detail) => error.with_detail(&detail),
+                        None => error,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Stop only the selected encoder child and reap it before releasing the request.
+fn stop_encoder(child: &mut std::process::Child) -> Option<String> {
+    match child.kill() {
+        Ok(()) => child
+            .wait()
+            .err()
+            .map(|error| format!("could not reap audio encoder {}: {error}", child.id())),
+        Err(kill_error) => match child.try_wait() {
+            // The encoder may have exited between the cancellation check and kill.
+            Ok(Some(_)) => None,
+            Ok(None) => Some(format!(
+                "could not stop audio encoder {}: {kill_error}",
+                child.id()
+            )),
+            Err(wait_error) => Some(format!(
+                "could not stop audio encoder {}: {kill_error}; could not reap it: {wait_error}",
+                child.id()
+            )),
+        },
     }
 }
 
@@ -6061,7 +6131,7 @@ mod tests {
                     plan.wav_path, plan.final_path,
                     "native output has no staging WAV"
                 );
-                plan.finalize()
+                plan.finalize(&CancelState::new())
                     .expect("mu-law never invokes a system encoder");
             }
         }
@@ -8285,6 +8355,123 @@ mod tests {
             );
         }
         *ACTIVE_CANCEL.lock().expect("lock") = None;
+    }
+
+    fn staged_encoder_test_plan() -> (OutputPlan, Vec<u8>) {
+        let path = std::env::temp_dir().join(format!(
+            "ftts-encoder-cancel-{}-{}.m4a",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let plan = OutputPlan::for_path(&path).unwrap();
+        let mut audio = AudioOutput::wav(&plan.wav_path).unwrap();
+        audio
+            .write_packet(&[0.25; 1_920], &mut io::sink(), "encoder-cancel", 1)
+            .unwrap();
+        audio.finish_recording(true).unwrap();
+        let bytes = fs::read(&plan.wav_path).unwrap();
+        (plan, bytes)
+    }
+
+    #[test]
+    fn cancelled_encoding_never_launches_a_tool_and_keeps_the_staged_wav() {
+        let (plan, before) = staged_encoder_test_plan();
+        let cancel = CancelState::new();
+        cancel.token.cancel();
+        let error = plan.finalize(&cancel).unwrap_err();
+        assert!(matches!(error, FttsError::Cancelled(_)));
+        assert!(
+            error
+                .to_string()
+                .contains(&plan.wav_path.display().to_string())
+        );
+        assert_eq!(fs::read(&plan.wav_path).unwrap(), before);
+        assert!(!plan.final_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encoding_cancellation_terminates_and_reaps_a_blocked_child_promptly() {
+        use std::process::Stdio;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (plan, before) = staged_encoder_test_plan();
+        let cancel = CancelState::new();
+        // Shell read is a builtin: this is one blocked direct child, with no
+        // descendant process and no global environment mutation or model files.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read value"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Keep stdin outside Child so even a regressed blocking wait can be
+        // released after the watchdog fires, before the scoped thread is joined.
+        let input = child.stdin.take().unwrap();
+        let (done, result) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let output_plan = &plan;
+            let request_cancel = &cancel;
+            let worker = scope.spawn(move || {
+                let outcome =
+                    output_plan.finish_encoder("test-encoder", &mut child, request_cancel);
+                let _ = done.send(outcome);
+                child
+            });
+            let waiting = result.recv_timeout(Duration::from_millis(75));
+            cancel.token.cancel();
+            let stopped = result.recv_timeout(Duration::from_secs(2));
+            drop(input);
+            let mut child = worker.join().expect("encoder waiter panicked");
+            assert!(matches!(waiting, Err(mpsc::RecvTimeoutError::Timeout)));
+            let error = stopped
+                .expect("encoder cancellation did not return promptly")
+                .unwrap_err();
+            assert!(matches!(error, FttsError::Cancelled(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&plan.wav_path.display().to_string())
+            );
+            assert!(
+                child.try_wait().unwrap().is_some(),
+                "encoder must be reaped"
+            );
+        });
+        assert_eq!(fs::read(&plan.wav_path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encoder_failure_keeps_its_error_class_and_the_staged_wav() {
+        use std::process::Stdio;
+
+        let (plan, before) = staged_encoder_test_plan();
+        let cancel = CancelState::new();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let error = plan
+            .finish_encoder("test-encoder", &mut child, &cancel)
+            .unwrap_err();
+        assert!(matches!(error, FttsError::Generic(_)));
+        assert!(!cancel.was_tripped());
+        assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(7));
+        assert!(
+            error
+                .to_string()
+                .contains(&plan.wav_path.display().to_string())
+        );
+        assert_eq!(fs::read(&plan.wav_path).unwrap(), before);
     }
 
     /// The disposition wording per sink kind: file sinks name the kept artifact,

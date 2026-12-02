@@ -358,7 +358,7 @@ pub(super) fn run(
         None => error,
     })?;
     if let Some(plan) = &plan {
-        plan.finalize()?;
+        plan.finalize(output.cancel)?;
     }
     checkpoint(output.cancel)?;
     emit_stage(run, emit, "output", "end", &mut seq)?;

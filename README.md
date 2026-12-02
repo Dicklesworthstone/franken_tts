@@ -498,8 +498,9 @@ WAV output applies the existing tail-noise rule independently at each completed 
 Raw PCM and native G.711 mu-law retain their normal streaming behavior, and compressed
 containers are encoded only after every chunk completes cleanly. A failed, capped, or
 cancelled chunk stops the document and preserves the audio already accepted by the sink;
-later chunks are not synthesized. Robot events identify each `document_chunk_N/TOTAL`
-stage, and `--trace` records the document policy and aggregate generation counts without
+later chunks are not synthesized. Cancellation during final conversion stops and reaps
+the selected system encoder and keeps the synthesized staging WAV. Robot events identify
+each `document_chunk_N/TOTAL` stage, and `--trace` records the document policy and aggregate counts without
 storing the document text. The final completion receipt reports the actual file length.
 
 ### The enrollment passage
