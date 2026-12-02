@@ -63,6 +63,23 @@ pub fn linear_to_mulaw(sample: i16) -> u8 {
     (mask ^ ((segment << 4) | ((biased >> (segment + 3)) & 0x0f))) as u8
 }
 
+/// Decode an ITU-T G.711 μ-law byte to a signed 16-bit linear PCM sample.
+///
+/// Both μ-law zero codewords (`0x7f` and `0xff`) decode to zero. The largest
+/// reconstructed magnitude is 32,124; companding is lossy, so this is not an
+/// inverse that recovers the original sample passed to [`linear_to_mulaw`].
+/// Every codeword is checked against the pinned reference in the tests below.
+#[must_use]
+pub fn mulaw_to_linear(codeword: u8) -> i16 {
+    let value = !codeword;
+    let magnitude = ((i32::from(value & 0x0f) << 3) + 132) << ((value & 0x70) >> 4);
+    if value & 0x80 != 0 {
+        (132 - magnitude) as i16
+    } else {
+        (magnitude - 132) as i16
+    }
+}
+
 /// A sink failure or use of an encoder that can no longer accept input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MulawEncodeError<E> {
@@ -499,6 +516,44 @@ mod tests {
             fingerprint = fingerprint.wrapping_mul(0x100_0000_01b3);
         }
         assert_eq!(fingerprint, 0x04ec_1f08_3fd7_8c2d, "G.711 oracle digest");
+    }
+
+    #[test]
+    fn mulaw_decode_matches_pinned_reference_for_all_256_codewords() {
+        // All outputs of ulaw_to_linear(uint8_t), ascending codeword 0..=255,
+        // from the same pinned WebRTC/SpanDSP oracle as the encoder above:
+        // https://chromium.googlesource.com/external/webrtc/stable/webrtc/+/dccd94bfcccfc8ece3e1d62cf4d195835b79e4a5/modules/audio_coding/codecs/g711/g711.h
+        // Store reference outputs rather than duplicating the decoder formula.
+        const EXPECTED: [i16; 256] = [
+            -32124, -31100, -30076, -29052, -28028, -27004, -25980, -24956, -23932, -22908, -21884,
+            -20860, -19836, -18812, -17788, -16764, -15996, -15484, -14972, -14460, -13948, -13436,
+            -12924, -12412, -11900, -11388, -10876, -10364, -9852, -9340, -8828, -8316, -7932,
+            -7676, -7420, -7164, -6908, -6652, -6396, -6140, -5884, -5628, -5372, -5116, -4860,
+            -4604, -4348, -4092, -3900, -3772, -3644, -3516, -3388, -3260, -3132, -3004, -2876,
+            -2748, -2620, -2492, -2364, -2236, -2108, -1980, -1884, -1820, -1756, -1692, -1628,
+            -1564, -1500, -1436, -1372, -1308, -1244, -1180, -1116, -1052, -988, -924, -876, -844,
+            -812, -780, -748, -716, -684, -652, -620, -588, -556, -524, -492, -460, -428, -396,
+            -372, -356, -340, -324, -308, -292, -276, -260, -244, -228, -212, -196, -180, -164,
+            -148, -132, -120, -112, -104, -96, -88, -80, -72, -64, -56, -48, -40, -32, -24, -16,
+            -8, 0, 32124, 31100, 30076, 29052, 28028, 27004, 25980, 24956, 23932, 22908, 21884,
+            20860, 19836, 18812, 17788, 16764, 15996, 15484, 14972, 14460, 13948, 13436, 12924,
+            12412, 11900, 11388, 10876, 10364, 9852, 9340, 8828, 8316, 7932, 7676, 7420, 7164,
+            6908, 6652, 6396, 6140, 5884, 5628, 5372, 5116, 4860, 4604, 4348, 4092, 3900, 3772,
+            3644, 3516, 3388, 3260, 3132, 3004, 2876, 2748, 2620, 2492, 2364, 2236, 2108, 1980,
+            1884, 1820, 1756, 1692, 1628, 1564, 1500, 1436, 1372, 1308, 1244, 1180, 1116, 1052,
+            988, 924, 876, 844, 812, 780, 748, 716, 684, 652, 620, 588, 556, 524, 492, 460, 428,
+            396, 372, 356, 340, 324, 308, 292, 276, 260, 244, 228, 212, 196, 180, 164, 148, 132,
+            120, 112, 104, 96, 88, 80, 72, 64, 56, 48, 40, 32, 24, 16, 8, 0,
+        ];
+        for (codeword, expected) in (u8::MIN..=u8::MAX).zip(EXPECTED) {
+            let decoded = mulaw_to_linear(codeword);
+            assert_eq!(decoded, expected, "μ-law codeword {codeword:#04x}");
+            assert_eq!(
+                linear_to_mulaw(decoded),
+                if codeword == 0x7f { 0xff } else { codeword },
+                "re-encoding reconstruction {codeword:#04x}; signed zero is canonicalized"
+            );
+        }
     }
 
     #[test]

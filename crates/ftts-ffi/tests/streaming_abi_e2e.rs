@@ -320,7 +320,10 @@ fn native_icl_enrollment_returns_a_streamable_voice_and_honors_cancellation() {
     let mut embedded = vec![0.0; SPEAKER_WIDTH];
     let text = CString::new("Hello again.").unwrap();
     let mut collector = Collector {
-        samples: Vec::new(), packets: 0, frame_indices: Vec::new(), cancel_after_packets: Some(1),
+        samples: Vec::new(),
+        packets: 0,
+        frame_indices: Vec::new(),
+        cancel_after_packets: Some(1),
     };
     // SAFETY: engine access is serialized, borrowed buffers outlive the calls,
     // the writable slots are distinct and the collector remains live until return.
@@ -330,8 +333,13 @@ fn native_icl_enrollment_returns_a_streamable_voice_and_honors_cancellation() {
         ftts_cancellation_request(cancel);
         assert_eq!(
             ftts_enroll_icl_voice(
-                engine, reference.as_ptr(), reference.len(), transcript.as_ptr(),
-                transcript.len(), cancel, &raw mut voice,
+                engine,
+                reference.as_ptr(),
+                reference.len(),
+                transcript.as_ptr(),
+                transcript.len(),
+                cancel,
+                &raw mut voice,
             ),
             FTTS_SYNTH_CANCELLED
         );
@@ -339,8 +347,13 @@ fn native_icl_enrollment_returns_a_streamable_voice_and_honors_cancellation() {
         ftts_cancellation_free(cancel);
         assert_eq!(
             ftts_enroll_icl_voice(
-                engine, reference.as_ptr(), reference.len(), transcript.as_ptr(),
-                transcript.len(), std::ptr::null(), &raw mut voice,
+                engine,
+                reference.as_ptr(),
+                reference.len(),
+                transcript.as_ptr(),
+                transcript.len(),
+                std::ptr::null(),
+                &raw mut voice,
             ),
             0
         );
@@ -354,15 +367,32 @@ fn native_icl_enrollment_returns_a_streamable_voice_and_honors_cancellation() {
         ftts_voice_close(voice);
         let voice = ftts_voice_from_bytes(bytes, len);
         ftts_voice_bytes_free(bytes, len);
-        assert!(!voice.is_null(), "a fresh private enrollment must reopen independently");
+        assert!(
+            !voice.is_null(),
+            "a fresh private enrollment must reopen independently"
+        );
         assert_eq!(ftts_voice_is_icl(voice), 1);
         assert_eq!(ftts_voice_vector(voice, embedded.as_mut_ptr()), 0);
-        assert_eq!(ftts_enroll(engine, reference.as_ptr(), reference.len(), quick.as_mut_ptr()), 0);
+        assert_eq!(
+            ftts_enroll(
+                engine,
+                reference.as_ptr(),
+                reference.len(),
+                quick.as_mut_ptr()
+            ),
+            0
+        );
         assert_eq!(embedded, quick);
         assert_eq!(
             ftts_synthesize_voice_streaming(
-                engine, text.as_ptr(), voice, SEED, 1, Some(collect),
-                (&raw mut collector).cast(), std::ptr::null(),
+                engine,
+                text.as_ptr(),
+                voice,
+                SEED,
+                1,
+                Some(collect),
+                (&raw mut collector).cast(),
+                std::ptr::null(),
             ),
             FTTS_SYNTH_CANCELLED
         );

@@ -272,10 +272,18 @@ impl ModelBundle {
 /// Directory metadata selects the codec source without hashing gigabytes during path resolution.
 /// This is only a hint: both loaders verify the selected artifact's section digests before using
 /// any weights. Invalid main artifacts are still selected as the main model and fail at hydration.
-fn canonical_codec_presence(path: &Path, class: ftts_artifacts::fttsq::AccessClass) -> Option<bool> {
+fn canonical_codec_presence(
+    path: &Path,
+    class: ftts_artifacts::fttsq::AccessClass,
+) -> Option<bool> {
     let mapping = ftts_kernels::mmap::MappedFile::open(path).ok()?;
     let reader = ftts_artifacts::fttsq::FttsqReader::parse_directory(mapping.as_slice()).ok()?;
-    Some(reader.sections().iter().any(|section| section.access_class == class))
+    Some(
+        reader
+            .sections()
+            .iter()
+            .any(|section| section.access_class == class),
+    )
 }
 
 fn select_codec_source(
@@ -283,7 +291,9 @@ fn select_codec_source(
     canonical_main: Option<&Path>,
     class: ftts_artifacts::fttsq::AccessClass,
 ) -> PathBuf {
-    if let Some(path) = canonical_main.filter(|path| canonical_codec_presence(path, class) == Some(true)) {
+    if let Some(path) =
+        canonical_main.filter(|path| canonical_codec_presence(path, class) == Some(true))
+    {
         return path.to_path_buf();
     }
     let canonical_codec = root.join("speech_tokenizer/model.fttsq");
@@ -292,7 +302,8 @@ fn select_codec_source(
     // use the raw checkpoint for the other direction. An unreadable canonical
     // directory still goes to the normal artifact loader for an explicit error.
     if canonical_codec.is_file()
-        && (!raw_codec.is_file() || canonical_codec_presence(&canonical_codec, class) != Some(false))
+        && (!raw_codec.is_file()
+            || canonical_codec_presence(&canonical_codec, class) != Some(false))
     {
         canonical_codec
     } else {
@@ -1228,6 +1239,33 @@ pub(crate) fn decode_reference_audio_any(path: &Path) -> Result<Vec<f32>, FttsEr
 }
 
 pub(crate) fn decode_reference_audio(path: &Path) -> Result<Vec<f32>, FttsError> {
+    decode_reference_audio_with_limit(path, None)
+}
+
+/// Decode a file for an explicit audio conversion, bounding decoded allocation before
+/// appending each packet. Unlike `decode_reference_audio_any`, this never starts a
+/// system decoder. The existing enrollment path retains its original behavior.
+pub(crate) fn decode_reference_audio_limited(
+    path: &Path,
+    max_duration_seconds: u32,
+) -> Result<Vec<f32>, FttsError> {
+    let pcm = decode_reference_audio_with_limit(path, Some(max_duration_seconds))?;
+    if pcm.iter().any(|sample| !sample.is_finite()) {
+        return Err(FttsError::Input(format!(
+            "audio {} contains non-finite samples",
+            path.display()
+        )));
+    }
+    Ok(pcm)
+}
+
+fn decode_reference_audio_with_limit(
+    path: &Path,
+    max_duration_seconds: Option<u32>,
+) -> Result<Vec<f32>, FttsError> {
+    // A duration ceiling alone allows almost a gigabyte of mono scratch at
+    // 384 kHz. Keep the explicit file-conversion path bounded at every rate.
+    const MAX_BOUNDED_AUDIO_FRAMES: u64 = 32 * 1024 * 1024;
     let file = fs::File::open(path).map_err(|error| {
         FttsError::Input(format!(
             "cannot open reference audio {}: {error}",
@@ -1260,6 +1298,25 @@ pub(crate) fn decode_reference_audio(path: &Path) -> Result<Vec<f32>, FttsError>
         ))
     })?;
     let track_id = track.id;
+    let expected_frames = track.codec_params.n_frames;
+    if let Some(limit) = max_duration_seconds
+        && let (Some(rate), Some(frames)) =
+            (track.codec_params.sample_rate, track.codec_params.n_frames)
+        && frames > u64::from(rate) * u64::from(limit)
+    {
+        return Err(FttsError::Input(format!(
+            "audio {} exceeds the {limit}-second conversion limit",
+            path.display()
+        )));
+    }
+    if max_duration_seconds.is_some()
+        && expected_frames.is_some_and(|frames| frames > MAX_BOUNDED_AUDIO_FRAMES)
+    {
+        return Err(FttsError::Input(format!(
+            "audio {} exceeds the 128 MiB decoded mono conversion limit",
+            path.display()
+        )));
+    }
     let mut decoder = get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|error| {
@@ -1295,6 +1352,29 @@ pub(crate) fn decode_reference_audio(path: &Path) -> Result<Vec<f32>, FttsError>
             ))
         })?;
         let spec = *decoded.spec();
+        let channels = spec.channels.count();
+        if let Some(limit) = max_duration_seconds {
+            if !(8_000..=384_000).contains(&spec.rate) || !(1..=8).contains(&channels) {
+                return Err(FttsError::Input(format!(
+                    "audio {} must have 1–8 channels at 8000–384000 Hz for conversion",
+                    path.display()
+                )));
+            }
+            let max_samples = u64::from(spec.rate) * u64::from(limit);
+            let next_samples = (mono.len() as u64).saturating_add(decoded.frames() as u64);
+            if next_samples > max_samples {
+                return Err(FttsError::Input(format!(
+                    "audio {} exceeds the {limit}-second conversion limit",
+                    path.display()
+                )));
+            }
+            if next_samples > MAX_BOUNDED_AUDIO_FRAMES {
+                return Err(FttsError::Input(format!(
+                    "audio {} exceeds the 128 MiB decoded mono conversion limit",
+                    path.display()
+                )));
+            }
+        }
         match sample_rate {
             Some(rate) if rate != spec.rate => {
                 return Err(FttsError::Input(format!(
@@ -1306,12 +1386,21 @@ pub(crate) fn decode_reference_audio(path: &Path) -> Result<Vec<f32>, FttsError>
             None => sample_rate = Some(spec.rate),
             Some(_) => {}
         }
-        let channels = spec.channels.count();
         let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         samples.copy_interleaved_ref(decoded);
         for frame in samples.samples().chunks_exact(channels) {
             mono.push(frame.iter().sum::<f32>() / channels as f32);
         }
+    }
+    if max_duration_seconds.is_some()
+        && let Some(expected) = expected_frames
+        && expected != mono.len() as u64
+    {
+        return Err(FttsError::Input(format!(
+            "audio {} is incomplete: decoded {} frames, expected {expected}",
+            path.display(),
+            mono.len()
+        )));
     }
     let rate = sample_rate.ok_or_else(|| {
         FttsError::Input(format!(
@@ -2678,7 +2767,7 @@ fn prompt_generator<'w>(
         cold_rows: Some(&model.talker),
         feedback: model.talker.feedback_tables(),
         microdecoder_config: MicrodecoderConfig::default(),
-        microdecoder_weights: microdecoder_weights,
+        microdecoder_weights,
         prompt_mode,
         header,
         tts_eos,
@@ -4456,7 +4545,11 @@ mod tests {
 
         for (label, name, class) in [
             ("sidecar-decoder", "decoder", AccessClass::HotCodecDecoder),
-            ("sidecar-encoder", "encoder", AccessClass::EnrollmentCodecEncoder),
+            (
+                "sidecar-encoder",
+                "encoder",
+                AccessClass::EnrollmentCodecEncoder,
+            ),
         ] {
             let dir = model_bundle_fixture(label, &["model.safetensors"]);
             let sidecar = dir.join("speech_tokenizer/model.fttsq");
@@ -4473,7 +4566,10 @@ mod tests {
             }
             fs::write(&sidecar, b"bad directory").unwrap();
             assert_eq!(ModelBundle::resolve(&dir).unwrap().codec, sidecar);
-            assert_eq!(ModelBundle::resolve_for_enrollment(&dir).unwrap().codec, sidecar);
+            assert_eq!(
+                ModelBundle::resolve_for_enrollment(&dir).unwrap().codec,
+                sidecar
+            );
         }
 
         for (label, embedded_section, embedded_class) in [

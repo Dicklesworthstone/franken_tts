@@ -392,7 +392,12 @@ impl FttsEngine {
         &self,
         report: &'a mut Option<ftts_cli::synth::DenoiseReport>,
     ) -> ReferenceCleanup<'a> {
-        let denoise = self.loaded.bundle().root.join(DENOISE_ARTIFACT_RELPATH).is_file();
+        let denoise = self
+            .loaded
+            .bundle()
+            .root
+            .join(DENOISE_ARTIFACT_RELPATH)
+            .is_file();
         ReferenceCleanup {
             denoise: denoise.then_some(report),
             dereverb: None,
@@ -1841,7 +1846,8 @@ pub unsafe extern "C" fn ftts_voice_export_enrolled_private(
     out_len: *mut usize,
 ) -> i32 {
     use ftts_artifacts::voice::{
-        ConsentAttestation, ConsentMethod, Provenance, VoicePack, VoiceProfile, serialize_voice_pack,
+        ConsentAttestation, ConsentMethod, Provenance, VoicePack, VoiceProfile,
+        serialize_voice_pack,
     };
 
     guarded(1, || {
@@ -1864,10 +1870,18 @@ pub unsafe extern "C" fn ftts_voice_export_enrolled_private(
         }
         // SAFETY: voice is live, immutable and borrowed only for this call.
         let voice = unsafe { &*voice };
-        let (Some(source_samples), VoiceConditioning::Icl { transcript, codec_codes, embedding }) =
-            (voice.enrolled_samples, &voice.conditioning)
+        let (
+            Some(source_samples),
+            VoiceConditioning::Icl {
+                transcript,
+                codec_codes,
+                embedding,
+            },
+        ) = (voice.enrolled_samples, &voice.conditioning)
         else {
-            set_error("private export requires a freshly enrolled ICL voice; retain the original file for imported voices");
+            set_error(
+                "private export requires a freshly enrolled ICL voice; retain the original file for imported voices",
+            );
             return 1;
         };
         // No source container or reference-language label was supplied to the
@@ -2196,8 +2210,13 @@ mod tests {
         #[allow(unsafe_code)]
         let status = unsafe {
             ftts_enroll_icl_voice(
-                std::ptr::null_mut(), std::ptr::null(), 0, std::ptr::null(), 0,
-                std::ptr::null(), &raw mut voice,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &raw mut voice,
             )
         };
         assert_ne!(status, 0);
@@ -2241,7 +2260,13 @@ mod tests {
         let voice = FttsVoice {
             conditioning: VoiceConditioning::Icl {
                 transcript: fixture.transcript.clone().unwrap(),
-                codec_codes: fixture.codec_codes.as_ref().unwrap().iter().map(|&v| v as u16).collect(),
+                codec_codes: fixture
+                    .codec_codes
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|&v| v as u16)
+                    .collect(),
                 embedding: fixture.embedding.clone(),
             },
             enrolled_samples: Some(3840),
@@ -2252,7 +2277,15 @@ mod tests {
             // SAFETY: slots and voice are live, we parse before freeing the returned bytes.
             #[allow(unsafe_code)]
             unsafe {
-                assert_eq!(ftts_voice_export_enrolled_private(&voice, consent, &raw mut bytes, &raw mut len), 0);
+                assert_eq!(
+                    ftts_voice_export_enrolled_private(
+                        &voice,
+                        consent,
+                        &raw mut bytes,
+                        &raw mut len
+                    ),
+                    0
+                );
                 let data = std::slice::from_raw_parts(bytes, len);
                 let pack = ftts_artifacts::voice::parse_voice_pack(data).unwrap();
                 assert_eq!(pack.profile, ftts_artifacts::voice::VoiceProfile::Private);
@@ -2264,7 +2297,10 @@ mod tests {
                 assert_eq!(pack.codec_codes, fixture.codec_codes);
                 let imported = FttsVoice::from_bytes(data).unwrap();
                 ftts_voice_bytes_free(bytes, len);
-                assert_ne!(ftts_voice_export_enrolled_private(&imported, 1, &raw mut bytes, &raw mut len), 0);
+                assert_ne!(
+                    ftts_voice_export_enrolled_private(&imported, 1, &raw mut bytes, &raw mut len),
+                    0
+                );
                 assert!(bytes.is_null());
                 assert_eq!(len, 0);
             }

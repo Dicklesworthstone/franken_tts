@@ -132,6 +132,9 @@ struct EventSender {
 }
 
 /// Work for the PCM writer: decoded packets, or a drain fence.
+// The queue has 32 slots. Keep fixed-size G.711 packets inline: boxing the
+// larger Audio variant would add a heap allocation to every 20 ms packet.
+#[allow(clippy::large_enum_variant)]
 enum PcmJob {
     /// One decoded packet on its way to the audio channel.
     Audio {
@@ -4240,8 +4243,14 @@ mod tests {
             });
             drain_pcm(&pcm_tx, &transport).unwrap();
             assert_eq!(ledger.session_bytes.load(Ordering::Relaxed), bytes);
-            assert_eq!(ledger.utterance_frames.load(Ordering::Relaxed), whole_frames);
-            assert_eq!(ledger.utterance_audio_ms.load(Ordering::Relaxed), duration_ms);
+            assert_eq!(
+                ledger.utterance_frames.load(Ordering::Relaxed),
+                whole_frames
+            );
+            assert_eq!(
+                ledger.utterance_audio_ms.load(Ordering::Relaxed),
+                duration_ms
+            );
             assert_eq!(ledger.utterance_text_frames.load(Ordering::Relaxed), 1);
             let first = event_rx.try_recv().unwrap();
             assert_eq!(first["byte_offset"], 0);

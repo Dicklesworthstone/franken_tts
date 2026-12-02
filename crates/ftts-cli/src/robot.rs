@@ -281,7 +281,7 @@ pub const EVENTS: &[EventSpec] = &[
         name: "audio_chunk",
         kind: Kind::Stream,
         stream: Stream::Events,
-        summary: "PCM was written to the sink; the bytes themselves never appear here",
+        summary: "audio was written to the sink; the bytes themselves never appear here",
         fields: &[
             FieldSpec {
                 name: "run_id",
@@ -311,13 +311,37 @@ pub const EVENTS: &[EventSpec] = &[
                 name: "packet_frames",
                 ty: "string",
                 required: true,
-                summary: "packet size that produced it",
+                summary: "native codec packet setting (80 ms frames), independent of encoded packet duration",
             },
             FieldSpec {
                 name: "sink",
                 ty: "string",
                 required: true,
-                summary: "where the PCM went: file, fd, or stdout",
+                summary: "where the audio went: file, fd, or stdout",
+            },
+            FieldSpec {
+                name: "format",
+                ty: "string",
+                required: false,
+                summary: "mu-law only: mulaw-8khz identifies the headerless G.711 encoding",
+            },
+            FieldSpec {
+                name: "sample_rate_hz",
+                ty: "u64",
+                required: false,
+                summary: "mu-law only: output sample rate in Hz (8000)",
+            },
+            FieldSpec {
+                name: "samples",
+                ty: "u64",
+                required: false,
+                summary: "mu-law only: valid 8 kHz samples in this chunk, excluding terminal padding",
+            },
+            FieldSpec {
+                name: "sample_index",
+                ty: "u64",
+                required: false,
+                summary: "mu-law only: index of this chunk's first valid 8 kHz sample in the output stream",
             },
         ],
     },
@@ -417,7 +441,7 @@ pub const EVENTS: &[EventSpec] = &[
                 name: "audio_bytes",
                 ty: "u64",
                 required: true,
-                summary: "PCM bytes written",
+                summary: "audio payload bytes written, including any terminal format padding",
             },
             FieldSpec {
                 name: "ttfa_ms",
@@ -434,7 +458,7 @@ pub const EVENTS: &[EventSpec] = &[
                 name: "samples",
                 ty: "u64",
                 required: false,
-                summary: "PCM samples synthesized (24 kHz mono)",
+                summary: "valid output samples: 24 kHz mono by default, or the declared sample_rate_hz; excludes padding",
             },
             FieldSpec {
                 name: "duration_ms",
@@ -453,6 +477,18 @@ pub const EVENTS: &[EventSpec] = &[
                 ty: "u64",
                 required: false,
                 summary: "container bytes written by a make-video run (its `frames` are video frames)",
+            },
+            FieldSpec {
+                name: "format",
+                ty: "string",
+                required: false,
+                summary: "mu-law only: mulaw-8khz identifies the headerless G.711 encoding",
+            },
+            FieldSpec {
+                name: "sample_rate_hz",
+                ty: "u64",
+                required: false,
+                summary: "mu-law only: output sample rate in Hz (8000)",
             },
         ],
     },
@@ -1274,8 +1310,8 @@ pub fn schema_document(environment_variables: &[&str]) -> Value {
         "schema_version": SCHEMA_VERSION,
         "event": "robot_schema",
         "events": events,
-        "stdout_contract": "one JSON object per line; stdout carries events unless `say --stream raw` gives stdout to PCM",
-        "raw_stream_contract": "under `say --stream raw`, PCM owns stdout and every event goes to stderr; the two are never interleaved on one stream",
+        "stdout_contract": "one JSON object per line; stdout carries events unless `say --stream raw` gives stdout to audio",
+        "raw_stream_contract": "under `say --stream raw`, raw audio in the selected format owns stdout and every event goes to stderr; the two are never interleaved on one stream",
         "environment_variables": environment_variables,
         "exit_codes": exit_codes_json(),
     })
@@ -1304,6 +1340,37 @@ mod tests {
             object.insert(field.name.to_owned(), value);
         }
         Value::Object(object)
+    }
+
+    #[test]
+    fn mu_law_output_metadata_is_optional_for_native_audio_and_typed_when_present() {
+        let mut chunk = minimal("audio_chunk");
+        assert!(validate_event(&chunk).is_empty());
+        chunk["format"] = json!("mulaw-8khz");
+        chunk["sample_rate_hz"] = json!(8_000);
+        chunk["samples"] = json!(157);
+        chunk["sample_index"] = json!(480);
+        let problems = validate_event(&chunk);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let mut complete = minimal("run_complete");
+        assert!(validate_event(&complete).is_empty());
+        complete["format"] = json!("mulaw-8khz");
+        complete["sample_rate_hz"] = json!(8_000);
+        complete["samples"] = json!(637);
+        let problems = validate_event(&complete);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        chunk["samples"] = json!(-1);
+        chunk["sample_rate_hz"] = json!("8000");
+        let problems = validate_event(&chunk);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().any(|problem| problem.contains("samples")));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("sample_rate_hz"))
+        );
     }
 
     #[test]

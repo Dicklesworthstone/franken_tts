@@ -46,6 +46,9 @@ use ftts_artifacts::converter::{
 };
 use ftts_artifacts::fttsq::{AccessClass, MappedFttsq};
 use ftts_artifacts::safetensors::Dtype;
+use ftts_core::telephony::{
+    MULAW_FRAME_SAMPLES, MULAW_SAMPLE_RATE_HZ, Mulaw8KhzEncoder, MulawEncodeError,
+};
 use ftts_core::transcript::{
     MAX_TRANSCRIPT_BYTES, TranscriptEvidence, TranscriptIssue, TranscriptIssueCode,
     TranscriptReport, VERIFIER_SCHEMA_VERSION, VerifierRequest, VerifierResponse,
@@ -421,6 +424,9 @@ enum Command {
     /// is skipped and the partial WAV kept) — and the run ends with `run_error` kind
     /// "cancelled", exit code 6. A second signal exits immediately.
     Say(SayArgs),
+    /// Prepare a G.711 mu-law file and its decoded 8 kHz playback WAV without loading a model.
+    #[command(name = "prepare-telephony")]
+    PrepareTelephony(PrepareTelephonyArgs),
     /// Synthesize text and render a share-ready branded video of it.
     #[command(name = "make-video")]
     MakeVideo(MakeVideoArgs),
@@ -465,6 +471,25 @@ struct ResidentDaemonArgs {
 }
 
 #[derive(Debug, clap::Args)]
+struct PrepareTelephonyArgs {
+    /// Source PCM WAV/FLAC, or a raw mu-law capture with --input-format mulaw-8khz.
+    #[arg(value_name = "INPUT")]
+    input: PathBuf,
+
+    /// Create a headerless 8 kHz G.711 mu-law file at this path.
+    #[arg(long, value_name = "PATH")]
+    ulaw_out: PathBuf,
+
+    /// Create the decoded 8 kHz PCM WAV for listening to the exact mu-law bytes.
+    #[arg(long, value_name = "PATH")]
+    wav_out: PathBuf,
+
+    /// Interpret INPUT as PCM audio or an existing headerless 8 kHz mu-law stream.
+    #[arg(long, value_enum, default_value_t = telephony::TelephonyInputFormat::Pcm)]
+    input_format: telephony::TelephonyInputFormat,
+}
+
+#[derive(Debug, clap::Args)]
 struct SayArgs {
     /// Target speech language: auto, English, Chinese, German, Spanish, Japanese,
     /// Korean, French, Russian, Italian, or Portuguese. ISO language codes also work.
@@ -481,9 +506,8 @@ struct SayArgs {
     #[arg(value_name = "TEXT")]
     text: Option<String>,
 
-    /// Output file (same as -o). Format follows the extension: .wav is written natively;
-    /// .m4a, .mp3, and .flac are encoded from the native WAV by the first available system
-    /// encoder (afconvert, ffmpeg, lame, flac).
+    /// Output file (same as -o). Native formats: .wav and headerless .ulaw/.mulaw (8 kHz
+    /// G.711 mu-law). .m4a, .mp3, and .flac use the first available system encoder.
     #[arg(value_name = "OUTPUT", conflicts_with_all = ["stream", "output"])]
     output_positional: Option<PathBuf>,
 
@@ -503,15 +527,21 @@ struct SayArgs {
     #[arg(long, value_name = "PATH|NAME")]
     voice: Option<PathBuf>,
 
-    /// Write WAV output here. Mutually exclusive with raw stdout streaming.
+    /// Write audio here; the extension selects the format. Conflicts with raw stdout streaming.
     #[arg(short = 'o', long, value_name = "PATH", conflicts_with = "stream")]
     output: Option<PathBuf>,
 
-    /// Stream raw PCM on stdout; robot events then use stderr. Packets are written live,
+    /// Stream raw audio on stdout; robot events then use stderr. Packets are written live,
     /// during synthesis. The resident engine serves packets from the loaded model.
     /// On Unix, drain both pipes. Five seconds without output progress ends a stalled write.
     #[arg(long, value_enum)]
     stream: Option<StreamMode>,
+
+    /// Output encoding: s16le (24 kHz PCM, default) or mulaw-8khz (G.711, 160-byte packets).
+    /// .ulaw/.mulaw output files select mulaw-8khz automatically. A contradictory extension
+    /// is an error. This conversion is native and preserves the model's original codec.
+    #[arg(long, value_enum)]
+    format: Option<talk::TalkAudioFormat>,
 
     /// Parse inputs and run the conservative admission preflight without synthesis.
     #[arg(long)]
@@ -1452,6 +1482,15 @@ fn dispatch(
     }
     match &cli.command {
         Command::Say(args) => run_say(&cli, args, environment, stdin, stdout, stderr, capabilities),
+        Command::PrepareTelephony(args) => write_json_line(
+            stdout,
+            &telephony::prepare_telephony(
+                &args.input,
+                &args.ulaw_out,
+                &args.wav_out,
+                args.input_format,
+            )?,
+        ),
         Command::MakeVideo(args) => {
             run_make_video(&cli, args, environment, stdin, stdout, stderr, capabilities)
         }
@@ -2226,6 +2265,7 @@ fn trip_cancel_state(state: &CancelState) {
 /// so. Raw streams count every accepted byte, including any prefix of the final packet.
 fn cancelled_run_disposition(audio: AudioOutput, plan: Option<&OutputPlan>) -> FttsError {
     let streamed_bytes = audio.byte_offset();
+    let encoding = if audio.is_mulaw() { "mu-law" } else { "PCM" };
     let samples = match audio.finish_recording(false) {
         Ok(samples) => samples,
         Err(error) => {
@@ -2235,7 +2275,9 @@ fn cancelled_run_disposition(audio: AudioOutput, plan: Option<&OutputPlan>) -> F
         }
     };
     let message = match plan {
-        None => format!("cancelled by signal after streaming {streamed_bytes} raw PCM bytes"),
+        None => {
+            format!("cancelled by signal after streaming {streamed_bytes} raw {encoding} bytes")
+        }
         Some(plan) => format!(
             "cancelled after {samples} samples; {}",
             plan.partial_location()
@@ -2482,6 +2524,7 @@ fn run_make_video(
             voice: args.voice.clone(),
             output: Some(staging_path.clone()),
             stream: None,
+            format: None,
             check: false,
             robot: false,
             no_resident: args.no_resident,
@@ -2674,6 +2717,20 @@ fn run_say_events(
     let settings = EffectiveSettings::resolve(cli, environment)?;
     let normalization = normalization_for_say(settings.normalize.into(), &args.pronounce)?;
 
+    // Refuse contradictory format requests before reading text, resolving a model,
+    // or creating an output. An omitted format follows the file extension.
+    let requested_output = args
+        .output
+        .clone()
+        .or_else(|| args.output_positional.clone());
+    let output_plan = requested_output
+        .as_deref()
+        .map(|path| OutputPlan::for_path_and_format(path, args.format))
+        .transpose()?;
+    let audio_format = output_plan
+        .as_ref()
+        .map_or_else(|| args.format.unwrap_or_default(), OutputPlan::audio_format);
+
     let mut start = run.event(robot::EventType::RunStart);
     start.insert("command".to_owned(), json!("say"));
     start.insert("profile".to_owned(), json!(settings.profile.as_str()));
@@ -2724,16 +2781,6 @@ fn run_say_events(
     );
     emit(&Value::Object(prepared))?;
 
-    // `-o PATH` and the positional OUTPUT are the same request; clap rejects supplying both.
-    let requested_output: Option<PathBuf> = args
-        .output
-        .clone()
-        .or_else(|| args.output_positional.clone());
-    let output_plan = requested_output
-        .as_deref()
-        .map(OutputPlan::for_path)
-        .transpose()?;
-
     emit_stage(run, emit, "admission", "begin", &mut seq)?;
     let admission = admission_plan(&normalized_text, &settings)?;
     drop(normalized_text);
@@ -2772,12 +2819,18 @@ fn run_say_events(
     // result has wasted the user's time; the refusal belongs here, before the weights load.
     let raw_stream = args.stream == Some(StreamMode::Raw);
     let mut audio = match (&output_plan, raw_stream) {
+        (Some(plan), false) if audio_format == talk::TalkAudioFormat::Mulaw8Khz => {
+            AudioOutput::mulaw_file(&plan.wav_path)?
+        }
         (Some(plan), false) => AudioOutput::wav(&plan.wav_path)?,
+        (None, true) if audio_format == talk::TalkAudioFormat::Mulaw8Khz => {
+            AudioOutput::raw_mulaw()
+        }
         (None, true) => AudioOutput::raw(),
         (None, false) => {
             return Err(FttsError::Usage(
                 "`ftts say` has nowhere to put the audio; add an output path (`ftts say \"text\" \
-                 out.wav`, or `-o PATH`) or `--stream raw` for PCM on stdout"
+                 out.wav`, or `-o PATH`) or `--stream raw` for audio on stdout"
                     .to_owned(),
             ));
         }
@@ -2873,7 +2926,17 @@ fn run_say_events(
         let mut delivered_frames = 0;
         let mut last_progress = None;
         let mut deliver = |samples: &[f32], frames: u8| {
-            audio.deliver_live(samples, frames, output.raw_audio, run, emit, &mut seq)?;
+            audio.deliver_live(
+                samples,
+                frames,
+                AudioDelivery {
+                    raw: output.raw_audio,
+                    run,
+                    emit,
+                    seq: &mut seq,
+                    cancel,
+                },
+            )?;
             delivered_frames += u64::from(frames);
             emit_frame_progress(run, emit, delivered_frames, None, &mut last_progress)
         };
@@ -3030,15 +3093,21 @@ fn run_say_events(
                 let mut last_frame_event: Option<std::time::Instant> = None;
                 let delivered = consume_live_output(
                     live_rx,
-                    || raw_stream && cancel.was_tripped(),
+                    || {
+                        (raw_stream || audio_format == talk::TalkAudioFormat::Mulaw8Khz)
+                            && cancel.was_tripped()
+                    },
                     |message| match message {
                         Live::Packet(pcm, frames) => audio.deliver_live(
                             &pcm,
                             u8::try_from(frames).unwrap_or(u8::MAX),
-                            output.raw_audio,
-                            run,
-                            emit,
-                            &mut seq,
+                            AudioDelivery {
+                                raw: output.raw_audio,
+                                run,
+                                emit,
+                                seq: &mut seq,
+                                cancel,
+                            },
                         ),
                         Live::Progress(frame, total) => {
                             emit_frame_progress(run, emit, frame, total, &mut last_frame_event)
@@ -3057,7 +3126,11 @@ fn run_say_events(
             match produced {
                 // The producer may have finished successfully before a signal arrived
                 // during delivery of the final queued packet.
-                _ if cancel.was_tripped() && (raw_stream || produced.is_err()) => {
+                _ if cancel.was_tripped()
+                    && (raw_stream
+                        || audio_format == talk::TalkAudioFormat::Mulaw8Khz
+                        || produced.is_err()) =>
+                {
                     return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
                 }
                 Ok(produced) => produced,
@@ -3071,20 +3144,44 @@ fn run_say_events(
             }
         }
     };
+    if audio.is_mulaw() && cancel.was_tripped() {
+        return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
+    }
     emit_stage(run, emit, "synthesis", "end", &mut seq)?;
 
     // --- the output tail ---------------------------------------------------------------------
+    let clean_completion = audio_result.stop_reason.is_clean_completion();
+    if clean_completion
+        && let Err(error) = audio.finish_live(AudioDelivery {
+            raw: output.raw_audio,
+            run,
+            emit,
+            seq: &mut seq,
+            cancel,
+        })
+    {
+        return Err(if cancel.was_tripped() {
+            cancelled_run_disposition(audio, output_plan.as_ref())
+        } else {
+            finalize_partial_on_failure(audio, output_plan.as_ref(), error)
+        });
+    }
+    if audio.is_mulaw() && cancel.was_tripped() {
+        return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
+    }
     if audio.byte_offset() == 0 {
         emit_stage(run, emit, "output", "begin", &mut seq)?;
     }
     let streamed_bytes = audio.byte_offset();
-    let clean_completion = audio_result.stop_reason.is_clean_completion();
+    let output_sample_rate_hz = audio.sample_rate_hz();
+    let mulaw_output = audio.is_mulaw();
     let samples = audio.finish_recording(clean_completion)?;
     // `audio_bytes` must agree with `samples`, and `samples` now reports what the file really
     // holds after tail trimming. Deriving the byte count from it keeps `run_complete` internally
     // consistent instead of pairing a trimmed sample count with an untrimmed byte count. The raw
-    // stream is never trimmed, so its running total is already the truth and is used as-is.
-    let audio_bytes = if raw_stream {
+    // stream is never trimmed. Mu-law also counts terminal silence padding as bytes,
+    // while its sample count describes only valid audio; use the delivered-byte total.
+    let audio_bytes = if raw_stream || mulaw_output {
         streamed_bytes
     } else {
         samples * u64::from(ftts_core::audio::BITS_PER_SAMPLE / 8)
@@ -3095,7 +3192,11 @@ fn run_say_events(
     emit_stage(run, emit, "output", "end", &mut seq)?;
 
     if let Some(trace) = generation_trace {
-        trace.finish(&audio_result, samples)?;
+        if mulaw_output {
+            trace.finish_encoded(&audio_result, samples, "mulaw-8khz", output_sample_rate_hz)?;
+        } else {
+            trace.finish(&audio_result, samples)?;
+        }
     }
     if !clean_completion {
         // Partial output is finalized and preserved. Keep the closed robot v1 schema:
@@ -3122,9 +3223,13 @@ fn run_say_events(
     complete.insert("frames".to_owned(), json!(audio_result.frames));
     complete.insert("audio_bytes".to_owned(), json!(audio_bytes));
     complete.insert("samples".to_owned(), json!(samples));
+    if mulaw_output {
+        complete.insert("format".to_owned(), json!("mulaw-8khz"));
+        complete.insert("sample_rate_hz".to_owned(), json!(output_sample_rate_hz));
+    }
     complete.insert(
         "duration_ms".to_owned(),
-        json!(samples * 1000 / u64::from(ftts_core::audio::SAMPLE_RATE_HZ)),
+        json!(samples * 1000 / u64::from(output_sample_rate_hz)),
     );
     complete.insert(
         "prepared_token_count".to_owned(),
@@ -3174,6 +3279,10 @@ pub enum AudioSink {
     Wav(Box<ftts_core::audio::WavWriter<fs::File>>),
     /// Raw little-endian 16-bit PCM on a caller-supplied stream (`--stream raw`).
     RawPcm,
+    /// Headerless G.711 mu-law bytes in a native file, without tail trimming.
+    MulawFile(fs::File),
+    /// Headerless G.711 mu-law on the caller-supplied stream.
+    RawMulaw,
     /// `--check` and other non-synthesising paths.
     None,
 }
@@ -3183,6 +3292,18 @@ pub struct AudioOutput {
     sink: AudioSink,
     byte_offset: u64,
     samples_written: u64,
+    mulaw: Option<Mulaw8KhzEncoder>,
+    source_packet_frames: u8,
+}
+
+/// Handles owned by the one-shot output consumer; both resident and inline
+/// synthesis use the same conversion, event emission, and cancellation checks.
+struct AudioDelivery<'a> {
+    raw: &'a mut dyn Write,
+    run: &'a robot::RunContext,
+    emit: &'a mut dyn FnMut(&Value) -> Result<(), FttsError>,
+    seq: &'a mut u64,
+    cancel: &'a CancelState,
 }
 
 /// Audio container selected by the output path's extension.
@@ -3190,6 +3311,8 @@ pub struct AudioOutput {
 enum OutputFormat {
     /// Written natively by the pure-Rust WAV writer.
     Wav,
+    /// Headerless 8 kHz G.711 mu-law, encoded natively in fixed 20 ms packets.
+    Mulaw8Khz,
     /// AAC in an MPEG-4 container, encoded by `afconvert` (macOS) or `ffmpeg`.
     M4a,
     /// MP3, encoded by `lame` or `ffmpeg`.
@@ -3198,10 +3321,10 @@ enum OutputFormat {
     Flac,
 }
 
-/// Where the WAV bytes land and what happens to them after synthesis.
+/// Where native audio bytes land and what happens to them after synthesis.
 ///
-/// Synthesis always writes the pure-Rust WAV stream ("self-contained" covers everything up to
-/// and including that file). For a compressed extension the WAV goes to a sibling staging file
+/// WAV and mu-law outputs are written directly by pure Rust. For a compressed
+/// container the WAV goes to a sibling staging file
 /// and is then handed to the first available *system* encoder — an optional post-step, never a
 /// runtime dependency of synthesis itself. No encoder found is a refusal with the tool list,
 /// not a silent format switch.
@@ -3209,7 +3332,7 @@ enum OutputFormat {
 struct OutputPlan {
     /// The path the user asked for.
     final_path: PathBuf,
-    /// Where the WAV sink writes; equals `final_path` for `.wav`.
+    /// Where the native sink writes; equals `final_path` for `.wav` or `.ulaw`/`.mulaw`.
     wav_path: PathBuf,
     format: OutputFormat,
 }
@@ -3222,17 +3345,18 @@ impl OutputPlan {
             .map(str::to_ascii_lowercase);
         let format = match extension.as_deref() {
             Some("wav") | None => OutputFormat::Wav,
+            Some("ulaw" | "mulaw") => OutputFormat::Mulaw8Khz,
             Some("m4a" | "aac") => OutputFormat::M4a,
             Some("mp3") => OutputFormat::Mp3,
             Some("flac") => OutputFormat::Flac,
             Some(other) => {
                 return Err(FttsError::Usage(format!(
-                    "unsupported output extension `.{other}`; use .wav (native), .m4a, .mp3, or \
+                    "unsupported output extension `.{other}`; use .wav or .ulaw/.mulaw (native), .m4a, .mp3, or \
                      .flac (system encoder)"
                 )));
             }
         };
-        let wav_path = if format == OutputFormat::Wav {
+        let wav_path = if matches!(format, OutputFormat::Wav | OutputFormat::Mulaw8Khz) {
             path.to_path_buf()
         } else {
             let mut staging = path.as_os_str().to_owned();
@@ -3246,21 +3370,55 @@ impl OutputPlan {
         })
     }
 
+    fn for_path_and_format(
+        path: &Path,
+        requested: Option<talk::TalkAudioFormat>,
+    ) -> Result<Self, FttsError> {
+        let mut plan = Self::for_path(path)?;
+        if path.extension().is_none() && requested == Some(talk::TalkAudioFormat::Mulaw8Khz) {
+            plan.format = OutputFormat::Mulaw8Khz;
+        }
+        if let Some(requested) = requested
+            && requested != plan.audio_format()
+        {
+            return Err(FttsError::Usage(format!(
+                "output {} conflicts with --format {}; use .ulaw/.mulaw or an extensionless \
+                 path for mulaw-8khz, and .wav/.m4a/.mp3/.flac for s16le",
+                path.display(),
+                match requested {
+                    talk::TalkAudioFormat::S16le => "s16le",
+                    talk::TalkAudioFormat::Mulaw8Khz => "mulaw-8khz",
+                },
+            )));
+        }
+        Ok(plan)
+    }
+
+    const fn audio_format(&self) -> talk::TalkAudioFormat {
+        match self.format {
+            OutputFormat::Mulaw8Khz => talk::TalkAudioFormat::Mulaw8Khz,
+            _ => talk::TalkAudioFormat::S16le,
+        }
+    }
+
     fn partial_location(&self) -> String {
-        if self.format == OutputFormat::Wav {
-            format!("partial WAV kept at {}", self.wav_path.display())
-        } else {
-            format!(
+        match self.format {
+            OutputFormat::Wav => format!("partial WAV kept at {}", self.wav_path.display()),
+            OutputFormat::Mulaw8Khz => format!(
+                "partial 8 kHz mu-law kept at {}; pending conversion audio discarded",
+                self.final_path.display(),
+            ),
+            _ => format!(
                 "encoding to {} skipped, partial WAV kept at {}",
                 self.final_path.display(),
                 self.wav_path.display()
-            )
+            ),
         }
     }
 
     /// Encodes the staged WAV into the requested container and removes the staging file.
     fn finalize(&self) -> Result<(), FttsError> {
-        if self.format == OutputFormat::Wav {
+        if matches!(self.format, OutputFormat::Wav | OutputFormat::Mulaw8Khz) {
             return Ok(());
         }
         let wav = self.wav_path.as_os_str();
@@ -3339,7 +3497,7 @@ impl OutputPlan {
                     ],
                 ),
             ],
-            OutputFormat::Wav => unreachable!("handled above"),
+            OutputFormat::Wav | OutputFormat::Mulaw8Khz => unreachable!("handled above"),
         };
 
         let mut tried = Vec::new();
@@ -3417,7 +3575,32 @@ impl AudioOutput {
             sink: AudioSink::Wav(Box::new(writer)),
             byte_offset: 0,
             samples_written: 0,
+            mulaw: None,
+            source_packet_frames: 1,
         })
+    }
+
+    fn mulaw_file(path: &Path) -> Result<Self, FttsError> {
+        let file = fs::File::create(path).map_err(|error| {
+            FttsError::Generic(format!(
+                "cannot create audio output {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            sink: AudioSink::MulawFile(file),
+            ..Self::raw_mulaw()
+        })
+    }
+
+    const fn raw_mulaw() -> Self {
+        Self {
+            sink: AudioSink::RawMulaw,
+            byte_offset: 0,
+            samples_written: 0,
+            mulaw: Some(Mulaw8KhzEncoder::new()),
+            source_packet_frames: 1,
+        }
     }
 
     /// A raw-PCM sink; the caller supplies the stream on each write.
@@ -3427,6 +3610,8 @@ impl AudioOutput {
             sink: AudioSink::RawPcm,
             byte_offset: 0,
             samples_written: 0,
+            mulaw: None,
+            source_packet_frames: 1,
         }
     }
 
@@ -3437,6 +3622,8 @@ impl AudioOutput {
             sink: AudioSink::None,
             byte_offset: 0,
             samples_written: 0,
+            mulaw: None,
+            source_packet_frames: 1,
         }
     }
 
@@ -3444,8 +3631,8 @@ impl AudioOutput {
     #[must_use]
     pub const fn sink_name(&self) -> &'static str {
         match self.sink {
-            AudioSink::Wav(_) => "file",
-            AudioSink::RawPcm => "stdout",
+            AudioSink::Wav(_) | AudioSink::MulawFile(_) => "file",
+            AudioSink::RawPcm | AudioSink::RawMulaw => "stdout",
             AudioSink::None => "none",
         }
     }
@@ -3456,24 +3643,160 @@ impl AudioOutput {
         self.byte_offset
     }
 
+    const fn is_mulaw(&self) -> bool {
+        matches!(self.sink, AudioSink::MulawFile(_) | AudioSink::RawMulaw)
+    }
+
+    const fn sample_rate_hz(&self) -> u32 {
+        if self.is_mulaw() {
+            MULAW_SAMPLE_RATE_HZ
+        } else {
+            ftts_core::audio::SAMPLE_RATE_HZ
+        }
+    }
+
     fn deliver_live(
         &mut self,
         pcm: &[f32],
         frames: u8,
-        raw: &mut dyn Write,
-        run: &robot::RunContext,
-        emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
-        seq: &mut u64,
+        mut delivery: AudioDelivery<'_>,
     ) -> Result<(), FttsError> {
-        if self.byte_offset() == 0 {
-            emit_stage(run, emit, "output", "begin", seq)?;
+        if self.is_mulaw() {
+            self.source_packet_frames = frames;
+            return self.convert_mulaw(Some(pcm), &mut delivery);
         }
-        let event = self.write_packet(pcm, raw, run.run_id(), frames)?;
+        if self.byte_offset() == 0 {
+            emit_stage(delivery.run, delivery.emit, "output", "begin", delivery.seq)?;
+        }
+        let event = self.write_packet(pcm, delivery.raw, delivery.run.run_id(), frames)?;
         if matches!(self.sink, AudioSink::RawPcm) {
-            raw.flush()
+            delivery
+                .raw
+                .flush()
                 .map_err(|error| FttsError::Generic(format!("cannot flush raw PCM: {error}")))?;
         }
-        emit(&event)
+        (delivery.emit)(&event)
+    }
+
+    /// Flush delayed conversion only after a clean synthesis result. File header
+    /// finalization is separate so errors and cancellation can discard this state.
+    fn finish_live(&mut self, mut delivery: AudioDelivery<'_>) -> Result<(), FttsError> {
+        if self.is_mulaw() {
+            self.convert_mulaw(None, &mut delivery)?;
+        }
+        Ok(())
+    }
+
+    fn convert_mulaw(
+        &mut self,
+        pcm: Option<&[f32]>,
+        delivery: &mut AudioDelivery<'_>,
+    ) -> Result<(), FttsError> {
+        if delivery.cancel.was_tripped() {
+            return Err(FttsError::Cancelled(
+                "cancelled before mu-law output".into(),
+            ));
+        }
+        let Some(mut encoder) = self.mulaw.take() else {
+            return Err(FttsError::Generic("mu-law output has no encoder".into()));
+        };
+        // Move the fixed encoder state aside while its callback borrows the writer
+        // and counters. Restore it even after an error: the core then refuses reuse.
+        let mut deliver = |bytes: &[u8; MULAW_FRAME_SAMPLES], valid_samples| {
+            if delivery.cancel.was_tripped() {
+                return Err(FttsError::Cancelled(
+                    "cancelled during mu-law output".into(),
+                ));
+            }
+            if self.byte_offset() == 0 {
+                emit_stage(delivery.run, delivery.emit, "output", "begin", delivery.seq)?;
+            }
+            let event =
+                self.write_mulaw_packet(bytes, valid_samples, delivery.raw, delivery.run.run_id())?;
+            (delivery.emit)(&event)
+        };
+        let result = match pcm {
+            Some(pcm) => encoder.push(pcm, &mut deliver),
+            None => encoder.finish(&mut deliver),
+        };
+        self.mulaw = Some(encoder);
+        result.map_err(|error| match error {
+            MulawEncodeError::Sink(error) => error,
+            MulawEncodeError::Closed => FttsError::Generic("mu-law output is closed".into()),
+        })?;
+        // A signal can arrive while the last packet or its event is being flushed.
+        // Those bytes still count, but the run cannot claim successful completion.
+        if delivery.cancel.was_tripped() {
+            return Err(FttsError::Cancelled(
+                "cancelled during mu-law output".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_mulaw_packet(
+        &mut self,
+        packet: &[u8; MULAW_FRAME_SAMPLES],
+        valid_samples: usize,
+        raw: &mut dyn Write,
+        run_id: &str,
+    ) -> Result<Value, FttsError> {
+        let offset_before = self.byte_offset;
+        let samples_before = self.samples_written;
+        let writer: &mut dyn Write = match &mut self.sink {
+            AudioSink::MulawFile(file) => file,
+            AudioSink::RawMulaw => raw,
+            _ => return Err(FttsError::Generic("mu-law packet has a PCM sink".into())),
+        };
+        let mut written = 0;
+        while written < packet.len() {
+            let count = match writer.write(&packet[written..]) {
+                Ok(0) => return Err(FttsError::Generic("mu-law writer made no progress".into())),
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    return Err(FttsError::BudgetTimeout(format!(
+                        "{error}; wrote {} mu-law bytes",
+                        self.byte_offset,
+                    )));
+                }
+                Err(error) => {
+                    return Err(FttsError::Generic(format!("cannot write mu-law: {error}")));
+                }
+            };
+            self.byte_offset += count as u64;
+            self.samples_written +=
+                ((written + count).min(valid_samples) - written.min(valid_samples)) as u64;
+            written += count;
+        }
+        writer.flush().map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                FttsError::BudgetTimeout(format!(
+                    "cannot flush mu-law: {error}; wrote {} bytes",
+                    self.byte_offset
+                ))
+            } else {
+                FttsError::Generic(format!("cannot flush mu-law: {error}"))
+            }
+        })?;
+        let mut event = robot::EventType::AudioChunk.event();
+        event.insert("run_id".to_owned(), json!(run_id));
+        event.insert("byte_offset".to_owned(), json!(offset_before));
+        event.insert("bytes".to_owned(), json!(packet.len()));
+        event.insert(
+            "duration_ms".to_owned(),
+            json!(valid_samples as u64 * 1000 / u64::from(MULAW_SAMPLE_RATE_HZ)),
+        );
+        event.insert(
+            "packet_frames".to_owned(),
+            json!(self.source_packet_frames.to_string()),
+        );
+        event.insert("sink".to_owned(), json!(self.sink_name()));
+        event.insert("format".to_owned(), json!("mulaw-8khz"));
+        event.insert("sample_rate_hz".to_owned(), json!(MULAW_SAMPLE_RATE_HZ));
+        event.insert("samples".to_owned(), json!(valid_samples));
+        event.insert("sample_index".to_owned(), json!(samples_before));
+        Ok(Value::Object(event))
     }
 
     /// Write one packet and return its `audio_chunk` event.
@@ -3538,6 +3861,11 @@ impl AudioOutput {
                 }
             }
             AudioSink::None => {}
+            AudioSink::MulawFile(_) | AudioSink::RawMulaw => {
+                return Err(FttsError::Usage(
+                    "mu-law output requires streaming conversion".into(),
+                ));
+            }
         }
 
         if !matches!(self.sink, AudioSink::RawPcm) {
@@ -3982,9 +4310,11 @@ fn run_enroll(
     // embedding came from, so one pack conditions one voice, not two.
     let (codec_codes, pack_transcript) = match resolved {
         ResolvedEnrollMode::Quality => {
-            let codes = bundle.encode_reference_codes(&cleaned_pcm, enrollment_artifact.as_ref(), &|| {
-                Ok(())
-            })?;
+            let codes = bundle.encode_reference_codes(
+                &cleaned_pcm,
+                enrollment_artifact.as_ref(),
+                &|| Ok(()),
+            )?;
             (Some(codes), transcript)
         }
         ResolvedEnrollMode::Quick { .. } => (None, None),
@@ -5039,6 +5369,7 @@ fn run_voices(
                 .unwrap_or_else(|| PathBuf::from(format!("ftts-preview-{name}.wav"))),
         ),
         stream: None,
+        format: None,
         check: false,
         robot: false,
         no_resident: args.no_resident,
@@ -5576,6 +5907,148 @@ mod tests {
     }
 
     #[test]
+    fn say_resolves_native_mulaw_without_changing_default_pcm_or_accepting_conflicts() {
+        for (path, requested, expected) in [
+            ("speech.wav", None, talk::TalkAudioFormat::S16le),
+            ("speech.mp3", None, talk::TalkAudioFormat::S16le),
+            ("speech.ulaw", None, talk::TalkAudioFormat::Mulaw8Khz),
+            ("speech.MULAW", None, talk::TalkAudioFormat::Mulaw8Khz),
+            (
+                "speech",
+                Some(talk::TalkAudioFormat::Mulaw8Khz),
+                talk::TalkAudioFormat::Mulaw8Khz,
+            ),
+        ] {
+            let plan = OutputPlan::for_path_and_format(Path::new(path), requested).unwrap();
+            assert_eq!(plan.audio_format(), expected, "{path}");
+            if expected == talk::TalkAudioFormat::Mulaw8Khz {
+                assert_eq!(
+                    plan.wav_path, plan.final_path,
+                    "native output has no staging WAV"
+                );
+                plan.finalize()
+                    .expect("mu-law never invokes a system encoder");
+            }
+        }
+        for (path, requested) in [
+            ("speech.wav", "mulaw-8khz"),
+            ("speech.flac", "mulaw-8khz"),
+            ("speech.ulaw", "s16le"),
+        ] {
+            let cli = Cli::try_parse_from([
+                "ftts",
+                "say",
+                "Hello.",
+                "-o",
+                path,
+                "--format",
+                requested,
+                "--model",
+                "/nonexistent/telephony-format-check",
+            ])
+            .unwrap();
+            let mut events = Vec::new();
+            let mut errors = Vec::new();
+            let result = dispatch(
+                cli,
+                &Environment::default(),
+                &mut io::empty(),
+                &mut events,
+                &mut errors,
+                IoCapabilities::default(),
+            );
+            assert!(
+                matches!(result, Err(FttsError::Usage(_))),
+                "{path}: {result:?}"
+            );
+            assert!(
+                events.is_empty(),
+                "conflicting format refused before model work"
+            );
+        }
+        for (format, expected) in [
+            ("s16le", talk::TalkAudioFormat::S16le),
+            ("mulaw-8khz", talk::TalkAudioFormat::Mulaw8Khz),
+        ] {
+            let cli = Cli::try_parse_from([
+                "ftts", "say", "Hello.", "--stream", "raw", "--format", format,
+            ])
+            .unwrap();
+            let Command::Say(args) = cli.command else {
+                panic!("say args")
+            };
+            assert_eq!(args.format, Some(expected));
+        }
+        assert!(Cli::try_parse_from(["ftts", "say", "Hello.", "--format", "mulaw-24khz"]).is_err());
+    }
+
+    #[test]
+    fn prepare_telephony_dispatches_without_model_resolution() {
+        let root = std::env::temp_dir().join(format!(
+            "ftts-prepare-command-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let input = root.join("capture.ulaw");
+        let ulaw = root.join("copy.ulaw");
+        let wav = root.join("playback.wav");
+        let bytes: Vec<u8> = (0..160).collect();
+        fs::write(&input, &bytes).unwrap();
+        let cli = Cli::try_parse_from([
+            "ftts",
+            "prepare-telephony",
+            input.to_str().unwrap(),
+            "--ulaw-out",
+            ulaw.to_str().unwrap(),
+            "--wav-out",
+            wav.to_str().unwrap(),
+            "--input-format",
+            "mulaw-8khz",
+        ])
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        dispatch(
+            cli,
+            &Environment::default(),
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            IoCapabilities::default(),
+        )
+        .unwrap();
+        let receipt: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(receipt["input_format"], "mulaw-8khz");
+        assert_eq!(receipt["audio_profile"]["rate"], 8_000);
+        assert_eq!(receipt["valid_samples"], 160);
+        assert_eq!(fs::read(&ulaw).unwrap(), bytes);
+        assert_eq!(&fs::read(&wav).unwrap()[..4], b"RIFF");
+        assert!(stderr.is_empty());
+
+        let cli = Cli::try_parse_from([
+            "ftts",
+            "prepare-telephony",
+            "input.wav",
+            "--ulaw-out",
+            "out.ulaw",
+            "--wav-out",
+            "out.wav",
+        ])
+        .unwrap();
+        let Command::PrepareTelephony(args) = cli.command else {
+            panic!("converter args")
+        };
+        assert!(matches!(
+            args.input_format,
+            telephony::TelephonyInputFormat::Pcm
+        ));
+    }
+
+    #[test]
     fn language_flags_preserve_default_and_reach_synthesis_and_enrollment_inputs() {
         let cli = Cli::parse_from(["ftts", "say", "Hello."]);
         let Command::Say(args) = cli.command else {
@@ -6066,7 +6539,7 @@ mod tests {
     // updating this snapshot. The snapshot exists to make CLI-surface changes deliberate rather
     // than accidental, so it is re-baselined only alongside a real, intended command — never
     // widened to stop failing.
-    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=language,pronounce,file,model,voice,output,stream,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
+    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,prepare-telephony,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=language,pronounce,file,model,voice,output,stream,format,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
 
     #[test]
     fn clap_surface_matches_snapshot() {
@@ -6127,6 +6600,7 @@ mod tests {
                 voice: None,
                 output: None,
                 stream: None,
+                format: None,
                 check: true,
                 robot: false,
                 no_resident: true,
@@ -6145,6 +6619,7 @@ mod tests {
                 voice: None,
                 output: None,
                 stream: None,
+                format: None,
                 check: true,
                 robot: false,
                 no_resident: true,
@@ -6163,6 +6638,7 @@ mod tests {
                 voice: None,
                 output: None,
                 stream: None,
+                format: None,
                 check: true,
                 robot: false,
                 no_resident: true,
@@ -6223,6 +6699,361 @@ mod tests {
         assert_eq!(
             plan["binding_constraint"],
             engine.binding_constraint.as_str()
+        );
+    }
+
+    fn collect_say_mulaw(
+        audio: &mut AudioOutput,
+        pcm: &[f32],
+        chunk_samples: usize,
+        raw: &mut dyn Write,
+    ) -> Vec<Value> {
+        let run = robot::RunContext::generate();
+        let cancel = CancelState::new();
+        let mut seq = 0;
+        let mut events = Vec::new();
+        for chunk in pcm.chunks(chunk_samples) {
+            audio
+                .deliver_live(
+                    chunk,
+                    u8::try_from(chunk.len().div_ceil(ftts_core::audio::SAMPLES_PER_FRAME))
+                        .unwrap(),
+                    AudioDelivery {
+                        raw,
+                        run: &run,
+                        cancel: &cancel,
+                        seq: &mut seq,
+                        emit: &mut |event| {
+                            events.push(event.clone());
+                            Ok(())
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            audio
+                .finish_live(AudioDelivery {
+                    raw,
+                    run: &run,
+                    cancel: &cancel,
+                    seq: &mut seq,
+                    emit: &mut |event| {
+                        events.push(event.clone());
+                        Ok(())
+                    },
+                })
+                .unwrap();
+        }
+        events
+    }
+
+    #[test]
+    fn say_mulaw_stream_and_file_match_core_across_packet_schedules_with_exact_metadata() {
+        let pcm: Vec<f32> = (0..5_767).map(|i| (i as f32 * 0.27).sin() * 0.3).collect();
+        let valid_samples = pcm.len().div_ceil(3);
+        let mut reference = Vec::new();
+        let mut encoder = Mulaw8KhzEncoder::new();
+        let mut collect = |packet: &[u8; MULAW_FRAME_SAMPLES], _| {
+            reference.extend_from_slice(packet);
+            Ok::<_, std::convert::Infallible>(())
+        };
+        encoder.push(&pcm, &mut collect).unwrap();
+        encoder.finish(&mut collect).unwrap();
+
+        // These are the same native callback boundary used by inline and resident
+        // synthesis, including 1/2/4-frame model packets and arbitrary split PCM.
+        for chunk in [1, 479, 1_920, 3_840, 7_680] {
+            let mut audio = AudioOutput::raw_mulaw();
+            let mut raw = Vec::new();
+            let events = collect_say_mulaw(&mut audio, &pcm, chunk, &mut raw);
+            assert_eq!(raw, reference, "source chunk {chunk}");
+            assert_eq!(audio.byte_offset(), reference.len() as u64);
+            assert_eq!(audio.sample_rate_hz(), 8_000);
+            assert_eq!(audio.finish_recording(true).unwrap(), valid_samples as u64);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["event"] == "stage")
+                    .count(),
+                1
+            );
+            let packets: Vec<_> = events
+                .iter()
+                .filter(|event| event["event"] == "audio_chunk")
+                .collect();
+            assert_eq!(packets.len(), valid_samples.div_ceil(MULAW_FRAME_SAMPLES));
+            let mut sample_index = 0;
+            for (index, event) in packets.iter().enumerate() {
+                assert!(robot::validate_event(event).is_empty(), "{event:?}");
+                let samples = (valid_samples - sample_index).min(MULAW_FRAME_SAMPLES);
+                assert_eq!(event["byte_offset"], index * MULAW_FRAME_SAMPLES);
+                assert_eq!(event["bytes"], MULAW_FRAME_SAMPLES);
+                assert_eq!(event["format"], "mulaw-8khz");
+                assert_eq!(event["sample_rate_hz"], 8_000);
+                assert_eq!(event["samples"], samples);
+                assert_eq!(event["sample_index"], sample_index);
+                assert_eq!(event["duration_ms"], samples * 1000 / 8_000);
+                assert_eq!(event["sink"], "stdout");
+                sample_index += samples;
+            }
+            assert_eq!(sample_index, valid_samples);
+            assert!(raw[valid_samples..].iter().all(|&byte| byte == 0xff));
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "ftts-say-mulaw-{}-{}.ulaw",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let mut audio = AudioOutput::mulaw_file(&path).unwrap();
+        let mut raw = Vec::new();
+        let events = collect_say_mulaw(&mut audio, &pcm, 1_920, &mut raw);
+        assert_eq!(audio.finish_recording(true).unwrap(), valid_samples as u64);
+        assert_eq!(fs::read(&path).unwrap(), reference);
+        assert!(raw.is_empty(), "file audio never enters the event stream");
+        assert!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "audio_chunk")
+                .all(|event| event["sink"] == "file")
+        );
+    }
+
+    #[test]
+    fn say_mulaw_cancellation_before_or_during_final_flush_discards_undelivered_tail() {
+        struct CancelOnFlush<'a> {
+            bytes: &'a mut Vec<u8>,
+            cancel: &'a CancelState,
+        }
+        impl Write for CancelOnFlush<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                trip_cancel_state(self.cancel);
+                Ok(())
+            }
+        }
+        // Push emits three packets. A clean finish of 1,920 samples needs one
+        // full packet; one extra native sample also needs a padded 1-sample packet.
+        // Cover cancellation in the last callback, as well as between tail packets.
+        for (input_samples, cancel_before) in
+            [(1_920, true), (1_920, false), (1_921, true), (1_921, false)]
+        {
+            let mut audio = AudioOutput::raw_mulaw();
+            let run = robot::RunContext::generate();
+            let cancel = CancelState::new();
+            let mut seq = 0;
+            let mut raw = Vec::new();
+            let mut events = Vec::new();
+            audio
+                .deliver_live(
+                    &vec![0.25; input_samples],
+                    2,
+                    AudioDelivery {
+                        raw: &mut raw,
+                        run: &run,
+                        cancel: &cancel,
+                        seq: &mut seq,
+                        emit: &mut |event| {
+                            events.push(event.clone());
+                            Ok(())
+                        },
+                    },
+                )
+                .unwrap();
+            assert_eq!(raw.len(), 3 * MULAW_FRAME_SAMPLES);
+            if cancel_before {
+                trip_cancel_state(&cancel);
+            }
+            let result = audio.finish_live(AudioDelivery {
+                raw: &mut CancelOnFlush {
+                    bytes: &mut raw,
+                    cancel: &cancel,
+                },
+                run: &run,
+                cancel: &cancel,
+                seq: &mut seq,
+                emit: &mut |event| {
+                    events.push(event.clone());
+                    Ok(())
+                },
+            });
+            assert!(matches!(result, Err(FttsError::Cancelled(_))));
+            let packets = if cancel_before { 3 } else { 4 };
+            assert_eq!(raw.len(), packets * MULAW_FRAME_SAMPLES);
+            assert_eq!(audio.byte_offset(), raw.len() as u64);
+            assert_eq!(audio.samples_written, raw.len() as u64);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["event"] == "audio_chunk")
+                    .count(),
+                packets
+            );
+            let disposition = cancelled_run_disposition(audio, None);
+            assert!(
+                disposition
+                    .to_string()
+                    .contains(&format!("{} raw mu-law bytes", raw.len()))
+            );
+        }
+    }
+
+    #[test]
+    fn say_mulaw_partial_write_timeout_counts_valid_samples_and_cannot_resume() {
+        struct PrefixThenTimeout {
+            bytes: Vec<u8>,
+        }
+        impl Write for PrefixThenTimeout {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let accepted = (3 - self.bytes.len()).min(bytes.len());
+                if accepted == 0 {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "reader stopped"));
+                }
+                self.bytes.extend_from_slice(&bytes[..accepted]);
+                Ok(accepted)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for input_samples in [1_usize, 1_920] {
+            let mut audio = AudioOutput::raw_mulaw();
+            let mut raw = PrefixThenTimeout { bytes: Vec::new() };
+            let run = robot::RunContext::generate();
+            let cancel = CancelState::new();
+            let mut seq = 0;
+            let mut events = Vec::new();
+            let pushed = audio.deliver_live(
+                &vec![0.25; input_samples],
+                1,
+                AudioDelivery {
+                    raw: &mut raw,
+                    run: &run,
+                    cancel: &cancel,
+                    seq: &mut seq,
+                    emit: &mut |event| {
+                        events.push(event.clone());
+                        Ok(())
+                    },
+                },
+            );
+            let result = pushed.and_then(|()| {
+                audio.finish_live(AudioDelivery {
+                    raw: &mut raw,
+                    run: &run,
+                    cancel: &cancel,
+                    seq: &mut seq,
+                    emit: &mut |event| {
+                        events.push(event.clone());
+                        Ok(())
+                    },
+                })
+            });
+            assert!(matches!(result, Err(FttsError::BudgetTimeout(_))));
+            assert_eq!(audio.byte_offset(), 3);
+            assert_eq!(
+                audio.samples_written,
+                input_samples.div_ceil(3).min(3) as u64
+            );
+            assert!(events.iter().all(|event| event["event"] != "audio_chunk"));
+            let mut retry = Vec::new();
+            assert!(
+                audio
+                    .finish_live(AudioDelivery {
+                        raw: &mut retry,
+                        run: &run,
+                        cancel: &cancel,
+                        seq: &mut seq,
+                        emit: &mut |_| Ok(()),
+                    })
+                    .is_err()
+            );
+            assert!(
+                retry.is_empty(),
+                "a partially delivered packet is never repeated"
+            );
+        }
+    }
+
+    #[test]
+    fn say_mulaw_event_failure_stops_output_and_file_failure_keeps_only_delivered_audio() {
+        let mut audio = AudioOutput::raw_mulaw();
+        let run = robot::RunContext::generate();
+        let cancel = CancelState::new();
+        let mut seq = 0;
+        let mut raw = Vec::new();
+        let result = audio.deliver_live(
+            &[0.25; 1_920],
+            1,
+            AudioDelivery {
+                raw: &mut raw,
+                run: &run,
+                cancel: &cancel,
+                seq: &mut seq,
+                emit: &mut |event| {
+                    if event["event"] == "audio_chunk" {
+                        Err(FttsError::Input("event pipe closed".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+            },
+        );
+        assert!(matches!(result, Err(FttsError::Input(_))));
+        assert_eq!(raw.len(), MULAW_FRAME_SAMPLES);
+        assert!(
+            audio
+                .finish_live(AudioDelivery {
+                    raw: &mut raw,
+                    run: &run,
+                    cancel: &cancel,
+                    seq: &mut seq,
+                    emit: &mut |_| Ok(()),
+                })
+                .is_err()
+        );
+        assert_eq!(raw.len(), MULAW_FRAME_SAMPLES);
+
+        let path = std::env::temp_dir().join(format!(
+            "ftts-say-mulaw-partial-{}-{}.ulaw",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let plan = OutputPlan::for_path(&path).unwrap();
+        let mut file = AudioOutput::mulaw_file(&path).unwrap();
+        file.deliver_live(
+            &[0.25; 1_920],
+            1,
+            AudioDelivery {
+                raw: &mut io::sink(),
+                run: &run,
+                cancel: &cancel,
+                seq: &mut seq,
+                emit: &mut |_| Ok(()),
+            },
+        )
+        .unwrap();
+        let failure = finalize_partial_on_failure(
+            file,
+            Some(&plan),
+            FttsError::Input("resident disconnected".into()),
+        );
+        assert!(matches!(failure, FttsError::Input(_)));
+        assert!(failure.to_string().contains("480 samples"));
+        assert_eq!(
+            fs::read(&path).unwrap().len(),
+            480,
+            "no FIR flush after producer failure"
         );
     }
 
@@ -6766,6 +7597,7 @@ mod tests {
             voice: None,
             output: None,
             stream: None,
+            format: None,
             check: true,
             robot: false,
             no_resident: true,
@@ -7534,25 +8366,51 @@ mod tests {
     fn explicit_rank_selects_exactly_one_previewed_interval_or_refuses() {
         let parse = |rank: &str| {
             let cli = Cli::try_parse_from([
-                "ftts", "enroll", "reference.wav", "--segment-rank", rank,
-                "--mode", "quality", "--transcript-text", "Words from the second clip.",
+                "ftts",
+                "enroll",
+                "reference.wav",
+                "--segment-rank",
+                rank,
+                "--mode",
+                "quality",
+                "--transcript-text",
+                "Words from the second clip.",
             ])?;
-            let Command::Enroll(args) = cli.command else { unreachable!() };
+            let Command::Enroll(args) = cli.command else {
+                unreachable!()
+            };
             Ok::<_, clap::Error>(args)
         };
         assert!(parse("0").is_err());
         assert!(parse("4").is_err());
-        assert!(Cli::try_parse_from([
-            "ftts", "enroll", "reference.wav", "--segment-rank", "1", "--select-segment"
-        ]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "ftts",
+                "enroll",
+                "reference.wav",
+                "--segment-rank",
+                "1",
+                "--select-segment"
+            ])
+            .is_err()
+        );
         let pcm: Vec<_> = (0..18 * 24_000)
-            .map(|i| if i % 24_000 < 16_000 { (i as f32 * 0.04).sin() * 0.3 } else { 0.0 })
+            .map(|i| {
+                if i % 24_000 < 16_000 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let preview = segments::ranked(&pcm);
         assert!(preview.len() >= 2);
         let args = parse("2").unwrap();
         assert_eq!(enrollment_segments(&args, &pcm).unwrap(), [preview[1]]);
-        assert!(matches!(enrollment_segments(&args, &pcm[..24_000]), Err(FttsError::Input(_))));
+        assert!(matches!(
+            enrollment_segments(&args, &pcm[..24_000]),
+            Err(FttsError::Input(_))
+        ));
     }
 
     #[test]
@@ -8136,12 +8994,25 @@ mod tests {
         // recognition of the chosen interval. Preserve the caller's verbatim spelling.
         let corrected = "  Bonjour, voici les mots du passage choisi!  ";
         let manual = Cli::parse_from([
-            "ftts", "enroll", recording.to_str().unwrap(), "--segment-rank", "1",
-            "--transcript-text", corrected, "--transcript-verifier", verifier.to_str().unwrap(),
+            "ftts",
+            "enroll",
+            recording.to_str().unwrap(),
+            "--segment-rank",
+            "1",
+            "--transcript-text",
+            corrected,
+            "--transcript-verifier",
+            verifier.to_str().unwrap(),
         ]);
-        let Command::Enroll(manual) = manual.command else { unreachable!() };
+        let Command::Enroll(manual) = manual.command else {
+            unreachable!()
+        };
         let (saved, report) = prepare_enrollment_transcript(
-            &manual, Some(corrected.into()), excerpt.len(), 4.0, Some(excerpt),
+            &manual,
+            Some(corrected.into()),
+            excerpt.len(),
+            4.0,
+            Some(excerpt),
         );
         assert_eq!(saved.as_deref(), Some(corrected));
         assert!(report.unwrap().is_recognition_verified());
@@ -8149,12 +9020,21 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
         assert_eq!(request.transcript, corrected);
         assert_eq!(request.sample_count, excerpt.len() as u64);
-        assert_ne!(Path::new(&request.audio_path), recording.canonicalize().unwrap());
+        assert_ne!(
+            Path::new(&request.audio_path),
+            recording.canonicalize().unwrap()
+        );
         assert!(!Path::new(&request.audio_path).exists());
-        assert_eq!(synth::decode_reference_audio(&dir.join("observed.wav")).unwrap(), excerpt);
+        assert_eq!(
+            synth::decode_reference_audio(&dir.join("observed.wav")).unwrap(),
+            excerpt
+        );
         let (_, mismatch) = prepare_enrollment_transcript(
-            &manual, Some("Other words from a different passage".into()),
-            excerpt.len(), 4.0, Some(excerpt),
+            &manual,
+            Some("Other words from a different passage".into()),
+            excerpt.len(),
+            4.0,
+            Some(excerpt),
         );
         let mismatch = mismatch.unwrap();
         assert!(!mismatch.accepted);
@@ -8610,7 +9490,7 @@ mod tests {
         let barrier = std::sync::Barrier::new(4);
         let outcomes = std::thread::scope(|scope| {
             let mut tasks = Vec::new();
-            for marker in [b'A', b'B', b'C', b'D'] {
+            for marker in *b"ABCD" {
                 let barrier = &barrier;
                 let path = &path;
                 tasks.push(scope.spawn(move || {

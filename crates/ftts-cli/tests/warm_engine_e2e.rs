@@ -42,7 +42,10 @@ fn model_bundle() -> Option<ModelBundle> {
     // and separate .fttsq codecs. A configured or installed broken fixture
     // must fail rather than report a passing parity test.
     Some(ModelBundle::resolve(&root).unwrap_or_else(|error| {
-        panic!("cannot resolve synthesis fixture {}: {error}", root.display())
+        panic!(
+            "cannot resolve synthesis fixture {}: {error}",
+            root.display()
+        )
     }))
 }
 

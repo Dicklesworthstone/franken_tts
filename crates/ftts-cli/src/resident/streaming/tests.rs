@@ -35,7 +35,7 @@ fn packet_writer() -> PacketWriter<Vec<u8>> {
 
 fn read(
     bytes: &[u8],
-    deliver: &mut dyn FnMut(&[f32], u8) -> Result<(), FttsError>,
+    deliver: &mut StreamDelivery<'_>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
     // Small, unaligned reads also exercise headers and little-endian samples across refills.

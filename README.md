@@ -66,7 +66,7 @@ ftts say --voice matt "And back to a built-in one" matt.m4a
 
 `ftts voices` lists the built-ins with a one-line character each (one NDJSON `preset_voices` event when piped), and `ftts voices --preview aria` renders the fixed preview sentence in a voice — the same sentence the playground's ▶ controls play, so a voice sounds the same on both — to `ftts-preview-aria.wav` (or `-o` any `say` output format). The built-ins are ordinary enrolled x-vectors, each approved by listening before it shipped. The model installs into `~/.cache/franken_tts/model` and every command finds it there automatically; `--model` and `FTTS_MODEL_DIR` remain available to point elsewhere.
 
-The output format follows the extension. `.wav` comes straight from the built-in pure-Rust encoder; `.m4a`, `.mp3`, and `.flac` are converted from that WAV by whichever system encoder is present (`afconvert` on macOS, `ffmpeg`, `lame`, `flac`), and if none is found you get an error naming the tools rather than a silently different format. Generation stops at the model's EOS, with a text-proportional frame cap as a backstop; set `FTTS_MAX_FRAMES` only when you want an exact cap. `--model`, `--voice`, and `-o` remain available for explicit control.
+The output format follows the extension. `.wav` comes straight from the built-in pure-Rust encoder; `.ulaw` and `.mulaw` produce native, headerless 8 kHz G.711 mu-law for phone systems. `.m4a`, `.mp3`, and `.flac` are converted from WAV by whichever system encoder is present (`afconvert` on macOS, `ffmpeg`, `lame`, `flac`), and if none is found you get an error naming the tools rather than a silently different format. Generation stops at the model's EOS, with a text-proportional frame cap as a backstop; set `FTTS_MAX_FRAMES` only when you want an exact cap. `--model`, `--voice`, and `-o` remain available for explicit control.
 
 ### Share videos: `ftts make-video`
 
@@ -318,16 +318,42 @@ process after a transport failure; an OS write already in progress may remain
 blocked until the process exits. Idle input and model loading are not subject to
 this output deadline. Event sequence numbers follow their order on stdout.
 
-### Stream phone-ready G.711 audio
+### Phone-ready G.711 audio
 
-Select native telephony output when starting a conversation:
+Render an IVR prompt directly to a phone-ready file, or stream the same format on
+stdout while synthesis runs:
+
+```bash
+ftts say "Your appointment is confirmed." -o confirmation.ulaw
+ftts say "Please hold." --format mulaw-8khz --stream raw > hold.ulaw 2> hold-events.ndjson
+```
+
+`.ulaw` and `.mulaw` select **mono 8 kHz G.711 mu-law** automatically. For raw
+stdout, choose `--format mulaw-8khz`; the default remains `s16le` at 24 kHz.
+The encoder writes and flushes **160-byte, 20 ms packets** through the same
+output path for resident and in-process synthesis. File and stream mu-law bytes
+are identical for the same native PCM, without WAV tail trimming or a system
+encoder. An explicit format that contradicts the output extension is refused
+before model loading. An extensionless file can use `--format mulaw-8khz`.
+
+For a one-shot mu-law run, `audio_chunk` reports `format`, `sample_rate_hz:8000`,
+`samples`, and `sample_index` alongside its byte range. `samples` counts valid
+8 kHz samples, excluding any `0xff` silence padding in a short final packet.
+`packet_frames` continues to describe the source codec packet size; each emitted
+phone packet is 160 bytes regardless of that setting. `run_complete.samples`
+and `duration_ms` use the output rate, while `audio_bytes` includes padding.
+The `frames` count still refers to native 80 ms model frames. Interrupted or
+failed runs retain bytes already written and discard pending filter state.
+Raw mode keeps events on stderr and retains the five-second stalled-write
+deadline; consumers must drain both pipes.
+
+For a warm conversation session, select the same encoding at startup:
 
 ```bash
 ftts talk --format mulaw-8khz --pcm-out call.ulaw
 ```
 
-The separate audio channel now carries **mono 8 kHz G.711 mu-law**, written and
-flushed in **160-byte, 20 ms packets**. The same format works on inherited fd 3
+The separate audio channel carries the same mu-law packets. It also works on inherited fd 3
 when `--pcm-out` is omitted. Send the usual `open` and `say` operations on stdin,
 keep stdin open during the conversation, and drain stdout events alongside audio.
 The stream is headerless: the caller supplies its phone transport's framing and
@@ -364,6 +390,25 @@ adapter as `Some(&mut sink)` to `synth::synthesize`; successful synthesis finali
 it automatically, and no whole-utterance PCM buffer is retained. For a custom
 native PCM producer, `ftts_core::telephony::Mulaw8KhzEncoder` accepts arbitrary
 chunk boundaries and exposes explicit `push`, `finish`, and `reset` operations.
+
+To listen to the exact phone-channel bytes or prepare existing PCM for a matched
+comparison, use the model-free converter:
+
+```bash
+ftts prepare-telephony reference.wav --ulaw-out reference.ulaw --wav-out reference-phone.wav
+ftts prepare-telephony call.ulaw --input-format mulaw-8khz \
+  --ulaw-out call-copy.ulaw --wav-out call-phone.wav
+```
+
+The default `pcm` input accepts PCM WAV or FLAC and uses the same band-limited
+G.711 encoder. `--input-format mulaw-8khz` copies an existing capture exactly and
+decodes its bytes to an 8 kHz PCM WAV; it does not run another lossy encoding
+pass. Raw captures must contain complete 160-byte packets. They carry no valid
+length metadata, so every captured byte, including trailing silence, becomes a
+playback sample. For PCM input, the playback WAV excludes terminal packet
+padding. Both output paths must be new files. One JSON receipt on stdout records
+source and output SHA-256 hashes, the channel profile, packet count, valid sample
+count, and padding count. No model, voice, or external audio encoder is needed.
 
 The `telephony_mulaw_8khz` listening-panel instance compares both systems after
 the same phone channel, using the existing naturalness and WER margins. See
@@ -403,7 +448,7 @@ Tabs, newlines, and text without such a boundary remain buffered until a safe sp
 flush. The saved source text plus the new operation, and each rewritten chunk, are
 bounded to 64 KiB. Refused text leaves the prior suffix intact for retry or cancellation.
 
-Both file output and `ftts say --stream raw` use the warm resident engine with the same pronunciation rules. The CLI writes each decoded packet to the WAV writer or flushes it to stdout during synthesis. A connection failure after delivery returns an error and preserves the audio already written. Interrupted file renders keep a playable partial WAV. Compressed output is encoded only after clean completion.
+Both file output and `ftts say --stream raw` use the warm resident engine with the same pronunciation rules. The CLI writes decoded packets through the selected WAV or G.711 encoder, or flushes native PCM to stdout during synthesis. A connection failure after delivery returns an error and preserves the audio already written. Interrupted WAV renders keep a playable partial WAV; mu-law renders keep the delivered byte prefix. Compressed output is encoded only after clean completion.
 The rules apply to synthesized speech. `make-video --audio` uses existing audio.
 Events report counts and rule names without logging the replacement text.
 

@@ -85,10 +85,28 @@ impl GenerationTrace {
         })
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn finish(self, audio: &SynthesizedAudio, samples: u64) -> Result<(), FttsError> {
+        self.finish_output(audio, samples, None, ftts_core::audio::SAMPLE_RATE_HZ)
+    }
+
+    /// Record the actual encoded output clock. `samples` excludes terminal packet
+    /// padding; model frame counts and generation provenance retain their native units.
+    pub(crate) fn finish_encoded(
+        self,
+        audio: &SynthesizedAudio,
+        samples: u64,
+        format: &str,
+        sample_rate_hz: u32,
+    ) -> Result<(), FttsError> {
+        self.finish_output(audio, samples, Some(format), sample_rate_hz)
+    }
+
+    fn finish_output(
         mut self,
         audio: &SynthesizedAudio,
         samples: u64,
+        format: Option<&str>,
+        sample_rate_hz: u32,
     ) -> Result<(), FttsError> {
         self.receipt["effective"] = effective(audio);
         self.receipt["state"] = json!(if audio.stop_reason.is_clean_completion() {
@@ -97,8 +115,11 @@ impl GenerationTrace {
             "truncated"
         });
         self.receipt["output"] = json!({"frames": audio.frames, "samples": samples,
-            "sample_rate": ftts_core::audio::SAMPLE_RATE_HZ,
+            "sample_rate": sample_rate_hz,
             "stop_reason": audio.stop_reason.as_str(), "frame_limit": audio.frame_limit});
+        if let Some(format) = format {
+            self.receipt["output"]["format"] = json!(format);
+        }
         // A unique run-id file is never overwritten, including on an accidental replay.
         let mut file = OpenOptions::new()
             .write(true)
@@ -233,6 +254,8 @@ mod tests {
         assert_eq!(parsed["effective"]["seed"], 0);
         assert_eq!(parsed["effective"]["language"], "french");
         assert_eq!(parsed["output"]["stop_reason"], "frame_cap_reached");
+        assert_eq!(parsed["output"]["sample_rate"], 24_000);
+        assert!(parsed["output"].get("format").is_none());
         assert_eq!(
             parsed["effective"]["normalization"]["rules"],
             json!(["unicode_nfc"])
@@ -246,5 +269,48 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn encoded_receipt_records_valid_output_samples_at_the_encoded_rate() {
+        let path = std::env::temp_dir().join(format!(
+            "ftts-encoded-trace-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let audio = SynthesizedAudio {
+            language: ftts_core::SynthesisLanguage::English,
+            stop_reason: ftts_core::admission::StopReason::EndOfSpeech,
+            frame_limit: 4,
+            utterance_start: UtteranceStart::Fresh,
+            normalization: None,
+            seed: 7,
+            sampling_mode: SamplingMode::Production,
+            frames: 1,
+            prepared_token_count: 1,
+            pcm: vec![],
+            ttfa: None,
+            ttfa_audible: None,
+        };
+        GenerationTrace {
+            path: path.clone(),
+            receipt: json!({"schema": "ftts.generation", "schema_version": 1}),
+        }
+        .finish_encoded(&audio, 637, "mulaw-8khz", 8_000)
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed["state"], "completed");
+        assert_eq!(parsed["effective"]["seed"], 7);
+        assert_eq!(
+            parsed["output"],
+            json!({
+                "format": "mulaw-8khz", "sample_rate": 8_000, "samples": 637,
+                "frames": 1, "stop_reason": "end_of_speech", "frame_limit": 4,
+            }),
+            "the receipt counts valid 8 kHz samples, not 24 kHz source samples or 640 padded bytes",
+        );
     }
 }

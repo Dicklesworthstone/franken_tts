@@ -24,6 +24,7 @@
     "FTTS_INT8",
     "FTTS_INT8_TIER",
     "FTTS_INT8_SCOPE",
+    "FTTS_MICRO_PACK",
     "FTTS_INT8_CODEC",
     "FTTS_INT8_THREADS",
     "FTTS_ARTIFACT_Q8",
@@ -246,20 +247,44 @@
         {
           "name": "packet_frames",
           "required": true,
-          "summary": "packet size that produced it",
+          "summary": "native codec packet setting (80 ms frames), independent of encoded packet duration",
           "type": "string"
         },
         {
           "name": "sink",
           "required": true,
-          "summary": "where the PCM went: file, fd, or stdout",
+          "summary": "where the audio went: file, fd, or stdout",
           "type": "string"
+        },
+        {
+          "name": "format",
+          "required": false,
+          "summary": "mu-law only: mulaw-8khz identifies the headerless G.711 encoding",
+          "type": "string"
+        },
+        {
+          "name": "sample_rate_hz",
+          "required": false,
+          "summary": "mu-law only: output sample rate in Hz (8000)",
+          "type": "u64"
+        },
+        {
+          "name": "samples",
+          "required": false,
+          "summary": "mu-law only: valid 8 kHz samples in this chunk, excluding terminal padding",
+          "type": "u64"
+        },
+        {
+          "name": "sample_index",
+          "required": false,
+          "summary": "mu-law only: index of this chunk's first valid 8 kHz sample in the output stream",
+          "type": "u64"
         }
       ],
       "kind": "stream",
       "name": "audio_chunk",
       "stream": "events",
-      "summary": "PCM was written to the sink; the bytes themselves never appear here"
+      "summary": "audio was written to the sink; the bytes themselves never appear here"
     },
     {
       "fields": [
@@ -376,7 +401,7 @@
         {
           "name": "audio_bytes",
           "required": true,
-          "summary": "PCM bytes written",
+          "summary": "audio payload bytes written, including any terminal format padding",
           "type": "u64"
         },
         {
@@ -388,7 +413,7 @@
         {
           "name": "samples",
           "required": false,
-          "summary": "PCM samples synthesized (24 kHz mono)",
+          "summary": "valid output samples: 24 kHz mono by default, or the declared sample_rate_hz; excludes padding",
           "type": "u64"
         },
         {
@@ -407,6 +432,18 @@
           "name": "video_bytes",
           "required": false,
           "summary": "container bytes written by a make-video run (its `frames` are video frames)",
+          "type": "u64"
+        },
+        {
+          "name": "format",
+          "required": false,
+          "summary": "mu-law only: mulaw-8khz identifies the headerless G.711 encoding",
+          "type": "string"
+        },
+        {
+          "name": "sample_rate_hz",
+          "required": false,
+          "summary": "mu-law only: output sample rate in Hz (8000)",
           "type": "u64"
         }
       ],
@@ -973,7 +1010,7 @@
     "7": "artifact format or version mismatch",
     "8": "enrollment-quality refusal"
   },
-  "raw_stream_contract": "under `say --stream raw`, PCM owns stdout and every event goes to stderr; the two are never interleaved on one stream",
+  "raw_stream_contract": "under `say --stream raw`, raw audio in the selected format owns stdout and every event goes to stderr; the two are never interleaved on one stream",
   "schema_version": 1,
-  "stdout_contract": "one JSON object per line; stdout carries events unless `say --stream raw` gives stdout to PCM"
+  "stdout_contract": "one JSON object per line; stdout carries events unless `say --stream raw` gives stdout to audio"
 }
