@@ -27,26 +27,23 @@ use ftts_core::{CancellationToken, SynthesisEvent, SynthesisRequest, TtsEngine};
 const TEXT_A: &str = "Please call Stella. Ask her to bring these things with her from the store.";
 const TEXT_B: &str = "When the sunlight strikes raindrops in the air, they act as a prism.";
 
-fn model_dir() -> Option<PathBuf> {
-    let root = std::env::var("FTTS_MODEL_DIR").map_or_else(
-        |_| {
-            #[allow(deprecated)]
-            std::env::home_dir().map(|home| home.join(".cache/franken_tts/model"))
-        },
-        |dir| Some(PathBuf::from(dir)),
-    )?;
-    for required in [
-        "vocab.json",
-        "merges.txt",
-        "tokenizer_config.json",
-        "speech_tokenizer/model.safetensors",
-        "qwen3-tts-12hz-0.6b-base.fttsq",
-    ] {
-        if !root.join(required).is_file() {
+fn model_bundle() -> Option<ModelBundle> {
+    let root = if let Some(configured) = std::env::var_os("FTTS_MODEL_DIR") {
+        PathBuf::from(configured)
+    } else {
+        #[allow(deprecated)]
+        let cache = std::env::home_dir()?.join(".cache/franken_tts/model");
+        if !cache.exists() {
             return None;
         }
-    }
-    Some(root)
+        cache
+    };
+    // Apply the same source-selection rules as synthesis, including embedded
+    // and separate .fttsq codecs. A configured or installed broken fixture
+    // must fail rather than report a passing parity test.
+    Some(ModelBundle::resolve(&root).unwrap_or_else(|error| {
+        panic!("cannot resolve synthesis fixture {}: {error}", root.display())
+    }))
 }
 
 /// The shipped default preset's x-vector: a real enrolled speaker vector so generation behaves
@@ -117,15 +114,14 @@ fn same_samples(a: &[f32], b: &[f32]) -> bool {
 
 #[test]
 fn warm_reuse_is_bit_identical_to_a_fresh_model() {
-    let Some(root) = model_dir() else {
+    let Some(bundle) = model_bundle() else {
         eprintln!("SKIP: no complete model directory; warm-engine identity untested here");
         return;
     };
-    let Some(speaker) = default_speaker(&root) else {
+    let Some(speaker) = default_speaker(&bundle.root) else {
         eprintln!("SKIP: no default.spk speaker vector beside the model");
         return;
     };
-    let bundle = ModelBundle::resolve(&root).expect("bundle resolves");
     let engine = TtsEngine::from_process_environment().expect("engine starts");
 
     // A warms up across two different texts; B stays cold until the final comparison.
@@ -185,15 +181,14 @@ fn warm_reuse_is_bit_identical_to_a_fresh_model() {
 #[test]
 #[ignore = "soak: run with `cargo test --release --test warm_engine_e2e -- --ignored`; ~100 warm utterances"]
 fn soaked_hundred_utterances_hold_rss_flat() {
-    let Some(root) = model_dir() else {
+    let Some(bundle) = model_bundle() else {
         eprintln!("SKIP: no complete model directory");
         return;
     };
-    let Some(speaker) = default_speaker(&root) else {
+    let Some(speaker) = default_speaker(&bundle.root) else {
         eprintln!("SKIP: no default.spk speaker vector beside the model");
         return;
     };
-    let bundle = ModelBundle::resolve(&root).expect("bundle resolves");
     let model = LoadedModel::load(&bundle).expect("model loads");
     let engine = TtsEngine::from_process_environment().expect("engine starts");
     let pid = std::process::id();
@@ -258,15 +253,14 @@ Bob. We also need a small plastic snake and a big toy frog for the kids. She can
 things into three red bags, and we will go meet her Wednesday at the train station. When the \
 sunlight strikes raindrops in the air, they act as a prism and form a rainbow.";
 
-    let Some(root) = model_dir() else {
+    let Some(bundle) = model_bundle() else {
         eprintln!("SKIP: no complete model directory");
         return;
     };
-    let Some(speaker) = default_speaker(&root) else {
+    let Some(speaker) = default_speaker(&bundle.root) else {
         eprintln!("SKIP: no default.spk speaker vector beside the model");
         return;
     };
-    let bundle = ModelBundle::resolve(&root).expect("bundle resolves");
     let model = LoadedModel::load(&bundle).expect("model loads");
     let engine = TtsEngine::from_process_environment().expect("engine starts");
 
@@ -352,15 +346,14 @@ sunlight strikes raindrops in the air, they act as a prism and form a rainbow.";
 #[test]
 fn packet_one_equals_packet_four_bit_for_bit() {
     const TEXT: &str = "Please call Stella. Ask her to bring these things with her.";
-    let Some(root) = model_dir() else {
+    let Some(bundle) = model_bundle() else {
         eprintln!("SKIP: no complete model directory");
         return;
     };
-    let Some(speaker) = default_speaker(&root) else {
+    let Some(speaker) = default_speaker(&bundle.root) else {
         eprintln!("SKIP: no default.spk speaker vector beside the model");
         return;
     };
-    let bundle = ModelBundle::resolve(&root).expect("bundle resolves");
     let model = LoadedModel::load(&bundle).expect("model loads");
     let engine = TtsEngine::from_process_environment().expect("engine starts");
     let cancellation = CancellationToken::new();
@@ -404,11 +397,10 @@ fn packet_one_equals_packet_four_bit_for_bit() {
 
 #[test]
 fn prepared_voice_batch_matches_each_speakers_serial_pcm() {
-    let Some(root) = model_dir() else {
+    let Some(bundle) = model_bundle() else {
         eprintln!("SKIP: configure FTTS_MODEL_DIR for the batch-to-serial audio comparison");
         return;
     };
-    let bundle = ModelBundle::resolve(&root).unwrap();
     let model = LoadedModel::load(&bundle).unwrap();
     let engine = TtsEngine::new(ftts_core::EngineConfig {
         admission: ftts_core::admission::AdmissionPolicy {
@@ -430,6 +422,7 @@ fn prepared_voice_batch_matches_each_speakers_serial_pcm() {
     });
     let token = CancellationToken::new();
     let mut pcm = [Vec::new(), Vec::new(), Vec::new()];
+    let mut packet_counts = [0_u64; 3];
     let results = synth::synthesize_prepared_xvectors_to(
         &model,
         &engine,
@@ -439,7 +432,9 @@ fn prepared_voice_batch_matches_each_speakers_serial_pcm() {
         &token,
         3,
         |index, samples, frames| {
+            assert!((1..=3).contains(&frames));
             assert_eq!(samples.len(), frames * ftts_core::audio::SAMPLES_PER_FRAME);
+            packet_counts[index] += 1;
             pcm[index].extend_from_slice(samples);
             Ok(())
         },
@@ -448,8 +443,17 @@ fn prepared_voice_batch_matches_each_speakers_serial_pcm() {
     assert_eq!(results.len(), 3);
     assert!(results[1].is_err());
     assert!(pcm[1].is_empty());
+    assert_eq!(packet_counts[1], 0);
     for (i, slot) in [0, 2].into_iter().enumerate() {
         let row = results[slot].as_ref().unwrap();
+        assert!(!pcm[slot].is_empty(), "speaker {i} delivered no PCM");
+        assert_eq!(row.packet_count, packet_counts[slot]);
+        assert_eq!(row.packet_count, row.synthesis.generated_frames.div_ceil(3));
+        assert_eq!(row.sample_count, pcm[slot].len() as u64);
+        assert_eq!(
+            row.sample_count,
+            row.synthesis.generated_frames * ftts_core::audio::SAMPLES_PER_FRAME as u64
+        );
         let reference = synth::synthesize_prepared_xvector(
             &model,
             &engine,
