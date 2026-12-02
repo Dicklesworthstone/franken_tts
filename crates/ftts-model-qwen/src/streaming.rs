@@ -109,10 +109,16 @@ impl<'a> QwenStreamingDecoder<'a> {
             .as_mut()
             .ok_or_else(|| codec_error("codec decoding requires a successfully begun utterance"))?;
         copy_codes(codes, &mut self.codes)?;
-        self.codec
-            .stream_push(state, &self.codes, frames, output)
-            .map_err(|error| codec_error(error.to_string()))?;
-        checkpoint()
+        if frames <= 4 {
+            // Preserve the original fast path for the standard 1/2/4 frame schedules.
+            self.codec
+                .stream_push(state, &self.codes, frames, output)
+                .map_err(|error| codec_error(error.to_string()))?;
+            checkpoint()
+        } else {
+            self.codec
+                .stream_push_with_checkpoint(state, &self.codes, frames, output, checkpoint)
+        }
     }
 }
 
@@ -232,6 +238,12 @@ fn copy_codes(source: &[u32], target: &mut Vec<i32>) -> Result<(), EngineError> 
     // Every caller validates the codec vocabulary before this lossless conversion.
     target.extend(source.iter().map(|&code| code as i32));
     Ok(())
+}
+
+impl From<crate::codec::CodecError> for EngineError {
+    fn from(error: crate::codec::CodecError) -> Self {
+        codec_error(crate::checkpoint::CheckpointError::Codec(error).to_string())
+    }
 }
 
 fn codec_error(message: impl Into<String>) -> EngineError {

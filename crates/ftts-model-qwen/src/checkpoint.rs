@@ -2803,6 +2803,30 @@ impl CodecCheckpoint {
             .map_err(CheckpointError::Codec)
     }
 
+    /// Decode one packet without changing its tensor shapes, checking for cancellation
+    /// between transformer frames and waveform stages. On interruption or error no
+    /// partial PCM or causal history remains. An in-flight kernel runs to completion.
+    pub fn stream_push_with_checkpoint(
+        &self,
+        state: &mut crate::codec::CodecStreamingState,
+        codes: &[i32],
+        frames: usize,
+        output: &mut Vec<f32>,
+        checkpoint: &dyn Fn() -> Result<(), ftts_core::EngineError>,
+    ) -> Result<(), ftts_core::EngineError> {
+        let layers: Vec<CodecTransformerLayerWeights<'_>> =
+            self.layers.iter().map(OwnedCodecLayer::borrow).collect();
+        let weights = self.decoder_weights(&layers);
+        state.push_checked(
+            self.quantizer(),
+            &weights,
+            codes,
+            frames,
+            output,
+            checkpoint,
+        )
+    }
+
     /// Decode `frames` frame-major 16-code groups to mono 24 kHz `f32` PCM.
     ///
     /// # Errors

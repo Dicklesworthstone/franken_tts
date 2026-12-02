@@ -786,6 +786,30 @@ pub fn forward_codec_pre_transformer(
     caches: &mut [CodecKvCache],
     output: &mut [f32],
 ) {
+    // The infallible caller preserves the original, uninterrupted graph.
+    let _ = forward_codec_pre_transformer_checked(
+        config,
+        weights,
+        start_position,
+        input,
+        frames,
+        caches,
+        output,
+        &mut || Ok::<(), std::convert::Infallible>(()),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_codec_pre_transformer_checked<E>(
+    config: CodecConfig,
+    weights: &CodecPreTransformerWeights<'_>,
+    start_position: usize,
+    input: &[f32],
+    frames: usize,
+    caches: &mut [CodecKvCache],
+    output: &mut [f32],
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
     assert_eq!(
         input.len(),
         frames * config.transformer_latent_dim,
@@ -827,12 +851,14 @@ pub fn forward_codec_pre_transformer(
         &mut hidden,
     );
     for frame in 0..frames {
+        checkpoint()?;
         let state = &mut hidden
             [frame * config.transformer_hidden_dim..(frame + 1) * config.transformer_hidden_dim];
         for (layer, cache) in weights.layers.iter().copied().zip(caches.iter_mut()) {
             forward_codec_transformer_step(config, layer, start_position + frame, state, cache);
         }
     }
+    checkpoint()?;
     let mut normed = vec![0.0f32; hidden.len()];
     f32ref::rms_norm_with_arithmetic(
         &hidden,
@@ -853,6 +879,7 @@ pub fn forward_codec_pre_transformer(
         config.transformer_latent_dim,
         output,
     );
+    Ok(())
 }
 
 /// The armed codec W8A8 route: dispatch tier plus a per-weight quantization memo.
@@ -2734,7 +2761,8 @@ impl CodecStreamingState {
             }
             let (warmup, _) = self.waveform_warmup()?;
             if !taps_active() && frames_remaining > warmup {
-                self.decode_latents(quantizer, weights, codes, 1).map(drop)
+                self.decode_latents(quantizer, weights, codes, 1, &mut || Ok(()))
+                    .map(drop)
             } else {
                 self.push(quantizer, weights, codes, 1, discarded)
             }
@@ -2813,7 +2841,42 @@ impl CodecStreamingState {
         frames: usize,
         output: &mut Vec<f32>,
     ) -> Result<(), CodecError> {
-        let mut hidden = self.decode_latents(quantizer, weights, codes, frames)?;
+        self.push_stages(quantizer, weights, codes, frames, output, &mut || Ok(()))
+    }
+
+    /// Run the same packet graph with cooperative cancellation. On error drop
+    /// partial transform caches, waveform history, and unpublished samples.
+    pub(crate) fn push_checked<E: From<CodecError>>(
+        &mut self,
+        quantizer: SplitResidualVectorQuantizer<'_>,
+        weights: &CodecDecoderWeights<'_>,
+        codes: &[i32],
+        frames: usize,
+        output: &mut Vec<f32>,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let result = if frames == 0 || frames.checked_mul(self.config.groups) != Some(codes.len()) {
+            Err(CodecError::CodeLayout.into())
+        } else {
+            self.push_stages(quantizer, weights, codes, frames, output, &mut checkpoint)
+        };
+        if result.is_err() {
+            output.clear();
+            self.clear();
+        }
+        result
+    }
+
+    fn push_stages<E: From<CodecError>>(
+        &mut self,
+        quantizer: SplitResidualVectorQuantizer<'_>,
+        weights: &CodecDecoderWeights<'_>,
+        codes: &[i32],
+        frames: usize,
+        output: &mut Vec<f32>,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut hidden = self.decode_latents(quantizer, weights, codes, frames, checkpoint)?;
         let mut next = Vec::new();
         let mut current_frames = frames;
         for (stage_index, (stage_state, stage_weights)) in self
@@ -2822,10 +2885,12 @@ impl CodecStreamingState {
             .zip(weights.latent_upsample)
             .enumerate()
         {
+            checkpoint()?;
             current_frames = stage_state.push(&hidden, current_frames, stage_weights, &mut next);
             core::mem::swap(&mut hidden, &mut next);
             tap_block(&format!("up{stage_index}"), &hidden);
         }
+        checkpoint()?;
         self.decoder_input.push(
             &hidden,
             current_frames,
@@ -2844,10 +2909,12 @@ impl CodecStreamingState {
             .zip(weights.decoder_blocks)
             .enumerate()
         {
+            checkpoint()?;
             waveform_frames = block_state.push(&hidden, waveform_frames, block_weights, &mut next);
             core::mem::swap(&mut hidden, &mut next);
             tap_block(&format!("dec{block_index}"), &hidden);
         }
+        checkpoint()?;
         snake_beta_in_place(
             &mut hidden,
             waveform_frames,
@@ -2855,6 +2922,7 @@ impl CodecStreamingState {
             weights.final_beta_log,
         );
         tap_block("snake", &hidden);
+        checkpoint()?;
         self.final_conv.push(
             &hidden,
             waveform_frames,
@@ -2872,22 +2940,25 @@ impl CodecStreamingState {
         for sample in output {
             *sample = sample.clamp(-1.0, 1.0);
         }
-        Ok(())
+        checkpoint()
     }
 
-    fn decode_latents(
+    fn decode_latents<E: From<CodecError>>(
         &mut self,
         quantizer: SplitResidualVectorQuantizer<'_>,
         weights: &CodecDecoderWeights<'_>,
         codes: &[i32],
         frames: usize,
-    ) -> Result<Vec<f32>, CodecError> {
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<f32>, E> {
+        checkpoint()?;
         assert!(frames > 0, "streaming codec packets must contain a frame");
         let mut hidden = vec![0.0f32; frames * self.config.codec_latent_dim];
         quantizer.decode(self.config, codes, frames, &mut hidden)?;
         tap_block("quant", &hidden);
 
         let mut next = Vec::new();
+        checkpoint()?;
         self.pre_conv.push(
             &hidden,
             frames,
@@ -2899,7 +2970,8 @@ impl CodecStreamingState {
         hidden = next;
         tap_block("preconv", &hidden);
         next = vec![0.0f32; frames * self.config.transformer_latent_dim];
-        forward_codec_pre_transformer(
+        checkpoint()?;
+        forward_codec_pre_transformer_checked(
             self.config,
             &weights.pre_transformer,
             self.frames_seen,
@@ -2907,7 +2979,8 @@ impl CodecStreamingState {
             frames,
             &mut self.transformer_caches,
             &mut next,
-        );
+            checkpoint,
+        )?;
         self.frames_seen += frames;
         tap_block("pretrans", &next);
         Ok(next)
@@ -3822,6 +3895,74 @@ mod tests {
                 assert_eq!(state.save(), fresh.save());
                 assert!(discarded.is_empty());
             }
+        });
+    }
+
+    #[test]
+    fn a_checked_packet_preserves_samples_and_cache_and_discards_interrupted_audio() {
+        with_small_decoder(|config, quantizer, weights| {
+            let weights = &weights;
+            let frames = 8;
+            let codes: Vec<_> = (0..frames * config.groups)
+                .map(|index| (index % 2) as i32)
+                .collect();
+            let mut control = CodecStreamingState::new(config, weights);
+            let mut expected = Vec::new();
+            control
+                .push(quantizer, weights, &codes, frames, &mut expected)
+                .unwrap();
+            assert!(!expected.is_empty());
+
+            let mut state = CodecStreamingState::new(config, weights);
+            let mut observed = Vec::new();
+            let mut checks = 0;
+            state
+                .push_checked(quantizer, weights, &codes, frames, &mut observed, || {
+                    checks += 1;
+                    Ok::<(), CodecError>(())
+                })
+                .unwrap();
+            assert_eq!(state.save(), control.save());
+            assert_eq!(expected.len(), observed.len());
+            assert!(
+                expected
+                    .iter()
+                    .zip(&observed)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert!(checks > frames);
+
+            let empty = CodecStreamingState::new(config, weights).save();
+            for stop in [0, 3, frames, checks - 2, checks - 1] {
+                // Exercise cancellation with a previously primed state and a dirty output buffer.
+                state
+                    .push(quantizer, weights, &codes, frames, &mut observed)
+                    .unwrap();
+                let mut visited = 0;
+                let error = state
+                    .push_checked(quantizer, weights, &codes, frames, &mut observed, || {
+                        let current = visited;
+                        visited += 1;
+                        if current == stop {
+                            Err(ftts_core::EngineError::Cancelled)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .unwrap_err();
+                assert_eq!(error, ftts_core::EngineError::Cancelled);
+                assert_eq!(visited, stop + 1);
+                assert!(observed.is_empty());
+                assert_eq!(state.save(), empty);
+            }
+            let error = state
+                .push_checked(quantizer, weights, &[], usize::MAX, &mut observed, || {
+                    Ok::<(), CodecError>(())
+                })
+                .unwrap_err();
+            assert_eq!(error, CodecError::CodeLayout);
+            assert!(observed.is_empty());
+            assert_eq!(state.save(), empty);
         });
     }
 
