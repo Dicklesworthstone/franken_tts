@@ -360,7 +360,15 @@ impl QwenTokenizer {
         Ok(output)
     }
 
-    fn encode_normalized(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+    /// Encodes text whose caller-selected normalization has already completed.
+    ///
+    /// This performs the same added-token matching and byte-level BPE as [`Self::encode`],
+    /// without applying Unicode normalization or pronunciation rules again. In particular,
+    /// a literal spoken replacement may contain decomposed Unicode even after normalization
+    /// has completed. Preserving those bytes lets document chunks share one normalization
+    /// pass without changing their pronunciation replacements at each synthesis boundary.
+    /// Call [`Self::encode_with_normalization`] for text that still needs normalization.
+    pub fn encode_normalized(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
         let mut ids = Vec::new();
         let mut ordinary_start = 0;
         let mut offset = 0;
@@ -671,6 +679,52 @@ mod tests {
             }
         );
         assert!(!result.trace.unicode_version.is_empty());
+    }
+
+    #[test]
+    fn encoding_already_normalized_text_preserves_literal_spoken_unicode() {
+        let vocabulary: HashMap<_, _> = byte_maps()
+            .0
+            .into_iter()
+            .enumerate()
+            .map(|(byte, symbol)| (symbol.to_string(), u32::try_from(byte).unwrap()))
+            .collect();
+        let vocabulary = serde_json::to_string(&vocabulary).unwrap();
+        let options = pronunciation_options(&[("und", "X", "Cafe\u{301}")]);
+        for regex_mode in [TokenizerRegex::Official, TokenizerRegex::Native] {
+            let tokenizer = QwenTokenizer::from_files(
+                TokenizerFiles {
+                    vocab_json: &vocabulary,
+                    merges_txt: "#version: 0.2\n",
+                    tokenizer_config_json: r#"{"added_tokens_decoder":{"256":{"content":"<s>"}}}"#,
+                },
+                regex_mode,
+            )
+            .unwrap();
+            let normalized = tokenizer.normalize("X", &options).unwrap();
+            assert_eq!(normalized.text, "Cafe\u{301}");
+            let literal_ids = tokenizer.encode_normalized(&normalized.text).unwrap();
+            assert_eq!(tokenizer.decode(&literal_ids).unwrap(), "Cafe\u{301}");
+            assert_eq!(
+                tokenizer
+                    .encode_with_normalization("X", &options)
+                    .unwrap()
+                    .0,
+                literal_ids,
+                "splitting normalization from encoding must preserve the one-pass token ids"
+            );
+            let renormalized_ids = tokenizer.encode(&normalized.text).unwrap();
+            assert_eq!(tokenizer.decode(&renormalized_ids).unwrap(), "Café");
+            assert_ne!(literal_ids, renormalized_ids);
+
+            let mut with_special = literal_ids;
+            with_special.push(256);
+            assert_eq!(
+                tokenizer.encode_normalized("Cafe\u{301}<s>").unwrap(),
+                with_special,
+                "the already-normalized seam retains the added-token contract"
+            );
+        }
     }
 
     #[test]
