@@ -2741,6 +2741,60 @@ fn prompt_eos(
     shared.map_or_else(|| model.talker.tts_eos(table), |p| p.tts_eos.clone())
 }
 
+struct PreparedVoicePrompt {
+    header: ftts_model_qwen::prompt::PromptHeader,
+    mode: PromptMode,
+    reference: Option<ReferencePrompt>,
+}
+
+/// Both native synthesis paths use the same conditioning. Reference wrappers
+/// stay intact for assembly; only the sparse-row gather slices them.
+fn prepare_voice_prompt(
+    model: &LoadedModel,
+    table: &TextEmbeddingTable,
+    voice: &VoiceConditioning,
+    language: ftts_core::SynthesisLanguage,
+    wrapped_reference: Option<(Vec<u32>, usize)>,
+    shared: Option<&SharedXVectorSetup>,
+) -> Result<PreparedVoicePrompt, FttsError> {
+    match voice {
+        VoiceConditioning::XVector(speaker) => Ok(PreparedVoicePrompt {
+            header: speaker_header(model, table, shared, speaker, language)?,
+            mode: PromptMode {
+                clone_mode: CloneMode::XVector,
+                non_streaming_mode: false,
+            },
+            reference: None,
+        }),
+        VoiceConditioning::Icl {
+            codec_codes,
+            embedding,
+            ..
+        } => {
+            let (wrapped_ids, _) = wrapped_reference.ok_or_else(|| {
+                FttsError::Input("ICL conditioning requires a tokenized transcript".to_owned())
+            })?;
+            Ok(PreparedVoicePrompt {
+                header: model
+                    .talker
+                    .icl_header(table, embedding, language)
+                    .map_err(checkpoint_error)?,
+                mode: PromptMode {
+                    clone_mode: CloneMode::Icl,
+                    non_streaming_mode: false,
+                },
+                reference: Some(ReferencePrompt {
+                    wrapped_ids,
+                    codec: model
+                        .talker
+                        .icl_reference_codec_frames(codec_codes)
+                        .map_err(checkpoint_error)?,
+                }),
+            })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prompt_generator<'w>(
     model: &'w LoadedModel,
@@ -2799,6 +2853,370 @@ fn prompt_generator<'w>(
         .map(std::sync::Arc::new)
     });
     QwenGenerator::new_with_prepared_int8(generator_config, int8.clone())
+}
+
+/// One independent utterance in a shared-model batch.
+///
+/// Text, language, normalization, voice, sampling seed, cancellation, and packet
+/// schedule belong to this row. QUALITY voices retain their transcript and codec
+/// conditioning. All rows start fresh; use the live-session API for continuations.
+pub struct BatchSynthesisRequest<'a> {
+    pub request: &'a SynthesisRequest,
+    pub voice: &'a VoiceConditioning,
+    pub seed: u64,
+    pub cancellation: CancellationToken,
+    pub packet_frames: usize,
+}
+
+struct BatchTextPlan {
+    prepared: PreparedText,
+    wrapped_reference: Option<(Vec<u32>, usize)>,
+    reference_codes: Vec<u32>,
+    admission: ftts_core::admission::AdmissionPlan,
+}
+
+fn validate_batch_config(
+    count: usize,
+    config: ftts_core::batching::BatchSchedulerConfig,
+) -> Result<(), FttsError> {
+    use ftts_core::batching::BatchingPolicy;
+    if config.max_admitted_streams == 0
+        || matches!(
+            config.policy,
+            BatchingPolicy::Throughput {
+                max_batch_size: 0,
+                ..
+            }
+        )
+    {
+        return Err(FttsError::Usage(
+            "batch limits must be greater than zero".to_owned(),
+        ));
+    }
+    if count > config.max_admitted_streams {
+        return Err(FttsError::Usage(format!(
+            "batch has {count} requests, exceeding the {}-stream limit",
+            config.max_admitted_streams,
+        )));
+    }
+    Ok(())
+}
+
+fn prepare_batch_text(
+    tokenizer: &QwenTokenizer,
+    row: &BatchSynthesisRequest<'_>,
+    mut policy: ftts_core::admission::AdmissionPolicy,
+    codec_batch_scratch_bytes: u64,
+) -> Result<BatchTextPlan, FttsError> {
+    use ftts_core::audio::SAMPLES_PER_FRAME;
+    use ftts_model_qwen::codec::{CODEBOOK_SIZE, CODEC_GROUPS};
+    use ftts_model_qwen::streaming::MAX_REFERENCE_FRAMES;
+
+    row.cancellation.checkpoint().map_err(engine_error)?;
+    codec_packet_code_capacity(row.packet_frames)?;
+    if row.request.text.trim().is_empty() {
+        return Err(FttsError::Input("batch text must not be empty".to_owned()));
+    }
+    let embedding = row.voice.embedding();
+    if embedding.len() != TALKER_HIDDEN || embedding.iter().any(|value| !value.is_finite()) {
+        return Err(FttsError::Input(format!(
+            "batch voice requires {TALKER_HIDDEN} finite speaker values"
+        )));
+    }
+    let reference_codes = match row.voice {
+        VoiceConditioning::XVector(_) => Vec::new(),
+        VoiceConditioning::Icl {
+            transcript,
+            codec_codes,
+            ..
+        } => {
+            if transcript.trim().is_empty() {
+                return Err(FttsError::Input(
+                    "ICL transcript must not be empty".to_owned(),
+                ));
+            }
+            if codec_codes.is_empty()
+                || codec_codes.len() % CODEC_GROUPS != 0
+                || codec_codes.len() / CODEC_GROUPS > MAX_REFERENCE_FRAMES
+            {
+                return Err(FttsError::Input(format!(
+                    "ICL reference requires 1..={MAX_REFERENCE_FRAMES} complete {CODEC_GROUPS}-code frames"
+                )));
+            }
+            if let Some(index) = codec_codes
+                .iter()
+                .position(|code| usize::from(*code) >= CODEBOOK_SIZE)
+            {
+                return Err(FttsError::Input(format!(
+                    "ICL reference code {index} is outside the {CODEBOOK_SIZE}-entry codebook"
+                )));
+            }
+            codec_codes.iter().map(|code| u32::from(*code)).collect()
+        }
+    };
+    let raw = tokenizer
+        .prepare(&row.request.text, &row.request.normalization_options)
+        .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
+    let prepared = PreparedText::new(
+        TalkerCheckpoint::wrap_target_ids(&raw.token_ids),
+        raw.normalization_trace,
+    );
+    let wrapped_reference = row.voice.wrapped_reference(tokenizer)?;
+    // Match the concrete PCM facade's code/PCM buffers and Qwen conversion scratch.
+    // Include retained cohort activations before gathering cold rows or projected
+    // ICL frames. The engine repeats the exact admission at dispatch.
+    let packet_codes = row.packet_frames as u64 * CODEC_GROUPS as u64;
+    let packet_samples = row.packet_frames as u64 * SAMPLES_PER_FRAME as u64;
+    let packet_bytes = (packet_codes + packet_samples) * size_of::<u32>() as u64;
+    let conversion_bytes = packet_codes.max(reference_codes.len() as u64) * size_of::<i32>() as u64;
+    policy.ring_buffer_bytes = policy
+        .ring_buffer_bytes
+        .checked_add(packet_bytes)
+        .and_then(|bytes| bytes.checked_add(conversion_bytes))
+        .and_then(|bytes| bytes.checked_add(codec_batch_scratch_bytes))
+        .ok_or_else(|| {
+            engine_error(EngineError::ResourceAdmission(
+                ftts_core::admission::AdmissionRejection::Overflow {
+                    term: "batch codec packet buffers",
+                },
+            ))
+        })?;
+    let admission = synthesis_prompt_plan(
+        policy,
+        &prepared.token_ids,
+        row.request.language,
+        wrapped_reference
+            .as_ref()
+            .map(|(ids, frames)| (ids.as_slice(), *frames)),
+        false,
+        &|_| {},
+    )?;
+    row.cancellation.checkpoint().map_err(engine_error)?;
+    Ok(BatchTextPlan {
+        prepared,
+        wrapped_reference,
+        reference_codes,
+        admission,
+    })
+}
+
+/// Reserve shared weights once plus the actual private footprint of each row.
+/// Unequal utterances must not be forced into equal budget slices.
+fn admit_batch_plans<'a>(
+    plans: impl IntoIterator<Item = &'a ftts_core::admission::AdmissionPlan>,
+    budget_bytes: u64,
+) -> Result<(), FttsError> {
+    let mut weights = 0;
+    let mut private = 0_u64;
+    let overflow = || {
+        engine_error(EngineError::ResourceAdmission(
+            ftts_core::admission::AdmissionRejection::Overflow {
+                term: "aggregate batch reservation",
+            },
+        ))
+    };
+    for plan in plans {
+        weights = weights.max(plan.weights_resident_bytes);
+        private = private
+            .checked_add(
+                plan.predicted_peak_bytes
+                    .checked_sub(plan.weights_resident_bytes)
+                    .ok_or_else(overflow)?,
+            )
+            .ok_or_else(overflow)?;
+    }
+    let predicted_peak_bytes = weights.checked_add(private).ok_or_else(overflow)?;
+    if predicted_peak_bytes > budget_bytes {
+        return Err(engine_error(EngineError::BatchResourceAdmission {
+            predicted_peak_bytes,
+            budget_bytes,
+        }));
+    }
+    Ok(())
+}
+
+/// Stream heterogeneous utterances through one shared Qwen model and engine lease.
+///
+/// Every callback and returned result uses the original request index, including
+/// when a preceding row is invalid or cancelled. Preparation, decoder, model,
+/// and callback failures affect only their own row. Successful results distinguish
+/// model EOS from a reached frame cap. Previously delivered PCM remains the
+/// caller's partial recording after a failure.
+///
+/// All valid rows' prompt KV, packet buffers, conversion scratch, and retained
+/// codec batch activations are admitted together before cold-row gathers,
+/// projected references, or generator construction. Shared weights count once.
+/// This is the configured payload bound, not a process-RSS guarantee; caller-owned
+/// inputs, allocator capacity, and other model temporaries are excluded.
+///
+/// PCM is finite mono 24 kHz f32, without tail trimming or resampling. Callbacks
+/// supply blocking backpressure and must return or cooperate with cancellation.
+/// Compatible rows share the existing talker, residual and codec execution paths;
+/// this API makes no unmeasured throughput claim. Finite batches dispatch
+/// immediately, so queue_delay does not impose an artificial wait.
+///
+/// # Errors
+/// Invalid batch bounds, aggregate memory refusal, or an unavailable engine lease
+/// fail the outer result. Row-local failures are returned in input order. Empty or
+/// entirely refused batches do not initialize the shared int8 route.
+pub fn synthesize_batch_to(
+    model: &LoadedModel,
+    engine: &TtsEngine,
+    requests: &[BatchSynthesisRequest<'_>],
+    config: ftts_core::batching::BatchSchedulerConfig,
+    mut consume_pcm: impl FnMut(usize, &[f32], usize) -> Result<(), GenerationError>,
+) -> Result<Vec<Result<ftts_core::PcmSynthesisResult, FttsError>>, FttsError> {
+    use ftts_core::{PreparedBatchRequest, PreparedCodecBatchRequest};
+    use ftts_model_qwen::streaming::{CodecConditioning, QwenStreamingDecoder};
+
+    validate_batch_config(requests.len(), config)?;
+    let mut outcomes: Vec<Option<Result<ftts_core::PcmSynthesisResult, FttsError>>> =
+        (0..requests.len()).map(|_| None).collect();
+    let mut text_plans = Vec::with_capacity(requests.len());
+    for (index, row) in requests.iter().enumerate() {
+        // Cancellation precedes invalid cadence; validate cadence before asking
+        // any model geometry helper to size its workspace.
+        let plan = row
+            .cancellation
+            .checkpoint()
+            .map_err(engine_error)
+            .and_then(|()| codec_packet_code_capacity(row.packet_frames))
+            .and_then(|_| {
+                prepare_batch_text(
+                    &model.tokenizer,
+                    row,
+                    engine.admission_policy(),
+                    model.codec.batch_packet_scratch_bytes(row.packet_frames),
+                )
+            });
+        match plan {
+            Ok(plan) => text_plans.push(Some(plan)),
+            Err(error) => {
+                text_plans.push(None);
+                outcomes[index] = Some(Err(error));
+            }
+        }
+    }
+    admit_batch_plans(
+        text_plans
+            .iter()
+            .filter_map(|plan| plan.as_ref().map(|plan| &plan.admission)),
+        engine.admission_policy().budget_bytes,
+    )?;
+    let mut indices = Vec::new();
+    let mut tables = Vec::new();
+    let mut prompts = Vec::new();
+    for (index, plan) in text_plans.iter_mut().enumerate() {
+        let Some(plan) = plan else { continue };
+        let row = &requests[index];
+        let prepared = (|| {
+            row.cancellation.checkpoint().map_err(engine_error)?;
+            let reference_inner = plan
+                .wrapped_reference
+                .as_ref()
+                .map(|(ids, _)| ftts_model_qwen::prompt::reference_text_ids(ids))
+                .transpose()
+                .map_err(|error| FttsError::Input(error.to_string()))?
+                .unwrap_or_default();
+            let ids = TalkerCheckpoint::utterance_text_ids_with_reference(
+                &plan.prepared.token_ids,
+                reference_inner,
+            );
+            let table = model
+                .talker
+                .gather_text_rows(&ids)
+                .map_err(checkpoint_error)?;
+            row.cancellation.checkpoint().map_err(engine_error)?;
+            let prompt = prepare_voice_prompt(
+                model,
+                &table,
+                row.voice,
+                row.request.language,
+                plan.wrapped_reference.take(),
+                None,
+            )?;
+            row.cancellation.checkpoint().map_err(engine_error)?;
+            Ok((table, prompt))
+        })();
+        match prepared {
+            Ok((table, prompt)) => {
+                indices.push(index);
+                tables.push(table);
+                prompts.push(prompt);
+            }
+            Err(error) => outcomes[index] = Some(Err(error)),
+        }
+    }
+    if !indices.is_empty() {
+        let layers = model.talker.microdecoder_layer_weights();
+        let heads = model.talker.microdecoder_head_slices();
+        let weights = model.talker.microdecoder_weights(
+            &layers,
+            model.talker.residual_embedding_source(),
+            &heads,
+        );
+        let mut decoders = indices
+            .iter()
+            .map(|&index| {
+                let plan = text_plans[index].as_ref().expect("validated batch row");
+                let conditioning = if requests[index].voice.is_xvector() {
+                    CodecConditioning::XVector
+                } else {
+                    CodecConditioning::Icl {
+                        reference_codes: &plan.reference_codes,
+                    }
+                };
+                // These bounds/codebook checks already ran before any model setup.
+                QwenStreamingDecoder::new(&model.codec, conditioning).map_err(engine_error)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = Vec::with_capacity(indices.len());
+        let mut dispatched_indices = Vec::with_capacity(indices.len());
+        for (((&index, table), prompt), decoder) in
+            indices.iter().zip(&tables).zip(prompts).zip(&mut decoders)
+        {
+            let row = &requests[index];
+            if let Err(error) = row.cancellation.checkpoint() {
+                outcomes[index] = Some(Err(engine_error(error)));
+                continue;
+            }
+            dispatched_indices.push(index);
+            rows.push(PreparedCodecBatchRequest {
+                request: PreparedBatchRequest {
+                    prepared: text_plans[index]
+                        .as_ref()
+                        .expect("validated batch row")
+                        .prepared
+                        .clone(),
+                    generator: prompt_generator(
+                        model,
+                        table,
+                        weights.clone(),
+                        prompt.mode,
+                        prompt.header,
+                        prompt_eos(model, table, None),
+                        prompt.reference,
+                        row.seed,
+                    ),
+                    cancellation: row.cancellation.clone(),
+                },
+                decoder,
+                packet_frames: row.packet_frames,
+            });
+        }
+        let completed = engine
+            .synthesize_prepared_codec_batch_to(rows, config, |row, samples, frames| {
+                consume_pcm(dispatched_indices[row], samples, frames)
+            })
+            .map_err(engine_error)?;
+        for (index, result) in dispatched_indices.into_iter().zip(completed) {
+            outcomes[index] = Some(result.map_err(engine_error));
+        }
+    }
+    Ok(outcomes
+        .into_iter()
+        .map(|row| row.expect("every batch request has an outcome"))
+        .collect())
 }
 
 /// Render the same prepared text for a bounded cohort of speakers through one loaded Qwen model.
@@ -2947,13 +3365,32 @@ fn ensure_prepared_model_identity(
 /// Rejects the full prompt footprint before materializing ICL frame embeddings or starting codec
 /// work. The engine repeats the same check at its generator boundary for non-CLI callers.
 fn admit_synthesis_prompt(
-    mut policy: ftts_core::admission::AdmissionPolicy,
+    policy: ftts_core::admission::AdmissionPolicy,
     wrapped_target: &[u32],
     language: ftts_core::SynthesisLanguage,
     reference: Option<(&[u32], usize)>,
     continuation: bool,
     observer: &dyn SynthesisObserver,
 ) -> Result<(), FttsError> {
+    synthesis_prompt_plan(
+        policy,
+        wrapped_target,
+        language,
+        reference,
+        continuation,
+        observer,
+    )
+    .map(|_| ())
+}
+
+fn synthesis_prompt_plan(
+    mut policy: ftts_core::admission::AdmissionPolicy,
+    wrapped_target: &[u32],
+    language: ftts_core::SynthesisLanguage,
+    reference: Option<(&[u32], usize)>,
+    continuation: bool,
+    observer: &dyn SynthesisObserver,
+) -> Result<ftts_core::admission::AdmissionPlan, FttsError> {
     let (target_tokens, reference_tokens) =
         ftts_model_qwen::prompt::prompt_text_lengths(wrapped_target, reference.map(|(ids, _)| ids))
             .map_err(|error| FttsError::Input(error.to_string()))?;
@@ -2994,7 +3431,7 @@ fn admit_synthesis_prompt(
             budget_bytes: plan.budget_bytes,
         });
     }
-    result.map(|_| ()).map_err(engine_error)
+    result.map_err(engine_error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3079,51 +3516,17 @@ fn synthesize_inner(
     // ICL adds its reference continuation and uses streaming assembly. The wrapper is
     // added-token delimited, so encoding the WRAPPED transcript and using it whole is the
     // official path; `extract_prompt_text_ids` slices `[3..-2]` itself.
-    let (header, prompt_mode, reference) = match voice {
-        VoiceConditioning::XVector(speaker) => {
-            let header = speaker_header(
-                model,
-                table,
-                prepared_xvector.and_then(|p| p.shared.as_ref()),
-                speaker,
-                request.language,
-            )?;
-            (
-                header,
-                PromptMode {
-                    clone_mode: CloneMode::XVector,
-                    non_streaming_mode: false,
-                },
-                None,
-            )
-        }
-        VoiceConditioning::Icl {
-            codec_codes,
-            embedding,
-            ..
-        } => {
-            let (wrapped_ids, _) = wrapped_reference.expect("encoded ICL transcript");
-            let header = model
-                .talker
-                .icl_header(table, embedding, request.language)
-                .map_err(checkpoint_error)?;
-            let codec = model
-                .talker
-                .icl_reference_codec_frames(codec_codes)
-                .map_err(checkpoint_error)?;
-            (
-                header,
-                PromptMode {
-                    clone_mode: CloneMode::Icl,
-                    non_streaming_mode: false,
-                },
-                Some(ReferencePrompt { wrapped_ids, codec }),
-            )
-        }
-    };
+    let shared = prepared_xvector.and_then(|plan| plan.shared.as_ref());
+    let prompt = prepare_voice_prompt(
+        model,
+        table,
+        voice,
+        request.language,
+        wrapped_reference,
+        shared,
+    )?;
     let micro_layers = model.talker.microdecoder_layer_weights();
     let heads = model.talker.microdecoder_head_slices();
-    let shared = prepared_xvector.and_then(|plan| plan.shared.as_ref());
     let mut generator = VoiceBatchGenerator {
         inner: prompt_generator(
             model,
@@ -3133,10 +3536,10 @@ fn synthesize_inner(
                 model.talker.residual_embedding_source(),
                 &heads,
             ),
-            prompt_mode,
-            header,
+            prompt.mode,
+            prompt.header,
             prompt_eos(model, table, shared),
-            reference,
+            prompt.reference,
             seed,
         ),
         plan: shared,
@@ -3683,6 +4086,318 @@ pub fn generation_error(message: &str) -> GenerationError {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn batch_test_tokenizer() -> QwenTokenizer {
+        QwenTokenizer::from_files(
+            TokenizerFiles {
+                vocab_json: r#"{"a":0,"b":1,"Ġ":2,"Ċ":198}"#,
+                merges_txt: "#version: 0.2\n",
+                tokenizer_config_json: r#"{"added_tokens_decoder":{"151644":{"content":"<|im_start|>"},"151645":{"content":"<|im_end|>"},"77091":{"content":"assistant"}}}"#,
+            },
+            ftts_model_qwen::tokenizer::TokenizerRegex::Official,
+        ).unwrap()
+    }
+
+    fn batch_test_policy() -> ftts_core::admission::AdmissionPolicy {
+        ftts_core::admission::AdmissionPolicy {
+            max_new_tokens: 8,
+            heuristic_eos_backstop: false,
+            weights_resident_bytes: 1_000_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn batch_preflight_keeps_exact_target_reference_and_language_geometry() {
+        let tokenizer = batch_test_tokenizer();
+        let speaker = VoiceConditioning::XVector(vec![0.25; TALKER_HIDDEN]);
+        let icl = VoiceConditioning::Icl {
+            transcript: "ab".to_owned(),
+            codec_codes: (0..48).collect(),
+            embedding: vec![0.5; TALKER_HIDDEN],
+        };
+        let target = SynthesisRequest::new("a");
+        let other = SynthesisRequest::new("aba").with_language(ftts_core::SynthesisLanguage::Auto);
+        let first = prepare_batch_text(
+            &tokenizer,
+            &BatchSynthesisRequest {
+                request: &target,
+                voice: &speaker,
+                seed: 7,
+                cancellation: CancellationToken::new(),
+                packet_frames: 1,
+            },
+            batch_test_policy(),
+            1024,
+        )
+        .unwrap();
+        let second = prepare_batch_text(
+            &tokenizer,
+            &BatchSynthesisRequest {
+                request: &other,
+                voice: &icl,
+                seed: 91,
+                cancellation: CancellationToken::new(),
+                packet_frames: 4,
+            },
+            batch_test_policy(),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(
+            first.prepared.token_ids,
+            TalkerCheckpoint::wrap_target_ids(&[0])
+        );
+        assert_eq!(
+            second.prepared.token_ids,
+            TalkerCheckpoint::wrap_target_ids(&[0, 1, 0])
+        );
+        assert!(first.wrapped_reference.is_none());
+        assert!(first.reference_codes.is_empty());
+        assert_eq!(
+            second.wrapped_reference,
+            Some((vec![151_644, 77_091, 198, 0, 1, 151_645, 198], 3))
+        );
+        assert_eq!(second.reference_codes, (0..48).collect::<Vec<_>>());
+        assert_eq!(first.admission.predicted_max_frames, 8);
+        assert_eq!(second.admission.predicted_max_frames, 8);
+        let english = SynthesisRequest::new("aba");
+        let english = prepare_batch_text(
+            &tokenizer,
+            &BatchSynthesisRequest {
+                request: &english,
+                voice: &icl,
+                seed: 91,
+                cancellation: CancellationToken::new(),
+                packet_frames: 4,
+            },
+            batch_test_policy(),
+            4096,
+        )
+        .unwrap();
+        // Auto omits the explicit language tag; ICL reference positions remain.
+        assert_eq!(
+            english.admission.kv_talker_bytes - second.admission.kv_talker_bytes,
+            ftts_core::admission::TALKER_KV_VALUES_PER_TOKEN * 4
+        );
+    }
+
+    #[test]
+    fn batch_preflight_reserves_codec_buffers_and_counts_shared_weights_once() {
+        let tokenizer = batch_test_tokenizer();
+        let voice = VoiceConditioning::XVector(vec![0.25; TALKER_HIDDEN]);
+        let request = SynthesisRequest::new("a");
+        let policy = batch_test_policy();
+        let row = BatchSynthesisRequest {
+            request: &request,
+            voice: &voice,
+            seed: 0,
+            cancellation: CancellationToken::new(),
+            packet_frames: 2,
+        };
+        let plan = prepare_batch_text(&tokenizer, &row, policy, 4096)
+            .unwrap()
+            .admission;
+        let bare = synthesis_prompt_plan(
+            policy,
+            &TalkerCheckpoint::wrap_target_ids(&[0]),
+            request.language,
+            None,
+            false,
+            &|_| {},
+        )
+        .unwrap();
+        let packet_bytes = 2 * (16 + 1920) * 4 + 2 * 16 * 4 + 4096;
+        assert_eq!(
+            plan.predicted_peak_bytes - bare.predicted_peak_bytes,
+            packet_bytes
+        );
+        let total =
+            plan.predicted_peak_bytes + bare.predicted_peak_bytes - policy.weights_resident_bytes;
+        assert!(admit_batch_plans([&plan, &bare], total).is_ok());
+        assert!(matches!(
+            admit_batch_plans([&plan, &bare], total - 1),
+            Err(FttsError::BudgetTimeout(_))
+        ));
+        assert!(admit_batch_plans([], 0).is_ok());
+        assert!(matches!(
+            prepare_batch_text(&tokenizer, &row, policy, u64::MAX),
+            Err(FttsError::BudgetTimeout(_))
+        ));
+        let mut overflow = plan;
+        overflow.predicted_peak_bytes = u64::MAX;
+        assert!(matches!(
+            admit_batch_plans([&overflow, &plan], u64::MAX),
+            Err(FttsError::BudgetTimeout(_))
+        ));
+    }
+
+    #[test]
+    fn batch_preflight_admits_unequal_rows_without_equal_budget_slices() {
+        let tokenizer = batch_test_tokenizer();
+        let target = SynthesisRequest::new("a");
+        let quick = VoiceConditioning::XVector(vec![0.25; TALKER_HIDDEN]);
+        let long = VoiceConditioning::Icl {
+            transcript: "a".repeat(300),
+            codec_codes: vec![0; 320 * 16],
+            embedding: vec![0.25; TALKER_HIDDEN],
+        };
+        let policy = batch_test_policy();
+        let prepare = |voice, policy| {
+            prepare_batch_text(
+                &tokenizer,
+                &BatchSynthesisRequest {
+                    request: &target,
+                    voice,
+                    seed: 0,
+                    cancellation: CancellationToken::new(),
+                    packet_frames: 1,
+                },
+                policy,
+                0,
+            )
+            .unwrap()
+            .admission
+        };
+        let short = prepare(&quick, policy);
+        let large = prepare(&long, policy);
+        let exact =
+            short.predicted_peak_bytes + large.predicted_peak_bytes - policy.weights_resident_bytes;
+        assert!(
+            large.predicted_peak_bytes
+                > policy.weights_resident_bytes + (exact - policy.weights_resident_bytes) / 2
+        );
+        let bounded = ftts_core::admission::AdmissionPolicy {
+            budget_bytes: exact,
+            ..policy
+        };
+        assert!(
+            admit_batch_plans([&prepare(&quick, bounded), &prepare(&long, bounded)], exact).is_ok()
+        );
+    }
+
+    #[test]
+    fn batch_preflight_rejects_invalid_voice_and_cadence_before_tokenization() {
+        let tokenizer = batch_test_tokenizer();
+        let target = SynthesisRequest::new("unavailable");
+        let malformed = [
+            VoiceConditioning::XVector(vec![0.0; TALKER_HIDDEN - 1]),
+            VoiceConditioning::XVector(vec![f32::NAN; TALKER_HIDDEN]),
+            VoiceConditioning::Icl {
+                transcript: " ".into(),
+                codec_codes: vec![0; 16],
+                embedding: vec![0.0; TALKER_HIDDEN],
+            },
+            VoiceConditioning::Icl {
+                transcript: "a".into(),
+                codec_codes: vec![],
+                embedding: vec![0.0; TALKER_HIDDEN],
+            },
+            VoiceConditioning::Icl {
+                transcript: "a".into(),
+                codec_codes: vec![0; 17],
+                embedding: vec![0.0; TALKER_HIDDEN],
+            },
+            VoiceConditioning::Icl {
+                transcript: "a".into(),
+                codec_codes: vec![2048; 16],
+                embedding: vec![0.0; TALKER_HIDDEN],
+            },
+            VoiceConditioning::Icl {
+                transcript: "a".into(),
+                codec_codes: vec![0; 376 * 16],
+                embedding: vec![0.0; TALKER_HIDDEN],
+            },
+        ];
+        for voice in &malformed {
+            let error = prepare_batch_text(
+                &tokenizer,
+                &BatchSynthesisRequest {
+                    request: &target,
+                    voice,
+                    seed: 0,
+                    cancellation: CancellationToken::new(),
+                    packet_frames: 1,
+                },
+                batch_test_policy(),
+                0,
+            )
+            .err()
+            .unwrap();
+            assert!(matches!(error, FttsError::Input(_)));
+            assert!(!error.to_string().contains("text preparation"), "{error}");
+        }
+        let voice = VoiceConditioning::XVector(vec![0.0; TALKER_HIDDEN]);
+        for packet_frames in [0, MAX_CODEC_PACKET_FRAMES + 1, usize::MAX] {
+            let error = prepare_batch_text(
+                &tokenizer,
+                &BatchSynthesisRequest {
+                    request: &target,
+                    voice: &voice,
+                    seed: 0,
+                    cancellation: CancellationToken::new(),
+                    packet_frames,
+                },
+                batch_test_policy(),
+                0,
+            )
+            .err()
+            .unwrap();
+            assert!(!error.to_string().contains("text preparation"), "{error}");
+        }
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let error = prepare_batch_text(
+            &tokenizer,
+            &BatchSynthesisRequest {
+                request: &target,
+                voice: &malformed[0],
+                seed: 0,
+                cancellation: cancelled,
+                packet_frames: 0,
+            },
+            batch_test_policy(),
+            0,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(error, FttsError::Cancelled(_)));
+    }
+
+    #[test]
+    fn batch_configuration_rejects_excess_work_before_model_setup() {
+        use ftts_core::batching::{BatchSchedulerConfig, BatchingPolicy};
+        let config = BatchSchedulerConfig {
+            max_admitted_streams: 2,
+            ..Default::default()
+        };
+        assert!(validate_batch_config(0, config).is_ok());
+        assert!(validate_batch_config(2, config).is_ok());
+        assert!(validate_batch_config(3, config).is_err());
+        assert!(
+            validate_batch_config(
+                0,
+                BatchSchedulerConfig {
+                    max_admitted_streams: 0,
+                    ..config
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            validate_batch_config(
+                1,
+                BatchSchedulerConfig {
+                    policy: BatchingPolicy::Throughput {
+                        max_batch_size: 0,
+                        queue_delay: Duration::ZERO
+                    },
+                    ..config
+                }
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn native_icl_requires_a_usable_reference_and_matching_duration_before_encoding() {
