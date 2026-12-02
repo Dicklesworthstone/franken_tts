@@ -890,9 +890,9 @@ struct EnrollArgs {
     #[arg(long, value_enum, default_value_t = EnrollMode::Auto)]
     mode: EnrollMode,
 
-    /// Enroll the best six-second excerpt. If none
-    /// qualifies in a longer recording, try three-second excerpts.
-    /// Short recordings and recordings without a suitable window use the whole file.
+    /// Prefer a six-second excerpt or a complete clean short take. Try a
+    /// three-second excerpt if the short take is severely clipped or no
+    /// six-second window qualifies. Otherwise fall back to the full recording.
     /// Pair with --transcribe and --transcript-verifier for QUALITY conditioning.
     /// Preview the candidates with `ftts voice segments REFERENCE_AUDIO`.
     #[arg(long, conflicts_with_all = ["transcript_text", "transcript_file"])]

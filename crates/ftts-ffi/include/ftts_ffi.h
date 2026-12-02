@@ -218,9 +218,10 @@ int32_t ftts_synthesize_voice_streaming(
 
 /* Selects a reference for transcript-free enrollment using the same signal ranking
  * as ftts enroll --select-segment. Pass raw mono 24 kHz PCM before any cleanup.
- * On success, [out_start, out_end) is a six-second excerpt in sample coordinates,
- * or [0, len) if the take is short or no suitable excerpt exists. No model is
- * required. Both output slots must be writable, distinct and disjoint from pcm.
+ * On success, [out_start, out_end) is the selected interval in samples. The
+ * selector prefers six seconds, can salvage a three-second excerpt, and retains
+ * the whole take when appropriate. Both output slots must be writable, distinct
+ * and disjoint from pcm. No model is required.
  * Returns 0 on success. On error, discard the outputs and read the last error. */
 int32_t ftts_select_reference_segment(const float *pcm, size_t len,
                                       size_t *out_start, size_t *out_end);

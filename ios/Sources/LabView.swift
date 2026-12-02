@@ -3825,8 +3825,8 @@ struct EnrollmentSheet: View {
                     .disabled(model.isEnrolling || model.recorder.isRecording)
                     .accessibilityIdentifier("enrollment-name")
                 Toggle(isOn: $selectExcerpt) {
-                    Text("Select a six-second reference excerpt")
-                    Text("Ranks speech coverage, noise and clipping. Uses the full recording if no suitable excerpt is found.")
+                    Text("Select a reference excerpt")
+                    Text("Looks for six seconds of clear speech and can use a three-second excerpt. Keeps the full recording when no excerpt qualifies.")
                         .font(.caption)
                 }
                 .disabled(model.isEnrolling || model.recorder.isRecording)

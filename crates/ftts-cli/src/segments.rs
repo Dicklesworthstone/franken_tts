@@ -10,16 +10,24 @@ const WINDOW: usize = 6 * RATE;
 const HOP: usize = WINDOW / 2;
 
 const SHORT_WINDOW: usize = 3 * RATE;
+const MAX_RAIL_FRACTION: f64 = 0.02;
 
 fn at_rail(sample: f32) -> bool {
     sample.abs() >= 0.985
 }
 
-/// Prefer six-second candidates. For longer sources with no eligible six-second
-/// candidate, search for clean three-second excerpts before using the whole recording.
+/// Prefer six-second candidates or a whole clean short take. When the full
+/// short take is severely clipped, try to salvage a clean three-second excerpt.
 pub fn ranked(pcm: &[f32]) -> Vec<ReferenceSegment> {
-    if pcm.len() <= WINDOW {
+    if pcm.len() <= SHORT_WINDOW {
         return Vec::new();
+    }
+    if pcm.len() <= WINDOW {
+        let rail_count = pcm.iter().filter(|s| at_rail(**s)).count();
+        if (rail_count as f64) < pcm.len() as f64 * MAX_RAIL_FRACTION {
+            return Vec::new();
+        }
+        return rank_windows(pcm, SHORT_WINDOW, short_starts(pcm));
     }
     let last_start = pcm.len() - WINDOW;
     let long = rank_windows(
@@ -77,7 +85,7 @@ fn rank_windows(
         let rails = clip.iter().filter(|s| at_rail(**s)).count();
         // 2% full-scale samples is a severely distorted excerpt. Even a
         // mildly clipped window should lose to otherwise equivalent clean speech.
-        let rail_penalty = (rails as f64 / window as f64 / 0.02).min(1.0);
+        let rail_penalty = (rails as f64 / window as f64 / MAX_RAIL_FRACTION).min(1.0);
         if rail_penalty >= 1.0 {
             continue;
         }
@@ -159,20 +167,21 @@ mod tests {
 
     #[test]
     fn clean_three_second_take_between_clipped_regions_survives_off_grid() {
-        let mut pcm = vec![1.0; 12 * RATE];
-        let start = 3 * RATE + 2047;
-        for (i, sample) in pcm[start..start + SHORT_WINDOW].iter_mut().enumerate() {
-            *sample = if i % RATE < RATE * 4 / 5 {
-                (i as f32 * 0.04).sin() * 0.3
-            } else {
-                0.0
-            };
+        for (seconds, start) in [(12, 3 * RATE + 2047), (6, RATE + 2047), (4, 2047)] {
+            let mut pcm = vec![1.0; seconds * RATE];
+            for (i, sample) in pcm[start..start + SHORT_WINDOW].iter_mut().enumerate() {
+                *sample = if i % RATE < RATE * 4 / 5 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                };
+            }
+            let selected = ranked(&pcm);
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].start_sample, start as u64);
+            assert_eq!(selected[0].end_sample, (start + SHORT_WINDOW) as u64);
+            assert!(selected[0].score_bps > 0);
         }
-        let selected = ranked(&pcm);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].start_sample, start as u64);
-        assert_eq!(selected[0].end_sample, (start + SHORT_WINDOW) as u64);
-        assert!(selected[0].score_bps > 0);
     }
 
     #[test]
@@ -202,6 +211,17 @@ mod tests {
     #[test]
     fn short_and_silent_references_use_the_whole_recording() {
         assert!(ranked(&[0.5; 200]).is_empty());
+        let clean_take: Vec<_> = (0..WINDOW)
+            .map(|i| {
+                if i % RATE < RATE * 4 / 5 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        assert!(ranked(&clean_take).is_empty());
+        assert!(ranked(&vec![1.0; WINDOW]).is_empty());
         assert!(ranked(&vec![0.0; WINDOW + HOP + 1]).is_empty());
     }
 }

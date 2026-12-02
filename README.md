@@ -457,9 +457,11 @@ ftts say "Your own test sentence." --voice auditions/candidate-2.ftvoice -o chos
 
 `voice audition` accepts local WAV/FLAC and offers up to three disjoint, signal-ranked
 excerpts. It independently enrolls each candidate and synthesizes the same fixed English
-probe with the same seed, reusing one loaded synthesis model. Short recordings or recordings
-with no eligible excerpt use the whole recording. On longer recordings, the selector
-tries three-second excerpts when every six-second window fails the signal checks. Each completed candidate produces
+probe with the same seed, reusing one loaded synthesis model. The selector preserves
+clean takes up to six seconds long. It tries three-second excerpts when a shorter
+take has severe clipping or every six-second window of a longer recording fails
+the signal checks. Discovery falls back to the whole recording when no excerpt
+qualifies. Each completed candidate produces
 a QUICK `.ftvoice` pack and `candidate-N.audition.wav`; `auditions.json` records source hashes,
 intervals, signal scores and artifact hashes. Listen to choose: signal scores are not a
 calibrated identity or naturalness ranking, and speaker separation is not performed.

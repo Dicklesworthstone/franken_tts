@@ -1717,8 +1717,9 @@ pub unsafe extern "C" fn ftts_denoise(
     })
 }
 
-/// Selects the CLI's highest-ranked six-second reference excerpt before enrollment.
-/// Short takes and takes without a suitable candidate retain the full sample range.
+/// Selects the CLI's highest-ranked reference excerpt before enrollment. The
+/// selector prefers six seconds and can recover a clean three-second interval
+/// from a clipped short take. Clean short takes retain the full sample range.
 ///
 /// # Safety
 /// `pcm` must be readable for `len` mono 24 kHz f32 samples; the two output slots
