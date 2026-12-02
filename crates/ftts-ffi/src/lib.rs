@@ -415,8 +415,8 @@ impl FttsVoice {
                 ));
             }
             let mut embedding = Vec::with_capacity(SPEAKER_WIDTH);
-            for (index, chunk) in bytes.chunks_exact(4).enumerate() {
-                let value = f32::from_le_bytes(chunk.try_into().expect("four-byte chunk"));
+            for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let value = f32::from_le_bytes(*chunk);
                 if !value.is_finite() {
                     return Err(format!(
                         "speaker vector contains a non-finite value at index {index}"

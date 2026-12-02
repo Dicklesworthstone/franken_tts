@@ -1351,9 +1351,15 @@ impl DraftVerification {
     }
 
     /// The strict/greedy verifier ids, one per residual depth.
-    #[must_use]
-    pub fn greedy_codes(&self) -> Vec<usize> {
-        self.logits.iter().map(|row| argmax(row)).collect()
+    ///
+    /// # Errors
+    ///
+    /// Invalid or fully masked rows fail instead of manufacturing a valid codec id.
+    pub fn greedy_codes(&self) -> Result<Vec<usize>, crate::sampler::SamplerError> {
+        self.logits
+            .iter()
+            .map(|row| crate::sampler::greedy_microdecoder(row))
+            .collect()
     }
 
     /// Number of leading draft ids accepted by strict greedy verification.
@@ -1362,21 +1368,31 @@ impl DraftVerification {
     /// depth. A mismatch invalidates the entire remaining suffix because its causal context has
     /// changed.
     ///
+    /// # Errors
+    ///
+    /// Refuses invalid or fully masked logits in the accepted prefix or first rejected
+    /// position. Later rows belong to the discarded draft context and are not inspected.
+    ///
     /// # Panics
     ///
     /// Panics unless `drafted_codes` contains all 15 residual ids.
-    #[must_use]
-    pub fn accepted_greedy_prefix_len(&self, drafted_codes: &[usize]) -> usize {
+    pub fn accepted_greedy_prefix_len(
+        &self,
+        drafted_codes: &[usize],
+    ) -> Result<usize, crate::sampler::SamplerError> {
         assert_eq!(
             drafted_codes.len(),
             RESIDUAL_DEPTHS,
             "expected {RESIDUAL_DEPTHS} drafted residual codes"
         );
-        self.logits
-            .iter()
-            .zip(drafted_codes)
-            .take_while(|(logits, drafted)| argmax(logits) == **drafted)
-            .count()
+        for (depth, (logits, drafted)) in self.logits.iter().zip(drafted_codes).enumerate() {
+            if crate::sampler::greedy_microdecoder(logits)? != *drafted {
+                // A rejected prefix changes the suffix's causal context. Its later
+                // rows cannot either accept a token or fail the authoritative repair.
+                return Ok(depth);
+            }
+        }
+        Ok(self.logits.len())
     }
 }
 
@@ -1550,68 +1566,114 @@ impl FrankenMtpDrafter {
         FttsDraft::new(header, tensors)
     }
 
-    /// Reconstructs a `FrankenMtpDrafter` from a validated `.fttsdraft` container.
+    /// Reconstructs this transition drafter for the caller's exact base model.
+    ///
+    /// Container integrity does not establish executable state: the record ids,
+    /// hash-bucket positions and previous-frame metadata are validated here too.
+    /// The same checks protect directly constructed public `FttsDraft` values.
+    ///
+    /// # Errors
+    ///
+    /// Rejects disabled or incompatible artifacts, other drafter families, malformed
+    /// transition tensors and any residual id outside the pinned vocabulary.
     pub fn from_draft_artifact(
         artifact: &ftts_artifacts::fttsdraft::FttsDraft,
+        base_model_hash: &str,
     ) -> Result<Self, ftts_artifacts::fttsdraft::DraftError> {
-        use ftts_artifacts::fttsdraft::DraftError;
+        use ftts_artifacts::fttsdraft::{CURRENT_ENGINE_ABI_VERSION, DraftError, DrafterType};
+
+        artifact.verify_compatibility(base_model_hash, CURRENT_ENGINE_ABI_VERSION)?;
+        if artifact.header.drafter_type != DrafterType::DistilledMtp
+            || artifact
+                .header
+                .metadata
+                .get("drafter_family")
+                .map(String::as_str)
+                != Some("frankenmtp_v1_transition_sketch")
+            || !(1..=RESIDUAL_DEPTHS as u32).eq(artifact.header.target_layers.iter().copied())
+        {
+            return Err(DraftError::CorruptHeader(
+                "expected the FrankenMTP v1 transition sketch over residual depths 1..=15".into(),
+            ));
+        }
+        if artifact.tensors.len() != 1 {
+            return Err(DraftError::CorruptHeader(
+                "transition sketch requires exactly one transition_buckets tensor".into(),
+            ));
+        }
 
         let tensor = artifact
             .tensors
             .get("transition_buckets")
             .ok_or_else(|| DraftError::CorruptHeader("missing transition_buckets tensor".into()))?;
 
-        if tensor.rows != RESIDUAL_DEPTHS || tensor.cols != TRANSITION_BUCKETS * 8 {
+        if tensor.name != "transition_buckets"
+            || tensor.rows != RESIDUAL_DEPTHS
+            || tensor.cols != TRANSITION_BUCKETS * 8
+            || tensor.data.len() != RESIDUAL_DEPTHS * TRANSITION_BUCKETS * 8
+            || tensor.scales.len() != RESIDUAL_DEPTHS
+            || tensor.scales.iter().any(|scale| *scale != 1.0)
+        {
             return Err(DraftError::CorruptHeader(
-                "invalid transition_buckets shape".into(),
+                "invalid transition_buckets name, shape, byte count or unit scales".into(),
             ));
         }
 
         let mut transitions = [[TransitionBucket::EMPTY; TRANSITION_BUCKETS]; RESIDUAL_DEPTHS];
-        let bytes: Vec<u8> = tensor.data.iter().map(|&b| b as u8).collect();
 
         for (depth, depth_transitions) in transitions.iter_mut().enumerate() {
             let row_offset = depth * TRANSITION_BUCKETS * 8;
             for (bucket_idx, bucket) in depth_transitions.iter_mut().enumerate() {
                 let offset = row_offset + bucket_idx * 8;
-                let source = u16::from_le_bytes(
-                    bytes[offset..offset + 2]
-                        .try_into()
-                        .map_err(|_| DraftError::CorruptHeader("invalid bucket source".into()))?,
-                );
-                let target = u16::from_le_bytes(
-                    bytes[offset + 2..offset + 4]
-                        .try_into()
-                        .map_err(|_| DraftError::CorruptHeader("invalid bucket target".into()))?,
-                );
-                let count = u32::from_le_bytes(
-                    bytes[offset + 4..offset + 8]
-                        .try_into()
-                        .map_err(|_| DraftError::CorruptHeader("invalid bucket count".into()))?,
-                );
-
-                *bucket = TransitionBucket {
-                    source,
-                    target,
-                    count,
+                // The exact payload size above proves every eight-byte record is
+                // present. These i8 values carry opaque bytes, not quantized weights.
+                let bytes: [u8; 8] = std::array::from_fn(|i| tensor.data[offset + i] as u8);
+                let decoded = TransitionBucket {
+                    source: u16::from_le_bytes([bytes[0], bytes[1]]),
+                    target: u16::from_le_bytes([bytes[2], bytes[3]]),
+                    count: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
                 };
+                // A learned bucket may retain valid ids after its count decays to
+                // zero. Only a never-used bucket carries the paired sentinel ids.
+                if decoded != TransitionBucket::EMPTY
+                    && (usize::from(decoded.source) >= RESIDUAL_VOCAB
+                        || usize::from(decoded.target) >= RESIDUAL_VOCAB
+                        || usize::from(decoded.source) % TRANSITION_BUCKETS != bucket_idx)
+                {
+                    return Err(DraftError::CorruptHeader(format!(
+                        "invalid transition at residual depth {} bucket {bucket_idx}: source {}, target {}, count {}",
+                        depth + 1,
+                        decoded.source,
+                        decoded.target,
+                        decoded.count
+                    )));
+                }
+                *bucket = decoded;
             }
         }
 
-        let previous_frame = artifact
-            .header
-            .metadata
-            .get("previous_frame")
-            .and_then(|s| {
-                let parts: Vec<usize> = s.split(',').filter_map(|p| p.parse().ok()).collect();
-                if parts.len() == RESIDUAL_DEPTHS {
-                    let mut arr = [0usize; RESIDUAL_DEPTHS];
-                    arr.copy_from_slice(&parts);
-                    Some(arr)
-                } else {
-                    None
-                }
-            });
+        let previous_frame = if let Some(text) = artifact.header.metadata.get("previous_frame") {
+            let mut fields = text.split(',');
+            let mut frame = [0; RESIDUAL_DEPTHS];
+            for (depth, code) in frame.iter_mut().enumerate() {
+                *code = fields
+                    .next()
+                    .and_then(|field| field.parse::<usize>().ok())
+                    .filter(|value| *value < RESIDUAL_VOCAB)
+                    .ok_or_else(|| DraftError::CorruptHeader(format!(
+                        "previous_frame needs exactly 15 residual ids in 0..{RESIDUAL_VOCAB}; invalid depth {}",
+                        depth + 1
+                    )))?;
+            }
+            if fields.next().is_some() {
+                return Err(DraftError::CorruptHeader(
+                    "previous_frame contains more than 15 residual ids".into(),
+                ));
+            }
+            Some(frame)
+        } else {
+            None
+        };
 
         Ok(Self {
             previous_frame,
@@ -1661,10 +1723,14 @@ pub struct GreedySpeculativeFrame {
 /// (`frankentts-k-oq19-sampled-rule-w4q`) before speculation can reach the shipping path — and a
 /// viable drafter: the in-tree [`FrankenMtpDrafter`] measured ~0.01 mean per-depth acceptance
 /// under production sampling (`local-frankenmtp-sampled-drafter-v1`,
-/// `docs/NEGATIVE_EVIDENCE.md`). Until both exist this function has no non-test caller, and the
-/// plan's microdecoder traffic reduction (body read once, ≈79 MB, instead of 15×, ≈1.18 GB) is
-/// realized in NO shipped configuration — treat any claim otherwise as counterfeit.
-#[must_use]
+/// `docs/NEGATIVE_EVIDENCE.md`). The native generator exposes this through the opt-in
+/// `FTTS_SPEC_MTP` greedy route; this does not establish a production-sampling speedup.
+///
+/// # Errors
+///
+/// Invalid verifier logits trigger authoritative sequential repair. Invalid or fully
+/// masked repair logits return an error with empty frame KV and an unchanged drafter;
+/// no partial or stale codec codes are returned.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_frame_greedy_speculative(
     config: &MicrodecoderConfig,
@@ -1675,7 +1741,8 @@ pub fn decode_frame_greedy_speculative(
     drafter: &mut FrankenMtpDrafter,
     talker_hidden: &[f32],
     primary_code: usize,
-) -> GreedySpeculativeFrame {
+) -> Result<GreedySpeculativeFrame, crate::sampler::SamplerError> {
+    state.reset();
     let drafted_codes = drafter.draft();
 
     // Verification and repair MUST run the same numerics. Verifying a draft under int8 and then
@@ -1701,7 +1768,12 @@ pub fn decode_frame_greedy_speculative(
             &drafted_codes,
         ),
     };
-    let accepted_prefix_len = verification.accepted_greedy_prefix_len(&drafted_codes);
+    // An invalid verifier row cannot authorize any output. Repair through the
+    // checked sequential path, which remains authoritative even when a discarded
+    // draft prefix encountered invalid numerical state.
+    let accepted_prefix_len = verification
+        .accepted_greedy_prefix_len(&drafted_codes)
+        .unwrap_or(0);
     // Postcondition, uniform across BOTH exits: `state` leaves this function EMPTY. The
     // verifier used its own per-layer caches, so on a full accept the caller's state would
     // otherwise keep the previous frame's entries; and if the repair path left the frame's
@@ -1713,6 +1785,14 @@ pub fn decode_frame_greedy_speculative(
         state.reset();
         (drafted_codes, false)
     } else {
+        let mut failure = None;
+        let select = |logits: &[f32]| match crate::sampler::greedy_microdecoder(logits) {
+            Ok(code) => code,
+            Err(error) => {
+                failure.get_or_insert(error);
+                0
+            }
+        };
         let sequential = match route {
             Some(route) => decode_frame_with_selector_q8(
                 config,
@@ -1722,12 +1802,23 @@ pub fn decode_frame_greedy_speculative(
                 state,
                 talker_hidden,
                 primary_code,
-                argmax,
+                select,
             ),
-            None => decode_frame_greedy(config, rope, weights, state, talker_hidden, primary_code),
+            None => decode_frame_with_selector(
+                config,
+                rope,
+                weights,
+                state,
+                talker_hidden,
+                primary_code,
+                select,
+            ),
         };
         // Discard the repair pass's cached positions so both exits agree (see above).
         state.reset();
+        if let Some(error) = failure {
+            return Err(error);
+        }
         (
             sequential
                 .try_into()
@@ -1742,12 +1833,12 @@ pub fn decode_frame_greedy_speculative(
             accepted_prefix_len == RESIDUAL_DEPTHS
         );
     }
-    GreedySpeculativeFrame {
+    Ok(GreedySpeculativeFrame {
         drafted_codes,
         codes,
         accepted_prefix_len,
         repaired,
-    }
+    })
 }
 
 /// Reads one row of a row-major `[vocab, hidden]` embedding table.
@@ -2672,6 +2763,8 @@ impl ResidualCodeScratch {
 
     /// Decodes one frame using strict-greedy FrankenMTP speculation into `codes_out`,
     /// reusing the scratch state and buffers.
+    /// On invalid residual logits the output is cleared, frame KV is reset, and the
+    /// drafter retains only its previously completed frames.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_frame_greedy_speculative(
         &mut self,
@@ -2683,7 +2776,8 @@ impl ResidualCodeScratch {
         talker_hidden: &[f32],
         primary_code: usize,
         codes_out: &mut Vec<usize>,
-    ) -> GreedySpeculativeFrame {
+    ) -> Result<GreedySpeculativeFrame, crate::sampler::SamplerError> {
+        codes_out.clear();
         let result = decode_frame_greedy_speculative(
             config,
             rope,
@@ -2693,10 +2787,9 @@ impl ResidualCodeScratch {
             drafter,
             talker_hidden,
             primary_code,
-        );
-        codes_out.clear();
+        )?;
         codes_out.extend_from_slice(&result.codes);
-        result
+        Ok(result)
     }
 }
 
@@ -3344,9 +3437,9 @@ mod tests {
         let verified =
             verify_frame_draft(&config, &rope, &weights, &talker_hidden, 19, &sequential);
 
-        assert_eq!(verified.greedy_codes(), sequential);
+        assert_eq!(verified.greedy_codes().unwrap(), sequential);
         assert_eq!(
-            verified.accepted_greedy_prefix_len(&sequential),
+            verified.accepted_greedy_prefix_len(&sequential).unwrap(),
             RESIDUAL_DEPTHS,
             "the exact sequential greedy trajectory must be fully accepted"
         );
@@ -3370,10 +3463,107 @@ mod tests {
         mismatched[FIRST_MISMATCH] = (mismatched[FIRST_MISMATCH] + 1) % RESIDUAL_VOCAB;
 
         assert_eq!(
-            verified.accepted_greedy_prefix_len(&mismatched),
+            verified.accepted_greedy_prefix_len(&mismatched).unwrap(),
             FIRST_MISMATCH,
             "a rejected id must invalidate its causal suffix rather than being accepted out of order"
         );
+    }
+
+    #[test]
+    fn verifier_checks_only_the_authoritative_prefix_and_refuses_invalid_rows() {
+        let mut verified = DraftVerification {
+            logits: vec![vec![0.0; RESIDUAL_VOCAB]; RESIDUAL_DEPTHS],
+        };
+        let mut draft = [0; RESIDUAL_DEPTHS];
+        draft[3] = 1;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            verified.logits[6].fill(bad);
+            assert_eq!(
+                verified.accepted_greedy_prefix_len(&draft),
+                Ok(3),
+                "the invalid stale suffix cannot replace authoritative sequential repair"
+            );
+            assert!(verified.greedy_codes().is_err());
+            assert!(
+                verified
+                    .accepted_greedy_prefix_len(&[0; RESIDUAL_DEPTHS])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn speculative_failure_clears_output_and_kv_without_observing_partial_codes() {
+        let config = tiny();
+        let rope = RopeTable::new(&config);
+        let bundle = TestBundle::new(&config);
+        let (layers, embeddings, heads) = bundle.views();
+        let weights = bundle.weights(&layers, &embeddings, &heads);
+        let mut broken_heads = heads.clone();
+        let mut broken_head = heads[7].to_vec();
+        broken_head[0] = f32::NAN;
+        broken_heads[7] = &broken_head;
+        let malformed = bundle.weights(&layers, &embeddings, &broken_heads);
+        let hidden = weights_of(config.hidden_size, 39);
+        let mut scratch = ResidualCodeScratch::new(&config);
+        let mut output = Vec::new();
+        scratch.decode_frame_into(
+            &config,
+            &rope,
+            &weights,
+            None,
+            &hidden,
+            17,
+            argmax,
+            &mut output,
+        );
+        let expected: [usize; RESIDUAL_DEPTHS] = output.as_slice().try_into().unwrap();
+        let mut drafter = FrankenMtpDrafter::new();
+        drafter.observe(&expected);
+        let before = drafter.clone();
+        assert!(
+            scratch
+                .decode_frame_greedy_speculative(
+                    &config,
+                    &rope,
+                    &malformed,
+                    None,
+                    &mut drafter,
+                    &hidden,
+                    17,
+                    &mut output,
+                )
+                .is_err()
+        );
+        assert!(
+            output.is_empty(),
+            "neither previous nor partial frame codes may escape"
+        );
+        assert_eq!(
+            drafter, before,
+            "a failed frame must not train the transition model"
+        );
+        for layer in 0..config.num_layers {
+            assert!(
+                scratch.state.is_empty(layer),
+                "layer {layer} kept failed frame KV"
+            );
+        }
+        let recovered = scratch
+            .decode_frame_greedy_speculative(
+                &config,
+                &rope,
+                &weights,
+                None,
+                &mut drafter,
+                &hidden,
+                17,
+                &mut output,
+            )
+            .unwrap();
+        assert_eq!(recovered.codes, expected);
+        assert_eq!(output, expected);
+        assert!(!recovered.repaired);
     }
 
     #[test]
@@ -3427,7 +3617,8 @@ mod tests {
             &mut drafter,
             &talker_hidden,
             31,
-        );
+        )
+        .unwrap();
 
         assert_eq!(result.drafted_codes, sequential);
         assert_eq!(result.accepted_prefix_len, RESIDUAL_DEPTHS);
@@ -3470,7 +3661,8 @@ mod tests {
             &mut drafter,
             &talker_hidden,
             41,
-        );
+        )
+        .unwrap();
 
         assert_eq!(result.drafted_codes, stale_draft);
         assert_eq!(result.accepted_prefix_len, FIRST_MISMATCH);
@@ -3838,7 +4030,8 @@ mod tests {
                             drafter,
                             &talker_hidden,
                             primary_code,
-                        );
+                        )
+                        .unwrap();
                         assert_eq!(
                             result.codes.to_vec(),
                             expected,
@@ -4063,14 +4256,14 @@ mod tests {
                     &sequential,
                 );
                 assert_eq!(
-                    verified.greedy_codes(),
+                    verified.greedy_codes().unwrap(),
                     sequential,
                     "tier {} seed {seed}: verifier rows must reproduce the sequential q8 \
                      trajectory",
                     tier.as_str()
                 );
                 assert_eq!(
-                    verified.accepted_greedy_prefix_len(&sequential),
+                    verified.accepted_greedy_prefix_len(&sequential).unwrap(),
                     RESIDUAL_DEPTHS,
                     "tier {} seed {seed}: the exact sequential q8 greedy draft must be fully \
                      accepted",
@@ -4860,7 +5053,8 @@ mod tests {
                 &mut drafter,
                 &talker_hidden,
                 primary_code,
-            );
+            )
+            .unwrap();
 
             total_tokens += RESIDUAL_DEPTHS;
             accepted_tokens += result.accepted_prefix_len;
@@ -4906,8 +5100,11 @@ mod tests {
             .expect("verify compatibility");
 
         // 4. Reconstruct drafter
-        let reconstructed = FrankenMtpDrafter::from_draft_artifact(&decoded_artifact)
-            .expect("reconstruct from artifact");
+        let reconstructed = FrankenMtpDrafter::from_draft_artifact(
+            &decoded_artifact,
+            "base_model_sha256_hash_12345",
+        )
+        .expect("reconstruct from artifact");
 
         // 5. Verify identical drafting behavior
         let draft2 = reconstructed.draft();
@@ -4916,5 +5113,157 @@ mod tests {
             "draft predictions must be 100% identical after ABI roundtrip"
         );
         assert_eq!(original, reconstructed, "state must be identical");
+    }
+
+    #[test]
+    fn frankenmtp_loader_enforces_model_compatibility_and_drafter_family() {
+        use ftts_artifacts::fttsdraft::{CURRENT_ENGINE_ABI_VERSION, DraftError, DrafterType};
+
+        let artifact = FrankenMtpDrafter::new().to_draft_artifact("model-a");
+        assert!(FrankenMtpDrafter::from_draft_artifact(&artifact, "model-a").is_ok());
+        assert!(matches!(
+            FrankenMtpDrafter::from_draft_artifact(&artifact, "model-b"),
+            Err(DraftError::IncompatibleBaseModel { .. })
+        ));
+        let mut disabled = artifact.clone();
+        disabled.header.is_kill_switched = true;
+        assert!(matches!(
+            FrankenMtpDrafter::from_draft_artifact(&disabled, "model-a"),
+            Err(DraftError::KillSwitched(_))
+        ));
+        let mut newer = artifact.clone();
+        newer.header.engine_abi_version = CURRENT_ENGINE_ABI_VERSION + 1;
+        assert!(matches!(
+            FrankenMtpDrafter::from_draft_artifact(&newer, "model-a"),
+            Err(DraftError::IncompatibleAbiVersion { .. })
+        ));
+        for invalid_header in 0..3 {
+            let mut invalid = artifact.clone();
+            match invalid_header {
+                0 => invalid.header.drafter_type = DrafterType::ParallelHeads,
+                1 => {
+                    invalid.header.metadata.remove("drafter_family");
+                }
+                _ => invalid.header.target_layers.swap(0, 1),
+            }
+            assert!(matches!(
+                FrankenMtpDrafter::from_draft_artifact(&invalid, "model-a"),
+                Err(DraftError::CorruptHeader(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn frankenmtp_loader_rejects_malformed_public_tensors_without_panicking() {
+        let artifact = FrankenMtpDrafter::new().to_draft_artifact("model");
+        let payload_len = RESIDUAL_DEPTHS * TRANSITION_BUCKETS * 8;
+        for length in [0, 1, 7, payload_len - 1, payload_len + 1] {
+            let mut malformed = artifact.clone();
+            malformed
+                .tensors
+                .get_mut("transition_buckets")
+                .unwrap()
+                .data
+                .resize(length, 0);
+            assert!(FrankenMtpDrafter::from_draft_artifact(&malformed, "model").is_err());
+        }
+        for defect in 0..6 {
+            let mut malformed = artifact.clone();
+            let tensor = malformed.tensors.get_mut("transition_buckets").unwrap();
+            match defect {
+                0 => tensor.name = "another_tensor".into(),
+                1 => tensor.rows -= 1,
+                2 => tensor.cols -= 1,
+                3 => {
+                    tensor.scales.pop();
+                }
+                4 => tensor.scales[0] = 2.0,
+                _ => tensor.scales[0] = f32::NAN,
+            }
+            assert!(FrankenMtpDrafter::from_draft_artifact(&malformed, "model").is_err());
+        }
+    }
+
+    #[test]
+    fn frankenmtp_loader_validates_transition_records_after_container_integrity() {
+        use ftts_artifacts::fttsdraft::FttsDraft;
+
+        let cases = [
+            (RESIDUAL_VOCAB as u16, 1, 1, false),
+            (5, RESIDUAL_VOCAB as u16, 1, false),
+            (6, 1, 1, false), // Source belongs to a different hash bucket.
+            (u16::MAX, u16::MAX, 1, false),
+            (u16::MAX, 5, 0, false),
+            (5, u16::MAX, 0, false),
+            (5, 99, 0, true),        // A learned counter may decay to zero.
+            (5, 99, u32::MAX, true), // Counts saturate during observation.
+        ];
+        for (source, target, count, valid) in cases {
+            let mut artifact = FrankenMtpDrafter::new().to_draft_artifact("model");
+            let tensor = artifact.tensors.get_mut("transition_buckets").unwrap();
+            let offset = (3 * TRANSITION_BUCKETS + 5) * 8;
+            for (byte, value) in tensor.data[offset..offset + 8].iter_mut().zip(
+                source
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(target.to_le_bytes())
+                    .chain(count.to_le_bytes()),
+            ) {
+                *byte = value as i8;
+            }
+            let decoded = FttsDraft::decode(&artifact.encode().unwrap()).unwrap();
+            let restored = FrankenMtpDrafter::from_draft_artifact(&decoded, "model");
+            assert_eq!(
+                restored.is_ok(),
+                valid,
+                "source={source} target={target} count={count}"
+            );
+            if let Ok(restored) = restored {
+                assert_eq!(
+                    restored.transitions[3][5],
+                    TransitionBucket {
+                        source,
+                        target,
+                        count
+                    }
+                );
+                assert!(restored.draft().iter().all(|code| *code < RESIDUAL_VOCAB));
+            }
+        }
+    }
+
+    #[test]
+    fn frankenmtp_loader_requires_exact_previous_frame_instead_of_dropping_fields() {
+        use ftts_artifacts::fttsdraft::FttsDraft;
+
+        let valid = ["7"; RESIDUAL_DEPTHS].join(",");
+        let mut bad_id = ["7"; RESIDUAL_DEPTHS];
+        bad_id[7] = "2048";
+        for previous in [
+            String::new(),
+            ["7"; RESIDUAL_DEPTHS - 1].join(","),
+            format!("{valid},7"),
+            format!("{valid},invalid"),
+            format!("invalid,{valid}"),
+            bad_id.join(","),
+        ] {
+            let mut artifact = FrankenMtpDrafter::new().to_draft_artifact("model");
+            artifact
+                .header
+                .metadata
+                .insert("previous_frame".into(), previous.clone());
+            let decoded = FttsDraft::decode(&artifact.encode().unwrap()).unwrap();
+            assert!(
+                FrankenMtpDrafter::from_draft_artifact(&decoded, "model").is_err(),
+                "accepted invalid previous_frame: {previous:?}"
+            );
+        }
+        let mut artifact = FrankenMtpDrafter::new().to_draft_artifact("model");
+        artifact
+            .header
+            .metadata
+            .insert("previous_frame".into(), valid);
+        let restored = FrankenMtpDrafter::from_draft_artifact(&artifact, "model").unwrap();
+        assert_eq!(restored.draft(), [7; RESIDUAL_DEPTHS]);
     }
 }

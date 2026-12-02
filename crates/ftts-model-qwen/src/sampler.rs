@@ -161,10 +161,10 @@ impl QwenSampler {
         logits: &[f32],
         mode: SamplingMode,
     ) -> Result<u32, SamplerError> {
-        ensure_logits("microdecoder", logits, MICRODECODER_VOCAB_SIZE)?;
         match mode {
-            SamplingMode::CanonicalGreedy => Ok(argmax(logits)? as u32),
+            SamplingMode::CanonicalGreedy => Ok(greedy_microdecoder(logits)? as u32),
             SamplingMode::Production => {
+                ensure_logits("microdecoder", logits, MICRODECODER_VOCAB_SIZE)?;
                 self.scores.clear();
                 self.scores.extend_from_slice(logits);
                 self.sample_production()
@@ -326,6 +326,21 @@ impl QwenSampler {
         }
         last.map(|t| t as u32).ok_or(SamplerError::NoCandidate)
     }
+}
+
+/// The checked, zero-RNG residual selector shared by sequential and speculative decode.
+/// Negative infinity is a legal mask; NaN, positive infinity and a fully masked row
+/// are failures. Numeric comparison preserves the sequential decoder's lowest-index
+/// tie rule, including ties between positive and negative zero.
+pub(crate) fn greedy_microdecoder(logits: &[f32]) -> Result<usize, SamplerError> {
+    ensure_logits("microdecoder", logits, MICRODECODER_VOCAB_SIZE)?;
+    let mut best = None;
+    for (index, score) in logits.iter().enumerate() {
+        if score.is_finite() && best.is_none_or(|current| *score > logits[current]) {
+            best = Some(index);
+        }
+    }
+    best.ok_or(SamplerError::NoCandidate)
 }
 
 fn ensure_logits(level: &'static str, logits: &[f32], expected: usize) -> Result<(), SamplerError> {
@@ -750,6 +765,47 @@ mod tests {
             token, 2_047,
             "microdecoder support is its full raw 2048-token head"
         );
+    }
+
+    #[test]
+    fn greedy_microdecoder_preserves_masks_signed_zero_ties_and_rng() {
+        let mut logits = vec![f32::NEG_INFINITY; MICRODECODER_VOCAB_SIZE];
+        logits[7] = -0.0;
+        logits[12] = 0.0;
+        let mut sampler = QwenSampler::seeded(42);
+        let mut untouched = sampler.clone();
+        assert_eq!(
+            sampler.select_microdecoder(&logits, SamplingMode::CanonicalGreedy),
+            Ok(7),
+            "finite equal scores retain the first index regardless of the sign of zero"
+        );
+        assert_eq!(
+            greedy_microdecoder(&logits).unwrap(),
+            crate::microdecoder::argmax(&logits)
+        );
+        assert_eq!(
+            sampler.select_microdecoder(&logits, SamplingMode::Production),
+            untouched.select_microdecoder(&logits, SamplingMode::Production),
+            "a checked greedy selection must not consume a random draw"
+        );
+    }
+
+    #[test]
+    fn greedy_microdecoder_rejects_invalid_and_fully_masked_rows() {
+        let mut logits = vec![0.0; MICRODECODER_VOCAB_SIZE];
+        for bad in [f32::NAN, f32::INFINITY] {
+            logits[17] = bad;
+            assert_eq!(
+                greedy_microdecoder(&logits),
+                Err(SamplerError::NonFiniteLogit { index: 17 })
+            );
+        }
+        logits.fill(f32::NEG_INFINITY);
+        assert_eq!(greedy_microdecoder(&logits), Err(SamplerError::NoCandidate));
+        assert!(matches!(
+            greedy_microdecoder(&logits[..logits.len() - 1]),
+            Err(SamplerError::UnexpectedLogitCount { .. })
+        ));
     }
 
     #[test]

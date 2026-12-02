@@ -14,9 +14,11 @@ use super::{
 };
 use crate::synth::{AUDIBLE_FLOOR, PcmPacketSink, SynthesizedAudio};
 
+pub(crate) type StreamDelivery<'a> = dyn FnMut(&[f32], u8) -> Result<(), FttsError> + 'a;
+
 pub(crate) struct StreamOutput<'a> {
     pub(crate) packet_frames: u8,
-    pub(crate) deliver: &'a mut dyn FnMut(&[f32], u8) -> Result<(), FttsError>,
+    pub(crate) deliver: &'a mut StreamDelivery<'a>,
 }
 
 pub(super) struct PacketWriter<W> {

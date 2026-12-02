@@ -85,7 +85,7 @@ pub(super) fn write_pcm(writer: &mut impl Write, pcm: &[f32]) -> io::Result<()> 
     let mut block = [0u8; 8192];
     for samples in pcm.chunks(block.len() / 4) {
         let bytes = &mut block[..samples.len() * 4];
-        for (dst, sample) in bytes.chunks_exact_mut(4).zip(samples) {
+        for (dst, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
             dst.copy_from_slice(&sample.to_le_bytes());
         }
         writer.write_all(bytes)?;

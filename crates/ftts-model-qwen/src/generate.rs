@@ -1761,17 +1761,11 @@ impl QwenGenerator<'_> {
                     &mut rows,
                     |index, logits| {
                         let (sampler, mode, failure) = &mut samplers[index];
-                        match *mode {
-                            SamplingMode::CanonicalGreedy => microdecoder::argmax(logits),
-                            SamplingMode::Production => {
-                                match sampler.select_microdecoder(logits, SamplingMode::Production)
-                                {
-                                    Ok(code) => code as usize,
-                                    Err(error) => {
-                                        failure.get_or_insert(error);
-                                        0
-                                    }
-                                }
+                        match sampler.select_microdecoder(logits, *mode) {
+                            Ok(code) => code as usize,
+                            Err(error) => {
+                                failure.get_or_insert(error);
+                                0
                             }
                         }
                     },
@@ -1955,16 +1949,11 @@ impl QwenGenerator<'_> {
         // signature is infallible, so the first failure is parked here and re-raised after the
         // frame call returns; the fallback index 0 is never emitted because the error wins.
         let mut sampler_failure: Option<crate::sampler::SamplerError> = None;
-        let select = |logits: &[f32]| match sampling_mode {
-            SamplingMode::CanonicalGreedy => microdecoder::argmax(logits),
-            SamplingMode::Production => {
-                match sampler.select_microdecoder(logits, SamplingMode::Production) {
-                    Ok(code) => code as usize,
-                    Err(error) => {
-                        sampler_failure.get_or_insert(error);
-                        0
-                    }
-                }
+        let select = |logits: &[f32]| match sampler.select_microdecoder(logits, sampling_mode) {
+            Ok(code) => code as usize,
+            Err(error) => {
+                sampler_failure.get_or_insert(error);
+                0
             }
         };
         let quant = self
@@ -1980,16 +1969,19 @@ impl QwenGenerator<'_> {
             && microdecoder::spec_mtp_enabled()
             && !self.mtp_monitor.is_demoted();
         if spec_mtp {
-            let spec_frame = self.microdecoder_scratch.decode_frame_greedy_speculative(
-                &self.microdecoder_config,
-                &self.microdecoder_rope,
-                &self.microdecoder_weights,
-                quant.as_ref(),
-                &mut self.mtp_drafter,
-                &utterance.pending_hidden,
-                primary as usize,
-                &mut self.microdecoder_codes,
-            );
+            let spec_frame = self
+                .microdecoder_scratch
+                .decode_frame_greedy_speculative(
+                    &self.microdecoder_config,
+                    &self.microdecoder_rope,
+                    &self.microdecoder_weights,
+                    quant.as_ref(),
+                    &mut self.mtp_drafter,
+                    &utterance.pending_hidden,
+                    primary as usize,
+                    &mut self.microdecoder_codes,
+                )
+                .map_err(generation_error)?;
             let is_anomaly = spec_frame.accepted_prefix_len == 0;
             self.mtp_monitor.observe(is_anomaly);
         } else {
@@ -3208,9 +3200,8 @@ mod tests {
                                 SamplingMode::CanonicalGreedy
                             },
                         );
-                        // The strict production selector reports the malformed
-                        // head. Greedy's existing infallible selector still
-                        // produces codes, giving one or two healthy survivors.
+                        // Every stream shares a malformed model head. Greedy and
+                        // production must both refuse before publishing a frame.
                         generator.microdecoder_weights.heads = &broken_heads;
                         generator
                             .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
@@ -3221,23 +3212,183 @@ mod tests {
             };
             let mut actual = make();
             let mut expected = make();
-            let failed_kv = actual[0].kv.clone();
+            let failed_kv: Vec<_> = actual
+                .iter()
+                .map(|generator| generator.kv.clone())
+                .collect();
             let singleton: Vec<_> = expected
                 .iter_mut()
                 .map(FrameGenerator::next_frame)
                 .collect();
             let batch = drive_shared_batch(&mut actual);
             assert_eq!(batch, singleton);
-            assert!(batch[0].is_err());
-            assert_eq!(actual[0].kv, failed_kv);
-            assert_eq!(actual[0].timings.frames, 0);
-            assert_eq!(actual[0].timings.batched_talker_frames, 0);
             for (row, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
                 assert_shared_batch_state(actual, expected, "residual sampler failure");
-                if row != 0 {
+                assert!(batch[row].is_err());
+                assert_eq!(actual.kv, failed_kv[row]);
+                assert_eq!(actual.timings.frames, 0);
+                assert_eq!(actual.timings.batched_talker_frames, 0);
+            }
+        }
+        microdecoder::set_spec_mtp_override(None);
+    }
+
+    #[test]
+    fn strict_residual_failures_never_publish_codec_frames_or_train_the_drafter() {
+        let mut weights = TinyWeights::new(0.0);
+        weights.talker_codec_embedding.fill(0.25);
+        for table in &mut weights.micro_residual_embeddings {
+            table.fill(0.25);
+        }
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let mut route = shared_batch_route(&weights);
+        std::sync::Arc::get_mut(&mut route)
+            .unwrap()
+            .micro_heads
+            .clear();
+        crate::af3::set_af3_monitor_override(Some(true));
+        for speculative in [false, true] {
+            microdecoder::set_spec_mtp_override(Some(speculative));
+            for quantized in [false, true] {
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let broken_head = vec![bad; RESIDUAL_VOCAB * HIDDEN];
+                    let mut broken_heads = heads.clone();
+                    broken_heads[7] = &broken_head;
+                    let mut generator = shared_batch_generator(
+                        &weights,
+                        &layers,
+                        &residual,
+                        &heads,
+                        &route,
+                        73,
+                        SamplingMode::CanonicalGreedy,
+                    );
+                    if !quantized {
+                        generator.int8 = None;
+                    }
+                    generator.microdecoder_weights.heads = &broken_heads;
+                    generator
+                        .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+                        .unwrap();
+                    let kv = generator.kv.clone();
+                    let drafter = generator.mtp_drafter.clone();
+                    let error = generator
+                        .next_frame()
+                        .expect_err("invalid residual logits must fail");
+                    assert!(
+                        error.to_string().contains(if bad == f32::NEG_INFINITY {
+                            "all sampler candidates were masked"
+                        } else {
+                            "not finite"
+                        }),
+                        "speculative={speculative} quantized={quantized}: {error}"
+                    );
+                    assert_eq!(generator.kv, kv);
+                    assert_eq!(generator.mtp_drafter, drafter);
+                    assert_eq!(generator.timings.frames, 0);
+                    assert!(
+                        generator
+                            .utterance
+                            .as_ref()
+                            .unwrap()
+                            .group_zero_history
+                            .is_empty()
+                    );
+                }
+            }
+        }
+        microdecoder::set_spec_mtp_override(None);
+        crate::af3::set_af3_monitor_override(None);
+    }
+
+    #[test]
+    fn residual_overflow_isolated_inside_a_shared_cohort_preserves_healthy_streams() {
+        microdecoder::set_spec_mtp_override(Some(false));
+        let mut weights = TinyWeights::new(0.0);
+        // The same finite head overflows only for primary code 0. Primary code 1
+        // alternates signs, so its bounded products cancel without overflowing.
+        // This induces a per-stream failure inside one genuinely shared model.
+        weights.talker_codec_embedding[..HIDDEN].fill(0.25);
+        for (index, value) in weights.talker_codec_embedding[HIDDEN..2 * HIDDEN]
+            .iter_mut()
+            .enumerate()
+        {
+            *value = if index % 2 == 0 { -0.25 } else { 0.25 };
+        }
+        weights.micro_heads[0][..HIDDEN].fill(f32::MAX / 4.0);
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let mut route = shared_batch_route(&weights);
+        std::sync::Arc::get_mut(&mut route)
+            .unwrap()
+            .micro_heads
+            .clear();
+        for count in [2, 3] {
+            for mode in [SamplingMode::CanonicalGreedy, SamplingMode::Production] {
+                let make = || {
+                    (0..count)
+                        .map(|row| {
+                            let mut generator = shared_batch_generator(
+                                &weights,
+                                &layers,
+                                &residual,
+                                &heads,
+                                &route,
+                                500 + row as u64,
+                                mode,
+                            );
+                            generator
+                                .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+                                .unwrap();
+                            let logits = &mut generator.utterance.as_mut().unwrap().pending_logits;
+                            logits.fill(f32::NEG_INFINITY);
+                            logits[usize::from(row != 0)] = 1.0;
+                            generator
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let mut actual = make();
+                let mut expected = make();
+                let failed_kv = actual[0].kv.clone();
+                let singleton: Vec<_> = expected
+                    .iter_mut()
+                    .map(FrameGenerator::next_frame)
+                    .collect();
+                let batch = drive_shared_batch(&mut actual);
+                assert_eq!(batch, singleton);
+                assert!(batch[0].is_err());
+                assert_eq!(actual[0].kv, failed_kv);
+                assert_eq!(actual[0].timings.frames, 0);
+                assert_eq!(actual[0].timings.batched_talker_frames, 0);
+                for row in 1..count {
                     assert!(matches!(batch[row], Ok(FrameStep::Frame(_))));
-                    assert_eq!(actual.timings.batched_microdecoder_frames, 1);
-                    assert_eq!(actual.timings.batched_talker_frames, u64::from(count > 2));
+                    assert_shared_batch_state(&actual[row], &expected[row], "overflow neighbour");
+                    assert_eq!(actual[row].timings.batched_microdecoder_frames, 1);
+                    assert_eq!(
+                        actual[row].timings.batched_talker_frames,
+                        u64::from(count > 2)
+                    );
+                    let scores = vec![0.0; RESIDUAL_VOCAB];
+                    assert_eq!(
+                        actual[row]
+                            .sampler
+                            .select_microdecoder(&scores, SamplingMode::Production),
+                        expected[row]
+                            .sampler
+                            .select_microdecoder(&scores, SamplingMode::Production),
+                        "failed peers must not change healthy sampler state"
+                    );
                 }
             }
         }
