@@ -25,6 +25,7 @@ Bead: frankentts-v-listening-25m.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -62,6 +63,15 @@ def load_margins(path: Path) -> dict[str, Any]:
             raise pr.ProtocolError(f"margins file is missing the [{required}] section")
     if not raw["owner"].get("name"):
         raise pr.ProtocolError("margins [owner].name must name a person, not a team")
+    # Output-channel profiles select existing metric families. Keeping them separate
+    # avoids silently changing the pre-registered margins or their policy_version.
+    profiles = tomllib.loads(Path(__file__).with_name("profiles.toml").read_text(encoding="utf-8"))
+    if profiles.get("schema_version") != "1.0.0":
+        raise pr.ProtocolError("output profiles schema unsupported")
+    for name, cfg in profiles.get("instances", {}).items():
+        if name in raw["instances"]:
+            raise pr.ProtocolError(f"output profile {name!r} conflicts with a policy instance")
+        raw["instances"][name] = cfg
     return raw
 
 
@@ -71,6 +81,69 @@ def instance_config(margins: dict[str, Any], instance: str) -> dict[str, Any]:
     except KeyError:
         known = ", ".join(sorted(margins["instances"]))
         raise pr.ProtocolError(f"unknown protocol instance {instance!r}; known: {known}") from None
+
+
+def _require_audio_profile(actual: Any, expected: dict[str, Any], source: str) -> None:
+    """Compare every channel property, including types, not just a free-form label."""
+    if (
+        not isinstance(actual, dict)
+        or actual != expected
+        or any(type(actual.get(k)) is not type(v) for k, v in expected.items())
+    ):
+        raise pr.ProtocolError(f"{source}: audio_profile must be {expected!r}; got {actual!r}")
+
+
+def validate_manifest_audio(cfg: dict[str, Any], manifest: pr.Manifest) -> None:
+    expected = cfg.get("audio_profile")
+    if expected is None:
+        return
+    for item in manifest.items:
+        _require_audio_profile(item.audio_profile, expected, f"stimulus {item.item_id!r}")
+        if (
+            not isinstance(item.sha256, str)
+            or len(item.sha256) != 64
+            or any(c not in "0123456789abcdefABCDEF" for c in item.sha256)
+        ):
+            raise pr.ProtocolError(
+                f"stimulus {item.item_id!r}: telephony panels require the SHA-256 of "
+                "the actual channel-processed playback stimulus"
+            )
+        if item.role in ("incumbent", "candidate"):
+            system = getattr(manifest, item.role)
+            if item.system != system:
+                raise pr.ProtocolError(
+                    f"stimulus {item.item_id!r}: system {item.system!r} does not match "
+                    f"comparison.{item.role} {system!r}"
+                )
+
+
+def validate_plan_audio(
+    cfg: dict[str, Any], instance: str, plan_meta: dict[str, Any]
+) -> None:
+    expected = cfg.get("audio_profile")
+    if expected is None:
+        if plan_meta.get("audio_profile") is not None:
+            raise pr.ProtocolError("a channel-specific plan cannot be analysed as another instance")
+        return
+    _require_audio_profile(plan_meta.get("audio_profile"), expected, "plan")
+    if plan_meta.get("instance") != instance or plan_meta.get("profile_version") != cfg["profile_version"]:
+        raise pr.ProtocolError("plan instance/profile version does not match the requested analysis")
+
+
+def validate_objective_audio(
+    cfg: dict[str, Any], manifest: pr.Manifest, objective: dict[str, Any]
+) -> None:
+    expected = cfg.get("audio_profile")
+    if expected is None:
+        return
+    comparison = {"incumbent": manifest.incumbent, "candidate": manifest.candidate}
+    if objective.get("comparison") != comparison:
+        raise pr.ProtocolError("objective.comparison must identify the same incumbent and candidate")
+    profiles = objective.get("audio_profiles")
+    if not isinstance(profiles, dict) or set(profiles) != {"incumbent", "candidate"}:
+        raise pr.ProtocolError("objective.audio_profiles must declare both incumbent and candidate")
+    for role in ("incumbent", "candidate"):
+        _require_audio_profile(profiles[role], expected, f"objective {role}")
 
 
 # --------------------------------------------------------------------------------------
@@ -337,7 +410,7 @@ def build_verdict(
     else:
         overall = "INSUFFICIENT_POWER"
 
-    return {
+    verdict = {
         "schema_version": VERDICT_SCHEMA_VERSION,
         "policy_version": margins["policy_version"],
         "calibration_status": margins["calibration_status"],
@@ -362,6 +435,10 @@ def build_verdict(
         },
         "families": family_reports,
     }
+    if cfg.get("audio_profile") is not None:
+        verdict["audio_profile"] = cfg["audio_profile"]
+        verdict["profile_version"] = cfg["profile_version"]
+    return verdict
 
 
 def validate_design(
@@ -462,7 +539,13 @@ _DEMO_AXES = {
 }
 
 
-def write_demo_manifest(path: Path, *, n_speakers: int = 8, n_texts: int = 16) -> Path:
+def write_demo_manifest(
+    path: Path,
+    *,
+    n_speakers: int = 8,
+    n_texts: int = 16,
+    audio_profile: dict[str, Any] | None = None,
+) -> Path:
     items: list[dict[str, Any]] = []
     for s in range(n_speakers):
         speaker = f"spk{s + 1:02d}"
@@ -503,6 +586,11 @@ def write_demo_manifest(path: Path, *, n_speakers: int = 8, n_texts: int = 16) -
                 "path": f"demo/{speaker}_foil.wav",
             }
         )
+    if audio_profile is not None:
+        for item in items:
+            item["audio_profile"] = audio_profile
+            # Synthetic stimuli are identifiers only; no audio is generated or assessed.
+            item["sha256"] = hashlib.sha256(f"synthetic:{item['item_id']}".encode()).hexdigest()
     payload = {
         "manifest_version": pr.SCHEMA_VERSION,
         "comparison": {"incumbent": "q8_baseline", "candidate": "q4_mtp_depths_8_15"},
@@ -522,6 +610,7 @@ def write_demo_objective(
     n_texts: int = 20,
     wer_effect: float = 0.0,
     drift_effect: float = 0.0,
+    audio_profile: dict[str, Any] | None = None,
 ) -> Path:
     """Objective (Tier-0) metrics over an independent, larger corpus than the panel hears.
 
@@ -584,10 +673,11 @@ def write_demo_objective(
             )
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"schema_version": "1.0.0", "metrics": rows}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    payload: dict[str, Any] = {"schema_version": "1.0.0", "metrics": rows}
+    if audio_profile is not None:
+        payload["comparison"] = {"incumbent": "q8_baseline", "candidate": "q4_mtp_depths_8_15"}
+        payload["audio_profiles"] = {"incumbent": audio_profile, "candidate": audio_profile}
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return path
 
 
@@ -600,6 +690,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     margins = load_margins(args.margins)
     cfg = instance_config(margins, args.instance)
     manifest = pr.load_manifest(args.manifest)
+    validate_manifest_audio(cfg, manifest)
     design = margins["design"]
     families = [f for f in cfg["families"] if margins["families"][f]["source"] == "panel"]
     plan = pr.build_trial_plan(
@@ -610,6 +701,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
         trials_per_listener=args.trials or int(design["trials_per_listener_per_family"]),
         catch_trials_per_listener=int(design["catch_trials_per_listener"]),
         seed=args.seed,
+        audio_profile=cfg.get("audio_profile"),
+        profile_version=cfg.get("profile_version"),
     )
     paths = pr.write_plan(plan, args.out)
     print(
@@ -656,6 +749,8 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         listeners=plan_meta["listeners"],
         trials=trials,
         design=plan_meta["design"],
+        audio_profile=plan_meta.get("audio_profile"),
+        profile_version=plan_meta.get("profile_version"),
     )
     model = pr.SyntheticPanelModel(
         identity_effect=args.identity_effect,
@@ -674,6 +769,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     cfg = instance_config(margins, args.instance)
     manifest = pr.load_manifest(args.manifest)
     plan_meta = json.loads((Path(args.plan) / "plan.json").read_text(encoding="utf-8"))
+    validate_manifest_audio(cfg, manifest)
+    validate_plan_audio(cfg, args.instance, plan_meta)
     key = pr.load_key(Path(args.plan) / "trials.key.json")
     responses = pr.read_responses(args.responses)
     if plan_meta["corpus_id"] != manifest.corpus_id:
@@ -697,6 +794,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     objective: dict[str, Any] = {}
     if args.objective:
         objective = json.loads(Path(args.objective).read_text(encoding="utf-8"))
+        validate_objective_audio(cfg, manifest, objective)
 
     observations: dict[str, list[dict[str, Any]]] = {}
     for family in cfg["families"]:
@@ -738,6 +836,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         design=design,
         synthetic=synthetic,
     )
+    if cfg.get("audio_profile") is not None and args.objective:
+        verdict["objective_sha256"] = hashlib.sha256(Path(args.objective).read_bytes()).hexdigest()
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(verdict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({"verdict": str(args.out), "overall": verdict["overall"], "bits": verdict["bits"]}, indent=2))
@@ -818,10 +918,13 @@ def _run_scenario(
     seed: int,
 ) -> dict[str, Any]:
     root = workdir / name
-    manifest_path = write_demo_manifest(root / "manifest.json")
-    manifest = pr.load_manifest(manifest_path)
     margins = load_margins(margins_path)
     cfg = instance_config(margins, instance)
+    manifest_path = write_demo_manifest(
+        root / "manifest.json", audio_profile=cfg.get("audio_profile")
+    )
+    manifest = pr.load_manifest(manifest_path)
+    validate_manifest_audio(cfg, manifest)
     families = [f for f in cfg["families"] if margins["families"][f]["source"] == "panel"]
 
     plan = pr.build_trial_plan(
@@ -832,6 +935,8 @@ def _run_scenario(
         trials_per_listener=trials,
         catch_trials_per_listener=int(margins["design"]["catch_trials_per_listener"]),
         seed=seed,
+        audio_profile=cfg.get("audio_profile"),
+        profile_version=cfg.get("profile_version"),
     )
     pr.write_plan(plan, root / "plan")
     model = pr.SyntheticPanelModel(
@@ -844,7 +949,8 @@ def _run_scenario(
     responses = pr.simulate_responses(plan, manifest, model, seed=seed + 1)
     pr.write_responses(responses, root / "responses.jsonl")
     objective_path = write_demo_objective(
-        root / "objective.json", seed=seed + 2, wer_effect=wer_effect
+        root / "objective.json", seed=seed + 2, wer_effect=wer_effect,
+        audio_profile=cfg.get("audio_profile"),
     )
 
     verdicts: dict[str, Any] = {}
@@ -867,7 +973,7 @@ def _run_scenario(
 
 
 def cmd_selftest(args: argparse.Namespace) -> int:
-    """Four scenarios with predeclared expected verdicts.
+    """Scenarios with predeclared expected verdicts, including telephony output.
 
     The point is not that the harness produces output; it is that the harness produces the
     RIGHT output when the ground truth is known — including refusing to decide when the panel
@@ -943,6 +1049,35 @@ def cmd_selftest(args: argparse.Namespace) -> int:
             "expect_bit": ("tail_cvar_bound", "fail"),
             "kwargs": {**base, "axis_penalty": {"sibilants": 0.30}},
         },
+        {
+            "name": "telephony_equivalent",
+            "instance": "telephony_mulaw_8khz",
+            "expect_overall": "PASS",
+            "kwargs": {**base},
+        },
+        {
+            "name": "telephony_naturalness_degraded",
+            "instance": "telephony_mulaw_8khz",
+            "expect_overall": "FAIL",
+            "expect_bit": ("naturalness_equivalence", "fail"),
+            "kwargs": {**base, "naturalness_effect": 9.0},
+        },
+        {
+            "name": "telephony_wer_regression",
+            "instance": "telephony_mulaw_8khz",
+            "expect_overall": "FAIL",
+            "expect_bit": ("intelligibility_noninferiority", "fail"),
+            "kwargs": {**base, "wer_effect": 0.02},
+        },
+        {
+            "name": "telephony_underpowered",
+            "instance": "telephony_mulaw_8khz",
+            "expect_overall": "INSUFFICIENT_POWER",
+            "expect_bit": ("intelligibility_noninferiority", "insufficient_power"),
+            # At the declared boundary, an interval straddling +0.005 must remain
+            # undecided instead of treating a near-boundary point estimate as a pass.
+            "kwargs": {**base, "wer_effect": 0.005},
+        },
     ]
 
     results: list[dict[str, Any]] = []
@@ -970,6 +1105,13 @@ def cmd_selftest(args: argparse.Namespace) -> int:
             if verdict["bits"].get(bit) != state:
                 passed = False
                 checks.append(f"bit {bit} = {verdict['bits'].get(bit)} != expected {state}")
+        if not verdict["synthetic_panel"] or verdict["is_quality_claim"]:
+            passed = False
+            checks.append("synthetic scenario was incorrectly labelled as audio-quality evidence")
+        code, _ = evaluate_gate(verdict, allow_synthetic=False, allow_provisional=False)
+        if code != EXIT_INVALID:
+            passed = False
+            checks.append("gate accepted synthetic evidence without --allow-synthetic")
         ok = ok and passed
         results.append(
             {

@@ -59,6 +59,9 @@ class Stimulus:
     axes: tuple[str, ...]
     path: str
     sha256: str | None = None
+    # Evaluation channel, including any codec round trip before lossless playback.
+    # An instance may require this declaration on every role, not just the candidate.
+    audio_profile: dict[str, Any] | None = None
 
     @property
     def cell(self) -> tuple[str, str, str, str]:
@@ -132,14 +135,24 @@ def load_manifest(path: Path) -> Manifest:
                 axes=axes,
                 path=entry.get("path", ""),
                 sha256=entry.get("sha256"),
+                audio_profile=entry.get("audio_profile"),
             )
         )
     if not items:
         raise ProtocolError("manifest contains no items")
 
-    corpus_id = hashlib.sha256(
-        "\n".join(sorted(f"{i.item_id}:{i.sha256 or i.path}" for i in items)).encode("utf-8")
-    ).hexdigest()[:16]
+    identities = []
+    for item in items:
+        identity = f"{item.item_id}:{item.sha256 or item.path}"
+        if item.audio_profile is not None:
+            # A plan for full-band audio must not be reusable by changing its channel
+            # label, nor may a different system reuse the same telephony stimulus hash.
+            identity += ":" + json.dumps(
+                {"system": item.system, "role": item.role, "audio_profile": item.audio_profile},
+                sort_keys=True,
+            )
+        identities.append(identity)
+    corpus_id = hashlib.sha256("\n".join(sorted(identities)).encode("utf-8")).hexdigest()[:16]
     return Manifest(incumbent=incumbent, candidate=candidate, items=tuple(items), corpus_id=corpus_id)
 
 
@@ -184,6 +197,8 @@ class TrialPlan:
     listeners: list[str]
     trials: list[Trial]
     design: dict[str, Any] = field(default_factory=dict)
+    audio_profile: dict[str, Any] | None = None
+    profile_version: str | None = None
 
     def key_map(self) -> dict[str, dict[str, str]]:
         return {t.trial_id: dict(t.slots) for t in self.trials}
@@ -202,6 +217,8 @@ def build_trial_plan(
     trials_per_listener: int,
     catch_trials_per_listener: int,
     seed: int,
+    audio_profile: dict[str, Any] | None = None,
+    profile_version: str | None = None,
 ) -> TrialPlan:
     """Generate a counterbalanced, blinded trial plan.
 
@@ -317,6 +334,8 @@ def build_trial_plan(
             "n_texts": len({c[1] for c in cells}),
             "languages": sorted({c[2] for c in cells}),
         },
+        audio_profile=audio_profile,
+        profile_version=profile_version,
     )
 
 
@@ -340,6 +359,9 @@ def write_plan(plan: TrialPlan, out_dir: Path) -> dict[str, Path]:
         "design": plan.design,
         "n_trials": len(plan.trials),
     }
+    if plan.audio_profile is not None:
+        meta["audio_profile"] = plan.audio_profile
+        meta["profile_version"] = plan.profile_version
     paths["plan"].write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     paths["blind"].write_text(
         json.dumps([t.blinded() for t in plan.trials], indent=2) + "\n", encoding="utf-8"

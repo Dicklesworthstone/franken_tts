@@ -210,6 +210,9 @@ if ! python3 scripts/listening/run_panel.py selftest --out target/listening-self
     python3 scripts/listening/run_panel.py selftest --out target/listening-selftest || true
     stage_fail "the listening harness no longer reproduces its predeclared verdicts"
 fi
+if ! python3 -m unittest discover -s scripts/listening -p 'test_*.py'; then
+    stage_fail "the listening profile or input provenance contract regressed"
+fi
 stage_pass
 
 # ─────────────────────────────────────────────────────────────────────────────

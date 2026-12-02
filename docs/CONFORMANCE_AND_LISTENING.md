@@ -382,6 +382,63 @@ python3 scripts/listening/run_panel.py selftest
 `selftest` belongs in `scripts/check.sh` alongside the Rust gates: it needs no model, no audio
 and no network, and it fails loudly if a future edit stops the harness detecting degradation.
 
+#### Telephony output profile
+
+Use `--instance telephony_mulaw_8khz` with `plan` and `analyze` to evaluate
+`ftts talk --format mulaw-8khz` against a commercial or local phone-audio baseline.
+This instance lives in `scripts/listening/profiles.toml` and reuses the existing
+`naturalness_mushra` **±5.0** equivalence margin and `wer` **+0.005** non-inferiority
+margin. It does not amend `margins.toml`, calibrate a new statistical policy, or
+claim equivalence without a powered panel.
+
+Process **both systems and every reference, anchor, and foil** through the same
+mono 8 kHz G.711 mu-law channel. Decode the encoded samples to lossless 8 kHz
+playback files for listeners and ASR; the ASR results must measure that channel,
+not the original full-band waveform. Each stimulus in the manifest must include
+the exact format descriptor and the SHA-256 of its processed playback file:
+
+```json
+{
+  "audio_profile": {
+    "format": "mulaw-8khz",
+    "rate": 8000,
+    "channels": 1,
+    "packet_samples": 160,
+    "packet_bytes": 160,
+    "packet_ms": 20
+  },
+  "sha256": "<64 hexadecimal digits>"
+}
+```
+
+The descriptor is the same object emitted as `session_start.pcm`. The objective
+metrics JSON must also identify the manifest's exact `comparison.incumbent` and
+`comparison.candidate` names and declare an `audio_profiles` object with
+`incumbent` and `candidate` keys, each containing that descriptor. Missing,
+full-band, or mismatched format declarations are rejected. The saved plan and
+verdict bind the profile version and stimulus identities, and the verdict records
+the objective metrics file's SHA-256. These are provenance checks on declared
+inputs; the harness does not transcode audio, inspect waveform contents, or run ASR.
+
+```bash
+python3 scripts/listening/run_panel.py plan \
+    --manifest corpus/phone.json --instance telephony_mulaw_8khz --out panels/phone/
+
+# Collect real listener responses and ASR metrics for those phone-channel stimuli.
+python3 scripts/listening/run_panel.py analyze \
+    --plan panels/phone/ --manifest corpus/phone.json --instance telephony_mulaw_8khz \
+    --responses panels/phone/responses.jsonl --objective panels/phone/objective.json \
+    --out panels/phone/verdict.json
+
+python3 scripts/listening/run_panel.py gate --verdict panels/phone/verdict.json
+```
+
+The per-family receipt remains `PASS_EQUIVALENT`, `FAIL_DIFFERENT`, or
+`INSUFFICIENT_POWER`; the overall gate uses the existing exit codes. Telephony
+selftests cover equivalent data, degraded naturalness, a WER regression, and an
+undecided WER interval. They are synthetic harness checks, carry
+`is_quality_claim: false`, and cannot establish a quality claim for generated speech.
+
 ### 4.13 What this protocol deliberately does not do
 
 - It does not replicate the reference implementation's RNG stream. Free-running comparisons are

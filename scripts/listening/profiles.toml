@@ -1,0 +1,20 @@
+# Output-channel instances reuse the statistical policy in margins.toml unchanged.
+# This file adds a comparison surface; it does not calibrate or amend a margin.
+schema_version = "1.0.0"
+
+[instances.telephony_mulaw_8khz]
+label = "Telephony — mono 8 kHz G.711 mu-law"
+profile_version = "2026-12-01.1"
+families = ["naturalness_mushra", "wer"]
+objective_only = false
+blocks_release = false
+consumers = ["github-15"]
+note = "Both systems, references, anchors and foils must be heard after the same declared G.711 channel; WER must be scored on that channel too. Synthetic panels remain pipeline checks, never audio-quality evidence."
+
+[instances.telephony_mulaw_8khz.audio_profile]
+format = "mulaw-8khz"
+rate = 8000
+channels = 1
+packet_samples = 160
+packet_bytes = 160
+packet_ms = 20
