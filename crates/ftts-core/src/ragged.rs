@@ -28,7 +28,11 @@
 //! Regardless of cohort composition, acceptance rates, or ragged repair depths, each stream's
 //! emitted token sequence is **bit-for-bit identical** to running that stream in isolated sequential decode.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::mpsc::Receiver,
+    time::Instant,
+};
 
 use crate::{
     CodeFrame, EngineError, FrameGenerator, GenerationError, PreparedText, UtteranceStart,
@@ -231,6 +235,7 @@ pub struct RaggedBatchScheduler<G: SpeculativeFrameGenerator> {
     ready_queue: VecDeque<StreamId>,
     next_stream_id: u64,
     metrics: RaggedSchedulerMetrics,
+    first_ready_at: Option<Instant>,
 }
 
 impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
@@ -254,6 +259,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
             ready_queue: VecDeque::new(),
             next_stream_id: 1,
             metrics: RaggedSchedulerMetrics::default(),
+            first_ready_at: None,
         }
     }
 
@@ -318,6 +324,10 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
             return Err(EngineError::Busy);
         }
 
+        // Immediate dual-lane scheduling also supports clockless Wasm guests.
+        // Live ingress is a native API and timestamps the first admission only.
+        let queued_at =
+            (!cfg!(target_family = "wasm") && self.ready_queue.is_empty()).then(Instant::now);
         let admission = BatchAdmission::new(policy, &generator, prepared, start_mode)?;
         generator
             .begin_utterance(prepared, start_mode)
@@ -330,6 +340,9 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         stream.admission = Some(admission);
         stream.status = StreamStatus::Active;
         self.streams.insert(id, stream);
+        if self.ready_queue.is_empty() {
+            self.first_ready_at = queued_at;
+        }
         self.ready_queue.push_back(id);
 
         Ok(id)
@@ -359,6 +372,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
             .streams
             .get_mut(&id)
             .ok_or_else(|| EngineError::Generation(GenerationError::new("unknown stream id")))?;
+        let was_stalled = stream.status == StreamStatus::AwaitingText;
         update.apply(
             &mut stream.generator,
             &mut stream.status,
@@ -367,7 +381,12 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
             stream.generated_frames,
             id,
             &mut self.ready_queue,
-        )
+        )?;
+        if was_stalled && stream.status == StreamStatus::Active {
+            // Resuming an existing utterance must never open a fresh batching window.
+            self.first_ready_at = None;
+        }
+        Ok(())
     }
 
     /// Cancels a runnable or text-stalled stream while retaining its completed frames.
@@ -416,7 +435,29 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         None
     }
 
-    /// Steps one quantum using the dual-lane architecture.
+    /// Drive a native live dual-lane cohort with the same bounded ingress and first-frame
+    /// coalescing policy as [`ContinuousBatchScheduler::step_live`](crate::batching::ContinuousBatchScheduler::step_live).
+    pub fn step_live<M>(
+        &mut self,
+        inbox: &Receiver<M>,
+        apply: impl FnMut(&mut Self, M),
+    ) -> Result<usize, EngineError> {
+        self.config.receive_live_controls(
+            self,
+            inbox,
+            |state| {
+                (
+                    state.ready_queue.len(),
+                    state.streams.len(),
+                    state.first_ready_at,
+                )
+            },
+            apply,
+        );
+        self.step_quantum()
+    }
+
+    /// Steps one quantum immediately using the dual-lane architecture.
     ///
     /// Phase 1: Lane 1 (Block-Verify Lane) executes batched speculative verification.
     /// Full-accept frames finish immediately.
@@ -433,6 +474,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
     /// fail the stream rather than leaving it active without queued work.
     pub fn step_quantum(&mut self) -> Result<usize, EngineError> {
         self.metrics.total_quanta += 1;
+        self.first_ready_at = None;
         let cohort = self.config.policy.take_cohort(&mut self.ready_queue);
         if cohort.is_empty() {
             return Ok(0);
@@ -748,6 +790,43 @@ mod tests {
                 Ok(None)
             }
         }
+    }
+
+    #[test]
+    fn live_ragged_dispatch_uses_pending_arrivals_and_flushes_closed_ingress() {
+        use std::sync::mpsc::sync_channel;
+
+        let prepared = sample_prep();
+        let mut scheduler = RaggedBatchScheduler::new(BatchSchedulerConfig {
+            policy: BatchingPolicy::Throughput {
+                max_batch_size: 3,
+                queue_delay: Duration::from_secs(5),
+            },
+            ..Default::default()
+        });
+        let (sender, inbox) = sync_channel(2);
+        sender.send(1).unwrap();
+        sender.send(2).unwrap();
+        drop(sender);
+        let mut ids = Vec::new();
+        let stepped = scheduler
+            .step_live(&inbox, |scheduler, row| {
+                let id = scheduler
+                    .admit(
+                        ConfigurableSpecGenerator::new(row, 1, vec![16]),
+                        &prepared,
+                        UtteranceStart::Fresh,
+                        true,
+                    )
+                    .unwrap();
+                ids.push(id);
+            })
+            .unwrap();
+        assert_eq!(stepped, 2);
+        for id in ids {
+            assert_eq!(scheduler.take_frames(id).unwrap().len(), 1);
+        }
+        assert_eq!(scheduler.metrics().peak_cohort_size, 2);
     }
 
     fn sample_prep() -> PreparedText {

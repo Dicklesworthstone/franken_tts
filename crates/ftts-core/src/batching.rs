@@ -26,6 +26,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
 
@@ -380,6 +381,59 @@ impl Default for BatchSchedulerConfig {
     }
 }
 
+impl BatchSchedulerConfig {
+    /// A first cohort can grow while a server is accepting commands. Once a
+    /// frame has been dispatched, immediately resume its active speech.
+    fn live_wait(
+        self,
+        ready: usize,
+        managed: usize,
+        first_ready_at: Option<Instant>,
+        now: Instant,
+    ) -> Duration {
+        let BatchingPolicy::Throughput {
+            max_batch_size,
+            queue_delay,
+        } = self.policy
+        else {
+            return Duration::ZERO;
+        };
+        if ready == 0 || ready >= max_batch_size || managed >= self.max_admitted_streams {
+            return Duration::ZERO;
+        }
+        first_ready_at.map_or(Duration::ZERO, |start| {
+            queue_delay.saturating_sub(now.saturating_duration_since(start))
+        })
+    }
+
+    pub(super) fn receive_live_controls<S, M>(
+        self,
+        scheduler: &mut S,
+        inbox: &Receiver<M>,
+        readiness: impl Fn(&S) -> (usize, usize, Option<Instant>),
+        mut apply: impl FnMut(&mut S, M),
+    ) {
+        // A producer flooding the inbox must not starve generation, including
+        // when the caller configured an unlimited admission cap.
+        for visit in 0..self.max_admitted_streams.clamp(1, 64) {
+            let (ready, managed, first_ready_at) = readiness(scheduler);
+            let wait = self.live_wait(ready, managed, first_ready_at, Instant::now());
+            let message = if wait.is_zero() {
+                if visit > 0 && ready > 0 {
+                    break;
+                }
+                inbox.try_recv().ok()
+            } else {
+                // Return immediately on a matching arrival or channel close.
+                // The sole scheduler owner can wake as soon as a peer arrives.
+                inbox.recv_timeout(wait).ok()
+            };
+            let Some(message) = message else { break };
+            apply(scheduler, message);
+        }
+    }
+}
+
 /// One complete, already-prepared request for blocking shared-model synthesis.
 ///
 /// The generator borrows the engine's shared resident model and owns independent
@@ -501,7 +555,7 @@ pub struct ContinuousBatchScheduler<G: FrameGenerator> {
     ready_queue: VecDeque<StreamId>,
     next_stream_id: u64,
     metrics: BatchSchedulerMetrics,
-    last_quantum_time: Instant,
+    first_ready_at: Option<Instant>,
 }
 
 impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
@@ -525,7 +579,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             ready_queue: VecDeque::new(),
             next_stream_id: 1,
             metrics: BatchSchedulerMetrics::default(),
-            last_quantum_time: Instant::now(),
+            first_ready_at: None,
         }
     }
 
@@ -603,6 +657,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             return Err(EngineError::Busy);
         }
 
+        let queued_at = self.ready_queue.is_empty().then(Instant::now);
         let admission = BatchAdmission::new(policy, &generator, prepared, start_mode)?;
         generator
             .begin_utterance(prepared, start_mode)
@@ -615,6 +670,9 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         stream.admission = Some(admission);
         stream.status = StreamStatus::Active;
         self.streams.insert(id, stream);
+        if self.ready_queue.is_empty() {
+            self.first_ready_at = queued_at;
+        }
         self.ready_queue.push_back(id);
 
         Ok(id)
@@ -652,6 +710,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             .streams
             .get_mut(&id)
             .ok_or_else(|| EngineError::Generation(GenerationError::new("unknown stream id")))?;
+        let was_stalled = stream.status == StreamStatus::AwaitingText;
         update.apply(
             &mut stream.generator,
             &mut stream.status,
@@ -660,7 +719,12 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             stream.generated_frames,
             id,
             &mut self.ready_queue,
-        )
+        )?;
+        if was_stalled && stream.status == StreamStatus::Active {
+            // Resuming an existing utterance must never open a fresh batching window.
+            self.first_ready_at = None;
+        }
+        Ok(())
     }
 
     /// Cancels an active stream, terminating further generation.
@@ -711,7 +775,43 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         None
     }
 
-    /// Executes one scheduling quantum across active streams.
+    /// Drive one native live scheduling quantum with a channel of arrivals or controls.
+    ///
+    /// `apply` runs on the scheduler owner thread and may admit, cancel, retire,
+    /// append text, or finish text. It owns routing of each command's result to
+    /// its caller. Use a bounded `sync_channel` for ingress backpressure.
+    ///
+    /// In throughput mode, wait only for the unspent part of the first ready
+    /// row's `queue_delay`, including time already spent in its prefill. A full
+    /// cohort, exhausted admission slots, resumed speech, or an expired window
+    /// dispatches immediately. A closed inbox flushes any ready work. Once a
+    /// stream has run, later frames never pay another coalescing delay. The
+    /// bound applies to waiting for arrivals; a callback or model step can take
+    /// longer. Latency mode polls the inbox without waiting.
+    ///
+    /// An empty scheduler with no pending commands returns idle immediately.
+    /// At most 64 commands are applied per quantum to prevent starvation.
+    pub fn step_live<M>(
+        &mut self,
+        inbox: &Receiver<M>,
+        apply: impl FnMut(&mut Self, M),
+    ) -> Result<QuantumOutcome, EngineError> {
+        self.config.receive_live_controls(
+            self,
+            inbox,
+            |state| {
+                (
+                    state.ready_queue.len(),
+                    state.streams.len(),
+                    state.first_ready_at,
+                )
+            },
+            apply,
+        );
+        self.step_quantum()
+    }
+
+    /// Executes one scheduling quantum immediately across active streams.
     ///
     /// 1. Coalesces ready streams up to `max_batch_size`.
     /// 2. Invokes the generator's cohort hook once, allowing a model backend to share
@@ -727,7 +827,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     /// Healthy streams may therefore emit frames even when this call returns an error.
     pub fn step_quantum(&mut self) -> Result<QuantumOutcome, EngineError> {
         self.metrics.total_quanta += 1;
-        self.last_quantum_time = Instant::now();
+        self.first_ready_at = None;
 
         let cohort = self.config.policy.take_cohort(&mut self.ready_queue);
         if cohort.is_empty() {
@@ -1330,6 +1430,93 @@ mod tests {
                 changes: Vec::new(),
             },
         )
+    }
+
+    #[test]
+    fn live_coalescing_uses_the_oldest_deadline_and_only_waits_for_new_work() {
+        let mut config = BatchSchedulerConfig {
+            max_admitted_streams: 4,
+            policy: BatchingPolicy::Throughput {
+                max_batch_size: 3,
+                queue_delay: Duration::from_millis(5),
+            },
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(
+            config.live_wait(1, 1, Some(start), at(0)),
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            config.live_wait(2, 2, Some(start), at(3)),
+            Duration::from_millis(2)
+        );
+        assert!(config.live_wait(1, 1, Some(start), at(5)).is_zero());
+        assert!(config.live_wait(1, 1, Some(start), at(500)).is_zero());
+        assert!(config.live_wait(3, 3, Some(start), at(1)).is_zero());
+        assert!(config.live_wait(1, 4, Some(start), at(1)).is_zero());
+        assert!(config.live_wait(1, 1, None, at(0)).is_zero());
+        assert!(config.live_wait(0, 0, None, at(0)).is_zero());
+        config.policy = BatchingPolicy::Latency;
+        assert!(config.live_wait(1, 1, Some(start), at(0)).is_zero());
+    }
+
+    #[test]
+    fn live_dispatch_accepts_a_rendezvous_arrival_then_polls_controls_between_frames() {
+        use std::sync::mpsc::sync_channel;
+
+        let prepared = dummy_prepared();
+        let mut scheduler = ContinuousBatchScheduler::new(BatchSchedulerConfig {
+            max_admitted_streams: 4,
+            policy: BatchingPolicy::Throughput {
+                max_batch_size: 2,
+                queue_delay: Duration::from_secs(5),
+            },
+            ..Default::default()
+        });
+        let first = scheduler
+            .admit(MockGenerator::new(1, 2), &prepared, UtteranceStart::Fresh)
+            .unwrap();
+        let (sender, inbox) = sync_channel(0);
+        // This sender cannot complete until the owner actually receives its command.
+        let producer = std::thread::spawn(move || sender.send(2).unwrap());
+        let mut second = None;
+        scheduler
+            .step_live(&inbox, |scheduler, id| {
+                second = Some(
+                    scheduler
+                        .admit(MockGenerator::new(id, 2), &prepared, UtteranceStart::Fresh)
+                        .unwrap(),
+                );
+            })
+            .unwrap();
+        drop(inbox);
+        producer.join().unwrap();
+        let second = second.unwrap();
+        assert_eq!(scheduler.metrics().peak_batch_size, 2);
+        assert_eq!(scheduler.take_frames(first).unwrap().len(), 1);
+        assert_eq!(scheduler.take_frames(second).unwrap().len(), 1);
+        assert!(scheduler.first_ready_at.is_none());
+
+        let (sender, inbox) = sync_channel(2);
+        sender.send(first).unwrap();
+        scheduler
+            .step_live(&inbox, |scheduler, id| assert!(scheduler.cancel(id)))
+            .unwrap();
+        assert_eq!(
+            scheduler.stream_status(first),
+            Some(StreamStatus::Cancelled)
+        );
+        assert_eq!(scheduler.take_frames(second).unwrap().len(), 1);
+
+        let (sender, inbox) = sync_channel::<()>(1);
+        drop(sender);
+        scheduler.step_live(&inbox, |_, ()| unreachable!()).unwrap();
+        assert_eq!(
+            scheduler.stream_status(second),
+            Some(StreamStatus::Finished)
+        );
     }
 
     fn test_scheduler(
