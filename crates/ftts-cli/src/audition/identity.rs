@@ -29,6 +29,34 @@ pub(super) fn rank_scores(scores: &mut [(usize, f64)]) {
     scores.sort_by(|(id_a, a), (id_b, b)| b.total_cmp(a).then_with(|| id_a.cmp(id_b)));
 }
 
+/// Qwen conditions directly on raw ECAPA output, with no L2 normalization.
+/// Accumulate in f64 so finite inputs near f32::MAX retain their scale.
+pub(super) fn mean_embedding(vectors: &[&[f32]], width: usize) -> Result<Vec<f32>, &'static str> {
+    if !(2..=3).contains(&vectors.len()) {
+        return Err("expected one selected embedding from each of two or three sources");
+    }
+    let mut sums = vec![0.0_f64; width];
+    for &vector in vectors {
+        if vector.len() != width
+            || vector.iter().any(|v| !v.is_finite())
+            || vector.iter().all(|&v| v == 0.0)
+        {
+            return Err("invalid source embedding for mean comparison");
+        }
+        for (sum, &value) in sums.iter_mut().zip(vector) {
+            *sum += f64::from(value);
+        }
+    }
+    let mean: Vec<_> = sums
+        .into_iter()
+        .map(|sum| (sum / vectors.len() as f64) as f32)
+        .collect();
+    if mean.iter().all(|&v| v == 0.0) {
+        return Err("mean speaker embedding has zero norm");
+    }
+    Ok(mean)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,5 +88,30 @@ mod tests {
         let mut scores = [(3, 0.7), (2, -0.2), (1, 0.7)];
         rank_scores(&mut scores);
         assert_eq!(scores, [(1, 0.7), (3, 0.7), (2, -0.2)]);
+    }
+
+    #[test]
+    fn mean_preserves_raw_scale_for_two_and_three_inputs() {
+        let a = [f32::MAX, -6.0, 1.0];
+        let b = [f32::MAX, 0.0, 5.0];
+        let c = [f32::MAX, -3.0, 6.0];
+        assert_eq!(mean_embedding(&[&a, &b], 3).unwrap(), [f32::MAX, -3.0, 3.0]);
+        assert_eq!(
+            mean_embedding(&[&a, &b, &c], 3).unwrap(),
+            [f32::MAX, -3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn unusable_sources_and_degenerate_mean_are_refused() {
+        for inputs in [
+            vec![&[1.0][..]],
+            vec![&[1.0], &[]],
+            vec![&[1.0], &[0.0]],
+            vec![&[1.0], &[f32::NAN]],
+            vec![&[1.0], &[-1.0]],
+        ] {
+            assert!(mean_embedding(&inputs, 1).is_err());
+        }
     }
 }

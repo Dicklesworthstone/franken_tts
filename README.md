@@ -512,6 +512,14 @@ Listen to `takes/candidate-1.audition.wav` for the studio take and
 The multi-recording report links each candidate's interval to a numbered source with its
 original file hash and decoded sample count. The consent attestation applies to every input.
 
+Add `--compare-mean` to hear the same probe conditioned on the equal-weight mean of
+the selected raw speaker vectors. Each recording contributes one excerpt, even when
+you also request whole-recording controls. Listen to `mean.audition.wav` alongside
+the individual probes. You can use `mean.spk` directly with `ftts say --voice`.
+The schema v6 report links the mean to its individual candidate packs. With
+`--identity-reference`, it also gives the mean's cosine score against the same
+held-out take. Selection remains a listening decision.
+
 ## Robot mode
 
 `ftts say --trace DIR` writes a separate `ftts.generation` schema-v1 receipt named

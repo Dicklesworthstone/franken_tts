@@ -1,7 +1,8 @@
 //! Listen to the same generated probe from independently enrolled reference candidates.
 //!
 //! Signal scores decide which excerpts are offered, never which clone sounds best.
-//! Each completed candidate is a usable QUICK pack; there is no embedding averaging.
+//! Each completed candidate is a usable QUICK pack. An optional equal-weight
+//! mean can be auditioned alongside the originals from distinct recordings.
 //! The caller explicitly chooses a directory, and nothing is overwritten or deleted.
 
 mod identity;
@@ -74,6 +75,12 @@ pub(crate) struct AuditionArgs {
     #[arg(long, value_name = "HELD_OUT_AUDIO")]
     identity_reference: Option<PathBuf>,
 
+    /// Also audition the equal-weight mean of the selected x-vectors from 2–3
+    /// distinct recordings. Keep each individual pack and compare by listening.
+    /// Add --identity-reference to score the mean and the individuals against one take.
+    #[arg(long)]
+    compare_mean: bool,
+
     /// Explicitly denoise candidates, using spectral cleanup if neural weights are absent.
     /// With neural weights present, denoising is on by default, as in enroll.
     #[arg(long, overrides_with = "no_denoise")]
@@ -96,6 +103,11 @@ impl AuditionArgs {
             return Err(FttsError::Usage(
                 "voice audition requires --consent-attest to affirm the right to clone the recording"
                     .to_owned(),
+            ));
+        }
+        if self.compare_mean && self.reference_audio.len() < 2 {
+            return Err(FttsError::Usage(
+                "--compare-mean requires two or three recordings of the same speaker".into(),
             ));
         }
         require_new_destination(&self.output_dir)
@@ -227,6 +239,15 @@ pub(crate) fn run(
     for (index, path) in args.reference_audio.iter().enumerate() {
         check_cancelled(&cancellation)?;
         let (source, pcm) = read_source(path, index + 1)?;
+        if args.compare_mean
+            && sources.iter().any(|prior: &AuditionSource| {
+                prior.source_audio_sha256 == source.source_audio_sha256
+            })
+        {
+            return Err(FttsError::Input(
+                "--compare-mean needs distinct recordings; a source was supplied twice".into(),
+            ));
+        }
         check_cancelled(&cancellation)?;
         if let Some(target) = &held_out {
             target.require_distinct(&source.source_audio_sha256, &pcm)?;
@@ -347,14 +368,13 @@ pub(crate) fn run(
     let plan =
         synth::prepare_xvector_synthesis_with_policy(&loaded, &request, engine.admission_policy())?;
     let observer = |_: ftts_core::SynthesisEvent| {};
-    let mut entries = Vec::with_capacity(prepared.len());
-    for candidate in prepared {
+    let render = |embedding: &[f32]| {
         check_cancelled(&cancellation)?;
         let audio = synth::synthesize_prepared_xvector(
             &loaded,
             &engine,
             &plan,
-            &candidate.pack.embedding,
+            embedding,
             seed,
             &cancellation.token,
             &observer,
@@ -362,7 +382,15 @@ pub(crate) fn run(
             None,
         )?;
         check_cancelled(&cancellation)?;
-        let audio = complete_probe(audio)?;
+        complete_probe(audio)
+    };
+    let mean = args
+        .compare_mean
+        .then(|| selected_mean(&prepared))
+        .transpose()?;
+    let mut entries = Vec::with_capacity(prepared.len());
+    for candidate in prepared {
+        let audio = render(&candidate.pack.embedding)?;
         if let Some(encoder) = scorer.as_mut() {
             let id = candidate.candidate.rank;
             let reference = held_out
@@ -386,12 +414,99 @@ pub(crate) fn run(
     if score_identity {
         add_identity_comparison(&mut report, identity_scores, held_out.as_ref());
     }
+    if let Some((members, embedding)) = mean {
+        let audio = render(&embedding)?;
+        let identity_score = if let Some(encoder) = scorer.as_mut() {
+            let (reference, target) =
+                mean_score_target(&embedding, held_out.as_ref(), &baseline_embeddings)?;
+            Some((reference, audio.speaker_cosine(encoder, &target)?))
+        } else {
+            None
+        };
+        check_cancelled(&cancellation)?;
+        report["schema_version"] = json!(6);
+        report["mean_comparison"] = publish_mean(
+            &args.output_dir,
+            &members,
+            &embedding,
+            audio,
+            identity_score,
+        )?;
+    }
+    check_cancelled(&cancellation)?;
     let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
         FttsError::Generic(format!("cannot serialize audition report: {error}"))
     })?;
     bytes.push(b'\n');
     write_new(&args.output_dir.join(REPORT_NAME), &bytes)?;
     crate::write_json_line(stdout, &report)
+}
+
+fn mean_score_target(
+    mean: &[f32],
+    held_out: Option<&HeldOutTarget>,
+    baseline_embeddings: &std::collections::BTreeMap<usize, Vec<f32>>,
+) -> Result<(&'static str, Vec<f32>), FttsError> {
+    if let Some(target) = held_out {
+        return Ok(("held_out_recording_embedding", target.embedding.clone()));
+    }
+    if baseline_embeddings.is_empty() {
+        return Ok(("mean_conditioning_embedding", mean.to_vec()));
+    }
+    let controls: Vec<_> = baseline_embeddings.values().map(Vec::as_slice).collect();
+    let target = identity::mean_embedding(&controls, mean.len())
+        .map_err(|reason| FttsError::Input(reason.into()))?;
+    Ok(("mean_whole_recording_embedding", target))
+}
+
+// Multi-source discovery gives the selected excerpt the source ID. A
+// whole-recording control either aliases that excerpt or has a separate ID.
+fn selected_mean(candidates: &[PreparedCandidate]) -> Result<(Vec<usize>, Vec<f32>), FttsError> {
+    let selected: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.candidate.rank == c.source_id)
+        .collect();
+    let vectors: Vec<_> = selected
+        .iter()
+        .map(|item| item.pack.embedding.as_slice())
+        .collect();
+    let mean = identity::mean_embedding(&vectors, ftts_artifacts::voice::SPEAKER_EMBEDDING_LEN)
+        .map_err(|reason| FttsError::Input(reason.into()))?;
+    Ok((
+        selected.iter().map(|item| item.candidate.rank).collect(),
+        mean,
+    ))
+}
+
+fn publish_mean(
+    directory: &Path,
+    members: &[usize],
+    embedding: &[f32],
+    CompleteProbe(audio): CompleteProbe,
+    identity_score: Option<(&str, f64)>,
+) -> Result<Value, FttsError> {
+    // No single source waveform, transcript or preprocessing recipe describes
+    // a mean. Keep it as a usable raw x-vector with provenance in this report.
+    let vector_file = "mean.spk";
+    let pcm_file = "mean.audition.wav";
+    let vector_bytes: Vec<u8> = embedding.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let vector_hash = write_new(&directory.join(vector_file), &vector_bytes)?;
+    let audio_hash = write_new(
+        &directory.join(pcm_file),
+        &ftts_core::audio::encode_wav(&audio.pcm, RATE),
+    )?;
+    Ok(json!({
+        "method": "equal_weight_arithmetic_mean_raw_xvectors",
+        "member_candidates": members,
+        "speaker_vector": {"file": vector_file, "sha256": vector_hash},
+        "audition": {
+            "file": pcm_file, "sha256": audio_hash, "stop_reason": audio.stop_reason.as_str(),
+            "codec_frames": audio.frames, "sample_count": audio.pcm.len(),
+        },
+        "identity_comparison": identity_score.map(|(reference, cosine)| json!({
+            "reference": reference, "cosine": cosine, "metric": "qwen_speaker_encoder_cosine",
+        })),
+    }))
 }
 
 fn probe_request() -> SynthesisRequest {
@@ -994,6 +1109,7 @@ mod tests {
             export_references: false,
             score_identity: false,
             identity_reference: None,
+            compare_mean: false,
             whole_recording_baseline: false,
             denoise: false,
             no_denoise: false,
@@ -1016,6 +1132,68 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"abc");
         assert!(require_new_destination(&directory).is_err());
         assert!(create_output_directory(&directory).is_err());
+    }
+
+    #[test]
+    fn mean_uses_each_selected_voice_once_and_publishes_the_rendered_vector() {
+        let mut first = prepared(VoiceProfile::Private, false);
+        first.candidate.rank = 1;
+        first.pack.embedding.fill(0.125);
+        let mut second = prepared(VoiceProfile::Private, false);
+        second.source_id = 2;
+        second.pack.embedding.fill(0.375);
+        let mut control = prepared(VoiceProfile::Private, false);
+        control.candidate.rank = 3;
+        let (members, vector) = selected_mean(&[first, control, second]).unwrap();
+        assert_eq!(members, [1, 2]);
+        assert_eq!(vector, vec![0.25; SPEAKER_EMBEDDING_LEN]);
+        let directory = scratch_directory("mean");
+        let record = publish_mean(
+            &directory,
+            &members,
+            &vector,
+            complete_probe(rendered(StopReason::EndOfSpeech)).unwrap(),
+            Some(("held_out_recording_embedding", 0.875)),
+        )
+        .unwrap();
+        assert_eq!(record["member_candidates"], json!([1, 2]));
+        assert_eq!(record["identity_comparison"]["cosine"], 0.875);
+        for key in ["speaker_vector", "audition"] {
+            let path = directory.join(record[key]["file"].as_str().unwrap());
+            assert_eq!(
+                record[key]["sha256"],
+                sha256::hex_digest(&fs::read(path).unwrap())
+            );
+        }
+        assert_eq!(
+            synth::read_speaker_vector(&directory.join("mean.spk")).unwrap(),
+            vector
+        );
+    }
+
+    #[test]
+    fn mean_identity_measurement_tracks_the_selected_scoring_protocol() {
+        let mut controls = std::collections::BTreeMap::new();
+        let mean = [3.0];
+        let target = HeldOutTarget {
+            digest: "f".repeat(64),
+            sample_count: 1920,
+            embedding: vec![5.0],
+        };
+        assert_eq!(
+            mean_score_target(&mean, None, &controls).unwrap(),
+            ("mean_conditioning_embedding", vec![3.0])
+        );
+        controls.insert(1, vec![0.5]);
+        controls.insert(2, vec![1.5]);
+        assert_eq!(
+            mean_score_target(&mean, None, &controls).unwrap(),
+            ("mean_whole_recording_embedding", vec![1.0])
+        );
+        assert_eq!(
+            mean_score_target(&mean, Some(&target), &controls).unwrap(),
+            ("held_out_recording_embedding", vec![5.0])
+        );
     }
 
     #[test]
