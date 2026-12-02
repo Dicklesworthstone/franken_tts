@@ -663,6 +663,16 @@ with cancellation. The API shares generator cohorts; codec packets are decoded
 serially. Throughput still depends on the model backend, hardware, and workload.
 For a single request, use `TtsEngine::synthesize_pcm_to` with the same decoder.
 
+Qwen decoders from one `CodecCheckpoint` share the six immutable
+transposed-convolution weight layouts. They are allocated lazily on first use;
+creating or cloning a stream copies its causal history without duplicating these
+layouts. At the pinned model dimensions, a complete set occupies 106,872,832 bytes
+(about 101.9 MiB), so four active streams share one set instead of four. This is a
+layout-size calculation, not an RSS or throughput measurement. The loaded
+checkpoint and live state clones retain the cache for warm reuse. Admission still
+needs shared-weight reservations plus each stream's KV, history, and activation
+storage.
+
 ### Voice enrollment from Rust
 
 With the default `ftts-core` runtime feature, `TtsEngine::enroll` returns a speaker

@@ -2430,6 +2430,7 @@ impl OwnedUpsampleStage {
 /// The codec decoder from `speech_tokenizer/model.safetensors`.
 pub struct CodecCheckpoint {
     config: CodecConfig,
+    execution_weights: crate::codec::CodecExecutionWeights,
     first_codebook: MaterializedCodebook,
     rest_codebooks: Vec<MaterializedCodebook>,
     first_output_proj: Vec<f32>,
@@ -2611,6 +2612,7 @@ impl CodecCheckpoint {
 
         Ok(Self {
             config,
+            execution_weights: crate::codec::CodecExecutionWeights::default(),
             first_codebook,
             rest_codebooks,
             first_output_proj: take(
@@ -2694,13 +2696,18 @@ impl CodecCheckpoint {
     ///
     /// Streamed output is bit-identical to [`Self::decode`] of the same code stream under every
     /// packet schedule — the standing streaming==offline gate — which is what lets a caller
-    /// overlap codec decode with generation.
+    /// overlap codec decode with generation. Immutable transposed-convolution layouts are
+    /// initialized lazily and shared with every other stream of this checkpoint. Once initialized,
+    /// they remain cached until the checkpoint and its stream states are dropped, including
+    /// between utterances; this trades idle residency for warm reuse and avoids per-stream copies.
     #[must_use]
     pub fn stream_state(&self) -> crate::codec::CodecStreamingState {
         let layers: Vec<CodecTransformerLayerWeights<'_>> =
             self.layers.iter().map(OwnedCodecLayer::borrow).collect();
         let weights = self.decoder_weights(&layers);
-        crate::codec::CodecStreamingState::new(self.config, &weights)
+        let mut state = crate::codec::CodecStreamingState::new(self.config, &weights);
+        state.bind_execution_weights(&self.execution_weights);
+        state
     }
 
     /// Primes a streaming state with an ICL reference's codec codes, discarding their waveform.
@@ -2723,6 +2730,7 @@ impl CodecCheckpoint {
         let layers: Vec<CodecTransformerLayerWeights<'_>> =
             self.layers.iter().map(OwnedCodecLayer::borrow).collect();
         let weights = self.decoder_weights(&layers);
+        state.bind_execution_weights(&self.execution_weights);
         state
             .prime_reference(self.quantizer(), &weights, codes, frames)
             .map_err(CheckpointError::Codec)
@@ -2747,6 +2755,7 @@ impl CodecCheckpoint {
         let layers: Vec<CodecTransformerLayerWeights<'_>> =
             self.layers.iter().map(OwnedCodecLayer::borrow).collect();
         let weights = self.decoder_weights(&layers);
+        state.bind_execution_weights(&self.execution_weights);
         state
             .prime_reference_interruptible(self.quantizer(), &weights, codes, frames, checkpoint)
             .map_err(CheckpointError::Codec)
@@ -2772,6 +2781,7 @@ impl CodecCheckpoint {
         let layers: Vec<CodecTransformerLayerWeights<'_>> =
             self.layers.iter().map(OwnedCodecLayer::borrow).collect();
         let weights = self.decoder_weights(&layers);
+        state.bind_execution_weights(&self.execution_weights);
         state
             .prime_reference_frame(
                 self.quantizer(),
@@ -2798,6 +2808,7 @@ impl CodecCheckpoint {
         let layers: Vec<CodecTransformerLayerWeights<'_>> =
             self.layers.iter().map(OwnedCodecLayer::borrow).collect();
         let weights = self.decoder_weights(&layers);
+        state.bind_execution_weights(&self.execution_weights);
         state
             .push(self.quantizer(), &weights, codes, frames, output)
             .map_err(CheckpointError::Codec)
@@ -2817,6 +2828,7 @@ impl CodecCheckpoint {
         let layers: Vec<CodecTransformerLayerWeights<'_>> =
             self.layers.iter().map(OwnedCodecLayer::borrow).collect();
         let weights = self.decoder_weights(&layers);
+        state.bind_execution_weights(&self.execution_weights);
         state.push_checked(
             self.quantizer(),
             &weights,

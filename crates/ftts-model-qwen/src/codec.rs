@@ -1610,14 +1610,9 @@ pub struct CausalTransposeConvStream {
     stride: usize,
     /// The retained input frames, time-major `[retained, input_channels]`.
     history: Vec<f32>,
-    /// The GEMM-ready weight permutation, derived once on first use and reused for the utterance.
-    ///
-    /// The weight is invariant, so rebuilding this per packet was pure repetition: roughly a
-    /// dozen permutations of the same 8.4 MB upsample weight for one utterance, each feeding an
-    /// identical GEMM. Cached here rather than in the checkpoint so the layout lives exactly as
-    /// long as the decode that needs it, which keeps hydration's high-water mark untouched — the
-    /// browser has no room to spare there.
-    columns: Vec<f32>,
+    /// Immutable GEMM-ready weights, derived lazily so hydration does not allocate a second
+    /// layout. Checkpoint-backed streams share this slot; only their causal histories differ.
+    columns: Arc<OnceLock<Vec<f32>>>,
 }
 
 impl CausalTransposeConvStream {
@@ -1639,18 +1634,18 @@ impl CausalTransposeConvStream {
             kernel,
             stride,
             history: Vec::with_capacity(((kernel - 1) / stride) * input_channels),
-            columns: Vec::new(),
+            columns: Arc::new(OnceLock::new()),
         }
     }
 
     /// Discard retained left context without releasing its allocation.
     ///
-    /// The cached column layout goes too. A cleared stream may legitimately be re-driven with a
-    /// different weight, and a layout that outlived its weight would decode the next utterance
-    /// with the previous one — silently, and with perfectly plausible audio.
+    /// Detach this stream from its cached layout without clearing any peer's immutable weights.
+    /// A standalone cleared stream may be re-driven with a different weight. Checkpoint entry
+    /// points reattach their own shared layout before decoding again.
     pub fn clear(&mut self) {
         self.history.clear();
-        self.columns.clear();
+        self.columns = Arc::new(OnceLock::new());
     }
 
     /// Saved state excludes `columns`: it is a weight permutation, rebuilt on first use.
@@ -1713,24 +1708,22 @@ impl CausalTransposeConvStream {
             ));
         }
         let mut all = vec![0.0f32; joined_frames * self.stride * self.output_channels];
-        // Derive the column layout once per stream. `is_empty` is the whole guard: a stream is
-        // built for one utterance and driven with one weight, so the first packet fills this and
-        // every later packet reuses it. The values are a permutation of the same weight either
-        // way, so the GEMM sees identical operands and the output stays bit-identical to the
-        // offline path — the streaming==batch gate still holds.
-        if self.columns.is_empty() {
-            self.columns = column_layout(
+        // Sharing changes ownership only: the permutation and the GEMM operands are identical
+        // to the former private layout. OnceLock also prevents concurrent streams from packing
+        // the same checkpoint matrix more than once.
+        let columns = self.columns.get_or_init(|| {
+            column_layout(
                 weight,
                 self.input_channels,
                 self.output_channels,
                 self.kernel,
-            );
-        }
+            )
+        });
         causal_transpose_conv1d_columns(
             &joined,
             joined_frames,
             self.input_channels,
-            &self.columns,
+            columns,
             bias,
             self.output_channels,
             self.kernel,
@@ -2501,6 +2494,19 @@ impl CodecUpsampleStageStream {
     }
 }
 
+/// Checkpoint-owned execution layouts, separate from every utterance's causal state.
+///
+/// The six permutations contain 106,872,832 bytes at the pinned Qwen geometry. Keeping one lazy
+/// set per checkpoint avoids that duplicate for every additional stream or primed-state clone.
+/// Empty slots allocate no tensor storage; the first decode fills each slot on demand.
+/// Warm layouts stay resident while the checkpoint or a bound stream owns them, including
+/// between utterances. This removes concurrent copies, not the idle single-stream footprint.
+#[derive(Debug, Default)]
+pub(crate) struct CodecExecutionWeights {
+    latent_columns: [Arc<OnceLock<Vec<f32>>>; 2],
+    decoder_columns: [Arc<OnceLock<Vec<f32>>>; 4],
+}
+
 /// Stateful exact-f32 codec decoder for packeted token frames.
 ///
 /// Each call emits all PCM samples made final by the supplied codec frames. The state preserves
@@ -2552,6 +2558,22 @@ impl CodecStreamingState {
                 weights.final_conv.kernel,
                 weights.final_conv.dilation,
             ),
+        }
+    }
+
+    /// Select the owning checkpoint's immutable layouts without touching causal history.
+    /// Checkpoint entry points call this after resets too, because the standalone `clear`
+    /// contract permits a stream to be reused with a different set of weights.
+    pub(crate) fn bind_execution_weights(&mut self, weights: &CodecExecutionWeights) {
+        for (stage, columns) in self.latent_upsample.iter_mut().zip(&weights.latent_columns) {
+            if !Arc::ptr_eq(&stage.transposed.columns, columns) {
+                stage.transposed.columns = Arc::clone(columns);
+            }
+        }
+        for (block, columns) in self.decoder_blocks.iter_mut().zip(&weights.decoder_columns) {
+            if !Arc::ptr_eq(&block.transposed.columns, columns) {
+                block.transposed.columns = Arc::clone(columns);
+            }
         }
     }
 
@@ -3328,6 +3350,33 @@ mod tests {
     }
 
     #[test]
+    fn causal_transpose_clones_share_weights_but_clear_can_select_different_weights() {
+        let weight = [1.0f32, 10.0, 100.0, 1_000.0];
+        let replacement = [-2.0f32, 3.0, -5.0, 7.0];
+        let mut original = CausalTransposeConvStream::new(1, 1, 4, 2);
+        let mut output = Vec::new();
+        original.push(&[1.0], 1, &weight, None, &mut output);
+        let mut cloned = original.clone();
+        assert!(Arc::ptr_eq(&original.columns, &cloned.columns));
+
+        cloned.clear();
+        assert!(!Arc::ptr_eq(&original.columns, &cloned.columns));
+        assert!(cloned.columns.get().is_none());
+        assert_eq!(
+            original.columns.get().unwrap(),
+            &column_layout(&weight, 1, 1, 4)
+        );
+        cloned.push(&[2.0], 1, &replacement, None, &mut output);
+        assert_eq!(output, [-4.0, 6.0]);
+        original.push(&[2.0], 1, &weight, None, &mut output);
+        assert_eq!(
+            output,
+            [102.0, 1_020.0],
+            "the peer retains its own history and weights"
+        );
+    }
+
+    #[test]
     fn codec_k_7168_has_the_documented_i32_headroom() {
         require_i32_safe_u8s8_reduction(CODEC_MAX_INT8_REDUCTION_K).expect("binding K fits i32");
         assert_eq!(CODEC_MAX_U8S8_ACCUMULATOR, 232_135_680);
@@ -3657,6 +3706,155 @@ mod tests {
         };
 
         run(config, quantizer, weights);
+    }
+
+    #[test]
+    fn shared_codec_layouts_are_lazy_and_preserve_independent_streams_and_restores() {
+        with_small_decoder(|config, quantizer, weights| {
+            let execution = CodecExecutionWeights::default();
+            let assert_binding = |state: &CodecStreamingState, initialized: bool| {
+                for (stream, slot) in state
+                    .latent_upsample
+                    .iter()
+                    .map(|s| &s.transposed)
+                    .zip(&execution.latent_columns)
+                    .chain(
+                        state
+                            .decoder_blocks
+                            .iter()
+                            .map(|s| &s.transposed)
+                            .zip(&execution.decoder_columns),
+                    )
+                {
+                    assert!(Arc::ptr_eq(&stream.columns, slot));
+                    assert_eq!(slot.get().is_some(), initialized);
+                }
+            };
+            let compare_packet = |shared: &mut CodecStreamingState,
+                                  private: &mut CodecStreamingState,
+                                  codes: &[i32],
+                                  frames: usize| {
+                let (mut actual, mut expected) = (Vec::new(), Vec::new());
+                shared
+                    .push(quantizer, &weights, codes, frames, &mut actual)
+                    .unwrap();
+                private
+                    .push(quantizer, &weights, codes, frames, &mut expected)
+                    .unwrap();
+                assert_eq!(
+                    actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    shared.save(),
+                    private.save(),
+                    "causal state must remain private and exact"
+                );
+            };
+            let mut first = CodecStreamingState::new(config, &weights);
+            let mut second = CodecStreamingState::new(config, &weights);
+            first.bind_execution_weights(&execution);
+            second.bind_execution_weights(&execution);
+            assert_binding(&first, false);
+            assert_binding(&second, false);
+            let mut private_first = CodecStreamingState::new(config, &weights);
+            let mut private_second = CodecStreamingState::new(config, &weights);
+
+            // The second stream starts with its own ICL history; the first stays cold.
+            second
+                .prime_reference(quantizer, &weights, &[0, 0, 1, 0], 2)
+                .unwrap();
+            private_second
+                .prime_reference(quantizer, &weights, &[0, 0, 1, 0], 2)
+                .unwrap();
+            assert_eq!(second.save(), private_second.save());
+            assert_eq!(first.save(), private_first.save());
+            assert_binding(&first, true);
+            assert_binding(&second, true);
+            compare_packet(&mut first, &mut private_first, &[0, 0], 1);
+            compare_packet(&mut second, &mut private_second, &[1, 0, 0, 0], 2);
+            compare_packet(&mut first, &mut private_first, &[1, 0, 0, 0], 2);
+
+            // A saved/restored or cloned voice context reuses immutable layouts, never history.
+            let saved_first = first.save();
+            let mut cloned = first.clone();
+            assert_binding(&cloned, true);
+            let mut restored = CodecStreamingState::new(config, &weights);
+            restored.bind_execution_weights(&execution);
+            restored.restore(&saved_first).unwrap();
+            assert_binding(&restored, true);
+            compare_packet(&mut restored, &mut cloned, &[0, 0], 1);
+            assert_eq!(
+                first.save(),
+                saved_first,
+                "decoding a clone must not advance its source"
+            );
+
+            // A failed restore clears just that stream; the checkpoint's layouts remain warm.
+            let saved_second = second.save();
+            assert!(
+                restored
+                    .restore(&saved_first[..saved_first.len() - 1])
+                    .is_err()
+            );
+            assert_eq!(second.save(), saved_second);
+            assert_binding(&second, true);
+            restored.bind_execution_weights(&execution);
+            assert_binding(&restored, true);
+            let mut fresh = CodecStreamingState::new(config, &weights);
+            compare_packet(&mut restored, &mut fresh, &[1, 0], 1);
+            first.clear();
+            first.bind_execution_weights(&execution);
+            assert_binding(&first, true);
+            compare_packet(
+                &mut first,
+                &mut CodecStreamingState::new(config, &weights),
+                &[0, 0],
+                1,
+            );
+
+            let other_checkpoint = CodecExecutionWeights::default();
+            let replacement: Vec<_> = weights.latent_upsample[0]
+                .transposed
+                .weight
+                .iter()
+                .map(|value| -0.5 * value)
+                .collect();
+            let mut other_weights = weights.clone();
+            other_weights.latent_upsample[0].transposed.weight = &replacement;
+            let mut unrelated = CodecStreamingState::new(config, &other_weights);
+            unrelated.bind_execution_weights(&other_checkpoint);
+            assert!(!Arc::ptr_eq(
+                &first.latent_upsample[0].transposed.columns,
+                &unrelated.latent_upsample[0].transposed.columns
+            ));
+            assert!(other_checkpoint.latent_columns[0].get().is_none());
+            first.clear();
+            first.bind_execution_weights(&other_checkpoint);
+            let (mut actual, mut expected) = (Vec::new(), Vec::new());
+            first
+                .push(quantizer, &other_weights, &[0, 0], 1, &mut actual)
+                .unwrap();
+            unrelated
+                .push(quantizer, &other_weights, &[0, 0], 1, &mut expected)
+                .unwrap();
+            assert_eq!(
+                actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(first.save(), unrelated.save());
+            assert!(Arc::ptr_eq(
+                &first.latent_upsample[0].transposed.columns,
+                &other_checkpoint.latent_columns[0]
+            ));
+            assert_ne!(
+                execution.latent_columns[0].get().unwrap(),
+                other_checkpoint.latent_columns[0].get().unwrap(),
+                "a new checkpoint must never inherit the previous checkpoint's layout"
+            );
+            assert_eq!(second.save(), saved_second);
+            assert_binding(&second, true);
+        });
     }
 
     #[test]
