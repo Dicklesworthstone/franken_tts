@@ -409,6 +409,9 @@ pub const FTTS_MAX_VOICE_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// The caller must keep the handle alive until every call borrowing it has returned.
 pub struct FttsVoice {
     conditioning: VoiceConditioning,
+    // Imports keep their original artifact and attestation. Only a new native
+    // enrollment knows the reference length and can originate a private pack.
+    enrolled_samples: Option<u64>,
 }
 
 impl FttsVoice {
@@ -439,7 +442,10 @@ impl FttsVoice {
             }
             VoiceConditioning::XVector(embedding)
         };
-        Ok(Self { conditioning })
+        Ok(Self {
+            conditioning,
+            enrolled_samples: None,
+        })
     }
 
     fn open(path: &Path) -> Result<Self, String> {
@@ -1820,6 +1826,104 @@ pub unsafe extern "C" fn ftts_enroll(
     })
 }
 
+/// Serialize a fresh enrollment as a private voice pack. Re-importing an artifact
+/// cannot replace its original provenance or consent record through this function.
+///
+/// # Safety
+/// `voice` must be live and both output slots writable and disjoint. Successful
+/// bytes are owned by the caller and freed with [`ftts_voice_bytes_free`].
+#[allow(unsafe_code)] // audited C entry point
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_voice_export_enrolled_private(
+    voice: *const FttsVoice,
+    consent_attested: i32,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    use ftts_artifacts::voice::{
+        ConsentAttestation, ConsentMethod, Provenance, VoicePack, VoiceProfile, serialize_voice_pack,
+    };
+
+    guarded(1, || {
+        // SAFETY: each non-null slot is writable and disjoint by contract.
+        unsafe {
+            if let Some(slot) = out_bytes.as_mut() {
+                *slot = std::ptr::null_mut();
+            }
+            if let Some(slot) = out_len.as_mut() {
+                *slot = 0;
+            }
+        }
+        if voice.is_null() || out_bytes.is_null() || out_len.is_null() {
+            set_error("null pointer to ftts_voice_export_enrolled_private");
+            return 1;
+        }
+        if !matches!(consent_attested, 0 | 1) {
+            set_error("consent_attested must be 0 or 1");
+            return 1;
+        }
+        // SAFETY: voice is live, immutable and borrowed only for this call.
+        let voice = unsafe { &*voice };
+        let (Some(source_samples), VoiceConditioning::Icl { transcript, codec_codes, embedding }) =
+            (voice.enrolled_samples, &voice.conditioning)
+        else {
+            set_error("private export requires a freshly enrolled ICL voice; retain the original file for imported voices");
+            return 1;
+        };
+        // No source container or reference-language label was supplied to the
+        // native PCM API. Preserve that distinction in the provenance record.
+        let pack = VoicePack {
+            profile: VoiceProfile::Private,
+            consent: ConsentAttestation {
+                attested: consent_attested == 1,
+                method: ConsentMethod::Flag,
+            },
+            language: None,
+            transcript: Some(transcript.clone()),
+            speech_regions: Vec::new(),
+            diagnostics: None,
+            preprocessing: None,
+            provenance: Provenance {
+                engine: concat!("ftts ", env!("CARGO_PKG_VERSION")).to_owned(),
+                source_audio_sha256: None,
+                source_frames: Some(source_samples),
+            },
+            embedding: embedding.clone(),
+            codec_codes: Some(codec_codes.iter().map(|&code| u32::from(code)).collect()),
+            reference_audio: None,
+            section_digests: Default::default(),
+        };
+        match serialize_voice_pack(&pack) {
+            Ok(bytes) => {
+                let bytes = bytes.into_boxed_slice();
+                // SAFETY: return exactly the pointer/length owned by this boxed slice.
+                unsafe {
+                    *out_len = bytes.len();
+                    *out_bytes = Box::into_raw(bytes).cast::<u8>();
+                }
+                0
+            }
+            Err(error) => {
+                set_error(error.to_string());
+                1
+            }
+        }
+    })
+}
+
+/// Free an owned artifact returned by [`ftts_voice_export_enrolled_private`].
+///
+/// # Safety
+/// `(bytes, len)` must be the exact returned pair, freed once. NULL is a no-op.
+#[allow(unsafe_code)] // audited C entry point
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_voice_bytes_free(bytes: *mut u8, len: usize) {
+    if !bytes.is_null() {
+        // SAFETY: the caller returns the boxed slice with its exact original length.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, len)) });
+    }
+}
+
 /// Enroll an immutable transcript-backed ICL voice from one selected mono 24 kHz clip.
 /// The transcript is length-delimited UTF-8. Matching the words to the recording
 /// and obtaining consent are the host's responsibility.
@@ -1890,7 +1994,11 @@ pub unsafe extern "C" fn ftts_enroll_icl_voice(
         ) {
             Ok(conditioning) if !cancellation.is_cancelled() => {
                 // SAFETY: this transfers one owned voice into the checked output slot.
-                unsafe { *out_voice = Box::into_raw(Box::new(FttsVoice { conditioning })) };
+                let voice = FttsVoice {
+                    conditioning,
+                    enrolled_samples: Some(len as u64),
+                };
+                unsafe { *out_voice = Box::into_raw(Box::new(voice)) };
                 0
             }
             Ok(_) | Err(ftts_cli::FttsError::Cancelled(_)) => {
@@ -2124,6 +2232,42 @@ mod tests {
             codec_codes: quality.then(|| (0..32).map(|index| index * 67 % 2048).collect()),
             reference_audio: None,
             section_digests: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn fresh_private_export_roundtrips_identity_and_refuses_to_relabel_an_import() {
+        let fixture = portable_voice_fixture(true);
+        let voice = FttsVoice {
+            conditioning: VoiceConditioning::Icl {
+                transcript: fixture.transcript.clone().unwrap(),
+                codec_codes: fixture.codec_codes.as_ref().unwrap().iter().map(|&v| v as u16).collect(),
+                embedding: fixture.embedding.clone(),
+            },
+            enrolled_samples: Some(3840),
+        };
+        for consent in [0, 1] {
+            let mut bytes = std::ptr::null_mut();
+            let mut len = 0;
+            // SAFETY: slots and voice are live, we parse before freeing the returned bytes.
+            #[allow(unsafe_code)]
+            unsafe {
+                assert_eq!(ftts_voice_export_enrolled_private(&voice, consent, &raw mut bytes, &raw mut len), 0);
+                let data = std::slice::from_raw_parts(bytes, len);
+                let pack = ftts_artifacts::voice::parse_voice_pack(data).unwrap();
+                assert_eq!(pack.profile, ftts_artifacts::voice::VoiceProfile::Private);
+                assert_eq!(pack.consent.attested, consent == 1);
+                assert_eq!(pack.provenance.source_frames, Some(3840));
+                assert!(pack.reference_audio.is_none());
+                assert_eq!(pack.embedding, fixture.embedding);
+                assert_eq!(pack.transcript, fixture.transcript);
+                assert_eq!(pack.codec_codes, fixture.codec_codes);
+                let imported = FttsVoice::from_bytes(data).unwrap();
+                ftts_voice_bytes_free(bytes, len);
+                assert_ne!(ftts_voice_export_enrolled_private(&imported, 1, &raw mut bytes, &raw mut len), 0);
+                assert!(bytes.is_null());
+                assert_eq!(len, 0);
+            }
         }
     }
 

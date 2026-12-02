@@ -246,6 +246,18 @@ int32_t ftts_enroll_icl_voice(FttsEngine *engine, const float *pcm, size_t len,
                               const uint8_t *transcript, size_t transcript_len,
                               const FttsCancellation *handle, FttsVoice **out_voice);
 
+/* Serialize a voice created by ftts_enroll_icl_voice as a durable private .ftvoice.
+ * The artifact contains transcript, codec tokens, embedding and input sample count.
+ * It contains no reference recording. consent_attested is an explicit host flag:
+ * 1 records an affirmation of the right to clone this voice, 0 records no affirmation.
+ * To save or redistribute an imported voice, keep its original artifact. This API
+ * refuses to assign a new consent record to an imported voice.
+ * Both output slots are writable and disjoint. Success transfers one buffer to the
+ * caller; release it once with the exact length. Failure clears valid output slots. */
+int32_t ftts_voice_export_enrolled_private(const FttsVoice *voice, int32_t consent_attested,
+                                           uint8_t **out_bytes, size_t *out_len);
+void ftts_voice_bytes_free(uint8_t *bytes, size_t len);
+
 /* ---- branded share video: identical frames to `ftts make-video` -------------------- */
 
 /* 1 when the neural denoiser artifact is in the engine's model directory. */
