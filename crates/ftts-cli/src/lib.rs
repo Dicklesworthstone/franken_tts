@@ -508,6 +508,7 @@ struct SayArgs {
 
     /// Stream raw PCM on stdout; robot events then use stderr. Packets are written live,
     /// during synthesis. The resident engine serves packets from the loaded model.
+    /// On Unix, drain both pipes. Five seconds without output progress ends a stalled write.
     #[arg(long, value_enum)]
     stream: Option<StreamMode>,
 
@@ -3506,6 +3507,12 @@ impl AudioOutput {
                         }
                         Ok(count) => count,
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                            return Err(FttsError::BudgetTimeout(format!(
+                                "{error}; streamed {} raw PCM bytes",
+                                self.byte_offset
+                            )));
+                        }
                         Err(error) => {
                             return Err(FttsError::Generic(format!(
                                 "cannot write raw PCM: {error}"
@@ -5455,7 +5462,12 @@ fn write_json_line(writer: &mut dyn Write, value: &Value) -> Result<(), FttsErro
 }
 
 fn output_error(error: io::Error) -> FttsError {
-    FttsError::Generic(format!("cannot write CLI output: {error}"))
+    let message = format!("cannot write CLI output: {error}");
+    if error.kind() == io::ErrorKind::TimedOut {
+        FttsError::BudgetTimeout(message)
+    } else {
+        FttsError::Generic(message)
+    }
 }
 
 #[cfg(test)]

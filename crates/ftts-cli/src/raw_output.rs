@@ -2,6 +2,7 @@
 //! writes count accepted bytes, and idle text input remains interruptible before EOF.
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
+use std::time::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
@@ -15,7 +16,7 @@ const CANCEL_POLL: Timespec = Timespec {
 pub(super) struct RawStream<F: AsFd> {
     fd: F,
     restore_blocking: bool,
-    abandoned: bool,
+    abandoned: Option<io::ErrorKind>,
     cancelled: fn() -> bool,
 }
 
@@ -33,7 +34,7 @@ impl<F: AsFd> RawStream<F> {
         Ok(Self {
             fd,
             restore_blocking,
-            abandoned: false,
+            abandoned: None,
             cancelled,
         })
     }
@@ -66,10 +67,17 @@ impl<F: AsFd> Read for RawStream<F> {
 
 impl<F: AsFd> Write for RawStream<F> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // A short successful write returns to the caller and starts a fresh
+        // window. Idle time between packets (including model work) is free.
+        let mut stalled_since = None;
         loop {
-            if self.abandoned {
-                // Interrupted is retried indefinitely by Write::write_all.
-                return Err(io::Error::other("cancelled while waiting for output"));
+            if let Some(kind) = self.abandoned {
+                let message = if kind == io::ErrorKind::TimedOut {
+                    "raw output stalled for five seconds; drain both stdout and stderr"
+                } else {
+                    "cancelled while waiting for output"
+                };
+                return Err(io::Error::new(kind, message));
             }
             match write(&self.fd, bytes) {
                 Ok(count) => return Ok(count),
@@ -77,7 +85,14 @@ impl<F: AsFd> Write for RawStream<F> {
                 Err(Errno::AGAIN) => {
                     if (self.cancelled)() {
                         // A partial NDJSON line must never acquire a second event as its suffix.
-                        self.abandoned = true;
+                        // Interrupted is retried indefinitely by Write::write_all.
+                        self.abandoned = Some(io::ErrorKind::Other);
+                        continue;
+                    }
+                    if stalled_since.get_or_insert_with(Instant::now).elapsed()
+                        >= crate::talk_transport::STALL_TIMEOUT
+                    {
+                        self.abandoned = Some(io::ErrorKind::TimedOut);
                         continue;
                     }
                     let mut fds = [PollFd::new(&self.fd, PollFlags::OUT)];
@@ -112,6 +127,36 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn timed_out_stream_cannot_append_to_a_partial_record() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut output = RawStream::new(&writer, || false).unwrap();
+        loop {
+            match write(&writer, &[0; 4096]) {
+                Ok(_) => {}
+                Err(Errno::AGAIN) => break,
+                other => panic!("unexpected pipe result: {other:?}"),
+            }
+        }
+        let (done, receipt) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let result = output.write_all(&[1; 4096]);
+                done.send(result).unwrap();
+                output
+            });
+            let result = receipt.recv_timeout(Duration::from_secs(8));
+            // Free capacity before asserting or joining, even if the bound regresses.
+            reader.read_exact(&mut [0; 4096]).unwrap();
+            assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+            let mut output = worker.join().unwrap();
+            assert_eq!(
+                output.write_all(b"next record").unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        });
+    }
 
     #[test]
     fn unread_open_pipe_releases_writer_and_restores_descriptor_flags() {

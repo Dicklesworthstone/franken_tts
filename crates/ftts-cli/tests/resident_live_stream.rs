@@ -427,16 +427,21 @@ fn cancel_and_reap(child: &mut std::process::Child) {
             .unwrap()
             .success()
     );
-    let deadline = Instant::now() + Duration::from_secs(2);
+    reap_by(child, 6, Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+fn reap_by(child: &mut std::process::Child, expected_code: i32, limit: Duration) {
+    let deadline = Instant::now() + limit;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert_eq!(status.code(), Some(6));
+            assert_eq!(status.code(), Some(expected_code));
             return;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("first SIGINT did not end the stalled raw stream within 2 seconds");
+            panic!("stalled raw stream did not exit with {expected_code} within {limit:?}");
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -509,6 +514,17 @@ fn first_signal_cancels_unfinished_raw_stdin_before_model_lookup() {
 #[cfg(unix)]
 #[test]
 fn first_signal_survives_an_unread_inline_event_pipe() {
+    unread_inline_events(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn unread_inline_event_pipe_times_out_without_a_signal() {
+    unread_inline_events(false);
+}
+
+#[cfg(unix)]
+fn unread_inline_events(interrupt: bool) {
     let (reader, writer) = std::io::pipe().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
         .args(["say", "--stream", "raw", "--no-resident", "--check", "-"])
@@ -521,13 +537,28 @@ fn first_signal_survives_an_unread_inline_event_pipe() {
     fill_pipe(&writer);
     // The child has registered the signal handler and cannot get past its next event.
     child.stdin.take().unwrap().write_all(b"hello").unwrap();
-    cancel_and_reap(&mut child);
+    if interrupt {
+        cancel_and_reap(&mut child);
+    } else {
+        reap_by(&mut child, 5, Duration::from_secs(8));
+    }
     drop(reader);
 }
 
 #[cfg(unix)]
 #[test]
 fn first_signal_survives_an_unread_resident_pcm_pipe() {
+    unread_resident_pcm(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn unread_resident_pcm_pipe_times_out_without_a_signal() {
+    unread_resident_pcm(false);
+}
+
+#[cfg(unix)]
+fn unread_resident_pcm(interrupt: bool) {
     let Fixture {
         root,
         model,
@@ -590,7 +621,11 @@ fn first_signal_survives_an_unread_resident_pcm_pipe() {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    cancel_and_reap(&mut child);
+    if interrupt {
+        cancel_and_reap(&mut child);
+    } else {
+        reap_by(&mut child, 5, Duration::from_secs(8));
+    }
     let log = fs::read_to_string(events).unwrap();
     let events: Vec<Value> = log
         .lines()
@@ -603,7 +638,7 @@ fn first_signal_survives_an_unread_resident_pcm_pipe() {
     );
     let terminal = events.last().unwrap();
     assert_eq!(terminal["event"], "run_error");
-    assert_eq!(terminal["exit_code"], 6);
+    assert_eq!(terminal["exit_code"], if interrupt { 6 } else { 5 });
     assert!(
         terminal["message"]
             .as_str()
