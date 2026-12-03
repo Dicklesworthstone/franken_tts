@@ -193,6 +193,9 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
     /// A resource rejection leaves accepted text, packet state, queue position and
     /// deadlines unchanged, so the caller may retry a smaller chunk. Empty chunks
     /// do not reset the text stall timeout. A model error is terminal on the next step.
+    /// The completion's normalization summary retains the initial policy and Unicode
+    /// version; accepted chunks add their rule names and change counts. Callers own
+    /// consistency of preparation across chunks; rejected chunks add no evidence.
     pub fn append_text(
         &mut self,
         id: StreamId,
@@ -246,6 +249,21 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             if result.is_ok() {
                 row.progress.token_count = row.progress.token_count.saturating_add(added);
             }
+        }
+        if result.is_ok() {
+            // Only accepted chunks contribute normalization evidence. Keep the
+            // initial policy/version and accumulate the text-free rule summary;
+            // a refused append must not change the eventual receipt.
+            let normalization = &mut row.progress.normalization;
+            normalization.change_count = normalization
+                .change_count
+                .saturating_add(prepared.normalization_trace.changes.len());
+            for change in &prepared.normalization_trace.changes {
+                if !normalization.rules.iter().any(|rule| rule == change.rule) {
+                    normalization.rules.push(change.rule.to_owned());
+                }
+            }
+            normalization.rules.sort_unstable();
         }
         if self.scheduler.stream_status(id) == Some(StreamStatus::AwaitingText) {
             row.progress.continue_wait();
@@ -363,6 +381,25 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
     #[must_use]
     pub fn stream_status(&self, id: StreamId) -> Option<StreamStatus> {
         self.scheduler.stream_status(id)
+    }
+
+    /// Check whether an admitted continuation can accept another text control.
+    ///
+    /// Callers may use this before expensive text preparation. It observes the
+    /// authoritative text state, including automatic stall-timeout finish and
+    /// pending model failures. It does not reserve or mutate state: append and
+    /// finish repeat their checks before applying the proposed control.
+    pub fn check_text_input(&self, id: StreamId) -> Result<(), EngineError> {
+        self.ensure_usable()?;
+        let row = self.rows.get(&id).ok_or_else(unknown_stream)?;
+        if let Some(error) = &row.pending_error {
+            return Err(error.clone());
+        }
+        row.progress.checkpoint(&self.engine.config)?;
+        if row.text_finished {
+            return Err(live_error("the text stream is already finished"));
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -859,6 +896,7 @@ mod tests {
         finished: bool,
         fail_at: Option<usize>,
         fail_append: bool,
+        finish_tail: usize,
         audit_engine: Option<Arc<TtsEngine>>,
     }
 
@@ -886,6 +924,7 @@ mod tests {
 
         fn finish_text(&mut self) -> Result<(), GenerationError> {
             self.trace.finishes.fetch_add(1, Ordering::Relaxed);
+            self.total += self.finish_tail;
             self.finished = true;
             Ok(())
         }
@@ -1053,6 +1092,7 @@ mod tests {
                 finished: false,
                 fail_at: None,
                 fail_append: false,
+                finish_tail: 0,
                 audit_engine: None,
             },
             decoder: Decoder {
@@ -1249,6 +1289,183 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].result, Err(error));
         assert_eq!(session.reserved_memory_bytes(), 0);
+    }
+
+    #[test]
+    fn text_input_checks_preserve_closed_cancelled_expired_and_failed_rows() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let fresh = session
+            .admit(request(10, 1, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        let finished = session
+            .admit(request(20, 1, 1, UtteranceStart::Continuation, &trace))
+            .unwrap();
+        session.check_text_input(finished).unwrap();
+        session.finish_text(finished).unwrap();
+        let cancelled_request = request(30, 1, 1, UtteranceStart::Continuation, &trace);
+        let cancellation = cancelled_request.cancellation.clone();
+        let cancelled = session.admit(cancelled_request).unwrap();
+        cancellation.cancel();
+        let expired = session
+            .admit(request(40, 1, 1, UtteranceStart::Continuation, &trace))
+            .unwrap();
+        session.rows.get_mut(&expired).unwrap().progress.started -= Duration::from_secs(120);
+        let mut broken_request = request(50, 1, 1, UtteranceStart::Continuation, &trace);
+        broken_request.generator.fail_append = true;
+        let broken = session.admit(broken_request).unwrap();
+        let failure = session.append_text(broken, &prepared(1)).unwrap_err();
+        let ids = [fresh, finished, cancelled, expired, broken];
+        let before: Vec<_> = ids
+            .iter()
+            .map(|&id| (session.stream_status(id), session.stream_admission(id)))
+            .collect();
+        let reserved = session.reserved_memory_bytes();
+        for _ in 0..2 {
+            assert!(session.check_text_input(fresh).is_err());
+            assert!(session.check_text_input(finished).is_err());
+            assert_eq!(session.check_text_input(cancelled), Err(EngineError::Cancelled));
+            assert_eq!(
+                session.check_text_input(expired),
+                Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+            );
+            assert_eq!(session.check_text_input(broken), Err(failure.clone()));
+        }
+        let after: Vec<_> = ids
+            .iter()
+            .map(|&id| (session.stream_status(id), session.stream_admission(id)))
+            .collect();
+        assert_eq!(after, before);
+        assert_eq!(session.reserved_memory_bytes(), reserved);
+        assert_eq!(session.stream_count(), ids.len());
+        assert_eq!(trace.appends.load(Ordering::Relaxed), 1);
+        assert_eq!(trace.finishes.load(Ordering::Relaxed), 1);
+        assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 0);
+
+        session.cancel(fresh).unwrap();
+        assert!(session.check_text_input(fresh).is_err());
+        let done = session
+            .step(|id, pcm, _| {
+                assert_eq!(id, finished);
+                assert_eq!(pcm, expected(20, 1));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(done.len(), 3);
+        for (id, error) in [
+            (cancelled, EngineError::Cancelled),
+            (expired, EngineError::BudgetExceeded(EngineStage::Synthesis)),
+            (broken, failure),
+        ] {
+            let result = done.iter().find(|row| row.stream_id == id).unwrap();
+            assert_eq!(result.result, Err(error));
+            assert_eq!(result.sample_count, 0);
+        }
+        let done = session.step(|_, _, _| panic!("only EOS remains")).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].stream_id, finished);
+        assert!(done[0].result.is_ok());
+        assert!(session.is_empty());
+    }
+
+    #[test]
+    fn text_input_check_observes_stall_finish_before_audio_has_completed() {
+        let trace = Arc::new(Trace::default());
+        let mut config = config();
+        config.text_stall_timeout = Duration::from_secs(2);
+        let engine = TtsEngine::new(config).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let mut row = request(10, 1, 1, UtteranceStart::Continuation, &trace);
+        // A real model can keep generating after terminal text EOS becomes reachable.
+        row.generator.finish_tail = 1;
+        let id = session.admit(row).unwrap();
+        let mut audio = Vec::new();
+        assert!(session.step(|_, pcm, _| { audio.extend_from_slice(pcm); Ok(()) }).unwrap().is_empty());
+        assert!(session.step(|_, _, _| panic!("text stall has no additional audio")).unwrap().is_empty());
+        assert_eq!(session.stream_status(id), Some(StreamStatus::AwaitingText));
+        let waited = Duration::from_secs(120);
+        {
+            let progress = &mut session.rows.get_mut(&id).unwrap().progress;
+            progress.started -= waited;
+            progress.stall_started = Some(Instant::now() - waited);
+            progress.waiting_since = Some(Instant::now() - waited);
+        }
+        // The read-only check cannot itself finish text or reset the stall clock.
+        let waiting_since = session.rows[&id].progress.waiting_since;
+        session.check_text_input(id).unwrap();
+        assert_eq!(session.rows[&id].progress.waiting_since, waiting_since);
+        assert_eq!(trace.finishes.load(Ordering::Relaxed), 0);
+        assert!(session.step(|row, pcm, _| { assert_eq!(row, id); audio.extend_from_slice(pcm); Ok(()) }).unwrap().is_empty());
+        assert_eq!(session.stream_status(id), Some(StreamStatus::Active));
+        assert_eq!(session.stream_count(), 1);
+        assert!(session.check_text_input(id).is_err());
+        assert!(session.append_text(id, &prepared(1)).is_err());
+        assert!(session.finish_text(id).is_err());
+        assert_eq!(trace.appends.load(Ordering::Relaxed), 0);
+        assert_eq!(trace.finishes.load(Ordering::Relaxed), 1);
+        let done = session.step(|_, _, _| panic!("only EOS remains")).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].stream_id, id);
+        assert_eq!(done[0].result.as_ref().unwrap().synthesis.stop_reason, StopReason::EndOfSpeech);
+        assert_eq!(done[0].sample_count, 2 * SAMPLES_PER_FRAME as u64);
+        assert_eq!(audio, expected(10, 2));
+    }
+
+    #[test]
+    fn continuation_receipt_accumulates_only_accepted_normalization_evidence() {
+        let trace = Arc::new(Trace::default());
+        let mut config = config();
+        let change = |rule| crate::NormalizationChange {
+            rule,
+            before: "private input".to_owned(),
+            after: "private output".to_owned(),
+        };
+        let mut first = request(10, 1, 1, UtteranceStart::Continuation, &trace);
+        first.prepared.normalization_trace.mode = NormalizationMode::LocaleAware;
+        first.prepared.normalization_trace.changes = vec![change("z_rule")];
+        let one = plan(&config, &first);
+        let token_bytes = crate::admission::TALKER_KV_VALUES_PER_TOKEN
+            * config.admission.kv_dtype.size_bytes();
+        config.admission.budget_bytes = aggregate_bytes([one, one]).unwrap() + 2 * token_bytes;
+        let engine = TtsEngine::new(config).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let id = session.admit(first).unwrap();
+        let peer = session.admit(request(30, 1, 1, UtteranceStart::Fresh, &trace)).unwrap();
+        let before = session.rows[&id].progress.normalization.clone();
+        let reservation = session.stream_admission(id);
+        let mut refused = prepared(4);
+        refused.normalization_trace.changes = vec![change("refused_rule")];
+        assert!(matches!(session.append_text(id, &refused), Err(EngineError::BatchResourceAdmission { .. })));
+        assert_eq!(session.rows[&id].progress.normalization, before);
+        assert_eq!(session.stream_admission(id), reservation);
+        session.check_text_input(id).unwrap();
+        let mut accepted = prepared(1);
+        accepted.normalization_trace.mode = NormalizationMode::LocaleAware;
+        accepted.normalization_trace.changes = vec![change("a_rule"), change("z_rule")];
+        session.append_text(id, &accepted).unwrap();
+        session.cancel(peer).unwrap();
+        session.finish_text(id).unwrap();
+        let mut audio = Vec::new();
+        let mut done = Vec::new();
+        for _ in 0..4 {
+            done.extend(session.step(|row, pcm, _| {
+                assert_eq!(row, id);
+                audio.extend_from_slice(pcm);
+                Ok(())
+            }).unwrap());
+            if session.is_empty() { break; }
+        }
+        assert!(session.is_empty());
+        assert_eq!(done.len(), 1);
+        let synthesis = &done[0].result.as_ref().unwrap().synthesis;
+        assert_eq!(synthesis.normalization.mode, NormalizationMode::LocaleAware);
+        assert_eq!(synthesis.normalization.unicode_version, "fixture");
+        assert_eq!(synthesis.normalization.rules, ["a_rule", "z_rule"]);
+        assert_eq!(synthesis.normalization.change_count, 3);
+        assert_eq!(synthesis.prepared_token_count, 2);
+        assert_eq!(trace.appends.load(Ordering::Relaxed), 1);
+        assert_eq!(audio, expected(10, 2));
     }
 
     #[test]

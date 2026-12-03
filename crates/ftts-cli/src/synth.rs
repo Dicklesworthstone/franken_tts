@@ -24,7 +24,7 @@
 //! fabricated vector.
 
 mod live;
-pub use live::{QwenLiveContext, QwenLiveSession};
+pub use live::{MAX_LIVE_TEXT_CHUNK_BYTES, QwenLiveContext, QwenLiveSession};
 
 use crate::error::FttsError;
 use ftts_core::audio::MAX_CODEC_PACKET_FRAMES;
@@ -2993,8 +2993,24 @@ fn validate_batch_config(
 fn prepare_batch_text(
     tokenizer: &QwenTokenizer,
     row: &BatchSynthesisRequest<'_>,
+    policy: ftts_core::admission::AdmissionPolicy,
+    codec_batch_scratch_bytes: u64,
+) -> Result<BatchTextPlan, FttsError> {
+    prepare_batch_text_for_start(
+        tokenizer,
+        row,
+        policy,
+        codec_batch_scratch_bytes,
+        UtteranceStart::Fresh,
+    )
+}
+
+fn prepare_batch_text_for_start(
+    tokenizer: &QwenTokenizer,
+    row: &BatchSynthesisRequest<'_>,
     mut policy: ftts_core::admission::AdmissionPolicy,
     codec_batch_scratch_bytes: u64,
+    start_mode: UtteranceStart,
 ) -> Result<BatchTextPlan, FttsError> {
     use ftts_core::audio::SAMPLES_PER_FRAME;
     use ftts_model_qwen::codec::{CODEBOOK_SIZE, CODEC_GROUPS};
@@ -3042,9 +3058,22 @@ fn prepare_batch_text(
             codec_codes.iter().map(|code| u32::from(*code)).collect()
         }
     };
-    let raw = tokenizer
-        .prepare(&row.request.text, &row.request.normalization_options)
-        .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
+    let raw = if start_mode == UtteranceStart::Continuation {
+        live::prepare_continuation_chunk(
+            tokenizer,
+            &row.request.text,
+            &row.request.normalization_options,
+        )?
+    } else {
+        tokenizer
+            .prepare(&row.request.text, &row.request.normalization_options)
+            .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?
+    };
+    if start_mode == UtteranceStart::Continuation && raw.token_ids.is_empty() {
+        return Err(FttsError::Input(
+            "an initial live continuation must contain target tokens after normalization".into(),
+        ));
+    }
     let prepared = PreparedText::new(
         TalkerCheckpoint::wrap_target_ids(&raw.token_ids),
         raw.normalization_trace,
@@ -3076,7 +3105,7 @@ fn prepare_batch_text(
         wrapped_reference
             .as_ref()
             .map(|(ids, frames)| (ids.as_slice(), *frames)),
-        false,
+        start_mode == UtteranceStart::Continuation,
         &|_| {},
     )?;
     row.cancellation.checkpoint().map_err(engine_error)?;

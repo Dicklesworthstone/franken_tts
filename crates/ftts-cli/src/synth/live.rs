@@ -9,9 +9,16 @@ use ftts_core::admission::{AdmissionPlan, AdmissionPolicy, AdmissionRejection};
 use ftts_core::batching::{BatchSchedulerConfig, BatchSchedulerMetrics, StreamId, StreamStatus};
 use ftts_core::{LivePcmCompletion, LivePcmRequest, LivePcmSession};
 use ftts_model_qwen::microdecoder::LayerWeights;
+use std::collections::BTreeMap;
 use ftts_model_qwen::streaming::QwenStreamingDecoder;
 
 use super::*;
+
+/// Maximum UTF-8 input and normalized output bytes in one live text chunk.
+///
+/// This bounds preparation before tokenizer allocation. The core independently
+/// limits cumulative tokens and modeled state across all active streams.
+pub const MAX_LIVE_TEXT_CHUNK_BYTES: usize = 65_536;
 
 /// Shared descriptors for dynamically arriving requests on one loaded model.
 ///
@@ -51,6 +58,7 @@ impl<'model> QwenLiveContext<'model> {
             inner,
             policy: engine.admission_policy(),
             max_streams: config.max_admitted_streams,
+            text_inputs: LiveTextInputs::default(),
         })
     }
 }
@@ -72,6 +80,7 @@ pub struct QwenLiveSession<'context, 'model> {
     inner: LivePcmSession<'context, QwenGenerator<'context>, QwenStreamingDecoder<'context>>,
     policy: AdmissionPolicy,
     max_streams: usize,
+    text_inputs: LiveTextInputs,
 }
 
 impl<'context, 'model> QwenLiveSession<'context, 'model> {
@@ -85,10 +94,31 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         &self,
         row: &BatchSynthesisRequest<'_>,
     ) -> Result<AdmissionPlan, FttsError> {
+        self.admission_plan_for_start(row, UtteranceStart::Fresh)
+    }
+
+    /// Inspect a continuation's exact initial reservation without starting it.
+    ///
+    /// ICL requires enough initial target text to fill its reference-aligned
+    /// prefill. A short prefix is refused before checkpoint rows or codec state
+    /// are gathered; retain it at the caller until more stable text is available.
+    pub fn continuation_admission_plan(
+        &self,
+        row: &BatchSynthesisRequest<'_>,
+    ) -> Result<AdmissionPlan, FttsError> {
+        self.admission_plan_for_start(row, UtteranceStart::Continuation)
+    }
+
+    fn admission_plan_for_start(
+        &self,
+        row: &BatchSynthesisRequest<'_>,
+        start_mode: UtteranceStart,
+    ) -> Result<AdmissionPlan, FttsError> {
         let model = self.context.model;
         prepare_live_text(
             &model.tokenizer,
             row,
+            start_mode,
             self.policy,
             self.max_streams,
             LiveReservation::default(),
@@ -110,6 +140,37 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
     /// memory without changing existing requests. Model preparation failures affect
     /// only this proposed request.
     pub fn admit(&mut self, row: &BatchSynthesisRequest<'_>) -> Result<StreamId, FttsError> {
+        self.admit_with_start(row, UtteranceStart::Fresh)
+    }
+
+    /// Admit the first stable text chunk of an open x-vector or ICL utterance.
+    ///
+    /// Later chunks use the initial normalization mode and pronunciation lexicon;
+    /// voice, target language and seed stay fixed in the admitted model state.
+    /// Byte-offset language spans are refused because their offsets belong to
+    /// one text buffer and cannot safely be reused on later chunks.
+    ///
+    /// Supply complete stable clauses/token boundaries. Arbitrary LLM byte
+    /// fragments need caller buffering: normalization, pronunciation rules and
+    /// BPE can cross a chunk boundary. Accepted text is never retokenized. Exact
+    /// chunked-versus-whole parity requires identical concatenated token IDs.
+    /// Call [`Self::finish_text`] after the final append to release terminal EOS.
+    ///
+    /// Both input and normalized output are bounded by [`MAX_LIVE_TEXT_CHUNK_BYTES`].
+    /// The core additionally checks cumulative text and aggregate memory before
+    /// every initial or appended model allocation.
+    pub fn admit_continuation(
+        &mut self,
+        row: &BatchSynthesisRequest<'_>,
+    ) -> Result<StreamId, FttsError> {
+        self.admit_with_start(row, UtteranceStart::Continuation)
+    }
+
+    fn admit_with_start(
+        &mut self,
+        row: &BatchSynthesisRequest<'_>,
+        start_mode: UtteranceStart,
+    ) -> Result<StreamId, FttsError> {
         let context: &'context QwenLiveContext<'model> = self.context;
         let model = context.model;
         let current = LiveReservation {
@@ -119,6 +180,7 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         let mut plan = prepare_live_text(
             &model.tokenizer,
             row,
+            start_mode,
             self.policy,
             self.max_streams,
             current,
@@ -172,16 +234,53 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         let reference_codes = (!row.voice.is_xvector()).then_some(plan.reference_codes);
         let decoder =
             QwenStreamingDecoder::new_owned(&model.codec, reference_codes).map_err(engine_error)?;
-        self.inner
+        let id = self.inner
             .admit(LivePcmRequest {
                 prepared: plan.prepared,
                 generator,
                 decoder,
                 cancellation: row.cancellation.clone(),
                 packet_frames: row.packet_frames,
-                start_mode: UtteranceStart::Fresh,
+                start_mode,
             })
-            .map_err(engine_error)
+            .map_err(engine_error)?;
+        if start_mode == UtteranceStart::Continuation {
+            self.text_inputs
+                .register(id, row.request.normalization_options.clone());
+        }
+        Ok(id)
+    }
+
+    /// Append one stable chunk using this continuation's captured text policy.
+    ///
+    /// Unknown, fresh, finished, failed or cancelled streams are refused before
+    /// normalization/tokenization. An admission refusal preserves the accepted
+    /// prefix and may be retried with a smaller chunk. A model failure is terminal
+    /// for this row and is reported by the next [`Self::step`]; peers continue.
+    /// Empty chunks do not finish text or reset the text-stall timeout.
+    ///
+    /// Native normalization/tokenization is bounded by chunk bytes. For a row
+    /// waiting for text, this preparation still falls inside the core's excluded
+    /// text-wait interval; projection and cold-row gathering are charged once
+    /// core append begins. This byte bound is not a wall-clock deadline.
+    pub fn append_text(&mut self, id: StreamId, text: &str) -> Result<(), FttsError> {
+        let tokenizer = &self.context.model.tokenizer;
+        self.text_inputs.append(&mut self.inner, id, |normalization| {
+            let raw = prepare_continuation_chunk(tokenizer, text, normalization)?;
+            Ok(PreparedText::new(
+                TalkerCheckpoint::wrap_target_ids(&raw.token_ids),
+                raw.normalization_trace,
+            ))
+        })
+    }
+
+    /// Close a continuation's text exactly once, allowing its natural EOS.
+    ///
+    /// The core also closes text after its configured stall timeout. A later
+    /// append or finish observes that authoritative state and is refused.
+    pub fn finish_text(&mut self, id: StreamId) -> Result<(), FttsError> {
+        self.inner.check_text_input(id).map_err(engine_error)?;
+        self.inner.finish_text(id).map_err(engine_error)
     }
 
     /// Advance one shared generation/codec cohort and retire its completed rows.
@@ -198,12 +297,12 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         &mut self,
         consume_pcm: impl FnMut(StreamId, &[f32], usize) -> Result<(), GenerationError>,
     ) -> Result<Vec<LivePcmCompletion>, FttsError> {
-        self.inner.step(consume_pcm).map_err(engine_error)
+        self.text_inputs.step(&mut self.inner, consume_pcm)
     }
 
     /// Retire one request immediately, discarding buffered undelivered PCM.
     pub fn cancel(&mut self, id: StreamId) -> Option<LivePcmCompletion> {
-        self.inner.cancel(id)
+        self.text_inputs.cancel(&mut self.inner, id)
     }
 
     #[must_use]
@@ -236,6 +335,95 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
     pub fn metrics(&self) -> &BatchSchedulerMetrics {
         self.inner.metrics()
     }
+}
+
+/// Only admitted continuations retain a text policy; fresh requests keep their
+/// existing state footprint. The core is authoritative for finish/failure state,
+/// including timeout-driven finishes that happen during a scheduling step.
+#[derive(Default)]
+struct LiveTextInputs {
+    streams: BTreeMap<StreamId, NormalizationOptions>,
+}
+
+impl LiveTextInputs {
+    fn register(&mut self, id: StreamId, normalization: NormalizationOptions) {
+        self.streams.insert(id, normalization);
+    }
+
+    fn append<G: FrameGenerator, D: ftts_core::CodecDecoder>(
+        &self,
+        inner: &mut LivePcmSession<'_, G, D>,
+        id: StreamId,
+        prepare: impl FnOnce(&NormalizationOptions) -> Result<PreparedText, FttsError>,
+    ) -> Result<(), FttsError> {
+        inner.check_text_input(id).map_err(engine_error)?;
+        let normalization = self.streams.get(&id).ok_or_else(|| {
+            FttsError::Usage("stream was not admitted as a native text continuation".into())
+        })?;
+        let prepared = prepare(normalization);
+        // Preparation can observe cancellation or consume an active row's
+        // rolling deadline. Preserve those causes even if tokenization failed.
+        // AwaitingText preparation remains excluded as caller-side text wait.
+        inner.check_text_input(id).map_err(engine_error)?;
+        let prepared = prepared?;
+        // The core repeats per-stream and aggregate admission before projection,
+        // gathering new sparse rows or changing accepted text.
+        inner.append_text(id, &prepared).map_err(engine_error)
+    }
+
+    fn step<G: FrameGenerator, D: ftts_core::CodecDecoder>(
+        &mut self,
+        inner: &mut LivePcmSession<'_, G, D>,
+        consume_pcm: impl FnMut(StreamId, &[f32], usize) -> Result<(), GenerationError>,
+    ) -> Result<Vec<LivePcmCompletion>, FttsError> {
+        let completed = inner.step(consume_pcm).map_err(engine_error)?;
+        self.retire(&completed);
+        Ok(completed)
+    }
+
+    fn cancel<G: FrameGenerator, D: ftts_core::CodecDecoder>(
+        &mut self,
+        inner: &mut LivePcmSession<'_, G, D>,
+        id: StreamId,
+    ) -> Option<LivePcmCompletion> {
+        let completed = inner.cancel(id);
+        self.streams.remove(&id);
+        completed
+    }
+
+    fn retire(&mut self, completed: &[LivePcmCompletion]) {
+        for completion in completed {
+            self.streams.remove(&completion.stream_id);
+        }
+    }
+}
+
+pub(super) fn prepare_continuation_chunk(
+    tokenizer: &QwenTokenizer,
+    text: &str,
+    normalization: &NormalizationOptions,
+) -> Result<PreparedText, FttsError> {
+    if text.len() > MAX_LIVE_TEXT_CHUNK_BYTES {
+        return Err(FttsError::Input(format!(
+            "live text chunk exceeds {MAX_LIVE_TEXT_CHUNK_BYTES} UTF-8 bytes"
+        )));
+    }
+    if !normalization.language_spans.is_empty() {
+        return Err(FttsError::Input(
+            "live text continuations cannot reuse byte-offset language spans; use a fixed target language and global pronunciation entries".into(),
+        ));
+    }
+    let normalized = ftts_model_qwen::tokenizer::normalize_text_bounded(
+        text,
+        normalization,
+        MAX_LIVE_TEXT_CHUNK_BYTES,
+    )
+    .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
+    // Literal pronunciation replacements must not be normalized a second time.
+    let token_ids = tokenizer
+        .encode_normalized(&normalized.text)
+        .map_err(|error| FttsError::Input(format!("text preparation failed: {error}")))?;
+    Ok(PreparedText::new(token_ids, normalized.trace))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -305,6 +493,7 @@ fn require_live_memory(
 fn prepare_live_text(
     tokenizer: &QwenTokenizer,
     row: &BatchSynthesisRequest<'_>,
+    start_mode: UtteranceStart,
     policy: AdmissionPolicy,
     max_streams: usize,
     current: LiveReservation,
@@ -316,11 +505,12 @@ fn prepare_live_text(
     }
     // Validate before asking codec geometry to size a potentially hostile packet.
     codec_packet_code_capacity(row.packet_frames)?;
-    let mut plan = prepare_batch_text(
+    let mut plan = prepare_batch_text_for_start(
         tokenizer,
         row,
         policy,
         codec_scratch_bytes(row.packet_frames),
+        start_mode,
     )?;
     // The finite-batch facade borrows these codes; a live decoder owns them and
     // reports their exact allocation capacity in its packet scratch reservation.
@@ -368,6 +558,7 @@ mod tests {
         let first = prepare_live_text(
             &tokenizer,
             &row,
+            UtteranceStart::Fresh,
             policy(),
             2,
             LiveReservation::default(),
@@ -384,7 +575,7 @@ mod tests {
             budget_bytes: exact,
             ..policy()
         };
-        let second = prepare_live_text(&tokenizer, &row, bounded, 2, current, |_| 4096)
+        let second = prepare_live_text(&tokenizer, &row, UtteranceStart::Fresh, bounded, 2, current, |_| 4096)
             .unwrap()
             .admission;
         assert_eq!(require_live_memory(current, &second, exact).unwrap(), exact);
@@ -392,6 +583,7 @@ mod tests {
             prepare_live_text(
                 &tokenizer,
                 &row,
+                UtteranceStart::Fresh,
                 AdmissionPolicy {
                     budget_bytes: exact - 1,
                     ..bounded
@@ -407,6 +599,7 @@ mod tests {
             prepare_live_text(
                 &tokenizer,
                 &row,
+                UtteranceStart::Fresh,
                 AdmissionPolicy {
                     budget_bytes: first.predicted_peak_bytes,
                     ..bounded
@@ -441,6 +634,7 @@ mod tests {
         let owned = prepare_live_text(
             &tokenizer,
             &row,
+            UtteranceStart::Fresh,
             policy(),
             2,
             LiveReservation::default(),
@@ -466,6 +660,7 @@ mod tests {
             prepare_live_text(
                 &tokenizer,
                 &row,
+                UtteranceStart::Fresh,
                 AdmissionPolicy {
                     budget_bytes: borrowed.admission.predicted_peak_bytes,
                     ..policy()
@@ -494,7 +689,7 @@ mod tests {
             streams: 2,
             bytes: 0,
         };
-        let error = prepare_live_text(&tokenizer, &row, policy(), 2, occupied, |_| {
+        let error = prepare_live_text(&tokenizer, &row, UtteranceStart::Fresh, policy(), 2, occupied, |_| {
             panic!("capacity refusal must precede codec work")
         })
         .err()
@@ -506,6 +701,7 @@ mod tests {
                 prepare_live_text(
                     &tokenizer,
                     &row,
+                    UtteranceStart::Fresh,
                     policy(),
                     2,
                     LiveReservation::default(),
@@ -516,7 +712,7 @@ mod tests {
         }
         row.cancellation.cancel();
         assert!(matches!(
-            prepare_live_text(&tokenizer, &row, policy(), 2, occupied, |_| {
+            prepare_live_text(&tokenizer, &row, UtteranceStart::Fresh, policy(), 2, occupied, |_| {
                 panic!("cancellation must precede codec work")
             }),
             Err(FttsError::Cancelled(_))
@@ -550,3 +746,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod continuation_tests;

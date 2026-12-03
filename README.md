@@ -985,8 +985,46 @@ text is excluded from the synthesis budget; active caller delays and callbacks c
 the configured initial cohort delay. The caller owns event-loop shutdown and
 transport backpressure. A blocked callback blocks the session; cancellation must
 remain cooperative. Check every completion's stop reason, including frame caps.
-This API supplies the live PCM scheduling layer; resident and talk transports still
-need their own concurrent connection dispatch.
+Resident and talk transports own their connection dispatch and delivery receipts.
+
+### Native Qwen text continuations
+
+`ftts_cli::synth::QwenLiveContext` connects a loaded Qwen model to this live scheduler.
+Create a context from `&LoadedModel`, then call `context.session(&engine, config)`.
+The returned `QwenLiveSession` accepts fresh complete requests through `admit` and
+open text streams through `admit_continuation`, both using `BatchSynthesisRequest`
+for the initial text, voice, target language, seed, cancellation token and packet size.
+Different voices and text streams share one model owner while retaining independent
+generation and codec state.
+
+Drive `step` to deliver indexed PCM and collect retired requests. When more stable
+text arrives, call `append_text(stream_id, text)`; call `finish_text(stream_id)` once
+the final chunk has been accepted. The voice, target language and seed remain those
+of the initial request. Appends use its captured normalization mode, explicit locale
+and pronunciation lexicon, and successful appends contribute to the completion's
+normalization summary.
+`continuation_admission_plan` exposes the initial reservation before admission, including
+ICL reference storage. The initial chunk must retain target tokens after normalization.
+ICL continuations also require enough initial target tokens to fill the reference-aligned
+prefill; callers retain shorter prefixes until more text arrives.
+
+Supply complete stable clauses or token boundaries. Arbitrary LLM byte fragments need
+buffering by the caller because a normalization rule, pronunciation match or tokenizer
+token may cross a boundary. Accepted text is never retokenized, and exact whole-text
+parity requires the concatenated token IDs to match. Byte-offset language spans are
+refused for continuations rather than reused against unrelated later chunks. Each
+initial or appended text buffer is limited to 65,536 UTF-8 bytes before and after
+normalization; cumulative token and aggregate-memory admission remain authoritative.
+
+Native normalization and tokenization happen before core append admission. For a row
+waiting on text, that preparation time is part of the excluded waiting interval;
+model projection and cold-row gathering are charged as active work. Cancellation is
+checked before and after preparation.
+
+Unknown, fresh, cancelled, failed and finished streams reject text controls before
+tokenization. A resource refusal preserves the accepted prefix for a smaller retry.
+The core's text-stall timeout can finish a stream, after which further appends are
+refused. Cancellation or completion releases the stream's captured policy and state.
 
 ### Voice enrollment from Rust
 
