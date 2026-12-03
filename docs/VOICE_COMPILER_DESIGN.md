@@ -255,6 +255,36 @@ Speaker separation and calibration against listener preferences remain open. Sho
 recordings with no eligible window use the existing whole-recording path and its diagnostics;
 with `--transcribe`, the recognizer then sees that complete recording.
 
+## Transcript-backed QUALITY auditions
+
+`ftts voice audition --mode quality --transcript-verifier /path/to/recognizer`
+enrolls and renders each candidate as an independent ICL voice. QUICK remains the default.
+Recognition is bound to a private temporary WAV of the exact candidate interval before cleanup;
+the returned audio hash and sample rate must match that WAV. The transcript must pass the
+ordinary recognition confidence and local screening checks. Failure aborts the audition rather
+than substituting x-vector conditioning. Whole-recording controls follow the same policy and
+the speech encoder's 30-second reference limit.
+
+Each candidate's cleaned PCM supplies both its speaker embedding and codec tokens. A single
+speech encoder is reused for enrollment and released before loading the synthesis model.
+The heterogeneous batch synthesis path preserves each candidate's own transcript, codec prompt,
+speaker vector and seed. `--batch-size` remains an explicit memory/parallelism choice; it is not
+a quality setting. The fixed probe stays English/verbatim even when `--reference-language`
+identifies a different language in the recordings.
+
+Private and portable packs retain the ICL transcript and tokens; only portable packs embed the
+cleaned reference audio. The schema-v7 manifest records the selected mode, prompt dimensions,
+and hashes/confidence from transcript verification without including the words. Minimal packs
+cannot retain an ICL prompt and are refused. `--compare-mean` remains QUICK-only because an
+average speaker vector does not define a matching reference transcript and codec prompt.
+
+Enrollment and auditions propagate cancellation through the local recognizer and encoder
+checkpoints. The recognizer's direct child is killed and reaped on cancellation. Voice-pack
+publication checks cancellation after synced staging and immediately before its atomic commit
+point; replacement also preserves any already completed backup. This is cooperative
+cancellation: an in-progress filesystem operation or interactive prompt must return before its
+next checkpoint can run.
+
 ## Cache-key tuple
 
 `{voice_recipe_hash, model_hash, prompt_builder_version, streaming_mode, quant_recipe, math_mode,

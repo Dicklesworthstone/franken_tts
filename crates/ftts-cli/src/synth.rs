@@ -939,7 +939,7 @@ impl<'a> ReferenceEnrollment<'a> {
         self.encode_with_checkpoint(pcm, cleanup, &|| Ok(()))
     }
 
-    fn encode_with_checkpoint(
+    pub(crate) fn encode_with_checkpoint(
         &mut self,
         pcm: Vec<f32>,
         cleanup: ReferenceCleanup<'_>,

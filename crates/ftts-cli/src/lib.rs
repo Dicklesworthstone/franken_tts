@@ -788,6 +788,7 @@ fn assess_enrollment_transcript(
     sample_count: usize,
     speech_duration_s: f64,
     selected_pcm: Option<&[f32]>,
+    cancelled: &dyn Fn() -> bool,
 ) -> TranscriptReport {
     let mut report = assess_transcript(text, speech_duration_s, None);
     if args.transcript_verifier.is_none() {
@@ -798,7 +799,7 @@ fn assess_enrollment_transcript(
     if report.unit_count == 0 {
         return report;
     }
-    match request_enrollment_recognition(args, text, sample_count, selected_pcm) {
+    match request_enrollment_recognition(args, text, sample_count, selected_pcm, cancelled) {
         Ok(response) => assess_transcript(text, speech_duration_s, Some(&response)),
         Err(message) => {
             report.accepted = false;
@@ -817,6 +818,7 @@ fn request_enrollment_recognition(
     text: &str,
     sample_count: usize,
     selected_pcm: Option<&[f32]>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<VerifierResponse, String> {
     let executable = args
         .transcript_verifier
@@ -851,6 +853,7 @@ fn request_enrollment_recognition(
         executable,
         &request,
         std::time::Duration::from_millis(args.verifier_timeout_ms.unwrap_or(30_000)),
+        cancelled,
     );
     if let Some(source) = selected_source {
         source
@@ -867,14 +870,22 @@ fn prepare_enrollment_transcript(
     sample_count: usize,
     speech_duration_s: f64,
     selected_pcm: Option<&[f32]>,
+    cancelled: &dyn Fn() -> bool,
 ) -> (Option<String>, Option<TranscriptReport>) {
     if !args.transcribe {
         let assessment = supplied.as_deref().map(|text| {
-            assess_enrollment_transcript(args, text, sample_count, speech_duration_s, selected_pcm)
+            assess_enrollment_transcript(
+                args,
+                text,
+                sample_count,
+                speech_duration_s,
+                selected_pcm,
+                cancelled,
+            )
         });
         return (supplied, assessment);
     }
-    match request_enrollment_recognition(args, "", sample_count, selected_pcm) {
+    match request_enrollment_recognition(args, "", sample_count, selected_pcm, cancelled) {
         Ok(response) => {
             let report = assess_transcription(&response, speech_duration_s);
             (Some(response.recognized_transcript), Some(report))
@@ -1021,7 +1032,7 @@ enum VoiceCommand {
     /// Rank reference excerpts by signal quality without loading a model. Prints JSON.
     Segments { path: PathBuf },
     /// Enroll candidate excerpts and compare them with the same fixed English speech probe.
-    /// Writes independent QUICK packs and generated WAVs; listen to choose a voice.
+    /// Writes independent QUICK or QUALITY packs and generated WAVs; listen to choose a voice.
     Audition(audition::AuditionArgs),
 }
 
@@ -1567,8 +1578,9 @@ fn dispatch(
             command: VoiceCommand::Audition(args),
         }) => {
             args.validate()?;
-            let model = resolve_model(args.model.as_deref(), environment)?;
             let settings = EffectiveSettings::resolve(&cli, environment)?;
+            args.validate_profile(settings.voice_pack)?;
+            let model = resolve_model(args.model.as_deref(), environment)?;
             audition::run(
                 args,
                 Path::new(&model),
@@ -4243,6 +4255,45 @@ fn run_enroll(
     stdout: &mut dyn Write,
     capabilities: IoCapabilities,
 ) -> Result<(), FttsError> {
+    let cancellation = std::sync::Arc::new(CancelState::new());
+    install_cancel_handler(std::sync::Arc::clone(&cancellation));
+    run_enroll_with_cancellation(
+        args,
+        privacy,
+        environment,
+        stdin,
+        stdout,
+        capabilities,
+        &cancellation,
+    )
+    .map_err(|error| {
+        if cancellation.was_tripped() {
+            FttsError::Cancelled("voice enrollment cancelled".to_owned())
+        } else {
+            error
+        }
+    })
+}
+
+fn run_enroll_with_cancellation(
+    args: &EnrollArgs,
+    privacy: VoicePackProfile,
+    environment: &Environment,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    capabilities: IoCapabilities,
+    cancellation: &CancelState,
+) -> Result<(), FttsError> {
+    let check_cancelled = || {
+        if cancellation.was_tripped() {
+            Err(FttsError::Cancelled(
+                "voice enrollment cancelled".to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
     if args.transcribe && (args.mode == EnrollMode::Quick || privacy == VoicePackProfile::Minimal) {
         return Err(FttsError::Usage(
             "--transcribe requires auto or quality mode and a private or portable voice pack"
@@ -4291,6 +4342,7 @@ fn run_enroll(
     // with exit 8 unless --force says otherwise.
     let source = reference_source::ReferenceSource::capture(&args.reference_audio)?;
     let raw_pcm = synth::decode_reference_audio_any(&args.reference_audio)?;
+    check_cancelled()?;
     let candidates = enrollment_segments(args, &raw_pcm)?;
     let raw_pcm = if let Some(chosen) = candidates.first() {
         let rate = f64::from(ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ);
@@ -4344,7 +4396,10 @@ fn run_enroll(
         raw_pcm.len(),
         speech_samples as f64 / 24_000.0,
         (!candidates.is_empty()).then_some(raw_pcm.as_slice()),
+        &|| cancellation.was_tripped(),
     );
+    // A cancelled recognizer is never an AUTO-mode reason to proceed with a QUICK clone.
+    check_cancelled()?;
     let source_hash = source.verified_digest()?;
     let resolved = resolve_enroll_pack_mode(args.mode, assessment.as_ref(), privacy)?;
     if matches!(resolved, ResolvedEnrollMode::Quality) {
@@ -4399,12 +4454,13 @@ fn run_enroll(
         Some(artifact) => synth::ReferenceEnrollment::from_mapped(&bundle, artifact),
         None => synth::ReferenceEnrollment::new(&bundle),
     };
-    let (speaker, cleaned_pcm) = enrollment.encode(
+    let (speaker, cleaned_pcm) = enrollment.encode_with_checkpoint(
         raw_pcm,
         synth::ReferenceCleanup {
             denoise: denoise.then_some(&mut denoise_report),
             dereverb: args.dereverb.then_some(&mut dereverb_report),
         },
+        &|| cancellation.token.checkpoint(),
     )?;
     drop(enrollment);
     if let Some(report) = dereverb_report {
@@ -4455,6 +4511,7 @@ fn run_enroll(
         style::warn(stdout, "pack will record consent: NOT ATTESTED")
             .map_err(|error| FttsError::Generic(format!("cannot write warning: {error}")))?;
     }
+    check_cancelled()?;
 
     // QUALITY adds the ICL identity block: codec tokens cut from the SAME cleaned audio the
     // embedding came from, so one pack conditions one voice, not two.
@@ -4463,7 +4520,7 @@ fn run_enroll(
             let codes = bundle.encode_reference_codes(
                 &cleaned_pcm,
                 enrollment_artifact.as_ref(),
-                &|| Ok(()),
+                &|| cancellation.token.checkpoint(),
             )?;
             (Some(codes), transcript)
         }
@@ -4522,6 +4579,7 @@ fn run_enroll(
     });
     let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack)
         .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
+    check_cancelled()?;
 
     // Occupied destination asks rather than refuses — but only when somebody is there to ask
     // (same contract as the raw-vector writer always had).
@@ -4558,9 +4616,10 @@ fn run_enroll(
                 .map_err(|error| FttsError::Generic(format!("cannot write result: {error}")))?;
             return Ok(());
         }
-        Some(replace_voice_pack(&output, &bytes)?)
+        check_cancelled()?;
+        Some(replace_voice_pack(&output, &bytes, &check_cancelled)?)
     } else {
-        write_voice_pack_new(&output, &bytes)?;
+        write_voice_pack_new(&output, &bytes, &check_cancelled)?;
         None
     };
 
@@ -4754,8 +4813,15 @@ fn stage_voice_pack(path: &Path, bytes: &[u8]) -> Result<StagedVoicePack, FttsEr
 
 /// Publish complete bytes atomically without replacing an occupied destination. A hard link
 /// supplies the no-clobber operation rename lacks on Unix; staging is on the same filesystem.
-fn write_voice_pack_new(path: &Path, bytes: &[u8]) -> Result<(), FttsError> {
+fn write_voice_pack_new(
+    path: &Path,
+    bytes: &[u8],
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<(), FttsError> {
+    checkpoint()?;
     let staged = stage_voice_pack(path, bytes)?;
+    // Staging and fsync may outlive a cancellation. The link is the publication commit point.
+    checkpoint()?;
     std::fs::hard_link(&staged.path, path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             FttsError::Input(format!(
@@ -4823,11 +4889,17 @@ fn acquire_voice_overwrite_lease(path: &Path) -> Result<VoiceOverwriteLease, Ftt
 
 /// Replace an explicitly approved voice, retaining earlier backups. The first backup is
 /// <path>.bak; subsequent replacements use .bak.1, .bak.2, and so on without clobbering them.
-fn replace_voice_pack(path: &Path, bytes: &[u8]) -> Result<PathBuf, FttsError> {
+fn replace_voice_pack(
+    path: &Path,
+    bytes: &[u8],
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<PathBuf, FttsError> {
+    checkpoint()?;
     // Serialize source-open through rename: otherwise concurrent overwriters can
     // both back up the old inode and lose the first successfully published identity.
     let _overwrite_lease = acquire_voice_overwrite_lease(path)?;
     let staged = stage_voice_pack(path, bytes)?;
+    checkpoint()?;
     let mut source = std::fs::File::open(path).map_err(|error| {
         FttsError::Input(format!(
             "cannot open displaced voice {}: {error}",
@@ -4836,6 +4908,7 @@ fn replace_voice_pack(path: &Path, bytes: &[u8]) -> Result<PathBuf, FttsError> {
     })?;
     let mut backup = None;
     for index in 0..10_000 {
+        checkpoint()?;
         let mut name = path.as_os_str().to_owned();
         name.push(if index == 0 {
             ".bak".to_owned()
@@ -4878,6 +4951,8 @@ fn replace_voice_pack(path: &Path, bytes: &[u8]) -> Result<PathBuf, FttsError> {
         ))
     })?;
     drop(source);
+    // Keep the complete backup on cancellation, but never replace the destination afterward.
+    checkpoint()?;
     // This is the only replacing operation: the caller has already obtained overwrite consent,
     // and a complete durable copy of the displaced pack now exists at the exclusive backup path.
     std::fs::rename(&staged.path, path).map_err(|error| {
@@ -9064,7 +9139,7 @@ mod tests {
             let text = read_enrollment_transcript(&args, VoicePackProfile::Private)
                 .unwrap()
                 .unwrap();
-            let report = assess_enrollment_transcript(&args, &text, 48_000, 2.0, None);
+            let report = assess_enrollment_transcript(&args, &text, 48_000, 2.0, None, &|| false);
             assert_eq!(report.is_recognition_verified(), expected_quality);
             assert_eq!(
                 matches!(
@@ -9095,7 +9170,10 @@ mod tests {
         let Command::Enroll(args) = cli.command else {
             panic!("enroll args")
         };
-        let report = assess_enrollment_transcript(&args, "Please call Stella.", 48_000, 2.0, None);
+        let report =
+            assess_enrollment_transcript(&args, "Please call Stella.", 48_000, 2.0, None, &|| {
+                false
+            });
         assert!(!report.accepted);
         assert!(
             report
@@ -9149,7 +9227,7 @@ mod tests {
             let supplied = read_enrollment_transcript(&args, VoicePackProfile::Private).unwrap();
             assert!(supplied.is_none());
             let (transcript, report) =
-                prepare_enrollment_transcript(&args, supplied, 72_000, 3.0, None);
+                prepare_enrollment_transcript(&args, supplied, 72_000, 3.0, None, &|| false);
             assert_eq!(transcript.as_deref(), Some(recognized));
             let report = report.unwrap();
             assert_eq!(report.evidence, TranscriptEvidence::ExternalTranscription);
@@ -9174,7 +9252,8 @@ mod tests {
             );
         }
         std::fs::write(&verifier, "#!/bin/sh\ncat >/dev/null\nprintf 'malformed'\n").unwrap();
-        let (transcript, report) = prepare_enrollment_transcript(&args, None, 72_000, 3.0, None);
+        let (transcript, report) =
+            prepare_enrollment_transcript(&args, None, 72_000, 3.0, None, &|| false);
         assert!(transcript.is_none());
         let report = report.unwrap();
         assert!(
@@ -9184,6 +9263,149 @@ mod tests {
                 .any(|issue| issue.code == TranscriptIssueCode::VerifierFailure)
         );
         assert!(resolve_enroll_mode(EnrollMode::Quality, Some(&report)).is_err());
+    }
+
+    #[test]
+    fn pre_cancelled_enrollment_refuses_before_resolving_any_input() {
+        let cli = Cli::parse_from([
+            "ftts",
+            "enroll",
+            "/missing/reference.wav",
+            "--model",
+            "/missing/model",
+            "-o",
+            "/missing/voice.ftvoice",
+            "--mode",
+            "quick",
+            "--consent-attest",
+        ]);
+        let Command::Enroll(args) = cli.command else {
+            unreachable!()
+        };
+        let cancellation = CancelState::new();
+        cancellation.token.cancel();
+        let error = run_enroll_with_cancellation(
+            &args,
+            VoicePackProfile::Private,
+            &Environment::default(),
+            &mut io::empty(),
+            &mut Vec::new(),
+            IoCapabilities::default(),
+            &cancellation,
+        )
+        .unwrap_err();
+        assert!(matches!(error, FttsError::Cancelled(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_recognition_never_downgrades_auto_or_replaces_a_voice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = voice_writer_test_dir("cancel-recognition");
+        let recording = dir.join("reference.wav");
+        // The pauses satisfy the energy-floor VAD, and the longer recording supplies
+        // a selected excerpt whose private staging must survive until cancellation.
+        let rate = ftts_core::audio::SAMPLE_RATE_HZ as usize;
+        let pcm: Vec<f32> = (0..12 * rate)
+            .map(|i| {
+                if i % rate < rate * 2 / 3 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        std::fs::write(
+            &recording,
+            ftts_core::audio::encode_reference_wav(&pcm, 24_000).unwrap(),
+        )
+        .unwrap();
+        let model = dir.join("model.safetensors");
+        std::fs::write(&model, b"must never load cancelled enrollment weights").unwrap();
+        let output = dir.join("existing.ftvoice");
+        std::fs::write(&output, b"original voice").unwrap();
+        let verifier = dir.join("recognize");
+        std::fs::write(
+            &verifier,
+            concat!(
+                "#!/bin/sh\nIFS= read -r request || exit 9\n",
+                "printf '%s' \"$request\" > \"$0.request\"\n",
+                "while :; do :; done\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli::parse_from([
+            "ftts",
+            "enroll",
+            recording.to_str().unwrap(),
+            "--model",
+            model.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--overwrite",
+            "--consent-attest",
+            "--select-segment",
+            "--transcribe",
+            "--transcript-verifier",
+            verifier.to_str().unwrap(),
+            "--verifier-timeout-ms",
+            "5000",
+        ]);
+        let Command::Enroll(args) = cli.command else {
+            unreachable!()
+        };
+        let cancellation = CancelState::new();
+        let request_path = verifier.with_extension("request");
+        let (outcome, request_ready, wait_after_cancel) = std::thread::scope(|scope| {
+            let cancel = &cancellation;
+            let request_path = &request_path;
+            let watcher = scope.spawn(move || {
+                let start = std::time::Instant::now();
+                let ready = loop {
+                    if std::fs::read(request_path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<VerifierRequest>(&bytes).ok())
+                        .is_some()
+                    {
+                        break true;
+                    }
+                    if start.elapsed() >= std::time::Duration::from_secs(5) {
+                        break false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                };
+                cancel.token.cancel();
+                (ready, std::time::Instant::now())
+            });
+            let outcome = run_enroll_with_cancellation(
+                &args,
+                VoicePackProfile::Private,
+                &Environment::default(),
+                &mut io::empty(),
+                &mut Vec::new(),
+                IoCapabilities::default(),
+                &cancellation,
+            );
+            let (request_ready, cancelled_at) = watcher.join().unwrap();
+            (outcome, request_ready, cancelled_at.elapsed())
+        });
+        assert!(
+            request_ready,
+            "recognizer did not receive a complete request before the watchdog"
+        );
+        let error = outcome.unwrap_err();
+        assert!(matches!(error, FttsError::Cancelled(_)), "{error}");
+        assert!(wait_after_cancel < std::time::Duration::from_secs(2));
+        assert_eq!(std::fs::read(&output).unwrap(), b"original voice");
+        assert!(!dir.join("existing.ftvoice.bak").exists());
+        let request: VerifierRequest =
+            serde_json::from_slice(&std::fs::read(request_path).unwrap()).unwrap();
+        assert_ne!(Path::new(&request.audio_path), recording.as_path());
+        assert!(
+            !Path::new(&request.audio_path).exists(),
+            "cancelled excerpt must be released"
+        );
     }
 
     #[test]
@@ -9287,7 +9509,9 @@ mod tests {
             panic!("enroll args")
         };
         let (transcript, report) =
-            prepare_enrollment_transcript(&args, None, excerpt.len(), 4.0, Some(excerpt));
+            prepare_enrollment_transcript(&args, None, excerpt.len(), 4.0, Some(excerpt), &|| {
+                false
+            });
         assert_eq!(
             transcript.as_deref(),
             Some("Bonjour, voici les mots du passage choisi.")
@@ -9343,6 +9567,7 @@ mod tests {
             excerpt.len(),
             4.0,
             Some(excerpt),
+            &|| false,
         );
         assert_eq!(saved.as_deref(), Some(corrected));
         assert!(report.unwrap().is_recognition_verified());
@@ -9365,6 +9590,7 @@ mod tests {
             excerpt.len(),
             4.0,
             Some(excerpt),
+            &|| false,
         );
         let mismatch = mismatch.unwrap();
         assert!(!mismatch.accepted);
@@ -9372,7 +9598,8 @@ mod tests {
 
         // When discovery keeps the whole recording, the existing original-path protocol stays
         // intact, including source-bound ASR sidecars. No selected WAV is needed.
-        let (_, report) = prepare_enrollment_transcript(&args, None, source_pcm.len(), 8.0, None);
+        let (_, report) =
+            prepare_enrollment_transcript(&args, None, source_pcm.len(), 8.0, None, &|| false);
         assert!(report.unwrap().is_recognition_backed());
         let request: VerifierRequest =
             serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
@@ -9434,8 +9661,14 @@ mod tests {
             std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
             args.verifier_timeout_ms = Some(if expected == "deadline" { 300 } else { 3_000 });
             let original_source = reference_source::ReferenceSource::capture(&recording).unwrap();
-            let (transcript, report) =
-                prepare_enrollment_transcript(&args, None, excerpt.len(), 3.0, Some(&excerpt));
+            let (transcript, report) = prepare_enrollment_transcript(
+                &args,
+                None,
+                excerpt.len(),
+                3.0,
+                Some(&excerpt),
+                &|| false,
+            );
             assert!(transcript.is_none());
             let report = report.unwrap();
             assert!(
@@ -9666,15 +9899,65 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_voice_publication_keeps_the_destination_and_completed_backups() {
+        let dir = voice_writer_test_dir("cancel-publish");
+        let path = dir.join("voice.ftvoice");
+        let after_staging = || {
+            if std::fs::read_dir(&dir).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                entry.file_name().to_string_lossy().contains(".partial.")
+                    && entry.metadata().unwrap().len() == 3
+            }) {
+                Err(FttsError::Cancelled("cancelled during staging".into()))
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            write_voice_pack_new(&path, b"new", &after_staging),
+            Err(FttsError::Cancelled(_))
+        ));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        write_voice_pack_new(&path, b"original", &|| Ok(())).unwrap();
+        assert!(matches!(
+            replace_voice_pack(&path, b"new", &after_staging),
+            Err(FttsError::Cancelled(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        let backup = dir.join("voice.ftvoice.bak");
+        let after_backup = || {
+            if backup.exists() {
+                Err(FttsError::Cancelled("cancelled after backup".into()))
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            replace_voice_pack(&path, b"new", &after_backup),
+            Err(FttsError::Cancelled(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let next = replace_voice_pack(&path, b"completed", &|| Ok(())).unwrap();
+        assert_eq!(next, dir.join("voice.ftvoice.bak.1"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"completed");
+    }
+
+    #[test]
     fn pack_writers_stage_and_back_up_without_replacing_the_extension() {
         let dir = voice_writer_test_dir("backups");
         let path = dir.join("w.ftvoice");
-        write_voice_pack_new(&path, b"first").expect("first write");
-        let backup = replace_voice_pack(&path, b"second").expect("replace");
+        write_voice_pack_new(&path, b"first", &|| Ok(())).expect("first write");
+        let backup = replace_voice_pack(&path, b"second", &|| Ok(())).expect("replace");
         assert_eq!(backup, dir.join("w.ftvoice.bak"));
         assert_eq!(std::fs::read(&backup).unwrap(), b"first");
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
-        let next_backup = replace_voice_pack(&path, b"third").expect("replace again");
+        let next_backup = replace_voice_pack(&path, b"third", &|| Ok(())).expect("replace again");
         assert_eq!(next_backup, dir.join("w.ftvoice.bak.1"));
         assert_eq!(std::fs::read(&backup).unwrap(), b"first");
         assert_eq!(std::fs::read(&next_backup).unwrap(), b"second");
@@ -9694,8 +9977,8 @@ mod tests {
         let path = dir.join("w.ftvoice");
         let old_stage = dir.join("w.ftvoice.partial");
         std::fs::write(&old_stage, b"another enrollment's unfinished pack").unwrap();
-        write_voice_pack_new(&path, b"original").unwrap();
-        let error = write_voice_pack_new(&path, b"replacement").unwrap_err();
+        write_voice_pack_new(&path, b"original", &|| Ok(())).unwrap();
+        let error = write_voice_pack_new(&path, b"replacement", &|| Ok(())).unwrap_err();
         assert!(error.to_string().contains("already exists"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         assert_eq!(
@@ -9713,11 +9996,11 @@ mod tests {
         let results = std::thread::scope(|scope| {
             let first = scope.spawn(|| {
                 barrier.wait();
-                write_voice_pack_new(&path, b"first")
+                write_voice_pack_new(&path, b"first", &|| Ok(()))
             });
             let second = scope.spawn(|| {
                 barrier.wait();
-                write_voice_pack_new(&path, b"second")
+                write_voice_pack_new(&path, b"second", &|| Ok(()))
             });
             [first.join().unwrap(), second.join().unwrap()]
         });
@@ -9740,7 +10023,7 @@ mod tests {
         std::fs::write(&original, b"owned source recording").unwrap();
         let destination = dir.join("voice.ftvoice");
         symlink(&original, &destination).unwrap();
-        assert!(write_voice_pack_new(&destination, b"pack").is_err());
+        assert!(write_voice_pack_new(&destination, b"pack", &|| Ok(())).is_err());
         assert_eq!(std::fs::read(&original).unwrap(), b"owned source recording");
         assert!(
             std::fs::symlink_metadata(&destination)
@@ -9749,7 +10032,7 @@ mod tests {
         );
 
         let private = dir.join("private.ftvoice");
-        write_voice_pack_new(&private, b"derived voice identity").unwrap();
+        write_voice_pack_new(&private, b"derived voice identity", &|| Ok(())).unwrap();
         assert_eq!(
             std::fs::metadata(&private).unwrap().permissions().mode() & 0o077,
             0,
@@ -9761,7 +10044,7 @@ mod tests {
     fn overwrite_lease_refuses_contention_and_recovers_after_owner_release() {
         let dir = voice_writer_test_dir("overwrite-lease");
         let path = dir.join("voice.ftvoice");
-        write_voice_pack_new(&path, b"original").unwrap();
+        write_voice_pack_new(&path, b"original", &|| Ok(())).unwrap();
         let lease = acquire_voice_overwrite_lease(&path).unwrap();
         let lease_path = lease.path.clone();
         #[cfg(unix)]
@@ -9772,7 +10055,7 @@ mod tests {
                 0
             );
         }
-        let error = replace_voice_pack(&path, b"contender").unwrap_err();
+        let error = replace_voice_pack(&path, b"contender", &|| Ok(())).unwrap_err();
         assert!(error.to_string().contains("overwrite lease"), "{error}");
         assert!(
             lease_path.exists(),
@@ -9783,7 +10066,7 @@ mod tests {
 
         drop(lease);
         assert!(!lease_path.exists());
-        let backup = replace_voice_pack(&path, b"replacement").unwrap();
+        let backup = replace_voice_pack(&path, b"replacement", &|| Ok(())).unwrap();
         assert_eq!(std::fs::read(backup).unwrap(), b"original");
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
         assert!(!lease_path.exists());
@@ -9791,7 +10074,7 @@ mod tests {
         // A pre-existing lease may be another process's, or evidence of a crash.
         // Refusal must preserve it verbatim instead of trying to reclaim it.
         std::fs::write(&lease_path, b"foreign owner").unwrap();
-        assert!(replace_voice_pack(&path, b"refused").is_err());
+        assert!(replace_voice_pack(&path, b"refused", &|| Ok(())).is_err());
         assert_eq!(std::fs::read(&lease_path).unwrap(), b"foreign owner");
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
     }
@@ -9800,11 +10083,11 @@ mod tests {
     fn failed_overwrite_releases_only_its_owned_lease_and_staging() {
         let dir = voice_writer_test_dir("overwrite-failure");
         let path = dir.join("missing.ftvoice");
-        assert!(replace_voice_pack(&path, b"replacement").is_err());
+        assert!(replace_voice_pack(&path, b"replacement", &|| Ok(())).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
-        write_voice_pack_new(&path, b"created later").unwrap();
-        let backup = replace_voice_pack(&path, b"recovered").unwrap();
+        write_voice_pack_new(&path, b"created later", &|| Ok(())).unwrap();
+        let backup = replace_voice_pack(&path, b"recovered", &|| Ok(())).unwrap();
         assert_eq!(std::fs::read(backup).unwrap(), b"created later");
         assert_eq!(std::fs::read(&path).unwrap(), b"recovered");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
@@ -9816,7 +10099,7 @@ mod tests {
         let path = dir.join("voice.ftvoice");
         // A larger displaced pack exposes the source-open/backup/rename overlap
         // that formerly let every writer save the same old inode and lose winners.
-        write_voice_pack_new(&path, &vec![b'O'; 8 * 1024 * 1024]).unwrap();
+        write_voice_pack_new(&path, &vec![b'O'; 8 * 1024 * 1024], &|| Ok(())).unwrap();
         let barrier = std::sync::Barrier::new(4);
         let outcomes = std::thread::scope(|scope| {
             let mut tasks = Vec::new();
@@ -9825,7 +10108,7 @@ mod tests {
                 let path = &path;
                 tasks.push(scope.spawn(move || {
                     barrier.wait();
-                    (marker, replace_voice_pack(path, &[marker]))
+                    (marker, replace_voice_pack(path, &[marker], &|| Ok(())))
                 }));
             }
             tasks

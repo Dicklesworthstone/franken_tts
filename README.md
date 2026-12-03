@@ -609,9 +609,28 @@ clean takes up to six seconds long. It tries three-second excerpts when a shorte
 take has severe clipping or every six-second window of a longer recording fails
 the signal checks. Discovery falls back to the whole recording when no excerpt
 qualifies. Each completed candidate produces
-a QUICK `.ftvoice` pack and `candidate-N.audition.wav`; `auditions.json` records source hashes,
+a QUICK `.ftvoice` pack by default and `candidate-N.audition.wav`; `auditions.json` records source hashes,
 intervals, signal scores and artifact hashes. Listen to choose: signal scores are not a
 calibrated identity or naturalness ranking, and speaker separation is not performed.
+
+Use `--mode quality` to compare transcript-backed ICL voices instead. The local recognizer
+must read the supplied candidate audio, because each excerpt needs its own matching words:
+
+```bash
+ftts voice audition recording.wav --output-dir quality-auditions --consent-attest \
+  --mode quality --transcript-verifier /path/to/local-recognizer \
+  --reference-language english
+```
+
+The recognizer receives a private temporary WAV of each exact decoded excerpt before cleanup.
+The cleaned version of that same excerpt supplies both the speaker embedding and reference
+codec tokens. QUALITY requires successful, sufficiently confident recognition for every
+candidate, including any whole-recording controls; it never silently falls back to QUICK.
+`--verifier-timeout-ms` bounds each helper invocation (30 seconds by default).
+The schema v7 report records the conditioning mode and transcript verification evidence without
+including transcript text. Private and portable quality packs retain the transcript and codec
+tokens needed for ICL; the minimal profile and `--compare-mean` are unavailable in QUALITY mode.
+`--reference-language` describes the reference speech. The comparison probe remains English.
 
 On a host with room for several decoder states, add `--batch-size 3` to render up to
 three candidate voices together. Each candidate keeps its own sampler and codec history.
@@ -625,7 +644,7 @@ candidate IDs and cosine values in descending order under `identity_comparison.r
 A larger value means the two embeddings are closer. Listen for resemblance, intelligibility
 and naturalness when choosing your pack. Scoring adds one speaker-encoder pass per probe.
 
-Add `--whole-recording-baseline` to hear the same probe from a QUICK pack enrolled
+Add `--whole-recording-baseline` to hear the same probe from a pack enrolled in the selected mode
 from each complete recording. If discovery already chose the entire recording, its
 candidate doubles as the control. The schema v4 report maps each `source_id` to its
 control candidate under `whole_recording_baselines`. With `--score-identity`, every
@@ -642,7 +661,7 @@ Only candidate recordings are eligible for packing or reference export.
 
 The command requires `--consent-attest` and a **new output directory whose parent already
 exists**. It never overwrites a destination. The default private profile writes no source
-recording; minimal packs retain only the embedding and consent/provenance, while
+recording; minimal QUICK packs retain only the embedding and consent/provenance, while
 `--voice-pack portable` embeds each cleaned reference inside its pack.
 `--export-references` explicitly adds lossless `candidate-N.reference.wav` files containing
 the original decoded excerpts before cleanup. The comparison probe is always English with

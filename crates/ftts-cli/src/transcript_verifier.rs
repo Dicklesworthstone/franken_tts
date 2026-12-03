@@ -1,7 +1,7 @@
 //! Explicitly selected local transcript verifier: one JSON request on stdin, one response on
 //! stdout. No shell interprets paths/text. Selected excerpts use a bounded, private WAV that
 //! is removed after the helper finishes; ordinary requests read the original recording.
-//! Input, stdout, stderr and process exit all share one deadline.
+//! Input, stdout, stderr and process exit all share one deadline and cancellation check.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,11 +26,19 @@ impl TemporaryReference {
     pub(crate) fn from_pcm(pcm: &[f32]) -> Result<Self, String> {
         // Discovery currently selects six or three seconds. Keep this allocation bounded even
         // if a future caller accidentally supplies a whole recording instead of its excerpt.
-        const MAX_SAMPLES: usize = 12 * 24_000;
-        if pcm.is_empty() || pcm.len() > MAX_SAMPLES {
-            return Err(
-                "selected reference must contain at most twelve seconds of audio".to_owned(),
-            );
+        Self::with_duration_limit(pcm, 12)
+    }
+
+    /// Whole-recording audition controls use the same bound as the enrollment encoders.
+    pub(crate) fn from_enrollment_pcm(pcm: &[f32]) -> Result<Self, String> {
+        Self::with_duration_limit(pcm, ftts_model_qwen::enrollment::MAX_REFERENCE_SECONDS)
+    }
+
+    fn with_duration_limit(pcm: &[f32], max_seconds: usize) -> Result<Self, String> {
+        if pcm.is_empty() || pcm.len() > max_seconds * 24_000 {
+            return Err(format!(
+                "selected reference must contain at most {max_seconds} seconds of audio"
+            ));
         }
         let wav = ftts_core::audio::encode_reference_wav(pcm, 24_000)
             .map_err(|error| format!("cannot encode selected reference: {error}"))?;
@@ -115,7 +123,16 @@ pub(crate) fn verify(
     executable: &Path,
     request: &VerifierRequest,
     timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<VerifierResponse, String> {
+    let checkpoint = || {
+        if cancelled() {
+            Err("transcript verification cancelled".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    checkpoint()?;
     if timeout.is_zero() {
         return Err("verifier timeout must be positive".to_owned());
     }
@@ -127,6 +144,7 @@ pub(crate) fn verify(
             "verifier request exceeds {MAX_REQUEST_BYTES} bytes"
         ));
     }
+    checkpoint()?;
     let started = Instant::now();
     let child = Command::new(executable)
         .stdin(Stdio::piped())
@@ -187,6 +205,7 @@ pub(crate) fn verify(
     let mut diagnostic = None;
     let mut status = None;
     loop {
+        checkpoint()?;
         if started.elapsed() >= timeout {
             return Err(format!(
                 "verifier exceeded its {} ms deadline",
@@ -242,6 +261,7 @@ pub(crate) fn verify(
             response.schema_version
         ));
     }
+    checkpoint()?;
     Ok(response)
 }
 
@@ -278,6 +298,19 @@ mod tests {
         assert!(TemporaryReference::from_pcm(&vec![0.0; 12 * 24_000 + 1]).is_err());
     }
 
+    #[test]
+    fn whole_reference_staging_obeys_the_encoder_duration_bound() {
+        let pcm = vec![0.125; 13 * 24_000];
+        assert!(TemporaryReference::from_pcm(&pcm).is_err());
+        let reference = TemporaryReference::from_enrollment_pcm(&pcm).unwrap();
+        let path = reference.path().to_owned();
+        assert_eq!(crate::synth::decode_reference_audio(&path).unwrap(), pcm);
+        drop(reference);
+        assert!(!path.exists());
+        let max_samples = ftts_model_qwen::enrollment::limits(false).max_samples;
+        assert!(TemporaryReference::from_enrollment_pcm(&vec![0.0; max_samples + 1]).is_err());
+    }
+
     fn request() -> VerifierRequest {
         VerifierRequest {
             schema_version: VERIFIER_SCHEMA_VERSION,
@@ -310,8 +343,78 @@ mod tests {
             "case \"$request\" in *'Please call Stella.'*) ;; *) exit 10 ;; esac\n",
             "printf '%s\\n' '{\"schema_version\":1,\"recognized_transcript\":\"Please call Stella.\",\"confidence\":0.99}'"
         ));
-        let response = verify(&path, &request(), Duration::from_secs(3)).unwrap();
+        let response = verify(&path, &request(), Duration::from_secs(3), &|| false).unwrap();
         assert_eq!(response.recognized_transcript, "Please call Stella.");
+    }
+
+    #[test]
+    fn pre_cancelled_verification_never_starts_the_helper() {
+        let error = verify(
+            Path::new("/definitely/missing/verifier"),
+            &request(),
+            Duration::from_secs(30),
+            &|| true,
+        )
+        .unwrap_err();
+        assert_eq!(error, "transcript verification cancelled");
+    }
+
+    #[test]
+    fn cancellation_settles_blocked_input_and_a_helper_waiting_to_exit() {
+        for body in [
+            concat!(
+                "printf '%s' \"$$\" > \"$0.pid\"\n",
+                "printf ready > \"$0.ready\"\nwhile :; do :; done",
+            ),
+            concat!(
+                "printf '%s' \"$$\" > \"$0.pid\"\n",
+                "cat >/dev/null\n",
+                "printf '%s\\n' '{\"schema_version\":1,\"recognized_transcript\":\"Please call Stella.\",\"confidence\":0.99}'\n",
+                "exec 1>&- 2>&-\n",
+                "printf ready > \"$0.ready\"\nwhile :; do :; done",
+            ),
+        ] {
+            let path = companion(body);
+            let ready_path = path.with_extension("ready");
+            let mut request = request();
+            request.transcript = "word ".repeat(30_000);
+            let started = Instant::now();
+            let ready_at = std::cell::Cell::<Option<Instant>>::new(None);
+            let cancelled_at = std::cell::Cell::<Option<Instant>>::new(None);
+            let error = verify(&path, &request, Duration::from_secs(30), &|| {
+                if ready_at.get().is_none()
+                    && std::fs::read_to_string(&ready_path).is_ok_and(|text| text == "ready")
+                {
+                    ready_at.set(Some(Instant::now()));
+                }
+                let cancel = ready_at
+                    .get()
+                    .is_some_and(|ready| ready.elapsed() >= Duration::from_millis(150))
+                    || started.elapsed() >= Duration::from_secs(5);
+                if cancel && cancelled_at.get().is_none() {
+                    cancelled_at.set(Some(Instant::now()));
+                }
+                cancel
+            })
+            .unwrap_err();
+            assert_eq!(error, "transcript verification cancelled");
+            assert!(
+                ready_at.get().is_some(),
+                "verifier did not publish its readiness marker before the watchdog"
+            );
+            assert!(cancelled_at.get().unwrap().elapsed() < Duration::from_secs(3));
+            let pid = std::fs::read_to_string(path.with_extension("pid")).unwrap();
+            let alive = Command::new("sh")
+                .args([
+                    "-c",
+                    "kill -0 \"$1\" 2>/dev/null",
+                    "ftts-verifier-test",
+                    &pid,
+                ])
+                .status()
+                .unwrap();
+            assert!(!alive.success(), "cancelled verifier {pid} is still alive");
+        }
     }
 
     #[test]
@@ -322,7 +425,15 @@ mod tests {
             "cat >/dev/null\nprintf '%s' '{\"schema_version\":1,\"confidence\":0.99}'",
             "cat >/dev/null\nprintf 'recognizer unavailable' >&2\nexit 7",
         ] {
-            assert!(verify(&companion(body), &request(), Duration::from_secs(3)).is_err());
+            assert!(
+                verify(
+                    &companion(body),
+                    &request(),
+                    Duration::from_secs(3),
+                    &|| false
+                )
+                .is_err()
+            );
         }
     }
 
@@ -335,6 +446,7 @@ mod tests {
             &companion("while :; do :; done"),
             &request,
             Duration::from_millis(100),
+            &|| false,
         )
         .unwrap_err();
         assert!(error.contains("deadline"), "{error}");
@@ -350,7 +462,7 @@ mod tests {
             "while :; do :; done"
         ));
         let started = Instant::now();
-        let error = verify(&path, &request(), Duration::from_millis(100)).unwrap_err();
+        let error = verify(&path, &request(), Duration::from_millis(100), &|| false).unwrap_err();
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(3));
     }
@@ -363,6 +475,7 @@ mod tests {
             Path::new("/definitely/missing/verifier"),
             &request,
             Duration::from_secs(3),
+            &|| false,
         )
         .unwrap_err();
         assert!(error.contains("request exceeds"), "{error}");
@@ -375,7 +488,13 @@ mod tests {
             ("cat >/dev/null\nprintf '%300000s' x", "stdout"),
             ("cat >/dev/null\nprintf '%20000s' x >&2", "stderr"),
         ] {
-            let error = verify(&companion(body), &request(), Duration::from_secs(3)).unwrap_err();
+            let error = verify(
+                &companion(body),
+                &request(),
+                Duration::from_secs(3),
+                &|| false,
+            )
+            .unwrap_err();
             assert!(
                 error.contains(stream) && error.contains("exceeds"),
                 "{error}"

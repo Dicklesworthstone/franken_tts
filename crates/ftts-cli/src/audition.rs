@@ -1,8 +1,10 @@
 //! Listen to the same generated probe from independently enrolled reference candidates.
 //!
 //! Signal scores decide which excerpts are offered, never which clone sounds best.
-//! Each completed candidate is a usable QUICK pack. An optional equal-weight
-//! mean can be auditioned alongside the originals from distinct recordings.
+//! Each completed candidate is a usable pack. QUICK uses the existing x-vector
+//! path; explicit QUALITY recognizes each exact excerpt and preserves its ICL
+//! transcript and codec tokens. An optional equal-weight mean can be auditioned
+//! alongside QUICK originals from distinct recordings.
 //! The caller explicitly chooses a directory, and nothing is overwritten or deleted.
 
 mod identity;
@@ -17,7 +19,11 @@ use ftts_artifacts::voice::{
     CleanupRecord, ConsentAttestation, ConsentMethod, PreprocessingRecipe, Provenance,
     ReferenceSegment, VoicePack, VoiceProfile, parse_voice_pack, serialize_voice_pack,
 };
-use ftts_core::{NormalizationOptions, SynthesisRequest, TtsEngine};
+use ftts_core::transcript::{
+    TranscriptReport, VERIFIER_SCHEMA_VERSION, VerifierRequest, VerifierResponse,
+    assess_transcription,
+};
+use ftts_core::{NormalizationOptions, SynthesisLanguage, SynthesisRequest, TtsEngine};
 use serde_json::{Value, json};
 
 use crate::{
@@ -32,6 +38,13 @@ const PROBE_TEXT: &str =
     "The morning light filled the room. Could you read the next sentence clearly?";
 const REPORT_NAME: &str = "auditions.json";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum AuditionMode {
+    #[default]
+    Quick,
+    Quality,
+}
+
 #[derive(Debug, clap::Args)]
 pub(crate) struct AuditionArgs {
     /// Local WAV/FLAC recordings of the same speaker. Compare up to three excerpts
@@ -42,6 +55,25 @@ pub(crate) struct AuditionArgs {
     /// Explicit local model directory or .fttsq model artifact.
     #[arg(long, value_name = "PATH")]
     pub(crate) model: Option<PathBuf>,
+
+    /// QUICK compares x-vectors. QUALITY recognizes each exact excerpt with the selected
+    /// local helper and compares transcript-backed ICL voices; rejected recognition refuses.
+    #[arg(long, value_enum, default_value = "quick")]
+    mode: AuditionMode,
+
+    /// Local recognizer executable using the enrollment verifier JSON protocol.
+    /// Required by --mode quality; receives a private WAV for each exact candidate.
+    #[arg(long, value_name = "EXECUTABLE")]
+    transcript_verifier: Option<PathBuf>,
+
+    /// Bound each candidate's recognizer call, including its input/output and process exit.
+    #[arg(long, requires = "transcript_verifier", value_parser = clap::value_parser!(u64).range(1..=300_000))]
+    verifier_timeout_ms: Option<u64>,
+
+    /// Language hint for the reference recordings and recognizer, or auto.
+    /// The shared audition probe remains English for every candidate.
+    #[arg(long, value_name = "LANGUAGE")]
+    reference_language: Option<SynthesisLanguage>,
 
     /// New directory for candidate packs, generated WAVs and auditions.json.
     /// Its parent must exist; an existing destination is never overwritten.
@@ -58,7 +90,7 @@ pub(crate) struct AuditionArgs {
     #[arg(long)]
     export_references: bool,
 
-    /// Include a QUICK voice enrolled from each complete recording as a listening control.
+    /// Include a voice enrolled from each complete recording in the selected mode as a control.
     /// When discovery already uses the whole source, the same candidate serves both roles.
     #[arg(long)]
     whole_recording_baseline: bool,
@@ -80,8 +112,8 @@ pub(crate) struct AuditionArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=6))]
     batch_size: u8,
 
-    /// Also audition the equal-weight mean of the selected x-vectors from 2–3
-    /// distinct recordings. Keep each individual pack and compare by listening.
+    /// In QUICK mode, also audition the equal-weight mean of the selected x-vectors
+    /// from 2–3 distinct recordings. Keep each individual pack and compare by listening.
     /// Add --identity-reference to score the mean and the individuals against one take.
     #[arg(long)]
     compare_mean: bool,
@@ -115,7 +147,42 @@ impl AuditionArgs {
                 "--compare-mean requires two or three recordings of the same speaker".into(),
             ));
         }
+        match self.mode {
+            AuditionMode::Quality if self.transcript_verifier.is_none() => {
+                return Err(FttsError::Usage(
+                    "QUALITY auditions require --transcript-verifier to recognize each exact candidate excerpt".into(),
+                ));
+            }
+            AuditionMode::Quality if self.compare_mean => {
+                return Err(FttsError::Usage(
+                    "--compare-mean compares QUICK x-vectors; a mean has no single ICL transcript or reference sequence".into(),
+                ));
+            }
+            AuditionMode::Quick
+                if self.transcript_verifier.is_some() || self.verifier_timeout_ms.is_some() =>
+            {
+                return Err(FttsError::Usage(
+                    "--transcript-verifier requires --mode quality for voice auditions".into(),
+                ));
+            }
+            _ => {}
+        }
         require_new_destination(&self.output_dir)
+    }
+
+    pub(crate) fn validate_profile(&self, profile: VoicePackProfile) -> Result<(), FttsError> {
+        if self.mode == AuditionMode::Quality && profile == VoicePackProfile::Minimal {
+            return Err(FttsError::Usage(
+                "QUALITY auditions need transcript and codec features; use --voice-pack private or portable, or choose --mode quick".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn reference_language(&self) -> Option<String> {
+        self.reference_language
+            .filter(|language| *language != SynthesisLanguage::Auto)
+            .map(|language| language.as_str().to_owned())
     }
 }
 
@@ -207,10 +274,33 @@ struct PreparedCandidate {
     pack: VoicePack,
     warnings: Vec<String>,
     exported_reference: Option<Vec<u8>>,
+    transcription: Option<QualityTranscript>,
+}
+
+#[derive(Debug)]
+struct QualityTranscript {
+    text: String,
+    reference_sha256: String,
+    confidence: f64,
+    alignment_confidence: Option<f64>,
+    assessment: TranscriptReport,
+}
+
+impl QualityTranscript {
+    fn evidence(&self) -> Value {
+        json!({
+            "reference_sha256": self.reference_sha256,
+            "reference_stage": "selected_mono_float_wav_before_cleanup",
+            "transcript_sha256": sha256::hex_digest(self.text.as_bytes()),
+            "confidence": self.confidence,
+            "alignment_confidence": self.alignment_confidence,
+            "assessment": self.assessment,
+        })
+    }
 }
 
 /// Compile and synthesize the selected excerpts and any requested controls, using one loaded
-/// synthesis model and one prepared probe. The fixed English/verbatim probe is
+/// synthesis model and the same fixed English/verbatim probe. It is
 /// intentionally separate from any reference-language or target-language option.
 pub(crate) fn run(
     args: &AuditionArgs,
@@ -220,6 +310,7 @@ pub(crate) fn run(
     stdout: &mut dyn Write,
 ) -> Result<(), FttsError> {
     args.validate()?;
+    args.validate_profile(settings.voice_pack)?;
     let cancellation = Arc::new(CancelState::new());
     install_cancel_handler(Arc::clone(&cancellation));
 
@@ -234,7 +325,28 @@ pub(crate) fn run(
 
     let mut sources = Vec::with_capacity(args.reference_audio.len());
     let mut prepared = Vec::with_capacity(ReferenceSegment::MAX_CANDIDATES);
-    let mut enrollment = synth::ReferenceEnrollment::new(&bundle);
+    // Decoder-only canonical artifacts can select a different codec source than
+    // enrollment. Resolve the encoder class explicitly for QUALITY.
+    let enrollment_bundle = (args.mode == AuditionMode::Quality)
+        .then(|| synth::ModelBundle::resolve_for_enrollment(model_path))
+        .transpose()?;
+    let enrollment_bundle = enrollment_bundle.as_ref().unwrap_or(&bundle);
+    if args.mode == AuditionMode::Quality {
+        enrollment_bundle.require_enrollment_codec()?;
+    }
+    // Integrated artifacts lend the same verified mapping to both encoders.
+    let enrollment_artifact = (args.mode == AuditionMode::Quality
+        && enrollment_bundle.canonical_main.as_deref() == Some(enrollment_bundle.codec.as_path()))
+    .then(|| {
+        ftts_artifacts::fttsq::MappedFttsq::open(&enrollment_bundle.codec)
+            .map_err(|error| FttsError::ArtifactFormat(error.to_string()))
+    })
+    .transpose()?;
+    let mut enrollment = match &enrollment_artifact {
+        Some(artifact) => synth::ReferenceEnrollment::from_mapped(enrollment_bundle, artifact),
+        None => synth::ReferenceEnrollment::new(enrollment_bundle),
+    };
+    let mut codec_encoder = None;
     let held_out = args
         .identity_reference
         .as_deref()
@@ -276,6 +388,26 @@ pub(crate) fn run(
         for candidate in candidates {
             check_cancelled(&cancellation)?;
             let clip = candidate.slice(&pcm)?;
+            if args.mode == AuditionMode::Quality
+                && clip.len() > ftts_model_qwen::enrollment::limits(true).max_samples
+            {
+                return Err(FttsError::EnrollmentQualityRefusal(format!(
+                    "candidate {} exceeds the thirty-second QUALITY reference limit; use selected excerpts or a shorter whole-recording control",
+                    candidate.rank,
+                )));
+            }
+            let reference = ftts_core::EnrollmentRequest {
+                pcm: clip.to_vec(),
+                sample_rate: RATE,
+                include_codec_codes: args.mode == AuditionMode::Quality,
+            };
+            if args.mode == AuditionMode::Quality {
+                // Refuse invalid references before signal diagnostics, staging
+                // recognition, or allocating encoder features.
+                reference
+                    .validate(&ftts_model_qwen::enrollment::limits(true))
+                    .map_err(synth::engine_error)?;
+            }
             if let Some(target) = &held_out {
                 target.require_distinct(&source.source_audio_sha256, clip)?;
             }
@@ -291,14 +423,26 @@ pub(crate) fn run(
                 .export_references
                 .then(|| encode_reference(clip))
                 .transpose()?;
+            let transcription = if args.mode == AuditionMode::Quality {
+                Some(transcribe_candidate(
+                    args,
+                    clip,
+                    candidate.rank,
+                    &cancellation,
+                )?)
+            } else {
+                None
+            };
             let mut denoise_report = None;
             let mut dereverb_report = None;
-            let (embedding, cleaned_pcm) = enrollment.encode(
-                clip.to_vec(),
+            let checkpoint = || cancellation.token.checkpoint();
+            let (embedding, cleaned_pcm) = enrollment.encode_with_checkpoint(
+                reference.pcm,
                 synth::ReferenceCleanup {
                     denoise: denoise.then_some(&mut denoise_report),
                     dereverb: args.dereverb.then_some(&mut dereverb_report),
                 },
+                &checkpoint,
             )?;
             let cleanup = CleanupRecords {
                 denoise: denoise_report.map(|report| CleanupRecord {
@@ -312,7 +456,7 @@ pub(crate) fn run(
                     after: f64::from(report.after_rt60_s),
                 }),
             };
-            let pack = package_candidate(
+            let mut pack = package_candidate(
                 profile,
                 &source.source_audio_sha256,
                 candidate,
@@ -321,24 +465,46 @@ pub(crate) fn run(
                 &dx,
                 cleanup,
             )?;
+            if profile != VoiceProfile::Minimal {
+                pack.language = args.reference_language();
+            }
+            if let Some(transcript) = &transcription {
+                // Cleanup's returned PCM is also the exact signal embedded in a
+                // portable pack. The codec never encodes the uncleaned source.
+                let codes = encode_quality_reference(
+                    enrollment_bundle,
+                    enrollment_artifact.as_ref(),
+                    &mut codec_encoder,
+                    &cleaned_pcm,
+                    &checkpoint,
+                )?;
+                attach_quality_identity(&mut pack, transcript, codes)?;
+            }
             prepared.push(PreparedCandidate {
                 source_id: source.source_id,
                 candidate,
                 pack,
                 warnings,
                 exported_reference,
+                transcription,
             });
         }
         sources.push(source);
     }
+    // Keep the optional speaker scorer, but do not retain codec-encoder weights
+    // while the synthesis model and its per-candidate decoder states are loaded.
+    drop(codec_encoder);
     check_cancelled(&cancellation)?;
 
     // Encode the separate take once, without applying any candidate-specific cleanup.
     let held_out = match held_out {
         Some(recording) => {
             let sample_count = recording.pcm.len();
-            let (embedding, _) =
-                enrollment.encode(recording.pcm, synth::ReferenceCleanup::default())?;
+            let (embedding, _) = enrollment.encode_with_checkpoint(
+                recording.pcm,
+                synth::ReferenceCleanup::default(),
+                &|| cancellation.token.checkpoint(),
+            )?;
             Some(HeldOutTarget {
                 digest: recording.digest,
                 sample_count,
@@ -370,15 +536,22 @@ pub(crate) fn run(
     let engine = TtsEngine::from_process_environment()
         .map_err(|error| FttsError::Generic(format!("cannot start audition engine: {error}")))?;
     let request = probe_request();
-    let plan =
-        synth::prepare_xvector_synthesis_with_policy(&loaded, &request, engine.admission_policy())?;
+    let plan = (args.mode == AuditionMode::Quick)
+        .then(|| {
+            synth::prepare_xvector_synthesis_with_policy(
+                &loaded,
+                &request,
+                engine.admission_policy(),
+            )
+        })
+        .transpose()?;
     let observer = |_: ftts_core::SynthesisEvent| {};
     let render = |embedding: &[f32]| {
         check_cancelled(&cancellation)?;
         let audio = synth::synthesize_prepared_xvector(
             &loaded,
             &engine,
-            &plan,
+            plan.as_ref().expect("QUICK audition has an x-vector plan"),
             embedding,
             seed,
             &cancellation.token,
@@ -404,7 +577,17 @@ pub(crate) fn run(
             .iter()
             .map(|candidate| candidate.pack.embedding.as_slice())
             .collect();
-        let probes = if speakers.len() == 1 {
+        let probes = if args.mode == AuditionMode::Quality {
+            render_quality_group(
+                &loaded,
+                &engine,
+                &group,
+                &request,
+                seed,
+                &cancellation,
+                usize::from(settings.packet_frames.frames_per_packet()),
+            )?
+        } else if speakers.len() == 1 {
             vec![render(speakers[0])]
         } else {
             let packet_frames = usize::from(settings.packet_frames.frames_per_packet());
@@ -415,7 +598,7 @@ pub(crate) fn run(
             let outcomes = synth::synthesize_prepared_xvectors_to(
                 &loaded,
                 &engine,
-                &plan,
+                plan.as_ref().expect("QUICK audition has an x-vector plan"),
                 &speakers,
                 seed,
                 &cancellation.token,
@@ -456,9 +639,17 @@ pub(crate) fn run(
                     .map(|target| &target.embedding)
                     .or_else(|| baseline_embeddings.get(&candidate.source_id))
                     .unwrap_or(&candidate.pack.embedding);
-                let cosine = audio.speaker_cosine(encoder, reference).map_err(|error| {
-                    FttsError::Input(format!("cannot score audition candidate {id}: {error}"))
-                })?;
+                let cosine = audio
+                    .speaker_cosine(encoder, reference, &cancellation)
+                    .map_err(|error| {
+                        if cancellation.was_tripped() {
+                            FttsError::Cancelled("voice audition cancelled".into())
+                        } else {
+                            FttsError::Input(format!(
+                                "cannot score audition candidate {id}: {error}"
+                            ))
+                        }
+                    })?;
                 identity_scores.push((id, cosine));
                 check_cancelled(&cancellation)?;
             }
@@ -481,7 +672,10 @@ pub(crate) fn run(
         let identity_score = if let Some(encoder) = scorer.as_mut() {
             let (reference, target) =
                 mean_score_target(&embedding, held_out.as_ref(), &baseline_embeddings)?;
-            Some((reference, audio.speaker_cosine(encoder, &target)?))
+            Some((
+                reference,
+                audio.speaker_cosine(encoder, &target, &cancellation)?,
+            ))
         } else {
             None
         };
@@ -495,6 +689,9 @@ pub(crate) fn run(
             identity_score,
         )?;
     }
+    if args.mode == AuditionMode::Quality {
+        add_quality_metadata(&mut report, args.reference_language());
+    }
     check_cancelled(&cancellation)?;
     let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
         FttsError::Generic(format!("cannot serialize audition report: {error}"))
@@ -502,6 +699,234 @@ pub(crate) fn run(
     bytes.push(b'\n');
     write_new(&args.output_dir.join(REPORT_NAME), &bytes)?;
     crate::write_json_line(stdout, &report)
+}
+
+/// Keep the exact staged reference alive through recognition and hash verification.
+/// The closure is also the test seam for checking the actual WAV supplied to a helper.
+fn recognize_clip(
+    pcm: &[f32],
+    language: Option<String>,
+    recognize: impl FnOnce(&VerifierRequest) -> Result<VerifierResponse, String>,
+) -> Result<(VerifierResponse, String), String> {
+    let reference = crate::transcript_verifier::TemporaryReference::from_enrollment_pcm(pcm)?;
+    let source = crate::reference_source::ReferenceSource::capture(reference.path())
+        .map_err(|error| format!("cannot fingerprint audition reference: {error}"))?;
+    let path = reference
+        .path()
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve audition reference: {error}"))?;
+    let request = VerifierRequest {
+        schema_version: VERIFIER_SCHEMA_VERSION,
+        audio_path: path
+            .to_str()
+            .ok_or("recognizer JSON requires a UTF-8 reference path")?
+            .to_owned(),
+        sample_rate_hz: RATE,
+        sample_count: pcm.len() as u64,
+        transcript: String::new(),
+        language,
+    };
+    let response = recognize(&request);
+    let digest = source
+        .verified_digest()
+        .map_err(|error| format!("audition reference changed during recognition: {error}"))?;
+    response.map(|response| (response, digest))
+}
+
+fn accept_quality_transcription(
+    response: VerifierResponse,
+    reference_sha256: String,
+    speech_duration_s: f64,
+    candidate: usize,
+) -> Result<QualityTranscript, FttsError> {
+    let assessment = assess_transcription(&response, speech_duration_s);
+    if !assessment.is_recognition_backed() {
+        return Err(FttsError::EnrollmentQualityRefusal(format!(
+            "candidate {candidate} cannot support QUALITY: {}; correct the recording/recognizer or explicitly choose --mode quick",
+            assessment
+                .issues
+                .iter()
+                .map(|issue| issue.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+        )));
+    }
+    Ok(QualityTranscript {
+        text: response.recognized_transcript,
+        reference_sha256,
+        confidence: response.confidence,
+        alignment_confidence: response.alignment_confidence,
+        assessment,
+    })
+}
+
+fn transcribe_candidate(
+    args: &AuditionArgs,
+    clip: &[f32],
+    candidate: usize,
+    cancellation: &CancelState,
+) -> Result<QualityTranscript, FttsError> {
+    check_cancelled(cancellation)?;
+    let helper = args.transcript_verifier.as_deref().ok_or_else(|| {
+        FttsError::Usage("QUALITY auditions require --transcript-verifier".into())
+    })?;
+    let response = recognize_clip(clip, args.reference_language(), |request| {
+        crate::transcript_verifier::verify(
+            helper,
+            request,
+            std::time::Duration::from_millis(args.verifier_timeout_ms.unwrap_or(30_000)),
+            &|| cancellation.was_tripped(),
+        )
+    });
+    // Cancellation wins over a helper error or even a late successful response.
+    check_cancelled(cancellation)?;
+    let (response, digest) = response.map_err(|message| {
+        FttsError::EnrollmentQualityRefusal(format!(
+            "candidate {candidate} recognition failed: {message}; QUALITY was not downgraded"
+        ))
+    })?;
+    let speech_samples: usize = diagnostics::voice_activity_regions(clip)
+        .into_iter()
+        .map(|(start, end)| end - start)
+        .sum();
+    accept_quality_transcription(
+        response,
+        digest,
+        speech_samples as f64 / f64::from(RATE),
+        candidate,
+    )
+}
+
+fn encode_quality_reference(
+    bundle: &synth::ModelBundle,
+    mapped: Option<&ftts_artifacts::fttsq::MappedFttsq>,
+    encoder: &mut Option<ftts_model_qwen::speech_encoder::SpeechEncoder>,
+    pcm: &[f32],
+    checkpoint: &dyn Fn() -> Result<(), ftts_core::EngineError>,
+) -> Result<Vec<u32>, FttsError> {
+    checkpoint().map_err(synth::engine_error)?;
+    if encoder.is_none() {
+        let loaded = match mapped {
+            Some(mapped) => ftts_model_qwen::speech_encoder::SpeechEncoder::load_fttsq_mapped(
+                mapped,
+                &bundle.codec,
+            ),
+            None => bundle.load_speech_encoder(),
+        }
+        .map_err(|error| {
+            FttsError::Input(format!(
+                "cannot load QUALITY audition codec encoder: {error}"
+            ))
+        })?;
+        *encoder = Some(loaded);
+    }
+    encoder
+        .as_ref()
+        .expect("codec encoder was initialized")
+        .encode_24khz_pcm_with_checkpoint(pcm, checkpoint)
+        .map_err(synth::engine_error)
+}
+
+fn attach_quality_identity(
+    pack: &mut VoicePack,
+    transcript: &QualityTranscript,
+    codes: Vec<u32>,
+) -> Result<(), FttsError> {
+    if pack.profile == VoiceProfile::Minimal {
+        return Err(FttsError::Usage(
+            "QUALITY conditioning cannot be retained by a minimal voice pack".into(),
+        ));
+    }
+    if !transcript.assessment.is_recognition_backed()
+        || codes.is_empty()
+        || !codes
+            .len()
+            .is_multiple_of(ftts_model_qwen::codec::CODEC_GROUPS)
+        || codes
+            .iter()
+            .any(|&code| code >= ftts_model_qwen::codec::CODEBOOK_SIZE as u32)
+    {
+        return Err(FttsError::Input(
+            "QUALITY audition requires accepted recognition and complete valid reference code frames"
+                .into(),
+        ));
+    }
+    pack.transcript = Some(transcript.text.clone());
+    pack.codec_codes = Some(codes);
+    Ok(())
+}
+
+fn quality_conditioning(
+    candidate: &PreparedCandidate,
+) -> Result<synth::VoiceConditioning, FttsError> {
+    let bytes = serialize_voice_pack(&candidate.pack)
+        .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
+    let voice = synth::VoiceConditioning::from_voice_pack(&bytes)?;
+    if voice.is_xvector() {
+        return Err(FttsError::Input(format!(
+            "candidate {} is missing QUALITY ICL conditioning",
+            candidate.candidate.rank,
+        )));
+    }
+    Ok(voice)
+}
+
+fn render_quality_group(
+    model: &synth::LoadedModel,
+    engine: &TtsEngine,
+    group: &[PreparedCandidate],
+    request: &SynthesisRequest,
+    seed: u64,
+    cancellation: &CancelState,
+    packet_frames: usize,
+) -> Result<Vec<Result<CompleteProbe, FttsError>>, FttsError> {
+    check_cancelled(cancellation)?;
+    let voices = group
+        .iter()
+        .map(quality_conditioning)
+        .collect::<Result<Vec<_>, _>>()?;
+    let requests: Vec<_> = voices
+        .iter()
+        .map(|voice| synth::BatchSynthesisRequest {
+            request,
+            voice,
+            seed,
+            cancellation: cancellation.token.clone(),
+            packet_frames,
+        })
+        .collect();
+    let mut recordings: Vec<_> = group.iter().map(|_| ProbeRecording::default()).collect();
+    let started = std::time::Instant::now();
+    let outcomes = synth::synthesize_batch_to(
+        model,
+        engine,
+        &requests,
+        ftts_core::batching::BatchSchedulerConfig {
+            policy: ftts_core::batching::BatchingPolicy::Throughput {
+                max_batch_size: group.len(),
+                queue_delay: std::time::Duration::ZERO,
+            },
+            max_admitted_streams: group.len(),
+            ..Default::default()
+        },
+        |index, samples, _| recordings[index].append(samples, started),
+    )?;
+    check_cancelled(cancellation)?;
+    Ok(outcomes
+        .into_iter()
+        .zip(recordings)
+        .map(|(outcome, recording)| {
+            let result = outcome?;
+            complete_probe(synth::SynthesizedAudio::from_pcm_result(
+                request.language,
+                seed,
+                result.synthesis,
+                recording.samples,
+                recording.ttfa,
+                recording.audible,
+            ))
+        })
+        .collect())
 }
 
 fn mean_score_target(
@@ -776,9 +1201,13 @@ impl CompleteProbe {
         &self,
         encoder: &mut synth::ReferenceEnrollment<'_>,
         conditioning: &[f32],
+        cancellation: &CancelState,
     ) -> Result<f64, FttsError> {
-        let (embedding, _) =
-            encoder.encode(self.playback_pcm(), synth::ReferenceCleanup::default())?;
+        let (embedding, _) = encoder.encode_with_checkpoint(
+            self.playback_pcm(),
+            synth::ReferenceCleanup::default(),
+            &|| cancellation.token.checkpoint(),
+        )?;
         identity::speaker_cosine(&embedding, conditioning)
             .map_err(|reason| FttsError::Input(reason.to_string()))
     }
@@ -832,7 +1261,7 @@ fn publish_candidate(
             }))
         })
         .transpose()?;
-    Ok(json!({
+    let mut entry = json!({
         "candidate": candidate.candidate.rank,
         "source_id": candidate.source_id,
         "source_interval": {
@@ -850,7 +1279,12 @@ fn publish_candidate(
         },
         "reference": reference,
         "warnings": candidate.warnings,
-    }))
+    });
+    if let Some(transcript) = candidate.transcription {
+        entry["conditioning"] = json!("quality_icl");
+        entry["transcription"] = transcript.evidence();
+    }
+    Ok(entry)
 }
 
 fn add_identity_comparison(
@@ -898,6 +1332,15 @@ fn add_baseline_comparison(report: &mut Value, baselines: &[(usize, usize)]) {
             .collect::<Vec<_>>()
     );
     report["candidate_order"] = json!("by_source_signal_rank_then_whole_recording");
+}
+
+fn add_quality_metadata(report: &mut Value, reference_language: Option<String>) {
+    report["schema_version"] = json!(7);
+    report["conditioning"] = json!("quality_icl");
+    report["reference_language"] = json!(reference_language);
+    report["limitations"][1] = json!(
+        "QUALITY packs retain each recognizer's accepted transcript and same-signal codec tokens. Screening is not a listening-quality guarantee."
+    );
 }
 
 fn completion_report(
@@ -1050,6 +1493,7 @@ mod tests {
             .expect("candidate pack"),
             warnings: vec!["fixture warning".to_owned()],
             exported_reference: export.then(|| encode_reference(&pcm).expect("reference WAV")),
+            transcription: None,
         }
     }
 
@@ -1068,6 +1512,298 @@ mod tests {
             ttfa: None,
             ttfa_audible: None,
         }
+    }
+
+    fn parse_args(extra: &[&str]) -> AuditionArgs {
+        use clap::Parser;
+        let mut argv = vec![
+            "ftts",
+            "voice",
+            "audition",
+            "reference.wav",
+            "--output-dir",
+            "unused-quality-audition-output",
+            "--consent-attest",
+        ];
+        argv.extend_from_slice(extra);
+        let cli = crate::Cli::try_parse_from(argv).expect("audition arguments");
+        let crate::Command::Voice(crate::VoiceArgs {
+            command: crate::VoiceCommand::Audition(args),
+        }) = cli.command
+        else {
+            panic!("expected audition command");
+        };
+        args
+    }
+
+    fn recognized(text: &str) -> VerifierResponse {
+        VerifierResponse {
+            schema_version: VERIFIER_SCHEMA_VERSION,
+            recognized_transcript: text.into(),
+            confidence: 0.98,
+            alignment_confidence: Some(0.95),
+        }
+    }
+
+    fn quality_transcript(text: &str) -> QualityTranscript {
+        accept_quality_transcription(recognized(text), "b".repeat(64), 3.0, 2).unwrap()
+    }
+
+    #[test]
+    fn quality_preflight_requires_recognition_and_refuses_incompatible_outputs() {
+        let directory = scratch_directory("quality-preflight");
+        let mut args = parse_args(&[]);
+        args.output_dir = directory.join("new-results");
+        assert_eq!(args.mode, AuditionMode::Quick);
+        args.validate().unwrap();
+        args.validate_profile(VoicePackProfile::Minimal).unwrap();
+        args.mode = AuditionMode::Quality;
+        assert!(
+            args.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("--transcript-verifier")
+        );
+        args.transcript_verifier = Some(directory.join("unused-recognizer"));
+        args.validate().unwrap();
+        args.validate_profile(VoicePackProfile::Private).unwrap();
+        args.validate_profile(VoicePackProfile::Portable).unwrap();
+        assert!(matches!(
+            args.validate_profile(VoicePackProfile::Minimal),
+            Err(FttsError::Usage(_)),
+        ));
+        args.reference_audio.push("second.wav".into());
+        args.compare_mean = true;
+        assert!(
+            args.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("no single ICL")
+        );
+        args.compare_mean = false;
+        args.mode = AuditionMode::Quick;
+        assert!(
+            args.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("--mode quality")
+        );
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+
+        let args = parse_args(&[
+            "--mode",
+            "quality",
+            "--transcript-verifier",
+            "recognizer",
+            "--reference-language",
+            "FR",
+            "--verifier-timeout-ms",
+            "1200",
+        ]);
+        assert_eq!(args.reference_language().as_deref(), Some("french"));
+        assert_eq!(args.verifier_timeout_ms, Some(1200));
+        let args = parse_args(&["--reference-language", "auto"]);
+        assert_eq!(args.reference_language(), None);
+    }
+
+    #[test]
+    fn recognizer_receives_exact_candidate_samples_and_source_bound_request() {
+        let source = [0.9, 0.8, 0.0, -0.0, -0.987_654_3, f32::MIN_POSITIVE, 0.7];
+        let candidate = Candidate {
+            rank: 2,
+            start_sample: 2,
+            end_sample: 6,
+            signal_score_bps: Some(8_000),
+        };
+        let clip = candidate.slice(&source).unwrap();
+        let mut staged_path = PathBuf::new();
+        let (response, hash) = recognize_clip(clip, Some("french".into()), |request| {
+            assert_eq!(request.schema_version, VERIFIER_SCHEMA_VERSION);
+            assert_eq!(request.sample_count, 4);
+            assert_eq!(request.sample_rate_hz, RATE);
+            assert_eq!(request.language.as_deref(), Some("french"));
+            assert!(request.transcript.is_empty());
+            staged_path = PathBuf::from(&request.audio_path);
+            assert!(staged_path.is_absolute());
+            let decoded = synth::decode_reference_audio(&staged_path).unwrap();
+            assert_eq!(
+                decoded.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                clip.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            );
+            Ok(recognized("Les mots exacts. "))
+        })
+        .unwrap();
+        assert_eq!(response.recognized_transcript, "Les mots exacts. ");
+        assert_eq!(hash, sha256::hex_digest(&encode_reference(clip).unwrap()));
+        assert!(
+            !staged_path.exists(),
+            "private reference outlived its request"
+        );
+    }
+
+    #[test]
+    fn recognition_refuses_changed_staged_audio_and_releases_failed_requests() {
+        let pcm = [0.1, 0.2, 0.3];
+        let mut changed_path = PathBuf::new();
+        let result = recognize_clip(&pcm, None, |request| {
+            changed_path = PathBuf::from(&request.audio_path);
+            let mut bytes = fs::read(&changed_path).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(&changed_path, bytes).unwrap();
+            Ok(recognized("A response cannot authorize changed audio."))
+        });
+        assert!(result.unwrap_err().contains("changed during recognition"));
+        assert!(!changed_path.exists());
+        let mut failed_path = PathBuf::new();
+        let failure = recognize_clip(&pcm, None, |request| {
+            failed_path = PathBuf::from(&request.audio_path);
+            Err("recognizer unavailable".into())
+        })
+        .unwrap_err();
+        assert!(failure.contains("recognizer unavailable"));
+        assert!(!failed_path.exists());
+    }
+
+    #[test]
+    fn quality_screening_refuses_invalid_recognition_without_quick_fallback() {
+        let mut low = recognized("Please read this clearly.");
+        low.confidence = 0.2;
+        let mut unaligned = recognized("Please read this clearly.");
+        unaligned.alignment_confidence = Some(0.1);
+        let mut wrong_version = recognized("Please read this clearly.");
+        wrong_version.schema_version += 1;
+        let mut nonfinite = recognized("Please read this clearly.");
+        nonfinite.confidence = f64::NAN;
+        for response in [low, unaligned, wrong_version, nonfinite, recognized("")] {
+            assert!(matches!(
+                accept_quality_transcription(response, "b".repeat(64), 3.0, 2),
+                Err(FttsError::EnrollmentQualityRefusal(_)),
+            ));
+        }
+        assert!(
+            accept_quality_transcription(
+                recognized("Please read this clearly."),
+                "b".repeat(64),
+                0.0,
+                2,
+            )
+            .is_err()
+        );
+        let text = "  Please read this clearly.\n";
+        let accepted = quality_transcript(text);
+        assert_eq!(accepted.text, text);
+        assert_eq!(accepted.assessment.comparison, None);
+        assert_eq!(
+            accepted.evidence()["assessment"]["evidence"],
+            "external_transcription"
+        );
+        assert_eq!(
+            accepted.evidence()["transcript_sha256"],
+            sha256::hex_digest(text.as_bytes())
+        );
+    }
+
+    #[test]
+    fn quality_packs_keep_individual_identity_and_render_as_icl_across_privacy_profiles() {
+        for profile in [VoiceProfile::Private, VoiceProfile::Portable] {
+            let mut candidate = prepared(profile, false);
+            let text = "  Please read this clearly.\n";
+            let transcript = quality_transcript(text);
+            let codes: Vec<_> = (0..16).collect();
+            attach_quality_identity(&mut candidate.pack, &transcript, codes.clone()).unwrap();
+            candidate.pack.language = Some("french".into());
+            candidate.transcription = Some(transcript);
+            match quality_conditioning(&candidate).unwrap() {
+                synth::VoiceConditioning::Icl {
+                    transcript,
+                    codec_codes,
+                    embedding,
+                } => {
+                    assert_eq!(transcript, text);
+                    assert_eq!(codec_codes, (0..16).collect::<Vec<u16>>());
+                    assert_eq!(embedding, candidate.pack.embedding);
+                }
+                synth::VoiceConditioning::XVector(_) => panic!("QUALITY was downgraded"),
+            }
+            let directory = scratch_directory("quality-pack");
+            let entry = publish_candidate(
+                &directory,
+                candidate,
+                complete_probe(rendered(StopReason::EndOfSpeech)).unwrap(),
+            )
+            .unwrap();
+            let pack = parse_voice_pack(&fs::read(directory.join("candidate-2.ftvoice")).unwrap())
+                .unwrap();
+            assert_eq!(pack.transcript.as_deref(), Some(text));
+            assert_eq!(pack.codec_codes, Some(codes));
+            assert_eq!(pack.language.as_deref(), Some("french"));
+            assert_eq!(
+                pack.provenance.source_audio_sha256.as_deref(),
+                Some("a".repeat(64).as_str())
+            );
+            assert_eq!(
+                pack.reference_audio.is_some(),
+                profile == VoiceProfile::Portable
+            );
+            if let Some(reference) = pack.reference_audio {
+                assert_eq!(reference, encode_reference(&vec![0.125; 1920]).unwrap());
+            }
+            assert_eq!(entry["conditioning"], "quality_icl");
+            assert_eq!(entry["transcription"]["reference_sha256"], "b".repeat(64));
+            assert!(entry["reference"].is_null());
+            assert_eq!(fs::read_dir(directory).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn quality_identity_refuses_missing_or_invalid_codes_and_minimal_packs() {
+        let transcript = quality_transcript("Please read this clearly.");
+        let mut candidate = prepared(VoiceProfile::Private, false);
+        assert!(quality_conditioning(&candidate).is_err());
+        for codes in [vec![], vec![0; 15], vec![2048; 16]] {
+            assert!(attach_quality_identity(&mut candidate.pack, &transcript, codes).is_err());
+            assert!(candidate.pack.transcript.is_none());
+            assert!(candidate.pack.codec_codes.is_none());
+        }
+        let mut minimal = prepared(VoiceProfile::Minimal, false);
+        assert!(attach_quality_identity(&mut minimal.pack, &transcript, vec![0; 16]).is_err());
+        assert!(minimal.pack.transcript.is_none());
+    }
+
+    #[test]
+    fn quality_reports_preserve_scoring_and_controls_without_claiming_listening_quality() {
+        let mut report = completion_report(&[], VoiceProfile::Private, 17, false, vec![]);
+        add_baseline_comparison(&mut report, &[(1, 2)]);
+        add_identity_comparison(&mut report, vec![(2, 0.8)], None);
+        add_quality_metadata(&mut report, Some("french".into()));
+        assert_eq!(report["schema_version"], 7);
+        assert_eq!(report["conditioning"], "quality_icl");
+        assert_eq!(report["reference_language"], "french");
+        assert_eq!(report["probe"]["language"], "english");
+        assert_eq!(report["probe"]["seed"], 17);
+        assert_eq!(
+            report["identity_comparison"]["ranked_candidates"][0]["candidate"],
+            2
+        );
+        assert_eq!(report["whole_recording_baselines"][0]["candidate"], 2);
+        assert!(report["selected_candidate"].is_null());
+        assert!(
+            report["limitations"][1]
+                .as_str()
+                .unwrap()
+                .contains("not a listening-quality guarantee")
+        );
+    }
+
+    #[test]
+    fn cancelled_quality_transcription_never_starts_a_helper_or_falls_back() {
+        let args = parse_args(&["--mode", "quality", "--transcript-verifier", "/nonexistent"]);
+        let cancellation = CancelState::new();
+        cancellation.token.cancel();
+        assert!(matches!(
+            transcribe_candidate(&args, &[0.1; 1920], 2, &cancellation),
+            Err(FttsError::Cancelled(_)),
+        ));
     }
 
     #[test]
@@ -1192,6 +1928,10 @@ mod tests {
         let args = AuditionArgs {
             reference_audio: vec![directory.join("nonexistent-source.wav")],
             model: None,
+            mode: AuditionMode::Quick,
+            transcript_verifier: None,
+            verifier_timeout_ms: None,
+            reference_language: None,
             output_dir: directory.clone(),
             consent_attest: false,
             export_references: false,
@@ -1367,6 +2107,7 @@ mod tests {
                         pack,
                         warnings: Vec::new(),
                         exported_reference: None,
+                        transcription: None,
                     },
                     complete_probe(rendered(StopReason::EndOfSpeech)).unwrap(),
                 )
