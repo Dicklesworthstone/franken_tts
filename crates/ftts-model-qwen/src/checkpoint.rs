@@ -892,6 +892,25 @@ impl<'a> ColdQ8Scales<'a> {
 }
 
 impl TextEmbeddingTable {
+    /// An empty sparse table, for generators that own each request's text rows.
+    ///
+    /// Its borrowed views can supply the projection weights without tying a live
+    /// generator's lifetime to a request-local row allocation.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            gathered: Vec::new(),
+        }
+    }
+
+    /// Transfer the ascending token ids and their compact row-major embeddings.
+    /// Neither allocation is copied or widened again.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<u32>, Vec<f32>) {
+        (self.gathered, self.rows)
+    }
+
     /// Materialize exactly `ids` from the cold table.
     ///
     /// # Errors
@@ -3496,6 +3515,34 @@ mod tests {
                 .is_none(),
             "eliding a section that is not last would drop a retained one"
         );
+    }
+
+    #[test]
+    fn sparse_text_table_transfers_allocations_without_rewriting_rows() {
+        let empty = TextEmbeddingTable::empty();
+        assert!(empty.covers(&[]));
+        assert!(!empty.covers(&[0]));
+        assert!(empty.row(0).is_none());
+        assert_eq!(empty.into_parts(), (Vec::new(), Vec::new()));
+
+        let bit_patterns = [0_u16, 0x8000, 0x3f80, 0xbf80];
+        let provided: Vec<_> = (0..2 * TEXT_EMBED_WIDTH)
+            .flat_map(|index| bit_patterns[index % bit_patterns.len()].to_le_bytes())
+            .collect();
+        let table = TextEmbeddingTable::from_provided_rows(&[9, 4], &provided).unwrap();
+        let ids_pointer = table.gathered_ids().as_ptr();
+        let rows_pointer = table.compact_rows().as_ptr();
+        let (ids, rows) = table.into_parts();
+        assert_eq!(ids, [4, 9]);
+        assert_eq!(ids.as_ptr(), ids_pointer);
+        assert_eq!(rows.as_ptr(), rows_pointer);
+        for (index, value) in rows.iter().enumerate() {
+            assert_eq!(
+                value.to_bits(),
+                u32::from(bit_patterns[index % bit_patterns.len()]) << 16,
+                "moving a row must preserve even the sign bit of zero"
+            );
+        }
     }
 
     #[test]

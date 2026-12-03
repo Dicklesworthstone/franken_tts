@@ -45,7 +45,7 @@
 //! }
 //! ```
 
-use std::ops::ControlFlow;
+use std::{borrow::Cow, ops::ControlFlow};
 
 use ftts_core::{CodecDecoder, CodecPacket, EngineError, GenerationError};
 
@@ -77,7 +77,7 @@ pub const MAX_REFERENCE_FRAMES: usize = crate::enrollment::MAX_REFERENCE_SECONDS
 /// utterance; cancelled or failed state cannot carry into the next request.
 pub struct QwenStreamingDecoder<'a> {
     codec: &'a CodecCheckpoint,
-    reference_codes: &'a [u32],
+    reference_codes: Cow<'a, [u32]>,
     state: Option<CodecStreamingState>,
     codes: Vec<i32>,
 }
@@ -93,7 +93,25 @@ impl<'a> QwenStreamingDecoder<'a> {
     ) -> Result<Self, EngineError> {
         Ok(Self {
             codec,
-            reference_codes: reference_codes(conditioning)?,
+            reference_codes: Cow::Borrowed(reference_codes(conditioning)?),
+            state: None,
+            codes: Vec::new(),
+        })
+    }
+
+    /// Borrow the shared codec and own this request's reference codes.
+    ///
+    /// `None` selects x-vector conditioning. `Some` selects ICL and must contain
+    /// the same nonempty, bounded, valid reference frames as [`Self::new`]. The
+    /// reference allocation is moved into the decoder; no codec state is allocated
+    /// until the engine admits and begins the utterance.
+    pub fn new_owned(
+        codec: &'a CodecCheckpoint,
+        reference_codes: Option<Vec<u32>>,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            codec,
+            reference_codes: owned_reference_codes(reference_codes)?,
             state: None,
             codes: Vec::new(),
         })
@@ -133,11 +151,14 @@ impl CodecDecoder for QwenStreamingDecoder<'_> {
 
     fn packet_scratch_bytes(&self, packet_frames: usize) -> u64 {
         // Reference conversion and packet conversion reuse this one buffer.
+        // An owned reference is also retained by the decoder for its entire
+        // lifetime; borrowed references remain caller-owned input as before.
         (packet_frames as u64)
             .saturating_mul(CODEC_GROUPS as u64)
             .max(self.reference_codes.len() as u64)
             .max(self.codes.capacity() as u64)
             .saturating_mul(size_of::<i32>() as u64)
+            .saturating_add(owned_reference_bytes(&self.reference_codes))
     }
 
     fn batch_packet_scratch_bytes(&self, packet_frames: usize) -> u64 {
@@ -152,7 +173,7 @@ impl CodecDecoder for QwenStreamingDecoder<'_> {
         checkpoint()?;
         let mut state = self.codec.stream_state();
         if !self.reference_codes.is_empty() {
-            copy_codes(self.reference_codes, &mut self.codes)?;
+            copy_codes(&self.reference_codes, &mut self.codes)?;
             let mut interrupted = None;
             let primed = self.codec.stream_prime_reference_interruptible(
                 &mut state,
@@ -293,6 +314,25 @@ fn reference_codes(conditioning: CodecConditioning<'_>) -> Result<&[u32], Engine
     }
 }
 
+fn owned_reference_codes(codes: Option<Vec<u32>>) -> Result<Cow<'static, [u32]>, EngineError> {
+    match codes {
+        None => Ok(Cow::Borrowed(&[])),
+        Some(codes) => {
+            reference_codes(CodecConditioning::Icl {
+                reference_codes: &codes,
+            })?;
+            Ok(Cow::Owned(codes))
+        }
+    }
+}
+
+fn owned_reference_bytes(codes: &Cow<'_, [u32]>) -> u64 {
+    match codes {
+        Cow::Borrowed(_) => 0,
+        Cow::Owned(codes) => (codes.capacity() as u64).saturating_mul(size_of::<u32>() as u64),
+    }
+}
+
 fn validate_codes(codes: &[u32], frames: usize, max_frames: usize) -> Result<(), EngineError> {
     if frames == 0 || frames > max_frames || frames.checked_mul(CODEC_GROUPS) != Some(codes.len()) {
         return Err(codec_error(format!(
@@ -365,6 +405,48 @@ mod tests {
             codes
         );
         assert_eq!(MAX_REFERENCE_FRAMES, 375);
+    }
+
+    #[test]
+    fn owned_reference_codes_preserve_borrowed_validation_and_order() {
+        assert!(matches!(
+            owned_reference_codes(None).unwrap(),
+            Cow::Borrowed([])
+        ));
+        for codes in [
+            vec![],
+            vec![0; CODEC_GROUPS - 1],
+            vec![0; CODEC_GROUPS + 1],
+            vec![0; (MAX_REFERENCE_FRAMES + 1) * CODEC_GROUPS],
+            vec![CODEBOOK_SIZE as u32; CODEC_GROUPS],
+            vec![CODEBOOK_SIZE as u32 - 1; MAX_REFERENCE_FRAMES * CODEC_GROUPS],
+        ] {
+            let borrowed = reference_codes(CodecConditioning::Icl {
+                reference_codes: &codes,
+            })
+            .map(<[u32]>::to_vec)
+            .map_err(|error| error.to_string());
+            let owned = owned_reference_codes(Some(codes))
+                .map(Cow::into_owned)
+                .map_err(|error| error.to_string());
+            assert_eq!(owned, borrowed);
+        }
+
+        let mut input = Vec::with_capacity(4 * CODEC_GROUPS);
+        input.extend(0..2 * CODEC_GROUPS as u32);
+        let pointer = input.as_ptr();
+        let capacity = input.capacity();
+        let owned = owned_reference_codes(Some(input)).unwrap();
+        let Cow::Owned(ref retained) = owned else {
+            panic!("ICL must own the caller's allocation");
+        };
+        assert_eq!(retained.as_ptr(), pointer);
+        assert_eq!(retained.capacity(), capacity);
+        assert_eq!(owned_reference_bytes(&owned), capacity as u64 * 4);
+        assert_eq!(owned_reference_bytes(&Cow::Borrowed(owned.as_ref())), 0);
+        let mut actual = Vec::new();
+        copy_codes(&owned, &mut actual).unwrap();
+        assert_eq!(actual, (0..2 * CODEC_GROUPS as i32).collect::<Vec<_>>());
     }
 
     #[test]

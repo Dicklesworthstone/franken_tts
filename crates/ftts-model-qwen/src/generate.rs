@@ -862,6 +862,55 @@ impl<'a> QwenGenerator<'a> {
         Self::assemble(config, int8)
     }
 
+    /// Adopt request-local sparse text rows before beginning an utterance.
+    ///
+    /// Model and projection weights remain borrowed. The token ids and embeddings
+    /// move into this generator's existing cold-row overlay without copying or
+    /// changing the projection path, so a live request need not borrow a caller's
+    /// temporary text table. Continuation appends may still gather additional rows
+    /// through the configured [`ColdTextRows`] source.
+    ///
+    /// # Errors
+    ///
+    /// Requires an unstarted generator with empty primary and overlay tables.
+    /// Ids must be strictly ascending and unique, with exactly `embed_width`
+    /// finite values per id. Invalid input never enters generator state.
+    pub fn with_owned_text_rows(
+        mut self,
+        ids: Vec<u32>,
+        rows: Vec<f32>,
+    ) -> Result<Self, GenerationError> {
+        if self.utterance.is_some()
+            || !self.kv.is_empty()
+            || !self.text.table.is_empty()
+            || !self.text.gathered.is_empty()
+            || !self.overlay_ids.is_empty()
+            || !self.overlay_rows.is_empty()
+        {
+            return Err(GenerationError::new(
+                "owned text rows require an unstarted generator with empty text tables",
+            ));
+        }
+        if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(GenerationError::new(
+                "owned text row ids must be strictly ascending and unique",
+            ));
+        }
+        if ids.len().checked_mul(self.text.embed_width) != Some(rows.len()) {
+            return Err(GenerationError::new(
+                "owned text rows must contain exactly one embedding-width row per id",
+            ));
+        }
+        if rows.iter().any(|value| !value.is_finite()) {
+            return Err(GenerationError::new(
+                "owned text rows must contain only finite values",
+            ));
+        }
+        self.overlay_ids = ids;
+        self.overlay_rows = rows;
+        Ok(self)
+    }
+
     /// [`QwenGenerator::new`], additionally offered the mapped canonical artifact the checkpoint
     /// was hydrated from.
     ///
@@ -4506,6 +4555,136 @@ mod tests {
             sampling_mode: SamplingMode::CanonicalGreedy,
             seed: 7,
         })
+    }
+
+    #[test]
+    fn owned_text_rows_match_borrowed_prefill_and_generation() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let text = prepared(&[1, 2, 3]);
+        for sampling in [SamplingMode::CanonicalGreedy, SamplingMode::Production] {
+            for icl in [false, true] {
+                let make = || {
+                    let mut generator = shared_batch_generator(
+                        &weights, &layers, &residual, &heads, &route, 37, sampling,
+                    );
+                    if icl {
+                        generator.prompt_mode = PromptMode::STREAMING_ICL;
+                        generator.reference = Some(ReferencePrompt {
+                            wrapped_ids: vec![151_644, 77_091, 198, 1, 151_645, 198],
+                            codec: vec![vec![0.125; HIDDEN]; 2],
+                        });
+                    }
+                    generator
+                };
+                let mut borrowed = make();
+                let ids = vec![0, 1, 2, 3];
+                let rows = weights.text_table.clone();
+                let ids_pointer = ids.as_ptr();
+                let rows_pointer = rows.as_ptr();
+                let mut owned = make();
+                owned.text.table = &[];
+                owned.text.gathered = &[];
+                let mut owned = owned.with_owned_text_rows(ids, rows).unwrap();
+                assert_eq!(owned.overlay_ids.as_ptr(), ids_pointer);
+                assert_eq!(owned.overlay_rows.as_ptr(), rows_pointer);
+                assert!(owned.text.table.is_empty());
+                assert!(owned.text.gathered.is_empty());
+                borrowed
+                    .begin_utterance(&text, UtteranceStart::Fresh)
+                    .unwrap();
+                owned.begin_utterance(&text, UtteranceStart::Fresh).unwrap();
+                assert_shared_batch_state(&owned, &borrowed, "owned-row prefill");
+                for _ in 0..6 {
+                    let expected = borrowed.next_frame().unwrap();
+                    let actual = owned.next_frame().unwrap();
+                    assert_eq!(actual, expected, "{sampling:?}, ICL={icl}");
+                    assert_shared_batch_state(&owned, &borrowed, "owned-row generation");
+                    if matches!(actual, FrameStep::Finished) {
+                        break;
+                    }
+                    assert!(matches!(actual, FrameStep::Frame(_)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_text_rows_refuse_malformed_or_already_bound_storage() {
+        let weights = TinyWeights::new(0.0);
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let feedback: Vec<_> = weights
+            .residual_feedback
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let empty = || {
+            generator_with_text(
+                &weights,
+                &layers,
+                &residual,
+                &heads,
+                feedback.clone(),
+                &[],
+                &[],
+                None,
+            )
+        };
+        for (ids, rows) in [
+            (vec![2, 1], vec![0.0; 8]),
+            (vec![1, 1], vec![0.0; 8]),
+            (vec![1], vec![0.0; 3]),
+            (vec![1], vec![0.0; 5]),
+            (vec![], vec![0.0; 4]),
+            (vec![1], vec![f32::NAN; 4]),
+            (vec![1], vec![f32::INFINITY; 4]),
+        ] {
+            assert!(empty().with_owned_text_rows(ids, rows).is_err());
+        }
+        let mut overflow = empty();
+        overflow.text.embed_width = usize::MAX;
+        assert!(
+            overflow
+                .with_owned_text_rows(vec![1, 2], Vec::new())
+                .is_err()
+        );
+
+        let mut borrowed = empty();
+        borrowed.text.table = &weights.text_table;
+        assert!(borrowed.with_owned_text_rows(vec![], vec![]).is_err());
+        let mut borrowed_ids = empty();
+        borrowed_ids.text.gathered = &[0, 1, 2, 3];
+        assert!(borrowed_ids.with_owned_text_rows(vec![], vec![]).is_err());
+
+        let owned = empty()
+            .with_owned_text_rows(vec![0, 1, 2, 3], weights.text_table.clone())
+            .unwrap();
+        assert!(owned.with_owned_text_rows(vec![], vec![]).is_err());
+        let mut begun = empty()
+            .with_owned_text_rows(vec![0, 1, 2, 3], weights.text_table.clone())
+            .unwrap();
+        begun
+            .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+            .unwrap();
+        // Even after releasing row storage, begun autoregressive state cannot
+        // silently be rebound to another request's embeddings.
+        begun.overlay_ids.clear();
+        begun.overlay_rows.clear();
+        assert!(begun.with_owned_text_rows(vec![], vec![]).is_err());
+        assert!(empty().with_owned_text_rows(vec![], vec![]).is_ok());
     }
 
     /// The cold-row gate (bead frankentts-edz0's re-gather seam): a continuation append
