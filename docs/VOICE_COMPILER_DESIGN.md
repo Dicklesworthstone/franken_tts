@@ -94,6 +94,47 @@ is told before they hear it. Transcript refusal uses exit 8 and asks the caller 
 or explicitly choose QUICK. `--force` applies only to audio-usability checks, never transcript
 rejection. QUICK and minimal packs never read unused transcript files or run a verifier.
 
+### Enrollment work budget and cancellation
+
+`FTTS_STAGE_BUDGET_ENROLL_MS` bounds native enrollment work, with a default of **30,000 ms**
+in both debug and release builds. A positive integer overrides that default; invalid or zero
+values keep it. Raise the limit for longer references or slower encoders:
+
+```bash
+FTTS_STAGE_BUDGET_ENROLL_MS=120000 ftts enroll reference.wav \
+  --mode quality --transcribe --transcript-verifier /path/to/recognizer \
+  --consent-attest -o speaker.ftvoice
+```
+
+`ftts enroll` uses one active-work clock across source reading and selection, diagnostics,
+recognition, cleanup, speaker and codec encoding, pack construction, and publication. Time spent
+answering the explicit consent or overwrite question is excluded; finishing a stage does not
+reset the budget. Checkpoints surround CPU stages and run inside the existing encoder stage
+boundaries. File operations and individual kernels are cooperative boundaries: they are not
+forcibly interrupted, but an expired result is refused when control returns.
+
+The verifier's own `--verifier-timeout-ms` limit remains independent (30,000 ms by default).
+Whichever applicable limit expires first stops the direct helper and releases any private
+excerpt. A shorter verifier failure can still trigger the ordinary AUTO-mode warning and QUICK
+fallback. Exhausting the enrollment budget instead returns **exit 5**, before AUTO can select a
+fallback or load another encoder. It never authorizes a QUICK downgrade, and `--force` cannot
+bypass it. User cancellation returns **exit 6**, including when both conditions have occurred.
+Timing out does not mark the user's cancellation token as cancelled.
+
+The same checkpoint runs after staging and immediately before the atomic publication step.
+An expired budget detected there leaves an existing voice untouched. If an explicit replacement
+already completed its backup, that backup is retained; an expired run does not rename its new
+voice over the destination. Once publication succeeds, printing the completion message does
+not retroactively invalidate the completed voice.
+
+For `ftts voice audition`, each source gets a separate budget for reading, hashing and discovering
+excerpts, including a separately supplied identity reference. Each selected candidate then gets
+a fresh budget covering diagnostics, recognition, cleanup, both encoders and construction of its
+voice pack. Held-out identity encoding and each generated-probe identity measurement also get
+separate feature-extraction budgets. A timed-out candidate stops the run without a completion
+manifest or a QUICK downgrade. Probe generation uses the synthesis budget; waiting for other
+candidates or generating their probes does not consume a prepared voice's enrollment budget.
+
 ## Transcript checks and the local verifier contract
 
 `ftts-core::transcript::assess_transcript` runs before speaker/codec inference. Local checks detect

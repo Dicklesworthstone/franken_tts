@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 
 use crate::{
     AssemblePackInput, CancelState, EffectiveSettings, FttsError, VoicePackProfile,
-    assemble_enrollment_pack, diagnostics, install_cancel_handler, mirror_diagnostics, segments,
-    synth, unusable_reference_reason,
+    assemble_enrollment_pack, diagnostics, enrollment_budget::EnrollmentBudget,
+    install_cancel_handler, mirror_diagnostics, segments, synth, unusable_reference_reason,
 };
 
 const RATE: u32 = ftts_core::audio::SAMPLE_RATE_HZ;
@@ -307,6 +307,7 @@ pub(crate) fn run(
     model_path: &Path,
     settings: &EffectiveSettings,
     seed: u64,
+    enroll_stage_budget: std::time::Duration,
     stdout: &mut dyn Write,
 ) -> Result<(), FttsError> {
     args.validate()?;
@@ -350,12 +351,21 @@ pub(crate) fn run(
     let held_out = args
         .identity_reference
         .as_deref()
-        .map(HeldOutRecording::read)
+        .map(|path| {
+            let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
+            budget.checkpoint()?;
+            let recording = HeldOutRecording::read(path);
+            budget.checkpoint()?;
+            recording
+        })
         .transpose()?;
     let mut baselines = Vec::new();
     for (index, path) in args.reference_audio.iter().enumerate() {
-        check_cancelled(&cancellation)?;
-        let (source, pcm) = read_source(path, index + 1)?;
+        let source_budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
+        source_budget.checkpoint()?;
+        let decoded = read_source(path, index + 1);
+        source_budget.checkpoint()?;
+        let (source, pcm) = decoded?;
         if args.compare_mean
             && sources.iter().any(|prior: &AuditionSource| {
                 prior.source_audio_sha256 == source.source_audio_sha256
@@ -365,12 +375,15 @@ pub(crate) fn run(
                 "--compare-mean needs distinct recordings; a source was supplied twice".into(),
             ));
         }
-        check_cancelled(&cancellation)?;
         if let Some(target) = &held_out {
-            target.require_distinct(&source.source_audio_sha256, &pcm)?;
+            let distinct = target.require_distinct(&source.source_audio_sha256, &pcm);
+            source_budget.checkpoint()?;
+            distinct?;
         }
-        let mut candidates =
-            candidates_for_source(&pcm, source.source_id, args.reference_audio.len() > 1)?;
+        let discovered =
+            candidates_for_source(&pcm, source.source_id, args.reference_audio.len() > 1);
+        source_budget.checkpoint()?;
+        let mut candidates = discovered?;
         if args.whole_recording_baseline {
             let id = include_whole_recording(
                 &mut candidates,
@@ -386,7 +399,11 @@ pub(crate) fn run(
             create_output_directory(&args.output_dir)?;
         }
         for candidate in candidates {
-            check_cancelled(&cancellation)?;
+            // Discovery is shared by the source's candidates. Each selected
+            // reference gets its own budget for diagnostics, recognition,
+            // cleanup, speaker/codec encoding and construction of its pack.
+            let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
+            budget.checkpoint()?;
             let clip = candidate.slice(&pcm)?;
             if args.mode == AuditionMode::Quality
                 && clip.len() > ftts_model_qwen::enrollment::limits(true).max_samples
@@ -412,6 +429,7 @@ pub(crate) fn run(
                 target.require_distinct(&source.source_audio_sha256, clip)?;
             }
             let dx = diagnostics::diagnose(clip, synth::reverb_time_s(clip).map(f64::from));
+            budget.checkpoint()?;
             if let Some(reason) = unusable_reference_reason(&dx, clip.len()) {
                 return Err(FttsError::EnrollmentQualityRefusal(format!(
                     "candidate {} cannot be auditioned: {reason}",
@@ -424,26 +442,23 @@ pub(crate) fn run(
                 .then(|| encode_reference(clip))
                 .transpose()?;
             let transcription = if args.mode == AuditionMode::Quality {
-                Some(transcribe_candidate(
-                    args,
-                    clip,
-                    candidate.rank,
-                    &cancellation,
-                )?)
+                Some(transcribe_candidate(args, clip, candidate.rank, &budget)?)
             } else {
                 None
             };
             let mut denoise_report = None;
             let mut dereverb_report = None;
-            let checkpoint = || cancellation.token.checkpoint();
-            let (embedding, cleaned_pcm) = enrollment.encode_with_checkpoint(
+            let checkpoint = || budget.engine_checkpoint();
+            let encoded = enrollment.encode_with_checkpoint(
                 reference.pcm,
                 synth::ReferenceCleanup {
                     denoise: denoise.then_some(&mut denoise_report),
                     dereverb: args.dereverb.then_some(&mut dereverb_report),
                 },
                 &checkpoint,
-            )?;
+            );
+            budget.checkpoint()?;
+            let (embedding, cleaned_pcm) = encoded?;
             let cleanup = CleanupRecords {
                 denoise: denoise_report.map(|report| CleanupRecord {
                     engine: report.engine.to_owned(),
@@ -471,15 +486,18 @@ pub(crate) fn run(
             if let Some(transcript) = &transcription {
                 // Cleanup's returned PCM is also the exact signal embedded in a
                 // portable pack. The codec never encodes the uncleaned source.
-                let codes = encode_quality_reference(
+                let encoded = encode_quality_reference(
                     enrollment_bundle,
                     enrollment_artifact.as_ref(),
                     &mut codec_encoder,
                     &cleaned_pcm,
                     &checkpoint,
-                )?;
+                );
+                budget.checkpoint()?;
+                let codes = encoded?;
                 attach_quality_identity(&mut pack, transcript, codes)?;
             }
+            budget.checkpoint()?;
             prepared.push(PreparedCandidate {
                 source_id: source.source_id,
                 candidate,
@@ -499,12 +517,15 @@ pub(crate) fn run(
     // Encode the separate take once, without applying any candidate-specific cleanup.
     let held_out = match held_out {
         Some(recording) => {
+            let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
             let sample_count = recording.pcm.len();
-            let (embedding, _) = enrollment.encode_with_checkpoint(
+            let encoded = enrollment.encode_with_checkpoint(
                 recording.pcm,
                 synth::ReferenceCleanup::default(),
-                &|| cancellation.token.checkpoint(),
-            )?;
+                &|| budget.engine_checkpoint(),
+            );
+            budget.checkpoint()?;
+            let (embedding, _) = encoded?;
             Some(HeldOutTarget {
                 digest: recording.digest,
                 sample_count,
@@ -633,23 +654,27 @@ pub(crate) fn run(
             };
 
             if let Some(encoder) = scorer.as_mut() {
+                let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
                 let id = candidate.candidate.rank;
                 let reference = held_out
                     .as_ref()
                     .map(|target| &target.embedding)
                     .or_else(|| baseline_embeddings.get(&candidate.source_id))
                     .unwrap_or(&candidate.pack.embedding);
-                let cosine = audio
-                    .speaker_cosine(encoder, reference, &cancellation)
-                    .map_err(|error| {
-                        if cancellation.was_tripped() {
-                            FttsError::Cancelled("voice audition cancelled".into())
-                        } else {
-                            FttsError::Input(format!(
-                                "cannot score audition candidate {id}: {error}"
-                            ))
-                        }
-                    })?;
+                let cosine =
+                    audio
+                        .speaker_cosine(encoder, reference, &budget)
+                        .map_err(|error| {
+                            if cancellation.was_tripped() {
+                                FttsError::Cancelled("voice audition cancelled".into())
+                            } else if matches!(&error, FttsError::BudgetTimeout(_)) {
+                                error
+                            } else {
+                                FttsError::Input(format!(
+                                    "cannot score audition candidate {id}: {error}"
+                                ))
+                            }
+                        })?;
                 identity_scores.push((id, cosine));
                 check_cancelled(&cancellation)?;
             }
@@ -670,12 +695,10 @@ pub(crate) fn run(
     if let Some((members, embedding)) = mean {
         let audio = render(&embedding)?;
         let identity_score = if let Some(encoder) = scorer.as_mut() {
+            let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
             let (reference, target) =
                 mean_score_target(&embedding, held_out.as_ref(), &baseline_embeddings)?;
-            Some((
-                reference,
-                audio.speaker_cosine(encoder, &target, &cancellation)?,
-            ))
+            Some((reference, audio.speaker_cosine(encoder, &target, &budget)?))
         } else {
             None
         };
@@ -764,9 +787,9 @@ fn transcribe_candidate(
     args: &AuditionArgs,
     clip: &[f32],
     candidate: usize,
-    cancellation: &CancelState,
+    budget: &EnrollmentBudget<'_>,
 ) -> Result<QualityTranscript, FttsError> {
-    check_cancelled(cancellation)?;
+    budget.checkpoint()?;
     let helper = args.transcript_verifier.as_deref().ok_or_else(|| {
         FttsError::Usage("QUALITY auditions require --transcript-verifier".into())
     })?;
@@ -774,12 +797,14 @@ fn transcribe_candidate(
         crate::transcript_verifier::verify(
             helper,
             request,
-            std::time::Duration::from_millis(args.verifier_timeout_ms.unwrap_or(30_000)),
-            &|| cancellation.was_tripped(),
+            std::time::Duration::from_millis(args.verifier_timeout_ms.unwrap_or(30_000))
+                .min(budget.remaining()),
+            &|| budget.stop_requested(),
         )
     });
-    // Cancellation wins over a helper error or even a late successful response.
-    check_cancelled(cancellation)?;
+    // A deadline or cancellation wins over helper failures and late responses;
+    // neither can become a transcript-quality refusal or QUICK downgrade.
+    budget.checkpoint()?;
     let (response, digest) = response.map_err(|message| {
         FttsError::EnrollmentQualityRefusal(format!(
             "candidate {candidate} recognition failed: {message}; QUALITY was not downgraded"
@@ -789,12 +814,14 @@ fn transcribe_candidate(
         .into_iter()
         .map(|(start, end)| end - start)
         .sum();
-    accept_quality_transcription(
+    let accepted = accept_quality_transcription(
         response,
         digest,
         speech_samples as f64 / f64::from(RATE),
         candidate,
-    )
+    );
+    budget.checkpoint()?;
+    accepted
 }
 
 fn encode_quality_reference(
@@ -1201,15 +1228,19 @@ impl CompleteProbe {
         &self,
         encoder: &mut synth::ReferenceEnrollment<'_>,
         conditioning: &[f32],
-        cancellation: &CancelState,
+        budget: &EnrollmentBudget<'_>,
     ) -> Result<f64, FttsError> {
-        let (embedding, _) = encoder.encode_with_checkpoint(
+        let encoded = encoder.encode_with_checkpoint(
             self.playback_pcm(),
             synth::ReferenceCleanup::default(),
-            &|| cancellation.token.checkpoint(),
-        )?;
-        identity::speaker_cosine(&embedding, conditioning)
-            .map_err(|reason| FttsError::Input(reason.to_string()))
+            &|| budget.engine_checkpoint(),
+        );
+        budget.checkpoint()?;
+        let (embedding, _) = encoded?;
+        let score = identity::speaker_cosine(&embedding, conditioning)
+            .map_err(|reason| FttsError::Input(reason.to_string()));
+        budget.checkpoint()?;
+        score
     }
 }
 
@@ -1800,10 +1831,62 @@ mod tests {
         let args = parse_args(&["--mode", "quality", "--transcript-verifier", "/nonexistent"]);
         let cancellation = CancelState::new();
         cancellation.token.cancel();
+        let budget = EnrollmentBudget::new(std::time::Duration::from_secs(30), &cancellation);
         assert!(matches!(
-            transcribe_candidate(&args, &[0.1; 1920], 2, &cancellation),
+            transcribe_candidate(&args, &[0.1; 1920], 2, &budget),
             Err(FttsError::Cancelled(_)),
         ));
+    }
+
+    #[test]
+    fn expired_quality_reference_refuses_before_recognition_and_cancellation_still_wins() {
+        let args = parse_args(&["--mode", "quality", "--transcript-verifier", "/nonexistent"]);
+        let cancellation = CancelState::new();
+        let budget = EnrollmentBudget::started_at(
+            std::time::Duration::from_secs(1),
+            &cancellation,
+            std::time::Instant::now() - std::time::Duration::from_secs(2),
+        );
+        let error = transcribe_candidate(&args, &[0.1; 1920], 2, &budget)
+            .err()
+            .expect("expired enrollment must refuse recognition");
+        assert_eq!(error.exit_code(), crate::FttsExitCode::BudgetTimeout);
+        assert!(!cancellation.was_tripped());
+        cancellation.token.cancel();
+        let error = transcribe_candidate(&args, &[0.1; 1920], 2, &budget)
+            .err()
+            .expect("cancelled enrollment must refuse recognition");
+        assert_eq!(error.exit_code(), crate::FttsExitCode::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quality_reference_budget_stops_a_longer_lived_recognizer_as_a_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = scratch_directory("recognition-budget");
+        let helper = directory.join("recognize");
+        fs::write(
+            &helper,
+            "#!/bin/sh\nIFS= read -r request || exit 9\nwhile :; do :; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut args = parse_args(&["--mode", "quality", "--transcript-verifier", "/unused"]);
+        args.transcript_verifier = Some(helper);
+        args.verifier_timeout_ms = Some(5_000);
+        let cancellation = CancelState::new();
+        let started = std::time::Instant::now();
+        let budget = EnrollmentBudget::new(std::time::Duration::from_millis(150), &cancellation);
+        let error = transcribe_candidate(&args, &[0.1; 1920], 2, &budget)
+            .err()
+            .expect("stalled recognition must exceed the enrollment budget");
+        assert_eq!(
+            error.exit_code(),
+            crate::FttsExitCode::BudgetTimeout,
+            "{error}"
+        );
+        assert!(!cancellation.was_tripped());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]

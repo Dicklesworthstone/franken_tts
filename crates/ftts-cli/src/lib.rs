@@ -8,6 +8,7 @@ pub(crate) mod card;
 mod codec_conversion;
 pub mod diagnostics;
 mod document;
+mod enrollment_budget;
 mod error;
 mod micro_pack;
 mod pronunciation;
@@ -1586,6 +1587,7 @@ fn dispatch(
                 Path::new(&model),
                 &settings,
                 cli.seed.unwrap_or(0),
+                enrollment_budget::configured(environment),
                 stdout,
             )
         }
@@ -4329,16 +4331,12 @@ fn run_enroll_with_cancellation(
     capabilities: IoCapabilities,
     cancellation: &CancelState,
 ) -> Result<(), FttsError> {
-    let check_cancelled = || {
-        if cancellation.was_tripped() {
-            Err(FttsError::Cancelled(
-                "voice enrollment cancelled".to_owned(),
-            ))
-        } else {
-            Ok(())
-        }
-    };
-    check_cancelled()?;
+    let budget = enrollment_budget::EnrollmentBudget::new(
+        enrollment_budget::configured(environment),
+        cancellation,
+    );
+    let checkpoint = || budget.checkpoint();
+    checkpoint()?;
     if args.transcribe && (args.mode == EnrollMode::Quick || privacy == VoicePackProfile::Minimal) {
         return Err(FttsError::Usage(
             "--transcribe requires auto or quality mode and a private or portable voice pack"
@@ -4385,10 +4383,16 @@ fn run_enroll_with_cancellation(
     // Decode once. Diagnostics state what was measured BEFORE the user hears any defect in
     // their clone; the usability gate refuses structurally unusable input (no speech at all)
     // with exit 8 unless --force says otherwise.
-    let source = reference_source::ReferenceSource::capture(&args.reference_audio)?;
-    let raw_pcm = synth::decode_reference_audio_any(&args.reference_audio)?;
-    check_cancelled()?;
-    let candidates = enrollment_segments(args, &raw_pcm)?;
+    let decoded = (|| {
+        let source = reference_source::ReferenceSource::capture(&args.reference_audio)?;
+        let pcm = synth::decode_reference_audio_any(&args.reference_audio)?;
+        Ok::<_, FttsError>((source, pcm))
+    })();
+    checkpoint()?;
+    let (source, raw_pcm) = decoded?;
+    let selected = enrollment_segments(args, &raw_pcm);
+    checkpoint()?;
+    let candidates = selected?;
     let raw_pcm = if let Some(chosen) = candidates.first() {
         let rate = f64::from(ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ);
         style::info(
@@ -4413,6 +4417,7 @@ fn run_enroll_with_cancellation(
         raw_pcm
     };
     let dx = diagnostics::diagnose(&raw_pcm, synth::reverb_time_s(&raw_pcm).map(f64::from));
+    checkpoint()?;
     for warning in dx.warnings() {
         style::warn(stdout, &warning)
             .map_err(|error| FttsError::Generic(format!("cannot write warning: {error}")))?;
@@ -4435,17 +4440,21 @@ fn run_enroll_with_cancellation(
         .into_iter()
         .map(|(start, end)| end - start)
         .sum();
+    checkpoint()?;
     let (transcript, assessment) = prepare_enrollment_transcript(
         args,
         transcript,
         raw_pcm.len(),
         speech_samples as f64 / 24_000.0,
         (!candidates.is_empty()).then_some(raw_pcm.as_slice()),
-        &|| cancellation.was_tripped(),
+        &|| budget.stop_requested(),
     );
-    // A cancelled recognizer is never an AUTO-mode reason to proceed with a QUICK clone.
-    check_cancelled()?;
-    let source_hash = source.verified_digest()?;
+    // Cancellation and the active-work deadline are never AUTO-mode reasons to
+    // proceed with a QUICK clone, even when the helper reports a generic failure.
+    checkpoint()?;
+    let verified = source.verified_digest();
+    checkpoint()?;
+    let source_hash = verified?;
     let resolved = resolve_enroll_pack_mode(args.mode, assessment.as_ref(), privacy)?;
     if matches!(resolved, ResolvedEnrollMode::Quality) {
         bundle.require_enrollment_codec()?;
@@ -4499,14 +4508,16 @@ fn run_enroll_with_cancellation(
         Some(artifact) => synth::ReferenceEnrollment::from_mapped(&bundle, artifact),
         None => synth::ReferenceEnrollment::new(&bundle),
     };
-    let (speaker, cleaned_pcm) = enrollment.encode_with_checkpoint(
+    let encoded = enrollment.encode_with_checkpoint(
         raw_pcm,
         synth::ReferenceCleanup {
             denoise: denoise.then_some(&mut denoise_report),
             dereverb: args.dereverb.then_some(&mut dereverb_report),
         },
-        &|| cancellation.token.checkpoint(),
-    )?;
+        &|| budget.engine_checkpoint(),
+    );
+    checkpoint()?;
+    let (speaker, cleaned_pcm) = encoded?;
     drop(enrollment);
     if let Some(report) = dereverb_report {
         style::ok(
@@ -4543,30 +4554,35 @@ fn run_enroll_with_cancellation(
     } else {
         ftts_artifacts::voice::ConsentMethod::Interactive
     };
+    checkpoint()?;
     let consent_attested = args.consent_attest
-        || style::confirm(
-            stdin,
-            stdout,
-            "Do you have the right to clone this voice? (recorded in the pack)",
-            capabilities.can_confirm,
-        )
-        .map_err(|error| FttsError::Generic(format!("cannot read a reply: {error}")))?
-        .unwrap_or_default();
+        || budget
+            .excluding_wait(|| {
+                style::confirm(
+                    stdin,
+                    stdout,
+                    "Do you have the right to clone this voice? (recorded in the pack)",
+                    capabilities.can_confirm,
+                )
+            })
+            .map_err(|error| FttsError::Generic(format!("cannot read a reply: {error}")))?
+            .unwrap_or_default();
     if !consent_attested {
         style::warn(stdout, "pack will record consent: NOT ATTESTED")
             .map_err(|error| FttsError::Generic(format!("cannot write warning: {error}")))?;
     }
-    check_cancelled()?;
+    checkpoint()?;
 
     // QUALITY adds the ICL identity block: codec tokens cut from the SAME cleaned audio the
     // embedding came from, so one pack conditions one voice, not two.
     let (codec_codes, pack_transcript) = match resolved {
         ResolvedEnrollMode::Quality => {
-            let codes = bundle.encode_reference_codes(
-                &cleaned_pcm,
-                enrollment_artifact.as_ref(),
-                &|| cancellation.token.checkpoint(),
-            )?;
+            let encoded =
+                bundle.encode_reference_codes(&cleaned_pcm, enrollment_artifact.as_ref(), &|| {
+                    budget.engine_checkpoint()
+                });
+            checkpoint()?;
+            let codes = encoded?;
             (Some(codes), transcript)
         }
         ResolvedEnrollMode::Quick { .. } => (None, None),
@@ -4624,7 +4640,7 @@ fn run_enroll_with_cancellation(
     });
     let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack)
         .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
-    check_cancelled()?;
+    checkpoint()?;
 
     // Occupied destination asks rather than refuses — but only when somebody is there to ask
     // (same contract as the raw-vector writer always had).
@@ -4642,7 +4658,11 @@ fn run_enroll_with_cancellation(
             .map_err(|error| {
                 FttsError::Generic(format!("cannot write overwrite notice: {error}"))
             })?;
-            match style::confirm(stdin, stdout, "Replace it?", capabilities.can_confirm)
+            checkpoint()?;
+            match budget
+                .excluding_wait(|| {
+                    style::confirm(stdin, stdout, "Replace it?", capabilities.can_confirm)
+                })
                 .map_err(|error| FttsError::Generic(format!("cannot read a reply: {error}")))?
             {
                 Some(reply) => reply,
@@ -4661,10 +4681,10 @@ fn run_enroll_with_cancellation(
                 .map_err(|error| FttsError::Generic(format!("cannot write result: {error}")))?;
             return Ok(());
         }
-        check_cancelled()?;
-        Some(replace_voice_pack(&output, &bytes, &check_cancelled)?)
+        checkpoint()?;
+        Some(replace_voice_pack(&output, &bytes, &checkpoint)?)
     } else {
-        write_voice_pack_new(&output, &bytes, &check_cancelled)?;
+        write_voice_pack_new(&output, &bytes, &checkpoint)?;
         None
     };
 
@@ -9453,6 +9473,101 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn enrollment_budget_stops_a_stalled_recognizer_without_quick_fallback_or_publication() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = voice_writer_test_dir("recognition-budget");
+        let recording = dir.join("reference.wav");
+        let rate = ftts_core::audio::SAMPLE_RATE_HZ as usize;
+        let pcm: Vec<f32> = (0..12 * rate)
+            .map(|i| {
+                if i % rate < rate * 2 / 3 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        std::fs::write(
+            &recording,
+            ftts_core::audio::encode_reference_wav(&pcm, 24_000).unwrap(),
+        )
+        .unwrap();
+        let model = dir.join("model.safetensors");
+        std::fs::write(
+            &model,
+            b"an expired enrollment must never load these weights",
+        )
+        .unwrap();
+        let output = dir.join("existing.ftvoice");
+        std::fs::write(&output, b"original voice").unwrap();
+        let verifier = dir.join("recognize");
+        std::fs::write(
+            &verifier,
+            concat!(
+                "#!/bin/sh\nIFS= read -r request || exit 9\n",
+                "printf '%s' \"$request\" > \"$0.request\"\n",
+                "while :; do :; done\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli::parse_from([
+            "ftts",
+            "enroll",
+            recording.to_str().unwrap(),
+            "--model",
+            model.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--overwrite",
+            "--consent-attest",
+            "--mode",
+            "auto",
+            "--select-segment",
+            "--transcribe",
+            "--transcript-verifier",
+            verifier.to_str().unwrap(),
+            "--verifier-timeout-ms",
+            "20000",
+        ]);
+        let Command::Enroll(args) = cli.command else {
+            unreachable!()
+        };
+        let mut environment = Environment::default();
+        environment.stage_budget_values.insert(
+            OsString::from("FTTS_STAGE_BUDGET_ENROLL_MS"),
+            OsString::from("5000"),
+        );
+        let cancellation = CancelState::new();
+        let started = std::time::Instant::now();
+        let error = run_enroll_with_cancellation(
+            &args,
+            VoicePackProfile::Private,
+            &environment,
+            &mut io::empty(),
+            &mut Vec::new(),
+            IoCapabilities::default(),
+            &cancellation,
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), FttsExitCode::BudgetTimeout, "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        assert!(!cancellation.was_tripped());
+        assert_eq!(std::fs::read(&output).unwrap(), b"original voice");
+        assert!(!dir.join("existing.ftvoice.bak").exists());
+        let request: VerifierRequest =
+            serde_json::from_slice(&std::fs::read(verifier.with_extension("request")).unwrap())
+                .unwrap();
+        assert_ne!(Path::new(&request.audio_path), recording.as_path());
+        assert!(request.sample_count < pcm.len() as u64);
+        assert!(
+            !Path::new(&request.audio_path).exists(),
+            "timed-out recognition retained its private excerpt"
+        );
+    }
+
     #[test]
     fn transcription_requires_one_recognizer_and_a_transcript_bearing_pack() {
         let base = [
@@ -9988,6 +10103,54 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         assert_eq!(std::fs::read(&backup).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let next = replace_voice_pack(&path, b"completed", &|| Ok(())).unwrap();
+        assert_eq!(next, dir.join("voice.ftvoice.bak.1"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"completed");
+    }
+
+    #[test]
+    fn expired_enrollment_budget_preserves_publication_and_backup_boundaries() {
+        use std::time::{Duration, Instant};
+        let dir = voice_writer_test_dir("budget-publish");
+        let path = dir.join("voice.ftvoice");
+        let cancellation = CancelState::new();
+        let started = Instant::now();
+        let limit = Duration::from_secs(1);
+        let budget = enrollment_budget::EnrollmentBudget::started_at(limit, &cancellation, started);
+        let after_staging = || {
+            let staged = std::fs::read_dir(&dir).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                entry.file_name().to_string_lossy().contains(".partial.")
+                    && entry.metadata().unwrap().len() == 3
+            });
+            budget.checkpoint_at(if staged { started + limit } else { started })
+        };
+        let error = write_voice_pack_new(&path, b"new", &after_staging).unwrap_err();
+        assert_eq!(error.exit_code(), FttsExitCode::BudgetTimeout);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        write_voice_pack_new(&path, b"original", &|| Ok(())).unwrap();
+        let error = replace_voice_pack(&path, b"new", &after_staging).unwrap_err();
+        assert_eq!(error.exit_code(), FttsExitCode::BudgetTimeout);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        let backup = dir.join("voice.ftvoice.bak");
+        let after_backup = || {
+            budget.checkpoint_at(if backup.exists() {
+                started + limit
+            } else {
+                started
+            })
+        };
+        let error = replace_voice_pack(&path, b"new", &after_backup).unwrap_err();
+        assert_eq!(error.exit_code(), FttsExitCode::BudgetTimeout);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(!cancellation.was_tripped());
+
         let next = replace_voice_pack(&path, b"completed", &|| Ok(())).unwrap();
         assert_eq!(next, dir.join("voice.ftvoice.bak.1"));
         assert_eq!(std::fs::read(&path).unwrap(), b"completed");
