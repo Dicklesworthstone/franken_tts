@@ -1417,7 +1417,7 @@ ui.speak.addEventListener("click", async () => {
   const streaming = engineStreaming;
   const livePlayback = streaming && ui.playWhileGenerating.checked;
   let generatedSeconds = 0;
-  if (reading || livePlayback) {
+  if (reading || streaming) {
     stopPreview();
     ui.player.pause();
     readingController = new AbortController();
@@ -1501,11 +1501,12 @@ ui.speak.addEventListener("click", async () => {
       payload.canonicalNorm = true;
     }
     if (payload.text.length > ui.text.maxLength) throw new Error(`This mode accepts up to ${ui.text.maxLength} characters.`);
-    const result = reading || livePlayback
+    const result = reading || streaming
       ? await readSections({
           text: payload.text,
           split: reading,
           playWhileGenerating: livePlayback,
+          streamPackets: streaming,
           signal: readingController.signal,
           synthesize: (text, onPacket) => call("synthesize", { ...payload, text }, [], onPacket),
           onAudio: (seconds) => { generatedSeconds = seconds; },

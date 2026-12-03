@@ -41,7 +41,7 @@ export function readingSections(text) {
 
 export async function readSections({
   text, signal, synthesize, onProgress, split = true, playWhileGenerating = false, onAudio = () => {},
-  onInterrupted = () => {},
+  streamPackets = playWhileGenerating, onInterrupted = () => {},
   createContext = () => new AudioContext(),
 }) {
   const sections = split ? readingSections(text) : [text];
@@ -81,12 +81,21 @@ export async function readSections({
     const pcm = new Float32Array(packet.pcm);
     if (pcm.length > SPEECH_SAMPLE_LIMIT - total) throw new Error("Recording exceeds five minutes. Read a shorter passage.");
     if (!pcm.every(Number.isFinite)) throw new Error("The engine returned invalid reading audio.");
+    const sampleOffset = total;
     chunks.push(pcm);
     total += pcm.length;
     // A finished section counts when its validated PCM arrives, even if Stop
     // interrupts playback or scheduling of the buffer we have already received.
     if (completesSection) completedSections++;
     onAudio(total / SAMPLE_RATE);
+    signal.throwIfAborted();
+    // Collection stays live even when playback is deferred. A failed current
+    // section then has recoverable audio without ever having played it aloud.
+    if (streamed ? playWhileGenerating : split || playWhileGenerating) {
+      await play(pcm, streamed, sampleOffset);
+    }
+  }
+  async function play(pcm, streamed, sampleOffset) {
     // Streamed packets schedule at most two one-second buffers ahead. The
     // acknowledgement waits here when playback lags, bounding both workers'
     // queues. Buffered section callers retain their single-source overlap.
@@ -104,7 +113,6 @@ export async function readSections({
         const source = context.createBufferSource();
         source.buffer = buffer;
         source.connect(context.destination);
-        const sampleOffset = total - pcm.length + offset;
         const start = Math.max(context.currentTime || 0, nextStart);
         const entry = { source, started: false };
         entry.done = new Promise((resolve) => {
@@ -115,7 +123,7 @@ export async function readSections({
             const reached = stop
               ? Math.max(0, Math.min(samples.length, Math.floor(((context.currentTime || 0) - start) * SAMPLE_RATE)))
               : samples.length;
-            if (entry.started && reached > 0) playedSamples = Math.max(playedSamples, sampleOffset + reached);
+            if (entry.started && reached > 0) playedSamples = Math.max(playedSamples, sampleOffset + offset + reached);
             if (stop) {
               try { source.stop(); } catch { /* already ended */ }
             }
@@ -134,26 +142,54 @@ export async function readSections({
     }
   }
   try {
-    try {
-      context = createContext();
-      if (context.state !== "running") void context.resume().catch(releasePlayback);
-      context.onstatechange = () => {
-        if (context.state !== "running" && sources.length) releasePlayback();
-      };
-    } catch { live = false; }
+    if (split || playWhileGenerating) {
+      try {
+        context = createContext();
+        if (context.state !== "running") void context.resume().catch(releasePlayback);
+        context.onstatechange = () => {
+          if (context.state !== "running" && sources.length) releasePlayback();
+        };
+      } catch { live = false; }
+    } else {
+      // Default single-utterance playback belongs to the completed WAV player.
+      // Receiving recoverable packets must not wake a second audio device.
+      live = false;
+    }
     signal.addEventListener("abort", releasePlayback, { once: true });
     for (const [index, section] of sections.entries()) {
       signal.throwIfAborted();
       onProgress(index, sections.length);
+      const firstPacket = chunks.length;
+      const firstSample = total;
       let streamed = false;
-      const result = await synthesize(section, playWhileGenerating ? async (packet) => {
-        streamed = true;
-        await receive(packet, true);
-      } : undefined);
+      let sectionOpen = true;
+      let result;
+      try {
+        result = await synthesize(section, streamPackets ? async (packet) => {
+          if (!accepting || !sectionOpen) throw new Error("This reading has ended for this packet stream.");
+          streamed = true;
+          await receive(packet, true);
+        } : undefined);
+      } finally {
+        sectionOpen = false;
+      }
       signal.throwIfAborted();
       elapsedMs += result.elapsedMs;
-      if (!streamed) await receive(result, false, true);
-      else completedSections++;
+      if (!streamed) {
+        await receive(result, false, true);
+      } else {
+        if (total === firstSample) throw new Error("The speech stream ended without a complete recording.");
+        completedSections++;
+        if (split && !playWhileGenerating) {
+          if (context?.state !== "running") live = false;
+          if (live) {
+            // The section is complete now. Play its collected packets exactly
+            // once, while the next section is generated, without recording them twice.
+            const pcm = new Float32Array(joinSpeech(chunks.slice(firstPacket), total - firstSample));
+            await play(pcm, false, firstSample);
+          }
+        }
+      }
     }
     accepting = false;
     onProgress(sections.length, sections.length);
@@ -167,7 +203,7 @@ export async function readSections({
     // current section. Recovery is a separate notification: cancellation and
     // synthesis failure still reject with the original error, never success.
     if (total) {
-      try { onInterrupted(recording(true), error); } catch { /* Preserve the original failure if recovery also fails. */ }
+      try { await onInterrupted(recording(true), error); } catch { /* Preserve the original failure if recovery also fails. */ }
     }
     throw error;
   } finally {

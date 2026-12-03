@@ -349,8 +349,11 @@ test("default single-utterance playback waits for complete audio even when the e
   ui.voice.value = "matt";
   ui.seed.value = "0";
   let plays = 0;
+  let audioContexts = 0;
+  ui.player.pause = noop;
   ui.player.play = async () => { plays++; };
   const completion = deferred();
+  const received = deferred();
   const published = [];
   const run = new Function("ui", "call", "noop", "setWavBlob", "readSections", "showError", "globalThis",
     `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
@@ -358,19 +361,29 @@ test("default single-utterance playback waits for complete audio even when the e
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["english"], wavObjectUrl = () => "blob:final",
       pcmToWavBlob = (s) => [...s];
     let readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob, clonedVector;` + app.slice(start, end));
-  run(ui, (type, payload, transfer, emit) => {
+  run(ui, async (type, payload, transfer, emit) => {
     assert.equal(type, "synthesize");
     assert.equal(payload.text, "One whole utterance.");
-    assert.equal(emit, undefined);
+    assert.equal(typeof emit, "function", "default playback still retains incoming packets");
+    await emit(packet(0.25));
+    await emit(packet(0.5));
+    received.resolve();
     return completion.promise;
-  }, noop, (samples) => published.push(samples), assert.fail, assert.fail, {});
+  }, noop, (samples) => published.push(samples),
+  (options) => readSections({ ...options, createContext: () => {
+    audioContexts++;
+    return { state: "suspended", resume: async () => {}, close: async () => {} };
+  } }), assert.fail, {});
   const speech = ui.speak.click();
+  await received.promise;
   assert.equal(plays, 0);
+  assert.equal(audioContexts, 0);
   assert.deepEqual(published, []);
-  completion.resolve(packet(0.25, 0.5));
+  completion.resolve({ ...packet(0.25, 0.5), streamed: true });
   await speech;
   assert.equal(plays, 1);
-  assert.deepEqual(published, [[0.25, 0.5]]);
+  assert.equal(audioContexts, 0);
+  assert.deepEqual(published, [[0.25, 0.5]], "terminal buffered PCM must not duplicate delivered packets");
 });
 
 test("stopping a reading retires a generating worker and keeps a warm worker during playback alone", () => {
@@ -581,8 +594,11 @@ test("zero-audio failure never recovers a previous run and a failing recovery ca
   assert.equal(recoveryAttempts, 1);
 });
 
-for (const outcome of ["stop", "error", "no-audio"]) {
-  test(`the page ${outcome === "no-audio" ? "does not republish earlier audio on empty failure" : "publishes received audio after " + outcome + " without autoplay"}`, async () => {
+for (const outcome of ["stop", "error", "no-audio", "default-stop", "default-error", "default-empty-stop"]) {
+  const single = outcome.startsWith("default");
+  const stopped = outcome.endsWith("stop");
+  const noAudio = outcome === "no-audio" || outcome === "default-empty-stop";
+  test(`the page ${noAudio ? "keeps earlier audio on empty " + outcome : "publishes received audio after " + outcome + " without autoplay"}`, async () => {
     const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
     const start = app.indexOf('ui.speak.addEventListener("click"');
     const end = app.indexOf("// The enrollment script", start);
@@ -596,7 +612,7 @@ for (const outcome of ["stop", "error", "no-audio"]) {
       };
     }
     Object.assign(ui.text, { value: "One. Two. Three.", maxLength: 6000 });
-    ui.readSections.checked = true;
+    ui.readSections.checked = !single;
     ui.language.value = "french";
     ui.voice.value = "matt";
     ui.seed.value = "17";
@@ -617,16 +633,17 @@ for (const outcome of ["stop", "error", "no-audio"]) {
       + "\nreturn { stop: () => { readingController.abort(); return readingController.signal.reason; }, state: () => ({ lastSamples, lastSampleRate, lastMp3Blob, engineBusy }) };");
     const failure = new Error("neural inference failed");
     let controls;
-    controls = run(ui, (options) => readSections({ ...options, createContext: silentPlayback }), async (_type, payload) => {
-      if (outcome === "no-audio") throw failure;
-      if (payload.text === "One.") return packet(0.25, -0.25);
-      if (outcome === "stop") throw controls.stop();
+    controls = run(ui, (options) => readSections({ ...options, createContext: silentPlayback }), async (_type, payload, _transfer, emit) => {
+      if (noAudio) throw stopped ? controls.stop() : failure;
+      if (single) await emit(packet(0.25, -0.25));
+      else if (payload.text === "One.") return packet(0.25, -0.25);
+      if (stopped) throw controls.stop();
       throw failure;
     }, (error) => errors.push(error), (samples) => published.push(samples), noop, globals);
     await ui.speak.click();
     assert.equal(plays, 0);
     assert.equal(controls.state().engineBusy, false);
-    if (outcome === "no-audio") {
+    if (noAudio) {
       assert.deepEqual(published, []);
       assert.deepEqual([...globals.__fttsLastPcm], [-1]);
       assert.equal(controls.state().lastMp3Blob, "previous");
@@ -639,13 +656,153 @@ for (const outcome of ["stop", "error", "no-audio"]) {
       assert.equal(controls.state().lastMp3Blob, null);
       assert.equal(ui.player.src, "blob:recovered");
       assert.equal(ui.player.currentTime, 0);
-      assert.match(ui.synthStatus.textContent, outcome === "stop" ? /Synthesis stopped/ : /Synthesis interrupted/);
-      assert.match(ui.synthStatus.textContent, /1 of 3 sections generated/);
+      assert.match(ui.synthStatus.textContent, stopped ? /Synthesis stopped/ : /Synthesis interrupted/);
+      assert.match(ui.synthStatus.textContent, single ? /0 of 1 sections generated/ : /1 of 3 sections generated/);
       assert.match(ui.synthStatus.textContent, /Partial recording ready to play or download/);
       assert.doesNotMatch(ui.synthStatus.textContent, /real time/);
       assert.equal(ui.download.classList.contains("hidden"), false);
       assert.equal(ui.downloadMp3.classList.contains("hidden"), false);
     }
-    assert.deepEqual(errors, outcome === "stop" ? [] : [failure]);
+    assert.deepEqual(errors, stopped ? [] : [failure]);
   });
 }
+
+test("packet collection stays silent until each section succeeds and retains an interrupted next section", async () => {
+  const audio = playback();
+  const recovered = [];
+  const requested = [];
+  const failure = new Error("failed midway through section two");
+  const reading = readSections({
+    text: "One. Two. Three.", streamPackets: true, signal: new AbortController().signal,
+    createContext: () => audio.context, onProgress: noop,
+    synthesize: async (text, emit) => {
+      requested.push(text);
+      if (text === "One.") {
+        await emit(packet(0.25));
+        await emit(packet(-0.25));
+        assert.deepEqual(audio.buffers, [], "partial section is collected without live playback");
+        return { elapsedMs: 2, streamed: true };
+      }
+      assert.deepEqual(audio.buffers, [[0.25, -0.25]], "the completed first section plays during the next generation");
+      await emit(packet(0.5));
+      assert.equal(audio.buffers.length, 1, "an incomplete second section must not play");
+      throw failure;
+    },
+    onInterrupted: (recording, error) => recovered.push({ recording, error }),
+  });
+  await assert.rejects(reading, (error) => error === failure);
+  assert.deepEqual(requested, ["One.", "Two."]);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].error, failure);
+  assert.deepEqual([...new Float32Array(recovered[0].recording.pcm)], [0.25, -0.25, 0.5]);
+  assert.equal(recovered[0].recording.completedSections, 1);
+  assert.equal(recovered[0].recording.totalSections, 3);
+  assert.equal(audio.sources[0].stopped, true);
+  assert.equal(audio.context.closed, true);
+});
+
+test("default streaming reading preserves absolute heard offsets across joined sections and clock gaps", async () => {
+  const audio = playback();
+  audio.context.currentTime = 10;
+  const controller = new AbortController();
+  const recovered = [];
+  const halfSecond = (value) => ({ pcm: new Float32Array(12000).fill(value).buffer, sampleRate: 24000 });
+  const reading = readSections({
+    text: "One. Two.", streamPackets: true, signal: controller.signal,
+    createContext: () => audio.context, onProgress: noop,
+    synthesize: async (text, emit) => {
+      if (text === "One.") {
+        await emit(halfSecond(0.25));
+        await emit(halfSecond(0.5));
+      } else {
+        audio.sources[0].onended();
+        audio.context.currentTime = 14;
+        await emit(halfSecond(0.75));
+        await emit(halfSecond(-0.5));
+      }
+      return { elapsedMs: 2, streamed: true };
+    },
+    onInterrupted: (recording) => recovered.push(recording),
+  });
+  await audio.started[1].promise;
+  audio.context.currentTime = 14.25;
+  controller.abort();
+  await assert.rejects(reading, { name: "AbortError" });
+  assert.deepEqual(audio.startTimes, [10, 14]);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].completedSections, 2);
+  assert.equal(recovered[0].totalSections, 2);
+  assert.equal(recovered[0].resumeSample, 30000);
+  const samples = new Float32Array(recovered[0].pcm);
+  assert.equal(samples.length, 48000);
+  assert.deepEqual([samples[0], samples[12000], samples[24000], samples[36000]], [0.25, 0.5, 0.75, -0.5]);
+});
+
+test("a section's closed packet callback cannot append stale audio while the next section is active", async () => {
+  let previous;
+  const result = await readSections({
+    text: "One. Two.", streamPackets: true, signal: new AbortController().signal,
+    createContext: silentPlayback, onProgress: noop,
+    synthesize: async (text, emit) => {
+      if (text === "One.") previous = emit;
+      else await assert.rejects(previous(packet(0.75)), /reading has ended/);
+      await emit(text === "One." ? packet(0.25) : packet(0.5));
+      // Some transports provide a redundant final buffer. Already received
+      // packets are authoritative and must be retained only once.
+      return { ...packet(-1), elapsedMs: 2, streamed: true };
+    },
+  });
+  assert.deepEqual([...new Float32Array(result.pcm)], [0.25, 0.5]);
+  assert.equal(result.completedSections, 2);
+  assert.equal(result.totalSections, 2);
+  assert.equal(result.interrupted, false);
+});
+
+test("collect-only input still accepts a legacy buffered response without opening an audio context", async () => {
+  let contexts = 0;
+  const result = await readSections({
+    text: "One.", split: false, streamPackets: true, signal: new AbortController().signal,
+    createContext: () => { contexts++; return silentPlayback(); }, onProgress: noop,
+    synthesize: async (_text, emit) => {
+      assert.equal(typeof emit, "function");
+      return packet(0.25, 0.5);
+    },
+  });
+  assert.deepEqual([...new Float32Array(result.pcm)], [0.25, 0.5]);
+  assert.equal(contexts, 0);
+  assert.equal(result.completedSections, 1);
+  assert.equal(result.played, false);
+  assert.equal(result.resumeSample, null);
+});
+
+test("an asynchronous recovery failure is handled before the original error is rethrown", async () => {
+  const original = new Error("synthesis failed");
+  const started = deferred();
+  const release = deferred();
+  let recoveryFinished = false;
+  let settled = false;
+  const reading = readSections({
+    text: "One. Two.", signal: new AbortController().signal, createContext: silentPlayback, onProgress: noop,
+    synthesize: (text) => { if (text === "Two.") throw original; return packet(0.25); },
+    onInterrupted: async (recording, error) => {
+      assert.equal(error, original);
+      assert.deepEqual([...new Float32Array(recording.pcm)], [0.25]);
+      started.resolve();
+      await release.promise;
+      recoveryFinished = true;
+      throw new Error("download failed asynchronously");
+    },
+  });
+  const outcome = reading.then(
+    () => { settled = true; return { succeeded: true }; },
+    (error) => { settled = true; return { error }; },
+  );
+  await started.promise;
+  await Promise.resolve();
+  const settledBeforeRecovery = settled;
+  release.resolve();
+  const result = await outcome;
+  assert.equal(settledBeforeRecovery, false, "reading must await the held recovery callback");
+  assert.equal(result.error, original);
+  assert.equal(recoveryFinished, true);
+});

@@ -20,7 +20,7 @@ const bindings = `} = {
       for (let i = 0; i < (cancelledByTest ? 2 : 3); i++) {
         await emit(new Float32Array());
         await emit(new Float32Array(1920).fill((i % 3 + 1) / 8));
-        if (text === "fail-live") throw new Error("fixture synthesis failed");
+        if (["fail-live", "fail-buffered", "read fail."].includes(text)) throw new Error("fixture synthesis failed");
       }
       stage("fixture-ready-" + text);
       // Keep the requested cancellation race open until the actual Stop control
@@ -108,13 +108,32 @@ try {
     assert.equal(await page.evaluate(() => window.__testPlayback.length), 0,
       "default playback waits for the completed recording");
     await speak("cancel-buffered");
-    await page.waitForFunction(() => window.__fttsStages.includes("fixture-start-cancel-buffered"));
+    await page.waitForFunction(() => window.__fttsStages.includes("fixture-ready-cancel-buffered"));
     assert.equal(await page.evaluate(() => window.__testPlayback.length), 0);
     await page.locator("#stop-synthesis").click();
     await page.waitForFunction(() => !document.getElementById("speak").disabled &&
       document.getElementById("stop-synthesis").classList.contains("hidden"));
-    assert.equal(await page.locator("#player").getAttribute("src"), previous);
-    assert.equal(await page.locator("#synth-status").textContent(), "Synthesis stopped.");
+    const bufferedPartial = await page.locator("#player").getAttribute("src");
+    assert.notEqual(bufferedPartial, previous);
+    assert.match(await page.locator("#synth-status").textContent(), /Synthesis stopped.*0 of 1 sections generated.*Partial recording ready/);
+    assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), false);
+    assert.deepEqual(await page.evaluate(() => [
+      window.__fttsLastPcm.length, window.__fttsLastPcm[0], window.__fttsLastPcm[1920],
+    ]), [3840, 0.125, 0.25]);
+    assert.equal(await page.evaluate(() => window.__testPlayback.length), 0,
+      "collecting recoverable default audio never starts WebAudio playback");
+    assert.equal(await page.evaluate(() => window.__testElementPlayback), 1,
+      "default Stop must not automatically replay its partial recording");
+    await speak("fail-buffered");
+    await page.waitForFunction(() => !document.getElementById("speak").disabled &&
+      document.getElementById("error").textContent.includes("fixture synthesis failed"));
+    const bufferedFailed = await page.locator("#player").getAttribute("src");
+    assert.notEqual(bufferedFailed, bufferedPartial);
+    assert.match(await page.locator("#synth-status").textContent(), /Synthesis interrupted.*0 of 1 sections generated.*Partial recording ready/);
+    assert.equal(await page.evaluate(() => window.__fttsLastPcm.length), 1920);
+    assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), false);
+    assert.equal(await page.evaluate(() => window.__testPlayback.length), 0);
+    assert.equal(await page.evaluate(() => window.__testElementPlayback), 1);
     await page.locator("#play-while-generating").check();
     await speak("cancel-live");
     await page.waitForFunction(() => window.__fttsStages.includes("fixture-ready-cancel-live"));
@@ -125,7 +144,7 @@ try {
     await page.waitForFunction(() => !document.getElementById("speak").disabled &&
       document.getElementById("stop-synthesis").classList.contains("hidden"));
     const interrupted = await page.locator("#player").getAttribute("src");
-    assert.notEqual(interrupted, previous);
+    assert.notEqual(interrupted, bufferedFailed);
     assert.equal(await page.locator("#load-model").isVisible(), false);
     assert.match(await page.locator("#synth-status").textContent(), /Synthesis stopped.*0 of 1 sections generated.*Partial recording ready/);
     assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), false);
@@ -145,8 +164,24 @@ try {
     assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), false);
     assert.equal(await page.evaluate(() => window.__fttsLastPcm.length), 1920);
     assert.equal(await page.evaluate(() => window.__testElementPlayback), playsBeforeStop);
+    await page.locator("#play-while-generating").uncheck();
+    await page.locator("#read-sections").check();
+    await speak("read first. read fail.");
+    await page.waitForFunction(() => !document.getElementById("speak").disabled &&
+      document.getElementById("error").textContent.includes("fixture synthesis failed"));
+    const readingFailed = await page.locator("#player").getAttribute("src");
+    assert.notEqual(readingFailed, failed);
+    assert.match(await page.locator("#synth-status").textContent(), /Synthesis interrupted.*1 of 2 sections generated.*Partial recording ready/);
+    assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), false);
+    assert.deepEqual(await page.evaluate(() => [
+      window.__fttsLastPcm.length, window.__fttsLastPcm[0],
+      window.__fttsLastPcm[1920], window.__fttsLastPcm[3840], window.__fttsLastPcm[5760],
+    ]), [7680, 0.125, 0.25, 0.375, 0.125]);
+    assert.equal(await page.evaluate(() => window.__testElementPlayback), playsBeforeStop);
+    await page.locator("#read-sections").uncheck();
+    await page.locator("#play-while-generating").check();
     await speak("after");
-    await page.waitForFunction((previous) => document.getElementById("player").src !== previous, failed);
+    await page.waitForFunction((previous) => document.getElementById("player").src !== previous, readingFailed);
     assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), true);
     assert.equal(workers, 1, "Stop must preserve the initialized worker and loaded model");
     const samples = await page.evaluate(() => [
@@ -157,7 +192,7 @@ try {
     assert.deepEqual(errors, []);
     await context.close();
   }
-  console.log("ok: buffered default, live packet playback, recoverable live Stop/failure, and warm engine reuse through desktop and serial browser routes");
+  console.log("ok: recoverable buffered/live Stop and failure, partial current reading sections, honest completion and warm engine reuse through desktop and serial browser routes");
 } finally {
   await browser.close();
   server.close();

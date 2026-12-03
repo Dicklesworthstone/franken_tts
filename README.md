@@ -183,9 +183,10 @@ entry points remain available.
 
 **Read aloud by section** handles up to 6,000 characters as separate utterances, with a
 five-minute recording limit. **Play while generating** starts playback as PCM packets
-arrive. If you stop or a later section fails, completed sections stay available to
-replay or download as WAV or MP3. Live playback also retains validated packets from
-the interrupted section. The status shows the
+arrive. If you stop or synthesis fails, validated audio packets already received
+stay available to replay or download as WAV or MP3, including the unfinished section.
+Recovery also works with normal playback: you do not need to enable live playback,
+and complete speech still plays only when it is ready. The status shows the
 retained duration and completed section count, and marks the recording as interrupted;
 playback resumes only when you press Play. This recovers audio in the current tab, not
 synthesis progress after a reload.
