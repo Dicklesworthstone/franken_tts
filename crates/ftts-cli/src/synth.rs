@@ -2209,6 +2209,13 @@ impl VoiceBatchGenerator<'_, '_> {
 }
 
 impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
+    fn validate_request_language(
+        &self,
+        language: ftts_core::SynthesisLanguage,
+    ) -> Result<(), GenerationError> {
+        self.inner.validate_request_language(language)
+    }
+
     fn prompt_geometry(
         &self,
         prepared: &PreparedText,

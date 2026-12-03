@@ -5,6 +5,7 @@
 //! owns weights, while this seam owns the token-position and addition contract.  The latter is L0
 //! and must stay independent of weight hydration.
 
+use ftts_core::SynthesisLanguage;
 use std::fmt;
 
 /// Width-one hidden state used at the talker input boundary.
@@ -105,6 +106,9 @@ pub fn prompt_text_lengths(
 /// x-vector consumes it in the first target-text position.  This avoids Trap 1's duplicate BOS.
 #[derive(Clone, Debug)]
 pub struct PromptHeader {
+    /// Target language represented by the codec-prefill tags, including explicit Auto.
+    /// Generators use this to refuse requests whose language disagrees with the prompt.
+    pub language: SynthesisLanguage,
     pub role: Vec<HiddenState>,
     pub codec_prefill: Vec<HiddenState>,
     pub tts_bos: HiddenState,
@@ -589,6 +593,7 @@ mod tests {
             mode,
             hold_tts_eos: false,
             header: PromptHeader {
+                language: SynthesisLanguage::English,
                 role: vec![v(10.0), v(11.0), v(12.0)],
                 // 4 language tags + speaker + codec pad + codec BOS: H = 3 + (7 - 1) = 9.
                 codec_prefill: vec![

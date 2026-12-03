@@ -338,6 +338,7 @@ impl Hydrated {
                 non_streaming_mode: false,
             },
             header: PromptHeader {
+                language: ftts_core::SynthesisLanguage::English,
                 role: vec![vec![0.0; HIDDEN]; 3],
                 codec_prefill: vec![vec![0.0; HIDDEN]; 2],
                 tts_bos: vec![0.0; HIDDEN],

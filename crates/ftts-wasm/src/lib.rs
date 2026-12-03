@@ -2597,8 +2597,12 @@ mod tests {
             clone_mode: CloneMode::XVector,
             non_streaming_mode: false,
         };
-        for (codec_positions, expected_prefill) in [(6, 9), (7, 10)] {
+        for (language, codec_positions, expected_prefill) in [
+            (ftts_core::SynthesisLanguage::Auto, 6, 9),
+            (ftts_core::SynthesisLanguage::English, 7, 10),
+        ] {
             let header = PromptHeader {
+                language,
                 role: vec![vec![0.0]; 3],
                 codec_prefill: vec![vec![0.0]; codec_positions],
                 tts_bos: vec![0.0],

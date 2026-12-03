@@ -31,6 +31,7 @@ fn sample_hidden(width: usize, seed: u64) -> HiddenState {
 
 fn sample_header(hidden_size: usize) -> PromptHeader {
     PromptHeader {
+        language: ftts_core::SynthesisLanguage::English,
         role: vec![
             sample_hidden(hidden_size, 0x1001),
             sample_hidden(hidden_size, 0x1002),

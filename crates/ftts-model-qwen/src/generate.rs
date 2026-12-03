@@ -12,7 +12,7 @@
 
 use ftts_core::{
     CodeFrame, FrameGenerator, FrameStep, GenerationError, PreparedText, PromptGeometry,
-    UtteranceStart,
+    SynthesisLanguage, UtteranceStart,
 };
 
 use crate::microdecoder::{
@@ -520,6 +520,8 @@ pub struct QwenGeneratorConfig<'a> {
     pub microdecoder_config: MicrodecoderConfig,
     pub microdecoder_weights: MicrodecoderWeights<'a>,
     pub prompt_mode: PromptMode,
+    /// Prepared conditioning for the same language as the eventual synthesis request.
+    /// The engine validates this header's language and does not rebuild its embeddings.
     pub header: PromptHeader,
     pub tts_eos: HiddenState,
     pub reference: Option<ReferencePrompt>,
@@ -1419,6 +1421,21 @@ fn generation_error(error: impl std::fmt::Display) -> GenerationError {
 }
 
 impl FrameGenerator for QwenGenerator<'_> {
+    fn validate_request_language(
+        &self,
+        language: SynthesisLanguage,
+    ) -> Result<(), GenerationError> {
+        if language == self.header.language {
+            Ok(())
+        } else {
+            Err(GenerationError::new(format!(
+                "requested synthesis language {language} does not match prepared Qwen prompt \
+                 language {}; rebuild the prompt header for the requested language",
+                self.header.language
+            )))
+        }
+    }
+
     fn prompt_geometry(
         &self,
         prepared: &PreparedText,
@@ -2494,6 +2511,7 @@ mod tests {
 
     fn header() -> PromptHeader {
         PromptHeader {
+            language: SynthesisLanguage::English,
             role: vec![vec![0.5; HIDDEN]; 3],
             codec_prefill: vec![vec![0.25; HIDDEN]; 3],
             tts_bos: vec![0.5; HIDDEN],
@@ -3632,6 +3650,48 @@ mod tests {
                         .select_microdecoder(&logits, SamplingMode::Production),
                     "the engine must preserve per-stream RNG across cancellation"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_prompt_language_must_match_every_explicit_request_without_prefill() {
+        let weights = TinyWeights::new(0.0);
+        let micro_layers = vec![weights.micro_layer(); 2];
+        let micro_residual: Vec<&[f32]> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let micro_heads: Vec<&[f32]> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let residual_feedback: Vec<&[f32]> = weights
+            .residual_feedback
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let mut generator = generator(
+            &weights,
+            &micro_layers,
+            &micro_residual,
+            &micro_heads,
+            residual_feedback,
+            1,
+            SamplingMode::CanonicalGreedy,
+        );
+        for configured in SynthesisLanguage::ALL {
+            generator.header.language = configured;
+            for requested in SynthesisLanguage::ALL {
+                let result = generator.validate_request_language(requested);
+                if requested == configured {
+                    result.expect("matching prepared conditioning");
+                } else {
+                    let error = result.expect_err("mismatched conditioning must be explicit");
+                    assert!(error.to_string().contains(requested.as_str()));
+                    assert!(error.to_string().contains(configured.as_str()));
+                    assert!(error.to_string().contains("rebuild the prompt header"));
+                }
+                assert_eq!(generator.cached_positions(), 0);
+                assert!(generator.utterance.is_none());
             }
         }
     }

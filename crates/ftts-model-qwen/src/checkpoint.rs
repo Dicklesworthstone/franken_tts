@@ -2012,6 +2012,7 @@ impl TalkerCheckpoint {
         ]);
         XVectorPromptTemplate {
             header: PromptHeader {
+                language,
                 role: ROLE_PREFIX_IDS
                     .iter()
                     .map(|id| self.project_text_id(table, *id))
@@ -3912,6 +3913,7 @@ mod tests {
             let template = checkpoint.xvector_header_template(&table, language);
             assert_eq!(template.speaker_independent_prefix_len(), prefix_len);
             let header = template.with_speaker(&speaker).expect("valid speaker");
+            assert_eq!(header.language, language);
             assert_eq!(header.codec_prefill, expected_codec, "{language}");
             assert_eq!(header.codec_prefill[speaker_index], speaker);
             assert_eq!(
@@ -3927,6 +3929,7 @@ mod tests {
             let other = template
                 .with_speaker(&other_speaker)
                 .expect("second speaker");
+            assert_eq!(other.language, language);
             for (index, row) in other.codec_prefill.iter().enumerate() {
                 assert_eq!(
                     row,
@@ -3946,6 +3949,7 @@ mod tests {
                         CloneMode::Icl => checkpoint.icl_header(&table, &speaker, language),
                     }
                     .expect("valid header");
+                    assert_eq!(header.language, language);
                     assert_eq!(header.codec_prefill, expected_codec, "{language}");
                     let mode = PromptMode {
                         clone_mode,

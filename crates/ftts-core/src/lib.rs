@@ -709,6 +709,28 @@ struct UtteranceAdmission {
 /// prompt assembly, talker forward, and 15-step microdecoder behind these calls, and the
 /// engine owns admission, budgets, cancellation, and observer events around them.
 pub trait FrameGenerator {
+    /// Validates a request against this generator's target-language conditioning.
+    ///
+    /// The engine calls this before prompt geometry, admission, or prefill. This is
+    /// validation, not reconfiguration: callers supplying a prebuilt prompt must
+    /// build it for the same language as the request. Implementations supporting
+    /// other languages must override this hook and reject mismatched conditioning.
+    /// The default preserves English-only generators and refuses other languages
+    /// instead of silently ignoring the request.
+    fn validate_request_language(
+        &self,
+        language: SynthesisLanguage,
+    ) -> Result<(), GenerationError> {
+        if language == SynthesisLanguage::English {
+            Ok(())
+        } else {
+            Err(GenerationError::new(format!(
+                "frame generator does not support requested synthesis language {language}; \
+                 configure a language-aware generator"
+            )))
+        }
+    }
+
     /// Reports prompt requirements before allocating prompt embeddings or KV state.
     /// Implementations with reference conditioning or different cache storage must override it.
     fn prompt_geometry(
@@ -797,6 +819,8 @@ pub struct SynthesisRequest {
     /// Text to synthesize. The Phase 0 shell accepts an empty request.
     pub text: String,
     /// Target-language conditioning, independent of the reference voice's language.
+    /// The supplied generator must be prepared for this language; the engine validates
+    /// the match before prefill and does not rewrite a prebuilt model prompt.
     pub language: SynthesisLanguage,
     /// Caller-owned policy passed unchanged to the model-specific tokenizer.
     pub normalization_options: NormalizationOptions,
@@ -816,7 +840,10 @@ impl SynthesisRequest {
         }
     }
 
-    /// Selects the target language used when constructing the model's prompt header.
+    /// Selects the target language expected from the supplied generator.
+    ///
+    /// Build the model's prompt header for the same language before synthesis. The
+    /// engine validates the match rather than reconfiguring a prebuilt generator.
     #[must_use]
     pub const fn with_language(mut self, language: SynthesisLanguage) -> Self {
         self.language = language;
@@ -1447,6 +1474,9 @@ impl TtsEngine {
         }
 
         check_cancellation()?;
+        frame_generator
+            .validate_request_language(request.language)
+            .map_err(EngineError::Generation)?;
         // Ask the generator for actual prefill geometry before any stage or model allocation.
         // A long ICL reference consumes context even when its target text is only a few tokens.
         // A text feed holds the terminal EOS until Finish, disconnect, or the stall cap.
@@ -2027,6 +2057,130 @@ mod tests {
             request.normalization_options,
             NormalizationOptions::default()
         );
+    }
+
+    #[test]
+    fn non_english_requests_require_explicit_generator_language_support() {
+        let engine = engine_with_frame_ceiling(1);
+        for language in SynthesisLanguage::ALL {
+            let mut generator = ScriptedFrameGenerator::emitting(1);
+            let observer = RecordingObserver::default();
+            let outcome = engine.synthesize(
+                SynthesisRequest::new("hello").with_language(language),
+                &TestTextPreparer,
+                &mut generator,
+                &CancellationToken::new(),
+                &observer,
+                None,
+            );
+            if language == SynthesisLanguage::English {
+                assert_eq!(outcome.unwrap().generated_frames, 1);
+                assert!(generator.began);
+            } else {
+                let error =
+                    outcome.expect_err("unsupported languages must not fall back to English");
+                assert!(matches!(error, EngineError::Generation(_)));
+                assert!(error.to_string().contains(language.as_str()));
+                assert!(!generator.began, "{language}: refusal must precede prefill");
+                assert_eq!(generator.polls, 0);
+                assert!(!observer.events().iter().any(|event| matches!(
+                    event,
+                    SynthesisEvent::ResourceAdmission { .. } | SynthesisEvent::StageStarted { .. }
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn generator_language_validation_precedes_geometry_and_preserves_reuse() {
+        struct LanguageGenerator {
+            inner: ScriptedFrameGenerator,
+            validated: std::cell::Cell<Option<SynthesisLanguage>>,
+            geometry_calls: std::cell::Cell<usize>,
+        }
+        impl FrameGenerator for LanguageGenerator {
+            fn validate_request_language(
+                &self,
+                language: SynthesisLanguage,
+            ) -> Result<(), GenerationError> {
+                self.validated.set(Some(language));
+                if language == SynthesisLanguage::Japanese {
+                    Ok(())
+                } else {
+                    Err(GenerationError::new("prepared for japanese"))
+                }
+            }
+
+            fn prompt_geometry(
+                &self,
+                prepared: &PreparedText,
+                mode: UtteranceStart,
+            ) -> Result<PromptGeometry, GenerationError> {
+                self.geometry_calls.set(self.geometry_calls.get() + 1);
+                self.inner.prompt_geometry(prepared, mode)
+            }
+
+            fn begin_utterance(
+                &mut self,
+                prepared: &PreparedText,
+                mode: UtteranceStart,
+            ) -> Result<(), GenerationError> {
+                self.inner.begin_utterance(prepared, mode)
+            }
+
+            fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+                self.inner.append_text(prepared)
+            }
+
+            fn finish_text(&mut self) -> Result<(), GenerationError> {
+                self.inner.finish_text()
+            }
+
+            fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+                self.inner.next_frame()
+            }
+        }
+
+        let engine = engine_with_frame_ceiling(1);
+        let mut generator = LanguageGenerator {
+            inner: ScriptedFrameGenerator::emitting(1),
+            validated: std::cell::Cell::new(None),
+            geometry_calls: std::cell::Cell::new(0),
+        };
+        for language in [SynthesisLanguage::English, SynthesisLanguage::Auto] {
+            let error = engine
+                .synthesize(
+                    SynthesisRequest::new("こんにちは").with_language(language),
+                    &TestTextPreparer,
+                    &mut generator,
+                    &CancellationToken::new(),
+                    &|_| {},
+                    None,
+                )
+                .expect_err("a prepared generator must reject mismatched requests");
+            assert_eq!(
+                error,
+                EngineError::Generation(GenerationError::new("prepared for japanese"))
+            );
+            assert_eq!(generator.validated.get(), Some(language));
+            assert_eq!(generator.geometry_calls.get(), 0);
+            assert!(!generator.inner.began);
+            assert_eq!(generator.inner.polls, 0);
+        }
+        let result = engine
+            .synthesize(
+                SynthesisRequest::new("こんにちは").with_language(SynthesisLanguage::Japanese),
+                &TestTextPreparer,
+                &mut generator,
+                &CancellationToken::new(),
+                &|_| {},
+                None,
+            )
+            .expect("matching conditioning remains usable after language refusal");
+        assert_eq!(result.generated_frames, 1);
+        assert_eq!(generator.validated.get(), Some(SynthesisLanguage::Japanese));
+        assert_eq!(generator.geometry_calls.get(), 1);
+        assert!(generator.inner.began);
     }
 
     #[derive(Default)]
