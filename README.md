@@ -94,24 +94,58 @@ The two encoders are bit-identical by pinned test (`crates/ftts-voicecard`), and
 
 ### Warm starts: the resident engine
 
-The first `ftts say` of a session pays the model load; when it finishes, the loaded model stays behind in a small helper process, and the next `say` starts synthesizing at once instead of spending seconds reloading weights. The helper is spawned from the same binary, listens only on a loopback port recorded in a file that only your user can read, keeps no record of what it spoke, and exits on its own after ten minutes without a request (`FTTS_RESIDENT_IDLE_SECS` adjusts the window). Output is byte-identical with and without it, which the e2e suite asserts; a re-pulled model or an upgraded binary retires the old helper automatically. Opt out per run with `--no-resident`, or globally with `FTTS_NO_RESIDENT=1`.
+The first `ftts say` of a session pays the model load; when it finishes, the loaded model stays behind in a small helper process, and the next `say` starts synthesizing at once instead of spending seconds reloading weights. The helper is spawned from the same binary, listens only on a loopback port recorded in a file that only your user can read, keeps no record of what it spoke, and exits on its own after ten minutes without a request (`FTTS_RESIDENT_IDLE_SECS` adjusts the window). The default uses the same singleton synthesis path as inline execution, whose output parity the model e2e suite checks. A re-pulled model or an upgraded binary retires the old helper automatically while already admitted requests finish. Opt out per run with `--no-resident`, or globally with `FTTS_NO_RESIDENT=1`.
 
-Set `FTTS_RESIDENT_BATCH_MAX=4` in concurrent clients to let the resident collect up to four
-buffered x-vector requests into one shared-model synthesis cohort. Values from 1 to 8 are
-supported; the default and invalid-value fallback are 1. Each client keeps its own text, voice,
-language, seed, cancellation, and result. The helper gathers complete authenticated requests
-for up to 5 ms and uses one model owner for synthesis. Requests arriving during generation
-wait for the next cohort. Raw streaming and ICL requests form FIFO boundaries and use the
-serial route.
+**Finite buffered cohorts.** Set `FTTS_RESIDENT_BATCH_MAX=4` in concurrent clients to let
+the resident collect up to four buffered x-vector requests into one shared-model synthesis
+cohort. Values from 1 to 8 are supported; the default and invalid-value fallback are 1.
+Each client keeps its own text, voice, language, seed, cancellation and result. The helper
+gathers complete authenticated requests for up to 5 ms and uses one model owner for
+synthesis. Requests arriving during generation wait for the next cohort. Raw streaming
+and ICL requests form FIFO boundaries and use the serial route.
 
-Concurrent mode bounds request/reply ownership to twice the configured cohort size. It also
-reserves output memory before synthesis, caps retained PCM across active reply writers at
-64 MiB, and charges that reservation alongside the engine's shared weights and private state.
-Memory admission can refuse a request even when the cohort has a free slot. Each reply has its
-own five-second write deadline, so a stalled buffered client does not hold another client's
-completed audio. Batch size is part of the resident identity and handshake; a client requesting
-batching cannot silently reuse a serial-only helper. Real-weight batch/singleton PCM parity and
-hardware throughput measurements remain required before claiming a performance improvement.
+This finite mode bounds request/reply ownership to twice the configured cohort size. It
+reserves output memory before synthesis, caps retained PCM across active reply writers
+at 64 MiB, and charges that reservation alongside shared weights and private model state.
+Memory admission can refuse a request even when the cohort has a free slot. Each reply
+has its own five-second write deadline, so a stalled buffered client does not hold another
+client's completed audio. Batch size is part of the resident identity and handshake.
+Real-weight batch/singleton PCM parity and hardware throughput measurements remain
+required before claiming a performance improvement.
+
+**Continuous live batches.** The daemon accepts and queues clients independently of model execution. To enable
+continuous batching, set `FTTS_RESIDENT_MAX_STREAMS` above one **before the daemon
+starts**. For example, `export FTTS_RESIDENT_MAX_STREAMS=4` lets simultaneous `ftts say`
+processes share a live execution cohort. New requests can join while earlier speech is
+still running. This setting takes precedence over `FTTS_RESIDENT_BATCH_MAX` and selects
+a separate resident identity, so a warm singleton or finite helper cannot silently serve
+it. One compute owner drives the shared talker, residual decoder and codec;
+each request keeps its own text, language, voice reference, sampler, KV and codec state.
+Both x-vector and transcript-backed ICL voices are supported. This opt-in path needs
+additional memory per active request; target-host throughput, audible quality and
+full-model batch/singleton parity still need measurement before increasing the default.
+
+| Resident setting | Default | Meaning |
+|---|---:|---|
+| `FTTS_RESIDENT_MAX_STREAMS` | `1` | Maximum admitted model requests; accepts 1–32. One preserves the existing singleton path and ICL prompt cache. |
+| `FTTS_RESIDENT_MAX_CONNECTIONS` | `16` | Combined bound on clients parsing, waiting, generating or receiving; accepts 1–128 and must cover the stream limit. |
+| `FTTS_RESIDENT_QUEUE_MS` | `2` | Initial cohort collection window, in milliseconds; accepts 0–100. Active speech never waits for a new cohort to fill. |
+| `FTTS_RESIDENT_QUEUE_TIMEOUT_SECS` | `30` | Maximum wait for model capacity; accepts 1–600. A cold load already started for a request is outside this queue deadline. |
+
+The connection limit and queue settings apply to the default singleton and continuous
+live modes; finite cohorts keep the bounds described above. An already running daemon
+retains its startup connection and queue settings. Queued requests that exceed
+their deadline, connection overload and saturated output queues report budget errors
+instead of silently starting another model. Model admission checks the combined configured
+payload reservation and counts shared weights once; this is not a measured process-RSS
+limit. Completed requests release their private model state immediately.
+
+The default and live modes deliver bounded PCM packets, including calls to the buffered
+client API. Each connection has eight output queue slots and a separate terminal result slot;
+the buffered client collects its own audio only after validating packets. A consumer
+that fills its output queue fails only its own request, and a disconnected client
+cancels only its own generation. A wire failure can fall back inline before audio has
+reached the caller; after streamed delivery it returns an error to prevent repeated speech.
 
 ## The iOS app
 

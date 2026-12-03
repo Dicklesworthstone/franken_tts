@@ -2,7 +2,7 @@
 //! so consecutive `ftts say` invocations skip the multi-second model load.
 //!
 //! Shape: `ftts say` connects to a loopback TCP daemon (spawned on demand from the same
-//! binary) and sends one synthesis request; the daemon holds the hydrated [`LoadedModel`]
+//! binary) and sends one synthesis request; the daemon holds the hydrated model
 //! and [`TtsEngine`](ftts_core::TtsEngine) between requests and exits by itself after a
 //! configurable idle period (default ten minutes). Everything else — argument handling,
 //! voice resolution, robot events, output writing — stays in the client process, so the
@@ -21,8 +21,10 @@
 //! caller. A broken stream after delivery reports an error to avoid replaying speech.
 
 mod batching;
+mod compute;
 mod peer;
 mod reply;
+mod serving;
 mod streaming;
 pub(crate) use streaming::StreamOutput;
 
@@ -77,7 +79,7 @@ fn spawn_wait() -> Duration {
 }
 
 // Packet delivery and arithmetic policy are negotiated before any audio reaches the caller.
-const PROTOCOL: u64 = 8;
+const PROTOCOL: u64 = 9;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 type ResidentModel = Option<(LoadedModel, ftts_core::TtsEngine, (u64, u64))>;
@@ -181,11 +183,35 @@ fn root_digest(root: &Path) -> u64 {
 }
 
 fn state_filename(root: &Path, canonical: bool) -> String {
-    state_filename_with_batch(
+    state_filename_with_streams(
         root,
         canonical,
         batching::Config::from_environment().max_batch_size,
+        process_max_streams(),
     )
+}
+
+fn state_filename_with_streams(
+    root: &Path,
+    canonical: bool,
+    batch_max: usize,
+    streams: usize,
+) -> String {
+    let base = state_filename_with_batch(root, canonical, batch_max);
+    if streams > 1 {
+        format!("{}-streams{streams}.json", base.trim_end_matches(".json"))
+    } else {
+        base
+    }
+}
+
+fn process_max_streams() -> usize {
+    serving::ServingConfig::from_environment().map_or(1, |config| config.max_streams)
+}
+
+/// Preserve the finite buffered cohort opt-in. Explicit live streams take precedence.
+fn finite_cohorts() -> bool {
+    process_max_streams() == 1 && batching::Config::from_environment().max_batch_size > 1
 }
 
 fn state_filename_with_batch(root: &Path, canonical: bool, batch_max: usize) -> String {
@@ -237,6 +263,7 @@ fn write_state(root: &Path, port: u16, token: &str) -> std::io::Result<PathBuf> 
         "bundle_root": root.to_string_lossy(),
         "math_mode": process_math_mode(),
         "batch_max": batching::Config::from_environment().max_batch_size,
+        "max_streams": process_max_streams(),
     })
     .to_string();
     // Write-then-rename so a client never reads a half-written file. The staging file is
@@ -328,6 +355,8 @@ pub(crate) fn try_synthesize_with_reference(
     output: Option<StreamOutput<'_>>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
+    // Fail invalid serving settings before spawning an unstartable helper.
+    serving::ServingConfig::from_environment()?;
     // The directory-keyed daemon cannot identify an alternative file in the same
     // bundle. Never let the warm path replace an explicitly selected checkpoint.
     if !bundle.uses_directory_default() {
@@ -498,6 +527,7 @@ fn request_line(
         "synthesis_limits": synthesis_limits(&ftts_core::process_engine_config()),
         "math_mode": process_math_mode(),
         "batch_max": batching::Config::from_environment().max_batch_size,
+        "max_streams": process_max_streams(),
         "token": token,
         "version": env!("CARGO_PKG_VERSION"),
         "bundle_root": bundle.root.to_string_lossy(),
@@ -508,7 +538,7 @@ fn request_line(
         "speaker": request.speaker,
         "seed": request.seed,
     });
-    if let Some(frames) = packet_frames {
+    if let Some(frames) = streaming::request_packet_frames(packet_frames, finite_cohorts()) {
         header["stream_frames"] = json!(frames);
     }
     if !rules.is_empty() {
@@ -548,31 +578,6 @@ fn roundtrip(
     output: Option<StreamOutput<'_>>,
     tripped: &dyn Fn() -> bool,
 ) -> Result<Option<SynthesizedAudio>, FttsError> {
-    let state = match read_state(&bundle.root) {
-        Some(state) => state,
-        None => return Ok(None),
-    };
-    let start = Instant::now();
-    let Some(line) = request_line(
-        bundle,
-        request,
-        rules,
-        reference,
-        output.as_ref().map(|o| o.packet_frames),
-        &state.token,
-    ) else {
-        return Ok(None);
-    };
-    if stream
-        .write_all(&line)
-        .and_then(|()| stream.flush())
-        .is_err()
-    {
-        return Ok(None);
-    }
-
-    let input = reply::ReplyInput::new(stream, client_read_timeout(), tripped);
-    let mut reader = BufReader::new(input);
     let failed_read = || {
         if tripped() {
             Err(FttsError::Cancelled(
@@ -583,66 +588,56 @@ fn roundtrip(
             Ok(None)
         }
     };
+    if tripped() {
+        return failed_read();
+    }
+    let state = match read_state(&bundle.root) {
+        Some(state) => state,
+        None => return failed_read(),
+    };
+    let start = Instant::now();
+    let Some(line) = request_line(
+        bundle,
+        request,
+        rules,
+        reference,
+        output.as_ref().map(|o| o.packet_frames),
+        &state.token,
+    ) else {
+        return failed_read();
+    };
+    if stream
+        .write_all(&line)
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
+        return failed_read();
+    }
+
+    let input = reply::ReplyInput::new(stream, client_read_timeout(), tripped);
+    let mut reader = BufReader::new(input);
     let Ok(line) = reply::header(&mut reader) else {
         return failed_read();
     };
     let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
-        return Ok(None);
+        return failed_read();
     };
-    if let Some(output) = output {
-        if reply["stream"].as_bool() == Some(true)
-            && language_from_wire(&reply) == Some(request.language)
-            && math_mode_matches(&reply)
-        {
-            return streaming::receive(&mut reader, request, output, tripped, start);
-        }
-        return synthesis_error(&reply).map_or(Ok(None), Err);
+    if tripped() {
+        return failed_read();
     }
-    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-        if language_from_wire(&reply) != Some(request.language) || !math_mode_matches(&reply) {
-            return Ok(None);
-        }
-        let Some((stop_reason, frame_limit)) = termination_from_reply(&reply) else {
-            return Ok(None);
-        };
-        const MAX_WIRE_SAMPLES: u64 = 200_000_000;
-        let Some(samples) = reply
-            .get("samples")
-            .and_then(Value::as_u64)
-            .filter(|&count| count <= MAX_WIRE_SAMPLES)
-            .and_then(|count| usize::try_from(count).ok())
-        else {
-            return Ok(None);
-        };
-        let Ok(pcm) = reply::read_pcm(&mut reader, samples) else {
-            return failed_read();
-        };
-        return Ok(Some(SynthesizedAudio {
-            language: request.language,
-            stop_reason,
-            frame_limit,
-            // The resident handles whole one-shot requests only, with no text feed.
-            utterance_start: ftts_core::UtteranceStart::Fresh,
-            normalization: None,
-            seed: request.seed,
-            sampling_mode: ftts_model_qwen::sampler::SamplingMode::Production,
-            pcm,
-            frames: reply.get("frames").and_then(Value::as_u64).unwrap_or(0),
-            prepared_token_count: reply
-                .get("prepared_token_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize,
-            ttfa: reply
-                .get("ttfa_ms")
-                .and_then(Value::as_u64)
-                .map(Duration::from_millis),
-            // The wire reply carries one whole buffer after synthesis; an audible
-            // mark measured daemon-side would not be a client delivery time. Absent
-            // here, `run_complete.ttfa_ms` falls back to the raw mark above.
-            ttfa_audible: None,
-        }));
+    if let Some(error) = synthesis_error(&reply) {
+        return Err(error);
     }
-    synthesis_error(&reply).map_or(Ok(None), Err)
+    if output.is_none() && finite_cohorts() && reply["stream"].as_bool() != Some(true) {
+        return streaming::receive_cohort(&mut reader, &reply, request, tripped);
+    }
+    if !streaming::valid_handshake(&reply, request) {
+        return failed_read();
+    }
+    match output {
+        Some(output) => streaming::receive(&mut reader, request, output, tripped, start),
+        None => streaming::receive_buffered(&mut reader, request, tripped, start),
+    }
 }
 
 fn synthesis_error(reply: &Value) -> Option<FttsError> {
@@ -677,6 +672,7 @@ fn wire_error(exit_code: u64, message: String) -> FttsError {
 /// connectable within milliseconds of spawning and a daemon that never gets a request
 /// costs no model memory before its idle exit.
 pub fn run_daemon(bundle_root: &Path) -> Result<(), FttsError> {
+    let config = serving::ServingConfig::from_environment()?;
     let bundle = ModelBundle::resolve(bundle_root)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|error| FttsError::Generic(format!("resident daemon cannot bind: {error}")))?;
@@ -695,54 +691,20 @@ pub fn run_daemon(bundle_root: &Path) -> Result<(), FttsError> {
         bundle.root.display()
     );
 
-    let idle = idle_period();
-    let batching = batching::Config::from_environment();
-    if batching.max_batch_size > 1 {
-        return batching::run(listener, bundle, token, port, state_file, idle, batching);
+    if finite_cohorts() {
+        return batching::run(
+            listener,
+            bundle,
+            token,
+            port,
+            state_file,
+            idle_period(),
+            batching::Config::from_environment(),
+        );
     }
-    let mut resident: Option<(LoadedModel, ftts_core::TtsEngine, (u64, u64))> = None;
-    let mut deadline = Instant::now() + idle;
-
-    loop {
-        match listener.accept() {
-            Ok((stream, _peer)) => {
-                // Serve strictly serially; a second client queues in the OS backlog.
-                //
-                // Isolated from panics on purpose. This daemon exists to hold a hydrated 2 GB
-                // model across many calls, so one malformed request must not cost every later
-                // caller that work: without this, a panic anywhere in request handling unwinds
-                // straight out of the accept loop and the process dies holding the only warm copy.
-                //
-                // `AssertUnwindSafe` is sound for `resident` because it is only ever replaced
-                // wholesale (`*resident = Some(...)` after the model is fully built), never mutated
-                // in place, so an unwind can leave it either untouched or fully valid — there is no
-                // half-initialized state for a later request to observe.
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle_connection(stream, &bundle, &token, port, &mut resident)
-                }));
-                if matches!(outcome, Ok(true)) {
-                    return Ok(());
-                }
-                if outcome.is_err() {
-                    // The panic hook has already printed the location; say what it cost.
-                    eprintln!("resident daemon: request panicked; connection dropped, model kept");
-                }
-                deadline = Instant::now() + idle;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    eprintln!("resident daemon idle exit");
-                    remove_state_if_ours(&state_file, port);
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => {
-                remove_state_if_ours(&state_file, port);
-                return Ok(());
-            }
-        }
-    }
+    let result = serving::run(&listener, &bundle, &token, port, idle_period(), config);
+    remove_state_if_ours(&state_file, port);
+    result
 }
 
 /// Removes the state file only when it still describes THIS daemon.
@@ -840,20 +802,6 @@ fn normalization_from_wire(
             .map_err(|_| "normalized text exceeds request limits")?;
     }
     Ok(options)
-}
-
-/// Returns true when this daemon must retire after the connection finishes.
-fn handle_connection(
-    mut stream: TcpStream,
-    bundle: &ModelBundle,
-    token: &str,
-    port: u16,
-    resident: &mut ResidentModel,
-) -> bool {
-    let Some(request) = read_request(&mut stream) else {
-        return false;
-    };
-    handle_request(stream, request, bundle, token, port, resident)
 }
 
 /// Read exactly one bounded request before the shared model owner sees it.
@@ -960,6 +908,7 @@ fn handle_request(
     let observer = |_event: ftts_core::SynthesisEvent| {};
     if prepared.stream_frames.is_some() {
         let ack = json!({
+            "ok": true,
             "stream": true,
             "language": prepared.request.language.as_str(),
             "math_mode": process_math_mode(),
@@ -1119,6 +1068,16 @@ fn prepare_request(
             "resident batching policy differs from the client's",
         ));
     }
+    let requested_streams = request
+        .get("max_streams")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if requested_streams != process_max_streams() as u64 {
+        return Err(RequestRefusal::new(
+            "policy",
+            "resident live-stream policy differs from the client's",
+        ));
+    }
 
     // The client says which bundle root it thinks it is talking to; a daemon keyed by a
     // colliding or stale state file must refuse rather than synthesize with the wrong
@@ -1187,8 +1146,11 @@ fn prepare_request(
             return Err(RequestRefusal::new("request", message));
         }
     };
-    if text.is_empty() || speaker.is_empty() {
-        return Err(RequestRefusal::new("request", "empty text or speaker"));
+    if text.trim().is_empty() || speaker.len() != 1024 {
+        return Err(RequestRefusal::new(
+            "request",
+            "expected nonblank text and 1,024 finite speaker values",
+        ));
     }
 
     let voice = match decode_voice(request, speaker) {
@@ -1273,10 +1235,161 @@ fn synthesis_failure(error: &FttsError) -> Value {
     json!({ "ok": false, "kind": "synthesis", "exit_code": error.exit_code().as_u8(), "message": error.to_string() })
 }
 
+struct LiveRequest {
+    synthesis: SynthesisRequest,
+    voice: VoiceConditioning,
+    seed: u64,
+    packet_frames: u8,
+    cancel_on_disconnect: bool,
+}
+
+/// Validate a bounded request before handing it to the sole model owner.
+fn prepare_connection(
+    stream: &mut TcpStream,
+    bundle: &ModelBundle,
+    token: &str,
+    port: u16,
+    retiring: &std::sync::atomic::AtomicBool,
+    stopping: &std::sync::atomic::AtomicBool,
+    dispatch: impl FnOnce(LiveRequest),
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    // Only this bounded connection worker can wait on socket IO. No model or
+    // scheduling lock is held, and a stalled peer cannot park the compute owner.
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_nodelay(true);
+
+    // BOUNDED read, in bytes AND in time, and both bounds are the point. The byte cap:
+    // a peer that opens a connection and sends bytes forever (or never sends `\n`) must not
+    // drive this process to OOM — that happens BEFORE the token check, so it is reachable
+    // by any local process. Socket read timeouts are per syscall, so a peer trickling
+    // bytes can otherwise retain one of the bounded connection slots indefinitely.
+    // The absolute deadline prevents that even before authentication. A `read_line`
+    // loops internally across syscalls and never surfaces between them, which is why this
+    // is a manual chunk loop with the deadline checked at every hop.
+    //
+    // Larger ICL requests run inline.
+    const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let newline = loop {
+        if Instant::now() >= deadline
+            || retiring.load(std::sync::atomic::Ordering::Acquire)
+            || stopping.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return; // transport-shaped failure: drop, like every other read error here
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return, // EOF without a terminated request
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(position) = chunk[..count].iter().position(|&byte| byte == b'\n') {
+                    let position = buffer.len() - count + position;
+                    if position < MAX_REQUEST_BYTES {
+                        break position;
+                    }
+                }
+                // A request that filled the cap without terminating is refused rather than
+                // parsed: the JSON would be truncated anyway, and saying so beats a silent
+                // disconnect.
+                if buffer.len() >= MAX_REQUEST_BYTES {
+                    let reply =
+                        json!({ "ok": false, "kind": "request", "message": "request too large" });
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                    return;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        }
+    };
+    let Ok(request) = serde_json::from_slice::<Value>(&buffer[..newline]) else {
+        return;
+    };
+
+    let prepared = match prepare_request(&request, bundle, token) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = writeln!(stream, "{}", error.reply());
+            if error.retire {
+                if let Some(state) = state_path(&bundle.root) {
+                    remove_state_if_ours(&state, port);
+                }
+                retiring.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
+    };
+    let Some(packet_frames) = prepared.stream_frames else {
+        let refusal = RequestRefusal::new("request", "resident replies require stream_frames");
+        let _ = writeln!(stream, "{}", refusal.reply());
+        return;
+    };
+    dispatch(LiveRequest {
+        synthesis: prepared.request,
+        voice: prepared.voice,
+        seed: prepared.seed,
+        packet_frames,
+        cancel_on_disconnect: prepared.cancel_on_disconnect,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::BufRead;
+
+    #[test]
+    fn live_stream_count_has_a_distinct_resident_identity() {
+        let root = Path::new("resident-policy-test");
+        let serial = state_filename_with_streams(root, false, 1, 1);
+        let finite = state_filename_with_streams(root, false, 4, 1);
+        let live = state_filename_with_streams(root, false, 1, 4);
+        let larger_live = state_filename_with_streams(root, false, 1, 8);
+        let strict_live = state_filename_with_streams(root, true, 1, 4);
+        assert_eq!(serial, state_filename_with_batch(root, false, 1));
+        assert_eq!(finite, state_filename_with_batch(root, false, 4));
+        assert_ne!(live, serial);
+        assert_ne!(live, finite);
+        assert_ne!(live, larger_live);
+        assert_ne!(live, strict_live);
+        assert!(live.ends_with("-streams4.json"));
+    }
+
+    #[test]
+    fn live_policy_mismatch_is_refused_before_model_work() {
+        let root = PathBuf::from("missing-resident-policy-test");
+        let bundle = ModelBundle {
+            main: root.join("main"),
+            codec: root.join("codec"),
+            canonical_main: None,
+            root,
+        };
+        let request = json!({
+            "token": "token",
+            "protocol": PROTOCOL,
+            "version": env!("CARGO_PKG_VERSION"),
+            "math_mode": process_math_mode(),
+            "synthesis_limits": synthesis_limits(&ftts_core::process_engine_config()),
+            "batch_max": batching::Config::from_environment().max_batch_size,
+            "max_streams": process_max_streams() + 1,
+        });
+        let refusal = prepare_request(&request, &bundle, "token").err().unwrap();
+        assert_eq!(refusal.kind, "policy");
+        assert!(refusal.message.contains("live-stream"));
+        assert!(!refusal.retire);
+    }
 
     #[test]
     fn resident_pronunciations_round_trip_without_changing_the_icl_transcript() {
@@ -1545,9 +1658,20 @@ mod tests {
                 root,
                 canonical_main: None,
             };
-            let mut resident = None;
-            handle_connection(stream, &bundle, "token", 0, &mut resident);
-            assert!(resident.is_none());
+            let mut stream = stream;
+            let retiring = std::sync::atomic::AtomicBool::new(false);
+            let stopping = std::sync::atomic::AtomicBool::new(false);
+            prepare_connection(
+                &mut stream,
+                &bundle,
+                "token",
+                0,
+                &retiring,
+                &stopping,
+                |_| {
+                    panic!("policy refusal must not dispatch model work");
+                },
+            );
         });
         let mut mismatched = limits;
         mismatched["max_frames"] = json!(0);
@@ -1589,9 +1713,20 @@ mod tests {
                     root,
                     canonical_main: None,
                 };
-                let mut resident = None;
-                handle_connection(stream, &bundle, "token", 0, &mut resident);
-                assert!(resident.is_none(), "a policy refusal must not load weights");
+                let mut stream = stream;
+                let retiring = std::sync::atomic::AtomicBool::new(false);
+                let stopping = std::sync::atomic::AtomicBool::new(false);
+                prepare_connection(
+                    &mut stream,
+                    &bundle,
+                    "token",
+                    0,
+                    &retiring,
+                    &stopping,
+                    |_| {
+                        panic!("policy refusal must not dispatch model work");
+                    },
+                );
             });
             let mut request = json!({
                 "protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION"),
@@ -1646,7 +1781,7 @@ mod tests {
     /// assertion, and a panic there used to take the whole daemon down with it.
     #[test]
     fn speaker_vectors_are_validated_rather_than_salvaged() {
-        // Mirrors the parsing in `handle_connection` exactly.
+        // Mirrors the parsing in `prepare_connection` exactly.
         fn parse(values: &[Value]) -> Result<Vec<f32>, &'static str> {
             let mut vector = Vec::with_capacity(values.len());
             for value in values {
@@ -1728,7 +1863,7 @@ mod tests {
     }
 
     /// The daemon protocol refuses a bad token and answers nothing else. Uses a raw
-    /// socket against `handle_connection` semantics through a real listener thread.
+    /// socket against `prepare_connection` semantics through a real listener thread.
     #[test]
     fn daemon_refuses_bad_token() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1741,8 +1876,20 @@ mod tests {
                 canonical_main: None,
                 codec: PathBuf::from("/nonexistent/codec"),
             };
-            let mut resident = None;
-            handle_connection(stream, &bundle, "right-token", 0, &mut resident);
+            let mut stream = stream;
+            let retiring = std::sync::atomic::AtomicBool::new(false);
+            let stopping = std::sync::atomic::AtomicBool::new(false);
+            prepare_connection(
+                &mut stream,
+                &bundle,
+                "right-token",
+                0,
+                &retiring,
+                &stopping,
+                |_| {
+                    panic!("bad token must not dispatch model work");
+                },
+            );
         });
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         let request = json!({

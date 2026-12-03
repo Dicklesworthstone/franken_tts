@@ -344,7 +344,7 @@ fn run_case_with_math_mode(
         assert_eq!(request["speaker"].as_array().unwrap().len(), 1024);
         write_line(
             &mut stream,
-            json!({"stream": true, "language": "english", "math_mode": math_mode}),
+            json!({"ok": true, "stream": true, "language": "english", "math_mode": math_mode}),
         );
         write_line(&mut stream, json!({"packet_frames": FIRST_FRAMES}));
         stream
@@ -773,7 +773,7 @@ fn first_signal_finalizes_a_partial_wav_when_file_progress_stalls() {
     let (mut stream, _) = receive_request(listener);
     write_line(
         &mut stream,
-        json!({"stream": true, "language": "english", "math_mode": "fast"}),
+        json!({"ok": true, "stream": true, "language": "english", "math_mode": "fast"}),
     );
     write_line(&mut stream, json!({"packet_frames": FIRST_FRAMES}));
     stream
@@ -921,7 +921,7 @@ fn unread_resident_pcm(interrupt: bool) {
     let (mut stream, _) = receive_request(listener);
     write_line(
         &mut stream,
-        json!({"stream": true, "language": "english", "math_mode": "fast"}),
+        json!({"ok": true, "stream": true, "language": "english", "math_mode": "fast"}),
     );
     write_line(&mut stream, json!({"packet_frames": FIRST_FRAMES}));
     stream

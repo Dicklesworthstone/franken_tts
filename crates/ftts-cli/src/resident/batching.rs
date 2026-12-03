@@ -928,11 +928,12 @@ mod tests {
             speaker: &speaker,
             seed: 73,
         };
-        healthy
-            .write_all(
-                &super::super::request_line(&bundle, &wire, &[], None, None, "secret").unwrap(),
-            )
-            .unwrap();
+        let mut wire: Value = serde_json::from_slice(
+            &super::super::request_line(&bundle, &wire, &[], None, None, "secret").unwrap(),
+        )
+        .unwrap();
+        wire.as_object_mut().unwrap().remove("stream_frames");
+        writeln!(healthy, "{wire}").unwrap();
         let slots = Arc::new(AtomicUsize::new(0));
         let retiring = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(4);
@@ -951,6 +952,7 @@ mod tests {
         let client = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("complete request waited for the incomplete peer");
+        assert!(client.prepared.batch_eligible());
         assert_eq!(client.prepared.seed, 73);
         assert_eq!(client.prepared.request.language, SynthesisLanguage::French);
         assert_eq!(
@@ -1266,6 +1268,7 @@ mod tests {
         )
         .unwrap();
         wire.as_object_mut().unwrap().remove("cancel_on_disconnect");
+        wire.as_object_mut().unwrap().remove("stream_frames");
         writeln!(peer, "{wire}").unwrap();
         peer.shutdown(Shutdown::Write).unwrap();
         let slots = Arc::new(AtomicUsize::new(0));
@@ -1283,6 +1286,7 @@ mod tests {
         };
         readers.accept_available(&listener).unwrap();
         let client = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(client.prepared.batch_eligible());
         assert!(!client.prepared.cancel_on_disconnect);
         assert!(client._watch.is_none());
         assert!(!client.cancellation.is_cancelled());
