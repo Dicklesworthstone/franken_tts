@@ -647,6 +647,15 @@ hash and excerpt coordinates. The temporary WAV is removed after recognition, in
 and timeouts. Use a recognizer that reads the supplied audio path; a precomputed transcript or ASR
 sidecar for the entire recording cannot supply the words of an automatically selected excerpt.
 
+With `--select-segment --transcribe`, AUTO and QUALITY try up to three signal-ranked
+excerpts until recognition accepts one. Low confidence or rejected transcript content
+can advance to the next excerpt. Helper failures, invalid response metadata, changed
+source audio, cancellation and timeouts stop selection immediately. All attempts share
+the enrollment time budget. If every excerpt is refused for its content, QUALITY
+refuses enrollment; AUTO warns and uses the original highest-signal excerpt for QUICK,
+without retaining rejected words. An explicit `--segment-rank` still selects exactly
+that excerpt and never tries another rank.
+
 
 A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). Both buffered and raw `ftts say` requests can reuse the resident model with quality packs. Requests larger than the resident protocol’s 1 MiB limit synthesize in-process. A listening-based comparison of ICL against x-vector cloning is still open.
 
@@ -658,8 +667,9 @@ ftts say "Your own test sentence." --voice auditions/candidate-2.ftvoice -o chos
 ```
 
 `voice audition` accepts local WAV/FLAC and offers up to three disjoint, signal-ranked
-excerpts. It independently enrolls each candidate and synthesizes the same fixed English
-probe with the same seed, reusing one loaded synthesis model. The selector preserves
+excerpts. It independently enrolls each candidate and synthesizes the same comparison
+text with the same language and seed, reusing one loaded synthesis model. The default
+probe is the existing fixed English passage. The selector preserves
 clean takes up to six seconds long. It tries three-second excerpts when a shorter
 take has severe clipping or every six-second window of a longer recording fails
 the signal checks. Discovery falls back to the whole recording when no excerpt
@@ -685,7 +695,27 @@ candidate, including any whole-recording controls; it never silently falls back 
 The schema v7 report records the conditioning mode and transcript verification evidence without
 including transcript text. Private and portable quality packs retain the transcript and codec
 tokens needed for ICL; the minimal profile and `--compare-mean` are unavailable in QUALITY mode.
-`--reference-language` describes the reference speech. The comparison probe remains English.
+`--reference-language` describes the reference speech and guides recognition. It does
+not set the language of the generated comparison.
+
+To compare candidates in the language and wording you intend to synthesize, supply
+`--probe-text` and `--probe-language`:
+
+```bash
+ftts voice audition recording.wav --output-dir french-auditions --consent-attest \
+  --probe-language french \
+  --probe-text "La lumière du matin remplit la pièce. Pouvez-vous lire la phrase suivante ?"
+```
+
+The probe language accepts the same target-language names and aliases as `say`, including
+`auto`. A non-English or automatic language choice requires explicit probe text; no text
+is translated or inferred from the recording. Text is limited to 4096 UTF-8 bytes and
+uses verbatim normalization, independently of global text-rewriting settings. Every
+candidate, whole-recording control and optional mean speaks this same probe, including
+when `--batch-size` is greater than one. Custom-probe reports use schema v9 and record
+the text, canonical target language, seed, text hash and an identity bound to text and
+language. Keep comparisons brief, particularly with identity scoring: the speaker
+encoder's 30-second input limit still applies to generated audio.
 
 On a host with room for several decoder states, add `--batch-size 3` to render up to
 three candidate voices together. Each candidate keeps its own sampler and codec history.
@@ -719,8 +749,8 @@ exists**. It never overwrites a destination. The default private profile writes 
 recording; minimal QUICK packs retain only the embedding and consent/provenance, while
 `--voice-pack portable` embeds each cleaned reference inside its pack.
 `--export-references` explicitly adds lossless `candidate-N.reference.wav` files containing
-the original decoded excerpts before cleanup. The comparison probe is always English with
-verbatim normalization; use the resulting packs with `say --language` for another language.
+the original decoded excerpts before cleanup. Probe text is recorded in `auditions.json`;
+reference transcript text is retained only where the selected voice-pack profile requires it.
 
 A cancelled, truncated or failed synthesis is an error. Artifacts already written are
 retained, and `auditions.json` is published only after every candidate completes. Use a

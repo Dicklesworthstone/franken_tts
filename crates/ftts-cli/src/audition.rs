@@ -36,6 +36,7 @@ const RATE: u32 = ftts_core::audio::SAMPLE_RATE_HZ;
 const PROBE_ID: &str = "english-reference-audition-v1";
 const PROBE_TEXT: &str =
     "The morning light filled the room. Could you read the next sentence clearly?";
+const MAX_PROBE_TEXT_BYTES: usize = 4_096;
 const REPORT_NAME: &str = "auditions.json";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -72,9 +73,19 @@ pub(crate) struct AuditionArgs {
     verifier_timeout_ms: Option<u64>,
 
     /// Language hint for the reference recordings and recognizer, or auto.
-    /// The shared audition probe remains English for every candidate.
+    /// Separate from the generated comparison's --probe-language.
     #[arg(long, value_name = "LANGUAGE")]
     reference_language: Option<SynthesisLanguage>,
+
+    /// Text every candidate and control will speak verbatim (at most 4096 UTF-8 bytes).
+    /// Defaults to the fixed English comparison; the report records the chosen text.
+    #[arg(long, value_name = "TEXT")]
+    probe_text: Option<String>,
+
+    /// Target language for every generated comparison, independent of reference speech.
+    /// Non-English or auto requires --probe-text. Accepts the same languages as say.
+    #[arg(long, value_name = "LANGUAGE", default_value = "english")]
+    probe_language: SynthesisLanguage,
 
     /// New directory for candidate packs, generated WAVs and auditions.json.
     /// Its parent must exist; an existing destination is never overwritten.
@@ -143,6 +154,7 @@ impl AuditionArgs {
                     .to_owned(),
             ));
         }
+        self.validate_probe()?;
         if self.compare_mean && self.reference_audio.len() < 2 {
             return Err(FttsError::Usage(
                 "--compare-mean requires two or three recordings of the same speaker".into(),
@@ -184,6 +196,33 @@ impl AuditionArgs {
         self.reference_language
             .filter(|language| *language != SynthesisLanguage::Auto)
             .map(|language| language.as_str().to_owned())
+    }
+
+    fn validate_probe(&self) -> Result<(), FttsError> {
+        if self.probe_language != SynthesisLanguage::English && self.probe_text.is_none() {
+            return Err(FttsError::Usage(
+                "--probe-language requires --probe-text when it is not english; provide the comparison words in the intended target language".into(),
+            ));
+        }
+        if let Some(text) = &self.probe_text {
+            if text.len() > MAX_PROBE_TEXT_BYTES {
+                return Err(FttsError::Usage(format!(
+                    "audition probe text exceeds the {MAX_PROBE_TEXT_BYTES}-byte limit; use a short comparison passage"
+                )));
+            }
+            if text.trim().is_empty() {
+                return Err(FttsError::Usage(
+                    "audition probe text must contain non-whitespace text".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn probe_request(&self) -> SynthesisRequest {
+        SynthesisRequest::new(self.probe_text.as_deref().unwrap_or(PROBE_TEXT))
+            .with_language(self.probe_language)
+            .with_normalization_options(NormalizationOptions::default())
     }
 }
 
@@ -321,8 +360,8 @@ impl QualityTranscript {
 }
 
 /// Compile and synthesize the selected excerpts and any requested controls, using one loaded
-/// synthesis model and the same fixed English/verbatim probe. It is
-/// intentionally separate from any reference-language or target-language option.
+/// synthesis model and one shared text/language/seed comparison. The probe remains
+/// verbatim and independent of the language hint attached to reference recordings.
 pub(crate) fn run(
     args: &AuditionArgs,
     model_path: &Path,
@@ -333,6 +372,7 @@ pub(crate) fn run(
 ) -> Result<(), FttsError> {
     args.validate()?;
     args.validate_profile(settings.voice_pack)?;
+    let request = args.probe_request();
     let cancellation = Arc::new(CancelState::new());
     install_cancel_handler(Arc::clone(&cancellation));
 
@@ -618,7 +658,6 @@ pub(crate) fn run(
     check_cancelled(&cancellation)?;
     let engine = TtsEngine::from_process_environment()
         .map_err(|error| FttsError::Generic(format!("cannot start audition engine: {error}")))?;
-    let request = probe_request();
     let plan = (args.mode == AuditionMode::Quick)
         .then(|| {
             synth::prepare_xvector_synthesis_with_policy(
@@ -747,7 +786,14 @@ pub(crate) fn run(
         }
     }
     check_cancelled(&cancellation)?;
-    let mut report = completion_report(&sources, profile, seed, args.export_references, entries);
+    let mut report = completion_report(
+        &sources,
+        profile,
+        seed,
+        &request,
+        args.export_references,
+        entries,
+    );
     if args.whole_recording_baseline {
         add_baseline_comparison(&mut report, &baselines);
     }
@@ -765,7 +811,7 @@ pub(crate) fn run(
             None
         };
         check_cancelled(&cancellation)?;
-        report["schema_version"] = json!(6);
+        require_report_schema(&mut report, 6);
         report["mean_comparison"] = publish_mean(
             &args.output_dir,
             &members,
@@ -777,7 +823,7 @@ pub(crate) fn run(
     if args.mode == AuditionMode::Quality {
         add_quality_metadata(&mut report, args.reference_language());
         if !quality_selections.is_empty() {
-            report["schema_version"] = json!(8);
+            require_report_schema(&mut report, 8);
             report["source_selections"] = json!(quality_selections);
         }
     }
@@ -1141,11 +1187,6 @@ fn publish_mean(
             "reference": reference, "cosine": cosine, "metric": "qwen_speaker_encoder_cosine",
         })),
     }))
-}
-
-fn probe_request() -> SynthesisRequest {
-    SynthesisRequest::new(PROBE_TEXT.to_owned())
-        .with_normalization_options(NormalizationOptions::default())
 }
 
 fn check_cancelled(state: &CancelState) -> Result<(), FttsError> {
@@ -1641,7 +1682,7 @@ fn add_identity_comparison(
     } else {
         (3, "candidate_conditioning_embedding")
     };
-    report["schema_version"] = json!(version);
+    require_report_schema(report, version);
     report["ranking"] = json!("source_signal_and_rendered_speaker_cosine");
     report["identity_comparison"] = json!({
         "metric": "qwen_speaker_encoder_cosine",
@@ -1663,7 +1704,7 @@ fn add_identity_comparison(
 }
 
 fn add_baseline_comparison(report: &mut Value, baselines: &[(usize, usize)]) {
-    report["schema_version"] = json!(4);
+    require_report_schema(report, 4);
     report["whole_recording_baselines"] = json!(
         baselines
             .iter()
@@ -1676,7 +1717,7 @@ fn add_baseline_comparison(report: &mut Value, baselines: &[(usize, usize)]) {
 }
 
 fn add_quality_metadata(report: &mut Value, reference_language: Option<String>) {
-    report["schema_version"] = json!(7);
+    require_report_schema(report, 7);
     report["conditioning"] = json!("quality_icl");
     report["reference_language"] = json!(reference_language);
     report["limitations"][1] = json!(
@@ -1684,10 +1725,41 @@ fn add_quality_metadata(report: &mut Value, reference_language: Option<String>) 
     );
 }
 
+fn require_report_schema(report: &mut Value, minimum: u64) {
+    report["schema_version"] = json!(report["schema_version"].as_u64().unwrap_or(0).max(minimum));
+}
+
+fn probe_description(request: &SynthesisRequest, seed: u64) -> Value {
+    let default_probe = request.text == PROBE_TEXT && request.language == SynthesisLanguage::English;
+    let id = if default_probe {
+        PROBE_ID.to_owned()
+    } else {
+        // Bind the identity to both text and target language. The NUL delimiters
+        // separate a fixed vocabulary of policy fields from the terminal text.
+        let identity = format!(
+            "ftts-reference-audition-v1\0verbatim\0{}\0{}",
+            request.language.as_str(), request.text
+        );
+        format!("custom-reference-audition-v1-{}", sha256::hex_digest(identity.as_bytes()))
+    };
+    let mut probe = json!({
+        "id": id,
+        "text": request.text,
+        "language": request.language.as_str(),
+        "normalization": "verbatim",
+        "seed": seed,
+    });
+    if !default_probe {
+        probe["text_sha256"] = json!(sha256::hex_digest(request.text.as_bytes()));
+    }
+    probe
+}
+
 fn completion_report(
     sources: &[AuditionSource],
     profile: VoiceProfile,
     seed: u64,
+    request: &SynthesisRequest,
     references_exported: bool,
     entries: Vec<Value>,
 ) -> Value {
@@ -1706,13 +1778,7 @@ fn completion_report(
         "source_sample_rate_hz": RATE,
         "source_intervals": "decoded_mono_24000_hz_exclusive_end_before_cleanup",
         "references_exported": references_exported,
-        "probe": {
-            "id": PROBE_ID,
-            "text": PROBE_TEXT,
-            "language": "english",
-            "normalization": "verbatim",
-            "seed": seed,
-        },
+        "probe": probe_description(request, seed),
         "ranking": "signal_properties_only",
         "candidate_order": if sources.len() == 1 { "signal_rank" } else { "source_input_order" },
         "selected_candidate": Value::Null,
@@ -1723,6 +1789,9 @@ fn completion_report(
         ],
         "candidates": entries,
     });
+    if request.text != PROBE_TEXT || request.language != SynthesisLanguage::English {
+        require_report_schema(&mut report, 9);
+    }
     // Existing single-source consumers read these top-level fields.
     if let [source] = sources {
         report["source_audio_sha256"] = json!(source.source_audio_sha256);
@@ -1875,6 +1944,84 @@ mod tests {
             panic!("expected audition command");
         };
         args
+    }
+
+    fn default_probe() -> SynthesisRequest {
+        parse_args(&[]).probe_request()
+    }
+
+    #[test]
+    fn custom_probe_language_is_independent_of_reference_language_and_normalization() {
+        let text = "朝の光が部屋いっぱいに広がりました。次の文を読んでください。";
+        let args = parse_args(&[
+            "--probe-text", text,
+            "--probe-language", "ja",
+            "--reference-language", "french",
+        ]);
+        args.validate().unwrap();
+        let request = args.probe_request();
+        assert_eq!(request.text, text);
+        assert_eq!(request.language, SynthesisLanguage::Japanese);
+        assert_eq!(request.normalization_options, NormalizationOptions::default());
+        let mut report = completion_report(&[], VoiceProfile::Private, 17, &request, false, vec![]);
+        add_baseline_comparison(&mut report, &[(1, 2)]);
+        add_identity_comparison(&mut report, vec![(2, 0.8)], None);
+        add_quality_metadata(&mut report, args.reference_language());
+        require_report_schema(&mut report, 8);
+        assert_eq!(report["schema_version"], 9);
+        assert_eq!(report["probe"]["text"], text);
+        assert_eq!(report["probe"]["language"], "japanese");
+        assert_eq!(report["probe"]["normalization"], "verbatim");
+        assert_eq!(report["reference_language"], "french");
+        assert_eq!(report["probe"]["text_sha256"], sha256::hex_digest(text.as_bytes()));
+        assert_eq!(report["whole_recording_baselines"][0]["candidate"], 2);
+        assert_eq!(report["identity_comparison"]["ranked_candidates"][0]["candidate"], 2);
+    }
+
+    #[test]
+    fn probe_identity_binds_text_and_language_and_preserves_the_default_comparison() {
+        let original = default_probe();
+        assert_eq!(probe_description(&original, 17), json!({
+            "id": PROBE_ID, "text": PROBE_TEXT, "language": "english",
+            "normalization": "verbatim", "seed": 17,
+        }));
+        let text = "Please say this name clearly.";
+        let custom = parse_args(&["--probe-text", text]).probe_request();
+        let described = probe_description(&custom, 17);
+        assert_eq!(described, probe_description(&custom, 17));
+        assert_eq!(described["id"], probe_description(&custom, 99)["id"]);
+        assert_ne!(described["seed"], probe_description(&custom, 99)["seed"]);
+        for changed in [
+            parse_args(&["--probe-text", "Please say that name clearly."]).probe_request(),
+            parse_args(&["--probe-text", text, "--probe-language", "auto"]).probe_request(),
+        ] {
+            assert_ne!(described["id"], probe_description(&changed, 17)["id"]);
+        }
+        for language in SynthesisLanguage::ALL {
+            let args = parse_args(&["--probe-text", text, "--probe-language", language.as_str()]);
+            args.validate_probe().unwrap();
+            assert_eq!(args.probe_request().language, language);
+        }
+    }
+
+    #[test]
+    fn invalid_probe_refuses_before_destination_or_model_work() {
+        let directory = scratch_directory("invalid-probe");
+        let oversized = "é".repeat(MAX_PROBE_TEXT_BYTES / 2 + 1);
+        for extra in [
+            vec!["--probe-text", " \n\t"],
+            vec!["--probe-text", oversized.as_str()],
+            vec!["--probe-language", "japanese"],
+            vec!["--probe-language", "auto"],
+        ] {
+            let mut args = parse_args(&extra);
+            args.output_dir = directory.clone();
+            args.model = Some(directory.join("missing-model"));
+            assert!(matches!(args.validate(), Err(FttsError::Usage(_))));
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+        let boundary = "é".repeat(MAX_PROBE_TEXT_BYTES / 2);
+        parse_args(&["--probe-text", &boundary]).validate_probe().unwrap();
     }
 
     fn recognized(text: &str) -> VerifierResponse {
@@ -2417,7 +2564,7 @@ mod tests {
 
     #[test]
     fn quality_reports_preserve_scoring_and_controls_without_claiming_listening_quality() {
-        let mut report = completion_report(&[], VoiceProfile::Private, 17, false, vec![]);
+        let mut report = completion_report(&[], VoiceProfile::Private, 17, &default_probe(), false, vec![]);
         add_baseline_comparison(&mut report, &[(1, 2)]);
         add_identity_comparison(&mut report, vec![(2, 0.8)], None);
         add_quality_metadata(&mut report, Some("french".into()));
@@ -2558,7 +2705,7 @@ mod tests {
     #[test]
     fn baseline_manifest_links_controls_and_names_the_shared_scoring_target() {
         for scored in [false, true] {
-            let mut report = completion_report(&[], VoiceProfile::Private, 19, false, vec![]);
+            let mut report = completion_report(&[], VoiceProfile::Private, 19, &default_probe(), false, vec![]);
             add_baseline_comparison(&mut report, &[(1, 1), (2, 5)]);
             if scored {
                 add_identity_comparison(&mut report, vec![(1, 0.75), (2, 0.5), (5, 0.6)], None);
@@ -2626,6 +2773,8 @@ mod tests {
             transcript_verifier: None,
             verifier_timeout_ms: None,
             reference_language: None,
+            probe_text: None,
+            probe_language: SynthesisLanguage::English,
             output_dir: directory.clone(),
             consent_attest: false,
             export_references: false,
@@ -2813,7 +2962,7 @@ mod tests {
             assert_eq!(saved.embedding[0], 0.01 * id as f32);
             sources.push(source);
         }
-        let report = completion_report(&sources, VoiceProfile::Private, 17, false, entries);
+        let report = completion_report(&sources, VoiceProfile::Private, 17, &default_probe(), false, entries);
         assert_eq!(report["schema_version"], 2);
         assert_eq!(report["candidate_order"], "source_input_order");
         assert!(report.get("source_audio_sha256").is_none());
@@ -2856,6 +3005,7 @@ mod tests {
             &[],
             VoiceProfile::Private,
             17,
+            &default_probe(),
             false,
             vec![
                 json!({"candidate": 1}),
@@ -2911,7 +3061,7 @@ mod tests {
             embedding: vec![1.0],
         };
         for controls in [false, true] {
-            let mut report = completion_report(&[], VoiceProfile::Private, 19, true, vec![]);
+            let mut report = completion_report(&[], VoiceProfile::Private, 19, &default_probe(), true, vec![]);
             if controls {
                 add_baseline_comparison(&mut report, &[(1, 3)]);
             }
@@ -2949,12 +3099,13 @@ mod tests {
             &sources,
             VoiceProfile::Private,
             17,
+            &default_probe(),
             false,
             vec![entry.clone()],
         );
         assert_eq!(
             report,
-            completion_report(&sources, VoiceProfile::Private, 17, false, vec![entry],)
+            completion_report(&sources, VoiceProfile::Private, 17, &default_probe(), false, vec![entry],)
         );
         assert_eq!(report["schema_version"], 1);
         assert_eq!(report["source_audio_sha256"], "a".repeat(64));
@@ -2962,7 +3113,7 @@ mod tests {
         assert!(report["selected_candidate"].is_null());
         assert_eq!(report["ranking"], "signal_properties_only");
         assert_eq!(report["probe"]["seed"], 17);
-        assert_eq!(report["probe"]["text"], probe_request().text);
+        assert_eq!(report["probe"]["text"], default_probe().text);
         assert!(report.get("source_path").is_none());
         assert!(report.get("output_directory").is_none());
         assert_eq!(report["references_exported"], false);

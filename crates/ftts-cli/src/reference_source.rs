@@ -36,14 +36,22 @@ impl<'a> ReferenceSource<'a> {
         })
     }
 
-    /// Call after the decoder and any external transcript verifier finish reading the path.
-    pub(crate) fn verified_digest(self) -> Result<String, FttsError> {
+    /// Recheck the same captured fingerprint between bounded recognition attempts.
+    /// Hashing streams the original container; callers charge this I/O to their
+    /// existing work budget and check cancellation before and after it.
+    pub(crate) fn verify_unchanged(&self) -> Result<(), FttsError> {
         if digest_file(self.path)? != self.digest {
             return Err(FttsError::Input(
                 "reference recording changed during enrollment; retry with an unchanged recording"
                     .to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    /// Call after the decoder and any external transcript verifier finish reading the path.
+    pub(crate) fn verified_digest(self) -> Result<String, FttsError> {
+        self.verify_unchanged()?;
         Ok(self.digest)
     }
 }
@@ -74,8 +82,10 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let source = ReferenceSource::capture(&path).unwrap();
+        source.verify_unchanged().unwrap();
         // Same container length; metadata-only checks could silently pair new text with old PCM.
         std::fs::write(&path, b"abd").unwrap();
+        assert!(source.verify_unchanged().is_err());
         let error = source.verified_digest().unwrap_err();
         assert!(matches!(error, FttsError::Input(_)));
         assert!(error.to_string().contains("changed during enrollment"));

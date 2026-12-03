@@ -272,8 +272,19 @@ ftts enroll recording.wav --select-segment --transcribe --mode quality \
 ```
 
 The recognizer hears exactly the excerpt whose cleaned PCM supplies the speaker embedding and
-codec tokens. A QUALITY request refuses failed recognition before encoder work; AUTO warns and
-falls back to QUICK. To pair manually checked or corrected words with a particular
+codec tokens. Automatic `--select-segment --transcribe` tries the existing signal-ranked
+candidates in order, at most three. A successful helper response whose transcript content
+fails screening permits another excerpt; the first recognition-backed candidate supplies
+both encoders and the exact accepted transcript. Helper/protocol errors, invalid metadata,
+changed source or staged audio, cancellation and deadline expiry stop selection immediately,
+including in AUTO. Every attempt shares the original enrollment clock. No encoder is loaded
+during selection. If all candidate transcripts fail content screening, QUALITY refuses;
+AUTO warns and keeps the original top signal candidate for QUICK, without rejected words.
+When a lower-ranked excerpt wins, the private/portable recipe records only that chosen
+interval, following the exact-rank recipe convention; safe progress messages identify the
+refused ranks. The first-rank success retains the existing ranked alternatives.
+
+To pair manually checked or corrected words with a particular
 excerpt, choose its one-based position from `ftts voice segments` on the same source:
 
 ```bash
@@ -286,6 +297,7 @@ The text must cover exactly that excerpt. An optional `--transcript-verifier` re
 a private WAV containing only the selected interval. AUTO applies the ordinary recognition
 requirement. Explicit QUALITY accepts locally screened manual text with the usual warning.
 Private and portable packs record the chosen interval on the original source timeline.
+Explicit rank selection never retries a different excerpt.
 An unavailable rank fails before encoder work. Omit the selection flags to enroll a
 whole-file reference with its matching transcript.
 
@@ -332,8 +344,16 @@ Each candidate's cleaned PCM supplies both its speaker embedding and codec token
 speech encoder is reused for enrollment and released before loading the synthesis model.
 The heterogeneous batch synthesis path preserves each candidate's own transcript, codec prompt,
 speaker vector and seed. `--batch-size` remains an explicit memory/parallelism choice; it is not
-a quality setting. The fixed probe stays English/verbatim even when `--reference-language`
-identifies a different language in the recordings.
+a quality setting. The default probe is English/verbatim. `--probe-text` and
+`--probe-language` choose one shared comparison for all candidates, controls and any QUICK
+mean. Probe language controls the target prompt and is independent of `--reference-language`.
+Non-English or `auto` probe language requires explicit text, bounded at 4096 UTF-8 bytes
+before reading recordings or loading models. The text is never translated and retains
+verbatim normalization regardless of global normalization settings. A custom probe uses
+manifest schema v9, with its text, canonical language, seed, text SHA-256 and a stable probe
+identity bound to text/language. Identity scoring still requires a generated reference
+within the speaker encoder's 30-second input limit. A complete-EOS requirement applies to
+custom probes just as it does to the default; a truncated passage is not a completed audition.
 
 Private and portable packs retain the ICL transcript and tokens; only portable packs embed the
 cleaned reference audio. The schema-v7 single-source QUALITY manifest records the selected mode,
@@ -344,7 +364,8 @@ transcript and exact staged-reference hashes when recognition returned a valid r
 contains no rejected or accepted transcript text and does not export rejected source clips.
 Minimal packs cannot retain an ICL prompt and are refused. `--compare-mean` remains QUICK-only
 because an average speaker vector does not define a matching reference transcript and codec
-prompt. QUICK selection, filenames and report versions are unchanged.
+prompt. QUICK selection and filenames are unchanged. Default-probe report versions remain
+unchanged; schema v9 preserves all applicable selection, control and scoring evidence.
 
 Enrollment and auditions propagate cancellation through the local recognizer and encoder
 checkpoints. The recognizer's direct child is killed and reaped on cancellation. Voice-pack

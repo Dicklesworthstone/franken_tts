@@ -9,6 +9,7 @@ mod codec_conversion;
 pub mod diagnostics;
 mod document;
 mod enrollment_budget;
+mod enrollment_selection;
 mod error;
 mod micro_pack;
 mod pronunciation;
@@ -975,7 +976,8 @@ struct EnrollArgs {
     /// Prefer a six-second excerpt or a complete clean short take. Try a
     /// three-second excerpt if the short take is severely clipped or no
     /// six-second window qualifies. Otherwise fall back to the full recording.
-    /// Pair with --transcribe and --transcript-verifier for QUALITY conditioning.
+    /// With --transcribe, try up to three ranked excerpts until recognition passes;
+    /// AUTO uses the original best-signal clip for QUICK only if every excerpt's text fails.
     /// Preview the candidates with `ftts voice segments REFERENCE_AUDIO`.
     #[arg(long, conflicts_with_all = ["transcript_text", "transcript_file"])]
     select_segment: bool,
@@ -4392,7 +4394,39 @@ fn run_enroll_with_cancellation(
     let (source, raw_pcm) = decoded?;
     let selected = enrollment_segments(args, &raw_pcm);
     checkpoint()?;
-    let candidates = selected?;
+    let mut candidates = selected?;
+    let selected_transcription = if args.select_segment && args.transcribe && !candidates.is_empty() {
+        let selection = enrollment_selection::select(args, &raw_pcm, &candidates, &source, &budget);
+        checkpoint()?;
+        let selection = selection?;
+        for rejected in &selection.rejected {
+            style::warn(
+                stdout,
+                &format!(
+                    "reference excerpt rank {} rejected for transcript-backed enrollment: {}",
+                    rejected.rank, rejected.reason,
+                ),
+            )
+            .map_err(output_error)?;
+        }
+        if selection.index > 0 {
+            style::info(
+                stdout,
+                &format!(
+                    "using recognition-backed reference rank {}; rejected higher-ranked excerpts are not part of this voice recipe",
+                    selection.index + 1,
+                ),
+            )
+            .map_err(output_error)?;
+            // As with an explicit --segment-rank choice, only the accepted
+            // interval belongs in the recipe. Its lower signal score cannot
+            // precede rejected higher scores in the artifact's ranked list.
+            candidates = vec![candidates[selection.index]];
+        }
+        Some((selection.transcript, Some(selection.assessment)))
+    } else {
+        None
+    };
     let raw_pcm = if let Some(chosen) = candidates.first() {
         let rate = f64::from(ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ);
         style::info(
@@ -4441,14 +4475,16 @@ fn run_enroll_with_cancellation(
         .map(|(start, end)| end - start)
         .sum();
     checkpoint()?;
-    let (transcript, assessment) = prepare_enrollment_transcript(
-        args,
-        transcript,
-        raw_pcm.len(),
-        speech_samples as f64 / 24_000.0,
-        (!candidates.is_empty()).then_some(raw_pcm.as_slice()),
-        &|| budget.stop_requested(),
-    );
+    let (transcript, assessment) = selected_transcription.unwrap_or_else(|| {
+        prepare_enrollment_transcript(
+            args,
+            transcript,
+            raw_pcm.len(),
+            speech_samples as f64 / 24_000.0,
+            (!candidates.is_empty()).then_some(raw_pcm.as_slice()),
+            &|| budget.stop_requested(),
+        )
+    });
     // Cancellation and the active-work deadline are never AUTO-mode reasons to
     // proceed with a QUICK clone, even when the helper reports a generic failure.
     checkpoint()?;
@@ -9360,6 +9396,185 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, FttsError::Cancelled(_)));
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_enrollment_recognition_retries_bind_the_chosen_pcm_and_keep_explicit_rank_exact() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rate = ftts_core::audio::SAMPLE_RATE_HZ as usize;
+        let pcm: Vec<f32> = (0..24 * rate)
+            .map(|sample| {
+                if sample % rate < rate * 2 / 3 {
+                    (sample as f32 * (0.04 + (sample / (6 * rate)) as f32 * 0.003)).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let candidates = segments::ranked(&pcm);
+        assert!(candidates.len() >= 2, "fixture needs an actual alternative");
+        let accepted_text = "  Keep only these exact accepted words.  ";
+        let rejected_text = "These rejected words must not condition the voice.";
+        let accepted = json!({
+            "schema_version": VERIFIER_SCHEMA_VERSION,
+            "recognized_transcript": accepted_text,
+            "confidence": 0.99,
+        });
+        let rejected = json!({
+            "schema_version": VERIFIER_SCHEMA_VERSION,
+            "recognized_transcript": rejected_text,
+            "confidence": 0.2,
+        });
+
+        for (mode, explicit_rank, accept_second) in [
+            ("auto", false, true),
+            ("quality", false, true),
+            ("auto", false, false),
+            ("quality", false, false),
+            ("auto", true, false),
+        ] {
+            let dir = voice_writer_test_dir("automatic-recognition-selection");
+            let recording = dir.join("reference.wav");
+            let source_bytes = ftts_core::audio::encode_reference_wav(&pcm, 24_000).unwrap();
+            fs::write(&recording, &source_bytes).unwrap();
+            let model = dir.join("model.safetensors");
+            fs::write(&model, b"selection must finish before native weights can load").unwrap();
+            let codec_directory = dir.join("speech_tokenizer");
+            fs::create_dir(&codec_directory).unwrap();
+            fs::write(codec_directory.join("model.safetensors"), b"unused codec fixture").unwrap();
+            let output = dir.join("existing.ftvoice");
+            fs::write(&output, b"original voice").unwrap();
+            let verifier = dir.join("recognize");
+            let accept_at = if accept_second { 2 } else { 99 };
+            fs::write(
+                &verifier,
+                format!(
+                    "#!/bin/sh\nset -eu\nIFS= read -r request || exit 9\nn=0\nif [ -f \"$0.count\" ]; then IFS= read -r n < \"$0.count\"; fi\nn=$((n+1))\nprintf '%s\\n' \"$n\" > \"$0.count\"\nprintf '%s' \"$request\" > \"$0.request-$n.json\"\npath=$(printf '%s' \"$request\" | sed -n 's/.*\"audio_path\":\"\\([^\"]*\\)\".*/\\1/p')\ncp -- \"$path\" \"$0.observed-$n.wav\"\nif [ \"$n\" -eq {accept_at} ]; then printf '%s\\n' '{accepted}'; else printf '%s\\n' '{rejected}'; fi\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&verifier, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut argv = vec![
+                "ftts", "enroll", recording.to_str().unwrap(), "--model", model.to_str().unwrap(),
+                "-o", output.to_str().unwrap(), "--mode", mode, "--overwrite", "--consent-attest",
+                "--transcribe", "--transcript-verifier", verifier.to_str().unwrap(),
+            ];
+            if explicit_rank {
+                argv.extend(["--segment-rank", "2"]);
+            } else {
+                argv.push("--select-segment");
+            }
+            let Command::Enroll(args) = Cli::parse_from(argv).command else {
+                unreachable!()
+            };
+            let mut log = Vec::new();
+            let error = run_enroll_with_cancellation(
+                &args,
+                VoicePackProfile::Private,
+                &Environment::default(),
+                &mut io::empty(),
+                &mut log,
+                IoCapabilities::default(),
+                &CancelState::new(),
+            )
+            .expect_err("fake model cannot complete enrollment");
+            let log = String::from_utf8(log).unwrap();
+            let attempts = if explicit_rank { 1 } else if accept_second { 2 } else { candidates.len() };
+            assert_eq!(
+                fs::read_to_string(verifier.with_extension("count")).unwrap().trim(),
+                attempts.to_string(),
+            );
+            let selected = candidates[usize::from(explicit_rank || accept_second)];
+            assert!(log.contains(&format!(
+                "selected reference excerpt {:.2}–{:.2} s",
+                selected.start_sample as f64 / rate as f64,
+                selected.end_sample as f64 / rate as f64,
+            )), "{log}");
+            assert!(!log.contains(accepted_text.trim()));
+            assert!(!log.contains(rejected_text));
+            if accept_second {
+                assert!(log.contains("using recognition-backed reference rank 2"));
+                assert!(log.contains("rejected higher-ranked excerpts are not part of this voice recipe"));
+                assert!(log.contains("reference transcript supplied by the selected speech recognizer"));
+                assert!(!log.contains("QUICK mode"));
+                assert!(!matches!(error, FttsError::EnrollmentQualityRefusal(_)), "{error}");
+            } else if mode == "auto" {
+                assert!(log.contains("QUICK mode"));
+                assert!(!matches!(error, FttsError::EnrollmentQualityRefusal(_)), "{error}");
+            } else {
+                assert!(matches!(error, FttsError::EnrollmentQualityRefusal(_)), "{error}");
+            }
+            for attempt in 1..=attempts {
+                let request: VerifierRequest = serde_json::from_slice(
+                    &fs::read(dir.join(format!("recognize.request-{attempt}.json"))).unwrap(),
+                )
+                .unwrap();
+                let candidate = candidates[if explicit_rank { 1 } else { attempt - 1 }];
+                let expected = &pcm[candidate.start_sample as usize..candidate.end_sample as usize];
+                let observed_path = dir.join(format!("recognize.observed-{attempt}.wav"));
+                let observed = synth::decode_reference_audio(&observed_path).unwrap();
+                assert_eq!(observed, expected);
+                assert_eq!(
+                    ftts_artifacts::sha256::hex_digest(&fs::read(&observed_path).unwrap()),
+                    ftts_artifacts::sha256::hex_digest(&ftts_core::audio::encode_reference_wav(expected, 24_000).unwrap()),
+                );
+                assert_eq!(request.sample_count, expected.len() as u64);
+                assert!(request.transcript.is_empty());
+                assert!(!Path::new(&request.audio_path).exists());
+            }
+            assert_eq!(fs::read(&recording).unwrap(), source_bytes);
+            assert_eq!(fs::read(&output).unwrap(), b"original voice");
+            assert!(!dir.join("existing.ftvoice.bak").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_enrollment_stops_operational_failures_and_source_changes_during_rejected_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rate = ftts_core::audio::SAMPLE_RATE_HZ as usize;
+        let pcm: Vec<f32> = (0..24 * rate)
+            .map(|i| if i % rate < rate * 2 / 3 { (i as f32 * 0.04).sin() * 0.3 } else { 0.0 })
+            .collect();
+        assert!(segments::ranked(&pcm).len() >= 2);
+        for change_source in [false, true] {
+            let dir = voice_writer_test_dir("automatic-selection-integrity");
+            let recording = dir.join("reference.wav");
+            fs::write(&recording, ftts_core::audio::encode_reference_wav(&pcm, 24_000).unwrap()).unwrap();
+            let model = dir.join("model.safetensors");
+            fs::write(&model, b"must not load after failed recognition or changed source").unwrap();
+            let output = dir.join("existing.ftvoice");
+            fs::write(&output, b"original voice").unwrap();
+            let verifier = dir.join("recognize");
+            let behavior = if change_source {
+                "printf 'changed source' > \"$(dirname -- \"$0\")/reference.wav\"\nprintf '%s\\n' '{\"schema_version\":1,\"recognized_transcript\":\"Please read these words clearly.\",\"confidence\":0.2}'"
+            } else {
+                "printf 'invalid protocol response'"
+            };
+            fs::write(&verifier, format!(
+                "#!/bin/sh\nset -eu\nIFS= read -r request || exit 9\nprintf '%s\\n' called >> \"$0.calls\"\n{behavior}\n"
+            )).unwrap();
+            fs::set_permissions(&verifier, fs::Permissions::from_mode(0o700)).unwrap();
+            let Command::Enroll(args) = Cli::parse_from([
+                "ftts", "enroll", recording.to_str().unwrap(), "--model", model.to_str().unwrap(),
+                "-o", output.to_str().unwrap(), "--overwrite", "--consent-attest", "--select-segment",
+                "--transcribe", "--transcript-verifier", verifier.to_str().unwrap(),
+            ]).command else { unreachable!() };
+            let mut log = Vec::new();
+            let error = run_enroll_with_cancellation(
+                &args, VoicePackProfile::Private, &Environment::default(), &mut io::empty(),
+                &mut log, IoCapabilities::default(), &CancelState::new(),
+            ).unwrap_err();
+            assert_eq!(fs::read_to_string(verifier.with_extension("calls")).unwrap(), "called\n");
+            assert!(!String::from_utf8(log).unwrap().contains("QUICK mode"));
+            assert!(error.to_string().contains(if change_source { "changed during enrollment" } else { "invalid verifier JSON" }), "{error}");
+            assert_eq!(fs::read(output).unwrap(), b"original voice");
+            assert!(!dir.join("existing.ftvoice.bak").exists());
+        }
     }
 
     #[cfg(unix)]
