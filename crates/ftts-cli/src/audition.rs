@@ -20,8 +20,8 @@ use ftts_artifacts::voice::{
     ReferenceSegment, VoicePack, VoiceProfile, parse_voice_pack, serialize_voice_pack,
 };
 use ftts_core::transcript::{
-    TranscriptReport, VERIFIER_SCHEMA_VERSION, VerifierRequest, VerifierResponse,
-    assess_transcription,
+    TranscriptIssueCode, TranscriptReport, VERIFIER_SCHEMA_VERSION, VerifierRequest,
+    VerifierResponse, assess_transcription,
 };
 use ftts_core::{NormalizationOptions, SynthesisLanguage, SynthesisRequest, TtsEngine};
 use serde_json::{Value, json};
@@ -48,7 +48,8 @@ enum AuditionMode {
 #[derive(Debug, clap::Args)]
 pub(crate) struct AuditionArgs {
     /// Local WAV/FLAC recordings of the same speaker. Compare up to three excerpts
-    /// from one recording, or the best signal-ranked excerpt from each of 2–3 recordings.
+    /// from one recording, or one excerpt from each of 2–3 recordings. QUALITY tries
+    /// up to three signal-ranked excerpts per source until recognition passes.
     #[arg(value_name = "REFERENCE_AUDIO", required = true, num_args = 1..=3)]
     reference_audio: Vec<PathBuf>,
 
@@ -286,6 +287,26 @@ struct QualityTranscript {
     assessment: TranscriptReport,
 }
 
+/// A content refusal is distinct from a failed recognizer invocation. Only this
+/// explicit outcome may advance selection to another excerpt of the same source.
+enum RecognitionAttempt {
+    Accepted(QualityTranscript),
+    Rejected { evidence: Value, reason: String },
+}
+
+struct VerifiedClip {
+    candidate: Candidate,
+    pcm: Vec<f32>,
+    transcription: QualityTranscript,
+}
+
+struct VerifiedSource {
+    source: AuditionSource,
+    clips: Vec<VerifiedClip>,
+    baseline: Option<usize>,
+    selection: Value,
+}
+
 impl QualityTranscript {
     fn evidence(&self) -> Value {
         json!({
@@ -335,6 +356,35 @@ pub(crate) fn run(
     if args.mode == AuditionMode::Quality {
         enrollment_bundle.require_enrollment_codec()?;
     }
+    let held_out = args
+        .identity_reference
+        .as_deref()
+        .map(|path| {
+            let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
+            budget.checkpoint()?;
+            let recording = HeldOutRecording::read(path);
+            budget.checkpoint()?;
+            recording
+        })
+        .transpose()?;
+    // Choose every multi-source QUALITY reference before loading either encoder.
+    // Keep only bounded accepted clips, never all decoded source recordings.
+    let mut verified_sources =
+        if args.mode == AuditionMode::Quality && args.reference_audio.len() > 1 {
+            preflight_quality_sources(
+                args,
+                held_out.as_ref(),
+                enroll_stage_budget,
+                &cancellation,
+                &mut |clip, candidate, budget| {
+                    transcribe_candidate_attempt(args, clip, candidate, budget)
+                },
+            )?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+    let mut quality_selections = Vec::new();
     // Integrated artifacts lend the same verified mapping to both encoders.
     let enrollment_artifact = (args.mode == AuditionMode::Quality
         && enrollment_bundle.canonical_main.as_deref() == Some(enrollment_bundle.codec.as_path()))
@@ -348,51 +398,53 @@ pub(crate) fn run(
         None => synth::ReferenceEnrollment::new(enrollment_bundle),
     };
     let mut codec_encoder = None;
-    let held_out = args
-        .identity_reference
-        .as_deref()
-        .map(|path| {
-            let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
-            budget.checkpoint()?;
-            let recording = HeldOutRecording::read(path);
-            budget.checkpoint()?;
-            recording
-        })
-        .transpose()?;
     let mut baselines = Vec::new();
     for (index, path) in args.reference_audio.iter().enumerate() {
-        let source_budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
-        source_budget.checkpoint()?;
-        let decoded = read_source(path, index + 1);
-        source_budget.checkpoint()?;
-        let (source, pcm) = decoded?;
-        if args.compare_mean
-            && sources.iter().any(|prior: &AuditionSource| {
-                prior.source_audio_sha256 == source.source_audio_sha256
-            })
+        let (source, pcm, candidates, verified_clips) = if let Some(verified) =
+            verified_sources.next()
         {
-            return Err(FttsError::Input(
-                "--compare-mean needs distinct recordings; a source was supplied twice".into(),
-            ));
-        }
-        if let Some(target) = &held_out {
-            let distinct = target.require_distinct(&source.source_audio_sha256, &pcm);
+            let candidates = verified.clips.iter().map(|clip| clip.candidate).collect();
+            if let Some(id) = verified.baseline {
+                baselines.push((verified.source.source_id, id));
+            }
+            quality_selections.push(verified.selection);
+            (verified.source, Vec::new(), candidates, verified.clips)
+        } else {
+            let source_budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
             source_budget.checkpoint()?;
-            distinct?;
-        }
-        let discovered =
-            candidates_for_source(&pcm, source.source_id, args.reference_audio.len() > 1);
-        source_budget.checkpoint()?;
-        let mut candidates = discovered?;
-        if args.whole_recording_baseline {
-            let id = include_whole_recording(
-                &mut candidates,
-                pcm.len(),
-                source.source_id,
-                args.reference_audio.len(),
-            );
-            baselines.push((source.source_id, id));
-        }
+            let decoded = read_source(path, index + 1);
+            source_budget.checkpoint()?;
+            let (source, pcm) = decoded?;
+            if args.compare_mean
+                && sources.iter().any(|prior: &AuditionSource| {
+                    prior.source_audio_sha256 == source.source_audio_sha256
+                })
+            {
+                return Err(FttsError::Input(
+                    "--compare-mean needs distinct recordings; a source was supplied twice".into(),
+                ));
+            }
+            if let Some(target) = &held_out {
+                let distinct = target.require_distinct(&source.source_audio_sha256, &pcm);
+                source_budget.checkpoint()?;
+                distinct?;
+            }
+            let discovered =
+                candidates_for_source(&pcm, source.source_id, args.reference_audio.len() > 1);
+            source_budget.checkpoint()?;
+            let mut candidates = discovered?;
+            if args.whole_recording_baseline {
+                let id = include_whole_recording(
+                    &mut candidates,
+                    pcm.len(),
+                    source.source_id,
+                    args.reference_audio.len(),
+                );
+                baselines.push((source.source_id, id));
+            }
+            (source, pcm, candidates, Vec::new())
+        };
+        let mut verified_clips = verified_clips.into_iter();
         if index == 0 {
             // Create exclusively after checking the first source, before loading any encoder.
             // A failed run never publishes a completion report.
@@ -400,11 +452,19 @@ pub(crate) fn run(
         }
         for candidate in candidates {
             // Discovery is shared by the source's candidates. Each selected
-            // reference gets its own budget for diagnostics, recognition,
-            // cleanup, speaker/codec encoding and construction of its pack.
+            // reference gets its own preparation budget. Multi-source QUALITY
+            // already charged recognition to its shared source-selection clock.
             let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
             budget.checkpoint()?;
-            let clip = candidate.slice(&pcm)?;
+            let (verified_pcm, verified_transcription) = match verified_clips.next() {
+                Some(verified) => (verified.pcm, Some(verified.transcription)),
+                None => (Vec::new(), None),
+            };
+            let clip = if verified_transcription.is_some() {
+                verified_pcm.as_slice()
+            } else {
+                candidate.slice(&pcm)?
+            };
             if args.mode == AuditionMode::Quality
                 && clip.len() > ftts_model_qwen::enrollment::limits(true).max_samples
             {
@@ -441,7 +501,9 @@ pub(crate) fn run(
                 .export_references
                 .then(|| encode_reference(clip))
                 .transpose()?;
-            let transcription = if args.mode == AuditionMode::Quality {
+            let transcription = if let Some(transcript) = verified_transcription {
+                Some(transcript)
+            } else if args.mode == AuditionMode::Quality {
                 Some(transcribe_candidate(args, clip, candidate.rank, &budget)?)
             } else {
                 None
@@ -714,6 +776,10 @@ pub(crate) fn run(
     }
     if args.mode == AuditionMode::Quality {
         add_quality_metadata(&mut report, args.reference_language());
+        if !quality_selections.is_empty() {
+            report["schema_version"] = json!(8);
+            report["source_selections"] = json!(quality_selections);
+        }
     }
     check_cancelled(&cancellation)?;
     let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
@@ -756,31 +822,73 @@ fn recognize_clip(
     response.map(|response| (response, digest))
 }
 
+#[cfg(test)]
 fn accept_quality_transcription(
     response: VerifierResponse,
     reference_sha256: String,
     speech_duration_s: f64,
     candidate: usize,
 ) -> Result<QualityTranscript, FttsError> {
+    require_accepted_transcription(
+        assess_quality_transcription(response, reference_sha256, speech_duration_s, candidate)?,
+        candidate,
+    )
+}
+
+fn require_accepted_transcription(
+    attempt: RecognitionAttempt,
+    candidate: usize,
+) -> Result<QualityTranscript, FttsError> {
+    match attempt {
+        RecognitionAttempt::Accepted(transcript) => Ok(transcript),
+        RecognitionAttempt::Rejected { reason, .. } => {
+            Err(FttsError::EnrollmentQualityRefusal(format!(
+                "candidate {candidate} cannot support QUALITY: {reason}; correct the recording/recognizer or explicitly choose --mode quick"
+            )))
+        }
+    }
+}
+
+fn assess_quality_transcription(
+    response: VerifierResponse,
+    reference_sha256: String,
+    speech_duration_s: f64,
+    candidate: usize,
+) -> Result<RecognitionAttempt, FttsError> {
     let assessment = assess_transcription(&response, speech_duration_s);
-    if !assessment.is_recognition_backed() {
+    let reason = assessment
+        .issues
+        .iter()
+        .map(|issue| issue.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if assessment.issues.iter().any(|issue| {
+        matches!(
+            issue.code,
+            TranscriptIssueCode::UnsupportedVerifierVersion
+                | TranscriptIssueCode::InvalidConfidence
+        )
+    }) {
+        // A broken response contract is not evidence about this particular clip.
         return Err(FttsError::EnrollmentQualityRefusal(format!(
-            "candidate {candidate} cannot support QUALITY: {}; correct the recording/recognizer or explicitly choose --mode quick",
-            assessment
-                .issues
-                .iter()
-                .map(|issue| issue.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; "),
+            "candidate {candidate} recognizer returned invalid metadata: {reason}; selection stopped"
         )));
     }
-    Ok(QualityTranscript {
+    let transcript = QualityTranscript {
         text: response.recognized_transcript,
         reference_sha256,
         confidence: response.confidence,
         alignment_confidence: response.alignment_confidence,
         assessment,
-    })
+    };
+    if transcript.assessment.is_recognition_backed() {
+        Ok(RecognitionAttempt::Accepted(transcript))
+    } else {
+        Ok(RecognitionAttempt::Rejected {
+            evidence: transcript.evidence(),
+            reason,
+        })
+    }
 }
 
 fn transcribe_candidate(
@@ -789,6 +897,18 @@ fn transcribe_candidate(
     candidate: usize,
     budget: &EnrollmentBudget<'_>,
 ) -> Result<QualityTranscript, FttsError> {
+    require_accepted_transcription(
+        transcribe_candidate_attempt(args, clip, candidate, budget)?,
+        candidate,
+    )
+}
+
+fn transcribe_candidate_attempt(
+    args: &AuditionArgs,
+    clip: &[f32],
+    candidate: usize,
+    budget: &EnrollmentBudget<'_>,
+) -> Result<RecognitionAttempt, FttsError> {
     budget.checkpoint()?;
     let helper = args.transcript_verifier.as_deref().ok_or_else(|| {
         FttsError::Usage("QUALITY auditions require --transcript-verifier".into())
@@ -814,7 +934,7 @@ fn transcribe_candidate(
         .into_iter()
         .map(|(start, end)| end - start)
         .sum();
-    let accepted = accept_quality_transcription(
+    let accepted = assess_quality_transcription(
         response,
         digest,
         speech_samples as f64 / f64::from(RATE),
@@ -1052,6 +1172,196 @@ fn read_source(path: &Path, source_id: usize) -> Result<(AuditionSource, Vec<f32
         },
         pcm,
     ))
+}
+
+/// Preflight the entire multi-source selection before the caller loads encoders.
+/// A source owns one clock across reading, all alternatives and its optional
+/// explicit control. The accepted snapshots are bounded by the codec's limit.
+fn preflight_quality_sources(
+    args: &AuditionArgs,
+    held_out: Option<&HeldOutRecording>,
+    limit: std::time::Duration,
+    cancellation: &CancelState,
+    recognize: &mut impl FnMut(
+        &[f32],
+        usize,
+        &EnrollmentBudget<'_>,
+    ) -> Result<RecognitionAttempt, FttsError>,
+) -> Result<Vec<VerifiedSource>, FttsError> {
+    let mut verified = Vec::with_capacity(args.reference_audio.len());
+    for (index, path) in args.reference_audio.iter().enumerate() {
+        let source_id = index + 1;
+        let budget = EnrollmentBudget::new(limit, cancellation);
+        budget.checkpoint()?;
+        let captured = crate::reference_source::ReferenceSource::capture(path);
+        budget.checkpoint()?;
+        let captured = captured?;
+        let decoded = synth::decode_reference_audio(path);
+        budget.checkpoint()?;
+        let pcm = decoded?;
+        if let Some(target) = held_out {
+            let distinct = target.require_distinct("", &pcm);
+            budget.checkpoint()?;
+            distinct?;
+        }
+        let discovered = discover_candidates(&pcm);
+        budget.checkpoint()?;
+        let candidates = discovered?;
+        let (selected, selection) = select_quality_candidate(
+            &pcm,
+            &candidates,
+            source_id,
+            &|| budget.checkpoint(),
+            &mut |clip, candidate| recognize(clip, candidate.rank, &budget),
+        )?;
+        let mut clips = vec![selected];
+        let mut selected_candidates = vec![clips[0].candidate];
+        let baseline = if args.whole_recording_baseline {
+            let id = include_whole_recording(
+                &mut selected_candidates,
+                pcm.len(),
+                source_id,
+                args.reference_audio.len(),
+            );
+            if let [_, control] = selected_candidates.as_slice() {
+                let refusal = quality_clip_refusal(&pcm);
+                budget.checkpoint()?;
+                if let Some(reason) = refusal {
+                    return Err(FttsError::EnrollmentQualityRefusal(format!(
+                        "source {source_id} whole-recording control cannot support QUALITY: {reason}"
+                    )));
+                }
+                // A control is requested explicitly and never rescues a refused
+                // selected reference. It has no retry or QUICK downgrade.
+                let attempt = recognize(&pcm, control.rank, &budget);
+                budget.checkpoint()?;
+                let transcription = require_accepted_transcription(attempt?, control.rank)?;
+                clips.push(VerifiedClip {
+                    candidate: *control,
+                    pcm: pcm.clone(),
+                    transcription,
+                });
+            }
+            Some(id)
+        } else {
+            None
+        };
+        // Keep the original fingerprint alive through every helper invocation,
+        // as well as independently verifying each staged excerpt's fingerprint.
+        let digest = captured.verified_digest();
+        budget.checkpoint()?;
+        let source_audio_sha256 = digest?;
+        if let Some(target) = held_out {
+            let distinct = target.require_distinct(&source_audio_sha256, &pcm);
+            budget.checkpoint()?;
+            distinct?;
+            for clip in &clips {
+                let distinct = target.require_distinct(&source_audio_sha256, &clip.pcm);
+                budget.checkpoint()?;
+                distinct?;
+            }
+        }
+        budget.checkpoint()?;
+        verified.push(VerifiedSource {
+            source: AuditionSource {
+                source_id,
+                source_audio_sha256,
+                source_sample_count: pcm.len(),
+            },
+            clips,
+            baseline,
+            selection,
+        });
+    }
+    Ok(verified)
+}
+
+fn quality_clip_refusal(clip: &[f32]) -> Option<String> {
+    let limits = ftts_model_qwen::enrollment::limits(true);
+    if clip.len() > limits.max_samples {
+        return Some(
+            "reference exceeds the thirty-second QUALITY limit; use a shorter recording".into(),
+        );
+    }
+    if clip.len() < limits.min_samples {
+        return Some("reference is too short for speaker encoding".into());
+    }
+    let dx = diagnostics::diagnose(clip, synth::reverb_time_s(clip).map(f64::from));
+    unusable_reference_reason(&dx, clip.len())
+}
+
+/// The checkpoint seam makes the shared deadline deterministic in selection
+/// tests. Production passes the same source budget used by every helper call.
+fn select_quality_candidate(
+    pcm: &[f32],
+    candidates: &[Candidate],
+    source_id: usize,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+    recognize: &mut impl FnMut(&[f32], Candidate) -> Result<RecognitionAttempt, FttsError>,
+) -> Result<(VerifiedClip, Value), FttsError> {
+    let mut attempts = Vec::new();
+    let mut reasons = Vec::new();
+    for &candidate in candidates.iter().take(ReferenceSegment::MAX_CANDIDATES) {
+        checkpoint()?;
+        let clip = candidate.slice(pcm)?;
+        let refusal = quality_clip_refusal(clip);
+        checkpoint()?;
+        let mut record = json!({
+            "signal_rank": candidate.rank,
+            "start_sample": candidate.start_sample,
+            "end_sample": candidate.end_sample,
+            "signal_score_bps": candidate.signal_score_bps,
+        });
+        if let Some(reason) = refusal {
+            record["outcome"] = json!("refused_signal");
+            record["reason"] = json!(reason);
+            reasons.push(format!("rank {}: {reason}", candidate.rank));
+            attempts.push(record);
+            continue;
+        }
+        // Do not inspect an outer error's exit class: even a quality-refusal
+        // error may describe broken helper I/O or a changed reference file.
+        let attempt = recognize(clip, candidate);
+        checkpoint()?;
+        match attempt? {
+            RecognitionAttempt::Accepted(transcription) => {
+                record["outcome"] = json!("accepted");
+                record["transcription"] = transcription.evidence();
+                attempts.push(record);
+                let selection = json!({
+                    "source_id": source_id,
+                    "candidate": source_id,
+                    "policy": "first_recognition_backed_signal_candidate",
+                    "selected_signal_rank": candidate.rank,
+                    "maximum_attempts": ReferenceSegment::MAX_CANDIDATES,
+                    "attempts": attempts,
+                });
+                let selected = VerifiedClip {
+                    candidate: Candidate {
+                        rank: source_id,
+                        ..candidate
+                    },
+                    pcm: clip.to_vec(),
+                    transcription,
+                };
+                checkpoint()?;
+                return Ok((selected, selection));
+            }
+            RecognitionAttempt::Rejected { evidence, reason } => {
+                record["outcome"] = json!("refused_transcription");
+                record["transcription"] = evidence;
+                record["reason"] = json!(reason);
+                reasons.push(format!("rank {}: {reason}", candidate.rank));
+                attempts.push(record);
+            }
+        }
+    }
+    checkpoint()?;
+    Err(FttsError::EnrollmentQualityRefusal(format!(
+        "source {source_id} has no recognition-backed QUALITY reference after {} ranked candidate(s): {}; no encoder was run for this selection and QUALITY was not downgraded",
+        attempts.len(),
+        reasons.join("; "),
+    )))
 }
 
 // In a cross-recording comparison each source gets one vote. Use command-line
@@ -1580,6 +1890,310 @@ mod tests {
         accept_quality_transcription(recognized(text), "b".repeat(64), 3.0, 2).unwrap()
     }
 
+    fn retry_recording() -> Vec<f32> {
+        (0..12 * RATE as usize)
+            .map(|sample| {
+                let second = sample / RATE as usize;
+                let phase = sample % RATE as usize;
+                if phase < 16_800 {
+                    let frequency = 160.0 + second as f32 * 11.0;
+                    0.25 * (sample as f32 * frequency * std::f32::consts::TAU / RATE as f32).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
+    fn retry_candidates() -> Vec<Candidate> {
+        (0..3)
+            .map(|index| Candidate {
+                rank: index + 1,
+                start_sample: index * 3 * RATE as usize,
+                end_sample: (index * 3 + 6) * RATE as usize,
+                signal_score_bps: Some(9_000 - index as u16 * 100),
+            })
+            .collect()
+    }
+
+    fn refused_recognition() -> RecognitionAttempt {
+        let mut response = recognized("Unreliable first candidate text.");
+        response.confidence = 0.2;
+        assess_quality_transcription(response, "a".repeat(64), 4.0, 1).unwrap()
+    }
+
+    #[test]
+    fn quality_selection_retries_ranked_content_refusal_and_keeps_exact_accepted_identity() {
+        let pcm = retry_recording();
+        let candidates = retry_candidates();
+        let accepted_text = "  Keep only these accepted words.\n";
+        let rejected_text = "Unreliable first candidate text.";
+        let mut seen = Vec::new();
+        let mut staged_paths = Vec::new();
+        let (selected, selection) =
+            select_quality_candidate(&pcm, &candidates, 3, &|| Ok(()), &mut |clip, candidate| {
+                seen.push(candidate.rank);
+                let (response, digest) = recognize_clip(clip, None, |request| {
+                    staged_paths.push(PathBuf::from(&request.audio_path));
+                    let decoded = synth::decode_reference_audio(Path::new(&request.audio_path))
+                        .expect("actual staged candidate WAV");
+                    assert_eq!(
+                        decoded
+                            .iter()
+                            .map(|sample| sample.to_bits())
+                            .collect::<Vec<_>>(),
+                        clip.iter()
+                            .map(|sample| sample.to_bits())
+                            .collect::<Vec<_>>(),
+                    );
+                    assert_eq!(request.sample_count as usize, clip.len());
+                    assert!(request.transcript.is_empty());
+                    let mut response = recognized(if candidate.rank == 1 {
+                        rejected_text
+                    } else {
+                        accepted_text
+                    });
+                    if candidate.rank == 1 {
+                        response.confidence = 0.2;
+                    }
+                    Ok(response)
+                })
+                .map_err(FttsError::Input)?;
+                assess_quality_transcription(response, digest, 4.0, candidate.rank)
+            })
+            .unwrap();
+        assert_eq!(seen, vec![1, 2]);
+        assert_eq!(selected.candidate.rank, 3, "source ID is stable");
+        assert_eq!(selected.candidate.start_sample, candidates[1].start_sample);
+        assert_eq!(selected.pcm, candidates[1].slice(&pcm).unwrap());
+        assert_eq!(selected.transcription.text, accepted_text);
+        let exact_hash = sha256::hex_digest(&encode_reference(&selected.pcm).unwrap());
+        assert_eq!(selected.transcription.reference_sha256, exact_hash);
+        assert_eq!(selection["selected_signal_rank"], 2);
+        assert_eq!(selection["attempts"].as_array().unwrap().len(), 2);
+        assert_eq!(selection["attempts"][0]["outcome"], "refused_transcription");
+        assert_eq!(selection["attempts"][1]["outcome"], "accepted");
+        assert_eq!(
+            selection["attempts"][1]["transcription"]["reference_sha256"],
+            exact_hash
+        );
+        assert_ne!(
+            selection["attempts"][0]["transcription"]["reference_sha256"],
+            selection["attempts"][1]["transcription"]["reference_sha256"],
+        );
+        let metadata = serde_json::to_string(&selection).unwrap();
+        assert!(!metadata.contains(accepted_text.trim()));
+        assert!(!metadata.contains(rejected_text));
+        assert!(staged_paths.iter().all(|path| !path.exists()));
+
+        let mut pack = package_candidate(
+            VoiceProfile::Private,
+            &"c".repeat(64),
+            selected.candidate,
+            vec![0.01; SPEAKER_EMBEDDING_LEN],
+            &selected.pcm,
+            &diagnostics::diagnose(&selected.pcm, None),
+            CleanupRecords::default(),
+        )
+        .unwrap();
+        attach_quality_identity(&mut pack, &selected.transcription, vec![1; 16]).unwrap();
+        assert_eq!(pack.transcript.as_deref(), Some(accepted_text));
+        assert!(pack.reference_audio.is_none());
+        let interval = &pack.preprocessing.as_ref().unwrap().reference_segments[0];
+        assert_eq!(interval.start_sample, candidates[1].start_sample as u64);
+        assert_eq!(interval.end_sample, candidates[1].end_sample as u64);
+    }
+
+    #[test]
+    fn quality_selection_stops_after_three_content_refusals() {
+        let pcm = retry_recording();
+        let mut candidates = retry_candidates();
+        candidates.push(Candidate {
+            rank: 4,
+            ..candidates[0]
+        });
+        let mut calls = 0;
+        let error = select_quality_candidate(&pcm, &candidates, 2, &|| Ok(()), &mut |_, _| {
+            calls += 1;
+            Ok(refused_recognition())
+        })
+        .err()
+        .expect("all ranked candidates were refused");
+        assert_eq!(calls, 3);
+        assert_eq!(error.exit_code().as_u8(), 8);
+        assert!(error.to_string().contains("source 2"));
+        assert!(error.to_string().contains("3 ranked candidate(s)"));
+        assert!(error.to_string().contains("QUALITY was not downgraded"));
+    }
+
+    #[test]
+    fn quality_selection_never_retries_transport_or_invalid_response_metadata() {
+        let pcm = retry_recording();
+        let candidates = retry_candidates();
+        for failure in ["transport", "confidence", "schema"] {
+            let mut calls = 0;
+            let error =
+                select_quality_candidate(&pcm, &candidates, 1, &|| Ok(()), &mut |_, candidate| {
+                    calls += 1;
+                    if failure == "transport" {
+                        // The same outward error class as a content refusal is
+                        // deliberately fatal; selection must not match on it.
+                        return Err(FttsError::EnrollmentQualityRefusal(
+                            "staged reference changed during recognition".into(),
+                        ));
+                    }
+                    let mut response = recognized("Please read this clearly.");
+                    if failure == "confidence" {
+                        response.confidence = 1.2;
+                    } else {
+                        response.schema_version += 1;
+                    }
+                    assess_quality_transcription(response, "a".repeat(64), 4.0, candidate.rank)
+                })
+                .err()
+                .expect("operational failure must abort selection");
+            assert_eq!(calls, 1, "{failure}");
+            assert_eq!(error.exit_code().as_u8(), 8);
+        }
+    }
+
+    #[test]
+    fn quality_selection_keeps_one_deadline_across_attempts_and_cancellation_wins() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let pcm = retry_recording();
+        let candidates = retry_candidates();
+        for cancel in [false, true] {
+            for return_failure in [false, true] {
+                let cancellation = CancelState::new();
+                let start = Instant::now();
+                let now = Cell::new(start);
+                let budget =
+                    EnrollmentBudget::started_at(Duration::from_secs(1), &cancellation, start);
+                let mut calls = 0;
+                let error = select_quality_candidate(
+                    &pcm,
+                    &candidates,
+                    1,
+                    &|| budget.checkpoint_at(now.get()),
+                    &mut |_, _| {
+                        calls += 1;
+                        now.set(start + Duration::from_secs(1));
+                        if cancel {
+                            cancellation.token.cancel();
+                        }
+                        if return_failure {
+                            Err(FttsError::Input("late helper I/O failure".into()))
+                        } else {
+                            Ok(refused_recognition())
+                        }
+                    },
+                )
+                .err()
+                .expect("a stopped source must not try another excerpt");
+                assert_eq!(calls, 1);
+                assert_eq!(error.exit_code().as_u8(), if cancel { 6 } else { 5 });
+                assert_eq!(cancellation.was_tripped(), cancel);
+            }
+        }
+    }
+
+    #[test]
+    fn quality_multisource_preflight_rejects_a_later_source_before_output_or_model_work() {
+        let directory = scratch_directory("quality-source-refusals");
+        let pcm = retry_recording();
+        let candidates_per_source = discover_candidates(&pcm).unwrap().len();
+        let mut args = parse_args(&["--mode", "quality", "--transcript-verifier", "/unused"]);
+        args.output_dir = directory.join("auditions");
+        args.reference_audio = vec![directory.join("one.wav"), directory.join("two.wav")];
+        for path in &args.reference_audio {
+            fs::write(path, encode_reference(&pcm).unwrap()).unwrap();
+        }
+        let cancellation = CancelState::new();
+        let mut calls = 0;
+        let error = preflight_quality_sources(
+            &args,
+            None,
+            std::time::Duration::from_secs(30),
+            &cancellation,
+            &mut |_, _, _| {
+                calls += 1;
+                Ok(if calls == 1 {
+                    RecognitionAttempt::Accepted(quality_transcript("Please read this clearly."))
+                } else {
+                    refused_recognition()
+                })
+            },
+        )
+        .err()
+        .expect("the second source has no accepted candidate");
+        assert_eq!(calls, 1 + candidates_per_source);
+        assert_eq!(error.exit_code().as_u8(), 8);
+        assert!(error.to_string().contains("source 2"));
+        assert!(!args.output_dir.exists());
+    }
+
+    #[test]
+    fn quality_multisource_controls_are_separate_and_source_changes_abort_selection() {
+        let directory = scratch_directory("quality-source-controls");
+        let pcm = retry_recording();
+        let mut args = parse_args(&["--mode", "quality", "--transcript-verifier", "/unused"]);
+        args.reference_audio = vec![directory.join("one.wav"), directory.join("two.wav")];
+        args.whole_recording_baseline = true;
+        for path in &args.reference_audio {
+            fs::write(path, encode_reference(&pcm).unwrap()).unwrap();
+        }
+        let cancellation = CancelState::new();
+        let mut seen = Vec::new();
+        let verified = preflight_quality_sources(
+            &args,
+            None,
+            std::time::Duration::from_secs(30),
+            &cancellation,
+            &mut |clip, candidate, _| {
+                seen.push((candidate, clip.len()));
+                Ok(RecognitionAttempt::Accepted(quality_transcript(
+                    "Please read this clearly.",
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(verified.len(), 2);
+        assert_eq!(verified[0].clips.len(), 2);
+        assert_eq!(verified[1].clips.len(), 2);
+        assert_eq!(verified[0].baseline, Some(3));
+        assert_eq!(verified[1].baseline, Some(4));
+        assert_eq!(verified[0].clips[0].candidate.rank, 1);
+        assert_eq!(verified[1].clips[0].candidate.rank, 2);
+        assert_eq!(seen[1], (3, pcm.len()));
+        assert_eq!(seen[3], (4, pcm.len()));
+        assert!(seen[0].1 < pcm.len());
+        assert!(seen[2].1 < pcm.len());
+
+        args.whole_recording_baseline = false;
+        let mut calls = 0;
+        let error = preflight_quality_sources(
+            &args,
+            None,
+            std::time::Duration::from_secs(30),
+            &cancellation,
+            &mut |_, _, _| {
+                calls += 1;
+                let path = &args.reference_audio[0];
+                let mut bytes = fs::read(path).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                fs::write(path, bytes).unwrap();
+                Ok(RecognitionAttempt::Accepted(quality_transcript(
+                    "Please read this clearly.",
+                )))
+            },
+        )
+        .err()
+        .expect("source mutation must not acquire the old PCM's provenance");
+        assert_eq!(calls, 1);
+        assert!(error.to_string().contains("changed during enrollment"));
+    }
+
     #[test]
     fn quality_preflight_requires_recognition_and_refuses_incompatible_outputs() {
         let directory = scratch_directory("quality-preflight");
@@ -1848,14 +2462,12 @@ mod tests {
             std::time::Instant::now() - std::time::Duration::from_secs(2),
         );
         let error = transcribe_candidate(&args, &[0.1; 1920], 2, &budget)
-            .err()
-            .expect("expired enrollment must refuse recognition");
+            .expect_err("expired enrollment must refuse recognition");
         assert_eq!(error.exit_code(), crate::FttsExitCode::BudgetTimeout);
         assert!(!cancellation.was_tripped());
         cancellation.token.cancel();
         let error = transcribe_candidate(&args, &[0.1; 1920], 2, &budget)
-            .err()
-            .expect("cancelled enrollment must refuse recognition");
+            .expect_err("cancelled enrollment must refuse recognition");
         assert_eq!(error.exit_code(), crate::FttsExitCode::Cancelled);
     }
 
@@ -1878,8 +2490,7 @@ mod tests {
         let started = std::time::Instant::now();
         let budget = EnrollmentBudget::new(std::time::Duration::from_millis(150), &cancellation);
         let error = transcribe_candidate(&args, &[0.1; 1920], 2, &budget)
-            .err()
-            .expect("stalled recognition must exceed the enrollment budget");
+            .expect_err("stalled recognition must exceed the enrollment budget");
         assert_eq!(
             error.exit_code(),
             crate::FttsExitCode::BudgetTimeout,

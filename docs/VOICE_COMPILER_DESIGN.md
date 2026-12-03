@@ -128,12 +128,17 @@ voice over the destination. Once publication succeeds, printing the completion m
 not retroactively invalidate the completed voice.
 
 For `ftts voice audition`, each source gets a separate budget for reading, hashing and discovering
-excerpts, including a separately supplied identity reference. Each selected candidate then gets
-a fresh budget covering diagnostics, recognition, cleanup, both encoders and construction of its
-voice pack. Held-out identity encoding and each generated-probe identity measurement also get
-separate feature-extraction budgets. A timed-out candidate stops the run without a completion
-manifest or a QUICK downgrade. Probe generation uses the synthesis budget; waiting for other
-candidates or generating their probes does not consume a prepared voice's enrollment budget.
+excerpts, including a separately supplied identity reference. In a QUALITY audition with two or
+three sources, that same source clock also covers every attempted excerpt's recognition and any
+explicit whole-recording control's recognition. Trying another excerpt never resets the clock.
+All sources must pass this preflight before either encoder loads. Each accepted candidate then
+gets a fresh preparation budget for diagnostics, cleanup, both encoders and construction of its
+voice pack. In QUICK and single-source QUALITY auditions, recognition remains within the
+candidate's preparation budget. Held-out identity encoding and each generated-probe identity
+measurement also get separate feature-extraction budgets. A timeout stops the run without a
+completion manifest or a QUICK downgrade. Probe generation uses the synthesis budget; waiting
+for other candidates or generating their probes does not consume a prepared voice's enrollment
+budget. The default 30 seconds applies to each of these scopes, not to the entire audition.
 
 ## Transcript checks and the local verifier contract
 
@@ -302,9 +307,26 @@ with `--transcribe`, the recognizer then sees that complete recording.
 enrolls and renders each candidate as an independent ICL voice. QUICK remains the default.
 Recognition is bound to a private temporary WAV of the exact candidate interval before cleanup;
 the returned audio hash and sample rate must match that WAV. The transcript must pass the
-ordinary recognition confidence and local screening checks. Failure aborts the audition rather
-than substituting x-vector conditioning. Whole-recording controls follow the same policy and
-the speech encoder's 30-second reference limit.
+ordinary recognition confidence and local screening checks. A single-source audition recognizes
+each offered excerpt independently. With two or three source recordings, QUALITY tries up to
+the existing three signal-ranked excerpts from each source and retains the first one supported
+by recognition. Low confidence, empty or implausible recognized text, and unusable reference
+signal can reject an excerpt and allow the next ranked excerpt to be tried. This is bounded
+reference selection, not a claim that signal rank predicts synthesized voice quality.
+
+An unavailable helper, malformed response, invalid confidence metadata, helper timeout, changed
+source or staged WAV, I/O error, cancellation or enrollment deadline stops selection immediately.
+These are not treated as weak transcripts. Exhausting all ranked excerpts for any source refuses
+the whole audition before loading speaker or codec encoders; it never substitutes QUICK
+conditioning. Every attempt for a source shares the source enrollment clock described above.
+The selected clip's exact PCM, transcript, hash and original source interval stay together through
+enrollment. Candidate IDs remain in source-input order even when the second or third signal-ranked
+excerpt wins. Only bounded selected clips are retained while the remaining sources are checked.
+
+Whole-recording controls remain explicit, separately recognized comparisons. A control cannot
+rescue a source whose ranked excerpts all failed. When the selected excerpt already is the full
+recording, that one candidate serves both roles. Controls and selected clips follow the speech
+encoder's 30-second reference limit; a longer control is refused before encoder work.
 
 Each candidate's cleaned PCM supplies both its speaker embedding and codec tokens. A single
 speech encoder is reused for enrollment and released before loading the synthesis model.
@@ -314,10 +336,15 @@ a quality setting. The fixed probe stays English/verbatim even when `--reference
 identifies a different language in the recordings.
 
 Private and portable packs retain the ICL transcript and tokens; only portable packs embed the
-cleaned reference audio. The schema-v7 manifest records the selected mode, prompt dimensions,
-and hashes/confidence from transcript verification without including the words. Minimal packs
-cannot retain an ICL prompt and are refused. `--compare-mean` remains QUICK-only because an
-average speaker vector does not define a matching reference transcript and codec prompt.
+cleaned reference audio. The schema-v7 single-source QUALITY manifest records the selected mode,
+prompt dimensions, and hashes/confidence from transcript verification without including the
+words. Multi-source QUALITY uses schema v8 and adds `source_selections`: the original signal
+rank, source interval, outcome and safe refusal reason for each attempted alternative, plus
+transcript and exact staged-reference hashes when recognition returned a valid response. It
+contains no rejected or accepted transcript text and does not export rejected source clips.
+Minimal packs cannot retain an ICL prompt and are refused. `--compare-mean` remains QUICK-only
+because an average speaker vector does not define a matching reference transcript and codec
+prompt. QUICK selection, filenames and report versions are unchanged.
 
 Enrollment and auditions propagate cancellation through the local recognizer and encoder
 checkpoints. The recognizer's direct child is killed and reaped on cancellation. Voice-pack

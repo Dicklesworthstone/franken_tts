@@ -4564,7 +4564,7 @@ fn run_enroll_with_cancellation(
                     "Do you have the right to clone this voice? (recorded in the pack)",
                     capabilities.can_confirm,
                 )
-            })
+            })?
             .map_err(|error| FttsError::Generic(format!("cannot read a reply: {error}")))?
             .unwrap_or_default();
     if !consent_attested {
@@ -4662,7 +4662,7 @@ fn run_enroll_with_cancellation(
             match budget
                 .excluding_wait(|| {
                     style::confirm(stdin, stdout, "Replace it?", capabilities.can_confirm)
-                })
+                })?
                 .map_err(|error| FttsError::Generic(format!("cannot read a reply: {error}")))?
             {
                 Some(reply) => reply,

@@ -98,8 +98,13 @@ impl<'a> EnrollmentBudget<'a> {
 
     /// Exclude only a caller's explicit interactive decision, never model work,
     /// verifier time, filesystem work, or an automatic retry.
-    pub(crate) fn excluding_wait<T>(&self, wait: impl FnOnce() -> T) -> T {
-        self.excluding_wait_with_clock(wait, Instant::now)
+    pub(crate) fn excluding_wait<T>(&self, wait: impl FnOnce() -> T) -> Result<T, FttsError> {
+        self.checkpoint()?;
+        let result = self.excluding_wait_with_clock(wait, Instant::now);
+        // An answer such as "no" or EOF must not hide cancellation that arrived
+        // while the caller was blocked on the interactive decision.
+        self.checkpoint()?;
+        Ok(result)
     }
 
     fn excluding_wait_with_clock<T>(
@@ -204,5 +209,18 @@ mod tests {
         ));
         let next = EnrollmentBudget::started_at(limit, &cancellation, next_started);
         next.checkpoint_at(next_started).unwrap();
+    }
+
+    #[test]
+    fn cancellation_during_a_prompt_wins_over_yes_no_and_eof() {
+        for answer in [Some(true), Some(false), None] {
+            let cancellation = CancelState::new();
+            let budget = EnrollmentBudget::new(Duration::from_secs(30), &cancellation);
+            let result = budget.excluding_wait(|| {
+                cancellation.token.cancel();
+                Ok::<_, std::io::Error>(answer)
+            });
+            assert!(matches!(result, Err(FttsError::Cancelled(_))), "{answer:?}");
+        }
     }
 }
