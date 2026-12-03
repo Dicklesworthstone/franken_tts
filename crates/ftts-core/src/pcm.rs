@@ -396,6 +396,16 @@ impl TtsEngine {
 
 /// Shared lifecycle around both the existing code-frame callback and PCM output.
 pub(super) trait FrameConsumer {
+    /// Actual codec work triggered by the next frame; a plain frame sink costs one.
+    fn consume_work_frames(&self) -> usize {
+        1
+    }
+
+    /// Nonempty codec work remaining for a final or continuation flush.
+    fn pending_frames(&self) -> usize {
+        0
+    }
+
     fn buffer_bytes(&self) -> u64 {
         0
     }
@@ -492,6 +502,14 @@ pub(super) struct ConsumerGuard<'a> {
 impl<'a> ConsumerGuard<'a> {
     pub(super) fn new(consumer: &'a mut dyn FrameConsumer) -> Self {
         Self { consumer }
+    }
+
+    pub(super) fn consume_work_frames(&self) -> usize {
+        self.consumer.consume_work_frames()
+    }
+
+    pub(super) fn pending_frames(&self) -> usize {
+        self.consumer.pending_frames()
     }
 
     pub(super) fn admission_policy(
@@ -712,6 +730,18 @@ impl<'a, F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder
 impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder + ?Sized> FrameConsumer
     for PcmConsumer<'_, F, D>
 {
+    fn consume_work_frames(&self) -> usize {
+        if self.buffered_frames.saturating_add(1) == self.packet_frames {
+            self.packet_frames
+        } else {
+            1
+        }
+    }
+
+    fn pending_frames(&self) -> usize {
+        self.buffered_frames
+    }
+
     fn buffer_bytes(&self) -> u64 {
         self.buffer_bytes
     }
@@ -2748,6 +2778,42 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn full_and_final_partial_packets_use_their_actual_work_allowance() {
+        let mut settings = config(24);
+        settings.synthesis_stage_budget = Duration::from_secs(2);
+        settings.synthesis_frame_budget = Duration::from_millis(100);
+        let engine = TtsEngine::new(settings).unwrap();
+        let mut generator = Generator::new(23);
+        let mut decoder = Decoder {
+            decode_delay: Duration::from_millis(150),
+            ..Decoder::default()
+        };
+        let mut delivered = Vec::new();
+        let result = run(
+            &engine,
+            &mut generator,
+            &mut decoder,
+            16,
+            &CancellationToken::new(),
+            &|_| {},
+            |_, frames| {
+                delivered.push(frames);
+                Ok(())
+            },
+        )
+        .unwrap();
+        // Each decode exceeds one frame's interval. The final seven-frame
+        // flush also needs to record real progress without adding frame credits.
+        assert_eq!(delivered, vec![16, 7]);
+        assert_eq!(decoder.packets, vec![16, 7]);
+        assert_eq!(result.synthesis.generated_frames, 23);
+        assert_eq!(result.synthesis.stop_reason, StopReason::EndOfSpeech);
+        assert_eq!(result.packet_count, 2);
+        assert_eq!(result.sample_count, 23 * SAMPLES_PER_FRAME as u64);
+        assert_eq!((decoder.begins, decoder.ends), (1, 1));
     }
 
     #[test]

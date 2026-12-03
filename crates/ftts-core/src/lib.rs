@@ -31,6 +31,7 @@ pub use pcm::{
 };
 
 use std::{
+    cell::Cell,
     env, fmt,
     ops::Range,
     sync::{
@@ -105,14 +106,20 @@ pub struct EngineConfig {
     ///
     /// This is the startup grace: prefill, cache warmup, and the first frame. It is not the whole
     /// stage's ceiling — see [`Self::synthesis_frame_budget`], which extends the deadline as frames
-    /// are actually produced. A generator that never yields its first frame still trips at exactly
-    /// this value, so this remains the knob that catches a hang.
+    /// are actually produced. Before the first completed frame, checkpoints enforce this allowance.
+    /// Enforcement is cooperative: synchronous work is checked when it returns.
     pub synthesis_stage_budget: Duration,
-    /// Wall time added to the synthesis deadline for each frame already generated.
+    /// Time added to the aggregate synthesis allowance for each completed frame.
     ///
-    /// This is what makes the budget scale with the length of the utterance instead of refusing
-    /// long ones. Zero is rejected by [`Self::validate`]: it would silently restore the flat
-    /// whole-stage deadline this field exists to replace.
+    /// Single-request synthesis also bounds active time between completed frames
+    /// by this value, including consumers and observers. The first frame uses
+    /// [`Self::synthesis_stage_budget`]; later frames cannot bank unused time from a
+    /// fast prefix. A PCM operation receives this allowance for each frame in its
+    /// actual packet; that allowance never extends generator work. Waiting for
+    /// continuation text is excluded. Checks are cooperative: synchronous kernels
+    /// and callbacks are checked when they return, not forcibly interrupted.
+    /// Finite and live batches retain their aggregate wall-time allowance.
+    /// Zero is rejected by [`Self::validate`].
     pub synthesis_frame_budget: Duration,
     /// Maximum wall time for one enrollment CPU stage.
     pub enroll_stage_budget: Duration,
@@ -219,6 +226,67 @@ impl EngineConfig {
                 "stage budgets must be greater than zero",
             ));
         }
+        Ok(())
+    }
+}
+
+/// Active-time accounting for single-request synthesis.
+///
+/// Callers supply elapsed time with only continuation-input waiting removed.
+/// Checking before recording progress prevents a late frame from extending its
+/// own deadline. Keeping the timestamp separate from the frame count preserves
+/// each caller's existing delivery accounting and observer semantics.
+#[derive(Default)]
+struct SynthesisBudget {
+    last_progress_active: Cell<Option<Duration>>,
+}
+
+impl SynthesisBudget {
+    #[cfg(test)]
+    fn check(
+        &self,
+        completed_frames: u64,
+        active_elapsed: Duration,
+        config: &EngineConfig,
+    ) -> Result<(), EngineError> {
+        self.check_work(completed_frames, active_elapsed, 1, config)
+    }
+
+    fn check_work(
+        &self,
+        completed_frames: u64,
+        active_elapsed: Duration,
+        work_frames: usize,
+        config: &EngineConfig,
+    ) -> Result<(), EngineError> {
+        let aggregate = config
+            .synthesis_frame_budget
+            .checked_mul(u32::try_from(completed_frames).unwrap_or(u32::MAX))
+            .and_then(|earned| earned.checked_add(config.synthesis_stage_budget))
+            .unwrap_or(Duration::MAX);
+        let frame_interval = config
+            .synthesis_frame_budget
+            .checked_mul(u32::try_from(work_frames.max(1)).unwrap_or(u32::MAX))
+            .unwrap_or(Duration::MAX);
+        let (last_progress, interval) = self.last_progress_active.get().map_or(
+            (Duration::ZERO, config.synthesis_stage_budget),
+            |last| (last, frame_interval),
+        );
+        if active_elapsed > aggregate || active_elapsed.saturating_sub(last_progress) > interval {
+            return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
+        }
+        Ok(())
+    }
+
+    fn record_progress(
+        &self,
+        completed_frames: u64,
+        active_elapsed: Duration,
+        work_frames: usize,
+        config: &EngineConfig,
+    ) -> Result<(), EngineError> {
+        self.check_work(completed_frames, active_elapsed, work_frames, config)?;
+        self.last_progress_active.set(Some(active_elapsed));
         Ok(())
     }
 }
@@ -1525,14 +1593,10 @@ impl TtsEngine {
             stage: EngineStage::Synthesis,
         });
         let started = Instant::now();
-        // The deadline rolls forward as frames are produced: startup grace, plus one frame budget
-        // for every frame already in hand. A stalled generator makes no progress, so its deadline
-        // stops moving and it is caught within one frame budget of wherever it stopped — while a
-        // caller who simply asked for more speech is granted proportionally more time instead of
-        // being refused for it. Total work stays bounded by `predicted_max_frames` regardless, so
-        // dropping the flat whole-stage ceiling gives up no safety.
-        let startup_budget = self.config.synthesis_stage_budget;
-        let frame_budget = self.config.synthesis_frame_budget;
+        // Preserve the aggregate work allowance while bounding the active interval
+        // between frames. A fast prefix must not buy extra time for a later stall.
+        // Synchronous model/consumer work is checked at cooperative return boundaries.
+        let budget = SynthesisBudget::default();
         let mut generated_frames = 0_u64;
         let mut plan = plan;
         // Stall time is a waiting caller, not a wedged generator: it is excluded from the
@@ -1544,21 +1608,37 @@ impl TtsEngine {
         let mut text_done = false;
         let mut feed_closed = text_feed.is_none();
         let mut stop_reason = admission::StopReason::FrameCapReached;
-        let checkpoint = |generated_frames: u64, stalled_total: Duration| {
+        let check_work = |generated_frames: u64, stalled_total: Duration, work_frames| {
             check_cancellation()?;
-            // Saturating, because a caller-supplied frame budget times a large frame count can
-            // overflow `Duration`; an unreachable deadline is the right answer there, not a panic.
-            let deadline = frame_budget
-                .checked_mul(u32::try_from(generated_frames).unwrap_or(u32::MAX))
-                .and_then(|earned| earned.checked_add(startup_budget))
-                .unwrap_or(Duration::MAX);
-            if started.elapsed().saturating_sub(stalled_total) > deadline {
-                observer.on_event(SynthesisEvent::Health {
-                    event: HealthEvent::BudgetExceeded,
-                });
-                return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
-            }
-            Ok(())
+            budget
+                .check_work(
+                    generated_frames,
+                    started.elapsed().saturating_sub(stalled_total),
+                    work_frames,
+                    &self.config,
+                )
+                .inspect_err(|_| {
+                    observer.on_event(SynthesisEvent::Health {
+                        event: HealthEvent::BudgetExceeded,
+                    });
+                })
+        };
+        let checkpoint =
+            |generated_frames, stalled_total| check_work(generated_frames, stalled_total, 1);
+        let record_progress = |generated_frames, stalled_total, work_frames| {
+            check_cancellation()?;
+            budget
+                .record_progress(
+                    generated_frames,
+                    started.elapsed().saturating_sub(stalled_total),
+                    work_frames,
+                    &self.config,
+                )
+                .inspect_err(|_| {
+                    observer.on_event(SynthesisEvent::Health {
+                        event: HealthEvent::BudgetExceeded,
+                    });
+                })
         };
         checkpoint(generated_frames, stalled_total)?;
         consumer.begin(&|| checkpoint(generated_frames, stalled_total))?;
@@ -1617,8 +1697,10 @@ impl TtsEngine {
             checkpoint(generated_frames, stalled_total)?;
             match step.map_err(EngineError::Generation)? {
                 FrameStep::Frame(frame) => {
-                    let delivery =
-                        consumer.consume(frame, &|| checkpoint(generated_frames, stalled_total));
+                    let work_frames = consumer.consume_work_frames();
+                    let delivery = consumer.consume(frame, &|| {
+                        check_work(generated_frames, stalled_total, work_frames)
+                    });
                     if delivery.is_ok() {
                         // Ownership has transferred even if cancellation or expiry
                         // raced the callback. Preserve that delivery evidence.
@@ -1630,8 +1712,9 @@ impl TtsEngine {
                     // another frame's allowance. A slow consumer or progress observer
                     // must not extend its own deadline, including at the frame cap.
                     // Cancellation/expiry also outrank a callback error at this seam.
-                    checkpoint(generated_frames, stalled_total)?;
+                    check_work(generated_frames, stalled_total, work_frames)?;
                     delivery?;
+                    record_progress(generated_frames, stalled_total, work_frames)?;
                     generated_frames += 1;
                 }
                 FrameStep::Finished => {
@@ -1646,8 +1729,14 @@ impl TtsEngine {
                     }
                     // Deliver ready audio before waiting on a continuation producer.
                     // Packet decoding is CPU work, so it precedes the excluded stall time.
-                    consumer.flush(&|| checkpoint(generated_frames, stalled_total))?;
-                    checkpoint(generated_frames, stalled_total)?;
+                    let pending = consumer.pending_frames();
+                    let flushed =
+                        consumer.flush(&|| check_work(generated_frames, stalled_total, pending));
+                    check_work(generated_frames, stalled_total, pending)?;
+                    flushed?;
+                    if pending != 0 {
+                        record_progress(generated_frames, stalled_total, pending)?;
+                    }
                     let stall_started = Instant::now();
                     let mut stall_waited = Duration::ZERO;
                     let resumed = 'stall: {
@@ -1726,7 +1815,13 @@ impl TtsEngine {
         // At the cap there is no next iteration to observe cancellation from
         // the final blocking consumer or progress callback.
         checkpoint(generated_frames, stalled_total)?;
-        consumer.flush(&|| checkpoint(generated_frames, stalled_total))?;
+        let pending = consumer.pending_frames();
+        let flushed = consumer.flush(&|| check_work(generated_frames, stalled_total, pending));
+        check_work(generated_frames, stalled_total, pending)?;
+        flushed?;
+        if pending != 0 {
+            record_progress(generated_frames, stalled_total, pending)?;
+        }
         checkpoint(generated_frames, stalled_total)?;
         observer.on_event(SynthesisEvent::StageFinished {
             stage: EngineStage::Synthesis,
@@ -2212,6 +2307,147 @@ mod tests {
             ..EngineConfig::default()
         })
         .expect("test engine builds")
+    }
+
+    #[test]
+    fn active_frame_budget_does_not_bank_a_fast_prefix_or_credit_a_late_frame() {
+        let config = EngineConfig {
+            synthesis_stage_budget: Duration::from_millis(50),
+            synthesis_frame_budget: Duration::from_millis(30),
+            ..EngineConfig::default()
+        };
+        let budget = SynthesisBudget::default();
+        for frame in 0..1_000 {
+            budget
+                .record_progress(frame, Duration::from_millis(40 + frame), 1, &config)
+                .unwrap();
+        }
+        let last = Duration::from_millis(1_039);
+        let boundary = last + config.synthesis_frame_budget;
+        assert_eq!(budget.check(1_000, boundary, &config), Ok(()));
+        let late = boundary + Duration::from_nanos(1);
+        let error = EngineError::BudgetExceeded(EngineStage::Synthesis);
+        assert_eq!(budget.check(1_000, late, &config), Err(error.clone()));
+        assert_eq!(
+            budget.record_progress(1_000, late, 1, &config),
+            Err(error),
+            "a late frame cannot reset the watchdog or earn more time"
+        );
+        assert_eq!(budget.last_progress_active.get(), Some(last));
+    }
+
+    #[test]
+    fn active_frame_budget_preserves_startup_grace_and_saturating_aggregate_math() {
+        let mut config = EngineConfig {
+            synthesis_stage_budget: Duration::from_secs(2),
+            synthesis_frame_budget: Duration::from_millis(50),
+            ..EngineConfig::default()
+        };
+        let budget = SynthesisBudget::default();
+        assert_eq!(budget.check(0, Duration::from_secs(2), &config), Ok(()));
+        assert_eq!(
+            budget.record_progress(
+                0,
+                Duration::from_secs(2) + Duration::from_nanos(1),
+                1,
+                &config,
+            ),
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+        );
+        assert_eq!(budget.last_progress_active.get(), None);
+        budget
+            .record_progress(0, Duration::from_secs(1), 1, &config)
+            .unwrap();
+        assert_eq!(
+            budget.check(1, Duration::from_millis(1_051), &config),
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis)),
+            "unused startup grace must not extend a later frame"
+        );
+        config.synthesis_stage_budget = Duration::MAX;
+        config.synthesis_frame_budget = Duration::MAX;
+        assert_eq!(
+            budget.check(u64::MAX, Duration::from_secs(3), &config),
+            Ok(()),
+            "unrepresentable aggregate allowances saturate without wrapping"
+        );
+    }
+
+    #[test]
+    fn declared_codec_work_gets_bounded_time_without_extending_generation_or_total_budget() {
+        let config = EngineConfig {
+            synthesis_stage_budget: Duration::from_secs(2),
+            synthesis_frame_budget: Duration::from_millis(50),
+            ..EngineConfig::default()
+        };
+        let budget = SynthesisBudget::default();
+        budget
+            .record_progress(0, Duration::from_secs(1), 1, &config)
+            .unwrap();
+        let packet_work = audio::MAX_CODEC_PACKET_FRAMES;
+        let later = Duration::from_secs(41);
+        assert_eq!(budget.check_work(4_096, later, packet_work, &config), Ok(()));
+        assert_eq!(
+            budget.check(4_096, later, &config),
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis)),
+            "a declared codec packet must never enlarge the generator deadline"
+        );
+        assert_eq!(
+            budget.check_work(1, Duration::from_secs(3), packet_work, &config),
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis)),
+            "the existing aggregate allowance remains authoritative"
+        );
+        budget
+            .record_progress(4_096, later, packet_work, &config)
+            .unwrap();
+        assert_eq!(
+            budget.check(4_096, later + config.synthesis_frame_budget, &config),
+            Ok(()),
+            "a completed nonempty partial packet is progress even without new frame credits"
+        );
+    }
+
+    #[test]
+    fn a_fast_prefix_cannot_hide_a_later_slow_frame() {
+        const PREFIX: usize = 256;
+        let engine = TtsEngine::new(EngineConfig {
+            synthesis_stage_budget: Duration::from_secs(2),
+            synthesis_frame_budget: Duration::from_millis(50),
+            admission: admission::AdmissionPolicy {
+                max_new_tokens: PREFIX as u64 + 1,
+                heuristic_eos_backstop: false,
+                ..admission::AdmissionPolicy::default()
+            },
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let observer = RecordingObserver::default();
+        let mut generator = PacedFrameGenerator {
+            remaining: PREFIX,
+            per_frame: Duration::ZERO,
+            stall: Some(Duration::from_millis(100)),
+            began: false,
+        };
+        let mut delivered = 0;
+        let result = engine.synthesize_to(
+            SynthesisRequest::new(""),
+            &TestTextPreparer,
+            &mut generator,
+            &CancellationToken::new(),
+            &observer,
+            None,
+            |_| {
+                delivered += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result,
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+        );
+        assert_eq!(delivered, PREFIX, "the late frame must not reach the sink");
+        assert!(observer.events().ends_with(&[SynthesisEvent::Health {
+            event: HealthEvent::BudgetExceeded,
+        }]));
     }
 
     /// An engine with both synthesis budgets pinned, for exercising the rolling deadline.
