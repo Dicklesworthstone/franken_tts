@@ -23,6 +23,9 @@
 //! through the pinned 24 kHz log-mel front end and ECAPA encoder. Neither path accepts a
 //! fabricated vector.
 
+mod live;
+pub use live::{QwenLiveContext, QwenLiveSession};
+
 use crate::error::FttsError;
 use ftts_core::audio::MAX_CODEC_PACKET_FRAMES;
 use ftts_core::{

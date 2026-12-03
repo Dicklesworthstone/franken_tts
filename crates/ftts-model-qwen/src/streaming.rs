@@ -326,6 +326,8 @@ fn owned_reference_codes(codes: Option<Vec<u32>>) -> Result<Cow<'static, [u32]>,
     }
 }
 
+// A slice would discard whether this request owns the allocation and its capacity.
+#[allow(clippy::ptr_arg)]
 fn owned_reference_bytes(codes: &Cow<'_, [u32]>) -> u64 {
     match codes {
         Cow::Borrowed(_) => 0,
