@@ -682,6 +682,33 @@ pub(crate) fn forward_talker_masked(
     cache: &mut TalkerKvCache,
     logits: &mut [f32],
 ) {
+    forward_talker_masked_with_checkpoint(
+        config,
+        weights,
+        rotary,
+        mask,
+        hidden,
+        seq,
+        cache,
+        logits,
+        &|| Ok::<(), std::convert::Infallible>(()),
+    )
+    .unwrap_or_else(|never| match never {})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_talker_masked_with_checkpoint<E>(
+    config: &TalkerConfig,
+    weights: &TalkerWeights<'_>,
+    rotary: RotaryRows<'_>,
+    mask: AttentionMask<'_>,
+    hidden: &mut [f32],
+    seq: usize,
+    cache: &mut TalkerKvCache,
+    logits: &mut [f32],
+    checkpoint: &dyn Fn() -> Result<(), E>,
+) -> Result<(), E> {
+    checkpoint()?;
     assert_eq!(
         weights.layers.len(),
         TALKER_LAYER_COUNT,
@@ -709,6 +736,7 @@ pub(crate) fn forward_talker_masked(
     );
 
     for (layer, layer_cache) in weights.layers.iter().zip(&mut cache.layers) {
+        checkpoint()?;
         forward_layer_masked_with_arithmetic(
             config,
             layer,
@@ -725,7 +753,9 @@ pub(crate) fn forward_talker_masked(
         );
     }
 
+    checkpoint()?;
     talker_norm_and_head(config, weights, hidden, seq, logits);
+    checkpoint()
 }
 
 /// One talker layer's seven projection matrices, quantized W8 per-output-channel symmetric.
@@ -1057,6 +1087,37 @@ pub(crate) fn forward_talker_q8_masked(
     logits: &mut [f32],
     mode: QuantLinearMode,
 ) {
+    forward_talker_q8_masked_with_checkpoint(
+        config,
+        weights,
+        quant,
+        rotary,
+        mask,
+        hidden,
+        seq,
+        cache,
+        logits,
+        mode,
+        &|| Ok::<(), std::convert::Infallible>(()),
+    )
+    .unwrap_or_else(|never| match never {})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_talker_q8_masked_with_checkpoint<E>(
+    config: &TalkerConfig,
+    weights: &TalkerWeights<'_>,
+    quant: &[TalkerLayerQuant],
+    rotary: RotaryRows<'_>,
+    mask: AttentionMask<'_>,
+    hidden: &mut [f32],
+    seq: usize,
+    cache: &mut TalkerKvCache,
+    logits: &mut [f32],
+    mode: QuantLinearMode,
+    checkpoint: &dyn Fn() -> Result<(), E>,
+) -> Result<(), E> {
+    checkpoint()?;
     assert_eq!(
         weights.layers.len(),
         TALKER_LAYER_COUNT,
@@ -1094,6 +1155,7 @@ pub(crate) fn forward_talker_q8_masked(
         .zip(&mut cache.layers)
         .enumerate()
     {
+        checkpoint()?;
         forward_layer_q8_masked(
             index,
             config,
@@ -1108,7 +1170,9 @@ pub(crate) fn forward_talker_q8_masked(
         );
     }
 
+    checkpoint()?;
     talker_norm_and_head(config, weights, hidden, seq, logits);
+    checkpoint()
 }
 
 /// One independent decode position for the shared Q8 talker execution.
@@ -1515,6 +1579,37 @@ pub fn project_text_rows(
     fc2_bias: &[f32],
     output: &mut [f32],
 ) {
+    project_text_rows_with_checkpoint(
+        input,
+        rows,
+        input_width,
+        intermediate_width,
+        output_width,
+        fc1_weight,
+        fc1_bias,
+        fc2_weight,
+        fc2_bias,
+        output,
+        &|| Ok::<(), std::convert::Infallible>(()),
+    )
+    .unwrap_or_else(|never| match never {})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_text_rows_with_checkpoint<E>(
+    input: &[f32],
+    rows: usize,
+    input_width: usize,
+    intermediate_width: usize,
+    output_width: usize,
+    fc1_weight: &[f32],
+    fc1_bias: &[f32],
+    fc2_weight: &[f32],
+    fc2_bias: &[f32],
+    output: &mut [f32],
+    checkpoint: &dyn Fn() -> Result<(), E>,
+) -> Result<(), E> {
+    checkpoint()?;
     assert_eq!(
         input.len(),
         rows * input_width,
@@ -1539,21 +1634,29 @@ pub fn project_text_rows(
     );
 
     let mut activated = vec![0.0f32; rows * intermediate_width];
-    f32ref::linear(
-        input,
-        fc1_weight,
-        Some(fc1_bias),
-        rows,
-        input_width,
-        intermediate_width,
-        &mut activated,
-    );
+    // Preserve existing team dispatch for the production 1024-wide second
+    // projection (64 * 1024 reaches its parallelism threshold).
+    const ROWS_PER_CHECKPOINT: usize = 64;
+    for start in (0..rows).step_by(ROWS_PER_CHECKPOINT) {
+        checkpoint()?;
+        let end = (start + ROWS_PER_CHECKPOINT).min(rows);
+        f32ref::linear(
+            &input[start * input_width..end * input_width],
+            fc1_weight,
+            Some(fc1_bias),
+            end - start,
+            input_width,
+            intermediate_width,
+            &mut activated[start * intermediate_width..end * intermediate_width],
+        );
+    }
     if crate::taps::taps_active() {
         crate::taps::tap_emit(&format!(
             "ftts-tapX fc1={:016x}",
             crate::taps::tap_hash_f32(&activated),
         ));
     }
+    checkpoint()?;
     f32ref::silu_in_place(&mut activated);
     if crate::taps::taps_active() {
         crate::taps::tap_emit(&format!(
@@ -1561,21 +1664,26 @@ pub fn project_text_rows(
             crate::taps::tap_hash_f32(&activated),
         ));
     }
-    f32ref::linear(
-        &activated,
-        fc2_weight,
-        Some(fc2_bias),
-        rows,
-        intermediate_width,
-        output_width,
-        output,
-    );
+    for start in (0..rows).step_by(ROWS_PER_CHECKPOINT) {
+        checkpoint()?;
+        let end = (start + ROWS_PER_CHECKPOINT).min(rows);
+        f32ref::linear(
+            &activated[start * intermediate_width..end * intermediate_width],
+            fc2_weight,
+            Some(fc2_bias),
+            end - start,
+            intermediate_width,
+            output_width,
+            &mut output[start * output_width..end * output_width],
+        );
+    }
     if crate::taps::taps_active() {
         crate::taps::tap_emit(&format!(
             "ftts-tapX fc2={:016x}",
             crate::taps::tap_hash_f32(output),
         ));
     }
+    checkpoint()
 }
 
 /// Forms the next-frame talker input from the prior frame's 16 code embeddings and text stream.
@@ -1607,6 +1715,105 @@ pub fn form_frame_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpointed_text_projection_matches_unchunked_reference_across_blocks() {
+        let (input_width, intermediate_width, output_width) = (5, 7, 9);
+        let values = |len: usize, offset: usize| -> Vec<f32> {
+            (0..len)
+                .map(|index| ((index * 7 + offset) % 31) as f32 / 17.0 - 0.75)
+                .collect()
+        };
+        let fc1 = values(input_width * intermediate_width, 1);
+        let bias1 = values(intermediate_width, 2);
+        let fc2 = values(intermediate_width * output_width, 3);
+        let bias2 = values(output_width, 4);
+        for rows in [1, 64, 65, 129] {
+            let input = values(rows * input_width, 5);
+            // Deliberately retain the former unchunked execution, independently of
+            // both public wrappers, so a block-boundary arithmetic change is visible.
+            let mut activated = vec![0.0; rows * intermediate_width];
+            f32ref::linear(
+                &input,
+                &fc1,
+                Some(&bias1),
+                rows,
+                input_width,
+                intermediate_width,
+                &mut activated,
+            );
+            f32ref::silu_in_place(&mut activated);
+            let mut expected = vec![0.0; rows * output_width];
+            f32ref::linear(
+                &activated,
+                &fc2,
+                Some(&bias2),
+                rows,
+                intermediate_width,
+                output_width,
+                &mut expected,
+            );
+            let mut actual = vec![0.0; expected.len()];
+            project_text_rows_with_checkpoint(
+                &input,
+                rows,
+                input_width,
+                intermediate_width,
+                output_width,
+                &fc1,
+                &bias1,
+                &fc2,
+                &bias2,
+                &mut actual,
+                &|| Ok::<(), ()>(()),
+            )
+            .unwrap();
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "projection changed for {rows} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpointed_text_projection_stops_between_row_blocks() {
+        let rows = 129;
+        let input = vec![0.25; rows * 5];
+        let mut output = vec![-999.0; rows * 9];
+        let calls = std::cell::Cell::new(0);
+        let result = project_text_rows_with_checkpoint(
+            &input,
+            rows,
+            5,
+            7,
+            9,
+            &[0.5; 35],
+            &[0.1; 7],
+            &[0.25; 63],
+            &[0.2; 9],
+            &mut output,
+            &|| {
+                let next = calls.get() + 1;
+                calls.set(next);
+                if next == 7 {
+                    Err("interrupted")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err("interrupted"));
+        assert_eq!(calls.get(), 7);
+        assert!(output[..64 * 9].iter().all(|value| *value != -999.0));
+        assert!(output[64 * 9..].iter().all(|value| *value == -999.0));
+    }
 
     /// Norm, query, key/value, output, and MLP buffers for one probe layer.
     type ProbeWeights = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);

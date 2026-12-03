@@ -1058,6 +1058,16 @@ transport backpressure. A blocked callback blocks the session; cancellation must
 remain cooperative. Check every completion's stop reason, including frame caps.
 Resident and talk transports own their connection dispatch and delivery receipts.
 
+Prompt prefill also cooperates with cancellation and the synthesis deadline. The
+native Qwen generator checks between talker layers, including shared voice-batch
+prefix construction, so an interrupted long prompt can stop before its full
+prefill finishes. Singleton, prepared-batch, and live-session admission preserve
+the cancellation or budget error, discard partial request state, and leave the
+engine available for subsequent work. This does not interrupt a matrix operation
+already in progress. Custom generators can implement
+`FrameGenerator::begin_utterance_with_checkpoint` to expose their own bounded
+checkpoints; its default implementation checks around ordinary initialization.
+
 ### Native Qwen text continuations
 
 `ftts_cli::synth::QwenLiveContext` connects a loaded Qwen model to this live scheduler.

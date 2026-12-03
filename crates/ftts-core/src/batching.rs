@@ -631,7 +631,25 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         prepared: &PreparedText,
         start_mode: UtteranceStart,
     ) -> Result<StreamId, EngineError> {
-        self.admit_with_policy(generator, prepared, start_mode, self.admission_policy)
+        self.admit_with_checkpoint(generator, prepared, start_mode, &|| Ok(()))
+    }
+
+    /// Admits a stream with cooperative cancellation and deadline checks during prefill.
+    /// Failed initialization consumes neither a stream slot nor an identifier.
+    pub fn admit_with_checkpoint(
+        &mut self,
+        generator: G,
+        prepared: &PreparedText,
+        start_mode: UtteranceStart,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<StreamId, EngineError> {
+        self.admit_with_policy(
+            generator,
+            prepared,
+            start_mode,
+            self.admission_policy,
+            checkpoint,
+        )
     }
 
     /// Admits within a caller's existing resource reservation, such as a server ticket.
@@ -645,8 +663,26 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         start_mode: UtteranceStart,
         reservation: AdmissionPlan,
     ) -> Result<StreamId, EngineError> {
+        self.admit_reserved_with_checkpoint(
+            generator,
+            prepared,
+            start_mode,
+            reservation,
+            &|| Ok(()),
+        )
+    }
+
+    /// Admits a reserved stream while checking cancellation and deadlines during prefill.
+    pub fn admit_reserved_with_checkpoint(
+        &mut self,
+        generator: G,
+        prepared: &PreparedText,
+        start_mode: UtteranceStart,
+        reservation: AdmissionPlan,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<StreamId, EngineError> {
         let policy = BatchAdmission::reserved_policy(self.admission_policy, reservation)?;
-        self.admit_with_policy(generator, prepared, start_mode, policy)
+        self.admit_with_policy(generator, prepared, start_mode, policy, checkpoint)
     }
 
     pub(super) fn admit_with_policy(
@@ -655,16 +691,17 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         prepared: &PreparedText,
         start_mode: UtteranceStart,
         policy: AdmissionPolicy,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
     ) -> Result<StreamId, EngineError> {
+        checkpoint()?;
         if self.streams.len() >= self.config.max_admitted_streams {
             return Err(EngineError::Busy);
         }
 
         let queued_at = self.ready_queue.is_empty().then(Instant::now);
         let admission = BatchAdmission::new(policy, &generator, prepared, start_mode)?;
-        generator
-            .begin_utterance(prepared, start_mode)
-            .map_err(EngineError::Generation)?;
+        generator.begin_utterance_with_checkpoint(prepared, start_mode, checkpoint)?;
+        checkpoint()?;
 
         let id = StreamId(self.next_stream_id);
         self.next_stream_id += 1;
@@ -1113,11 +1150,19 @@ impl TtsEngine {
                 continue;
             }
             let started = Instant::now();
-            let id = match scheduler.admit_reserved(
+            let checkpoint = || {
+                cancellation.checkpoint()?;
+                if started.elapsed() > self.config.synthesis_stage_budget {
+                    return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
+                }
+                Ok(())
+            };
+            let id = match scheduler.admit_reserved_with_checkpoint(
                 generator,
                 &prepared,
                 UtteranceStart::Fresh,
                 admission.plan,
+                &checkpoint,
             ) {
                 Ok(id) => id,
                 Err(error) => {
@@ -1871,6 +1916,86 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn cancelled_prefill_consumes_neither_scheduler_capacity_nor_stream_id() {
+        use crate::tests::CheckpointGenerator;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let mut scheduler = ContinuousBatchScheduler::new(facade_config(1, 1));
+        let token = CancellationToken::new();
+        let generator = |cancel| CheckpointGenerator {
+            inner: MockGenerator::new(1, 1),
+            cancel,
+            delay: Duration::ZERO,
+            completed: Arc::new(AtomicBool::new(false)),
+        };
+        let error = scheduler
+            .admit_with_checkpoint(
+                generator(Some(token.clone())),
+                &dummy_prepared(),
+                UtteranceStart::Fresh,
+                &|| token.checkpoint(),
+            )
+            .unwrap_err();
+        assert_eq!(error, EngineError::Cancelled);
+        assert!(scheduler.is_empty());
+        let id = scheduler
+            .admit_with_checkpoint(
+                generator(None),
+                &dummy_prepared(),
+                UtteranceStart::Fresh,
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(id, StreamId(1));
+        assert_eq!(scheduler.stream_count(), 1);
+    }
+
+    #[test]
+    fn finite_batch_prefill_cancellation_is_isolated_from_healthy_rows() {
+        use crate::tests::CheckpointGenerator;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let engine = facade_engine(8);
+        let cancelled = CancellationToken::new();
+        let completed = [
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        ];
+        let requests = (0..2)
+            .map(|index| PreparedBatchRequest {
+                prepared: dummy_prepared(),
+                generator: CheckpointGenerator {
+                    inner: MockGenerator::new(index, 1),
+                    cancel: (index == 0).then(|| cancelled.clone()),
+                    delay: Duration::ZERO,
+                    completed: Arc::clone(&completed[index]),
+                },
+                cancellation: if index == 0 {
+                    cancelled.clone()
+                } else {
+                    CancellationToken::new()
+                },
+            })
+            .collect();
+        let mut deliveries = Vec::new();
+        let results = engine
+            .synthesize_prepared_batch_to(requests, facade_config(2, 2), |index, frame| {
+                deliveries.push((index, frame));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(results[0].as_ref().unwrap_err(), &EngineError::Cancelled);
+        assert_eq!(results[1].as_ref().unwrap().generated_frames, 1);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].0, 1);
+        assert!(!completed[0].load(Ordering::Acquire));
+        assert!(completed[1].load(Ordering::Acquire));
     }
 
     fn facade_request(

@@ -11,8 +11,8 @@
 //! views, so an utterance never clones a weight table.
 
 use ftts_core::{
-    CodeFrame, FrameGenerator, FrameStep, GenerationError, PreparedText, PromptGeometry,
-    SynthesisLanguage, UtteranceStart,
+    CodeFrame, EngineError, FrameGenerator, FrameStep, GenerationError, PreparedText,
+    PromptGeometry, SynthesisLanguage, UtteranceStart,
 };
 
 use crate::microdecoder::{
@@ -1142,9 +1142,20 @@ impl<'a> QwenGenerator<'a> {
     }
 
     fn project_text_ids(&self, ids: &[u32]) -> Result<Vec<HiddenState>, GenerationError> {
+        self.project_text_ids_with_checkpoint(ids, &|| Ok(()))
+            .map_err(initialization_error)
+    }
+
+    fn project_text_ids_with_checkpoint(
+        &self,
+        ids: &[u32],
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<Vec<HiddenState>, EngineError> {
+        checkpoint()?;
         let embed_width = self.text.embed_width;
         let mut embedded = Vec::with_capacity(ids.len() * embed_width);
         for &id in ids {
+            checkpoint()?;
             if let Ok(slot) = self.text.gathered.binary_search(&id) {
                 embedded.extend_from_slice(
                     &self.text.table[slot * embed_width..(slot + 1) * embed_width],
@@ -1153,11 +1164,11 @@ impl<'a> QwenGenerator<'a> {
             }
             // Rows gathered after construction (continuation appends) live in the overlay.
             let Ok(slot) = self.overlay_ids.binary_search(&id) else {
-                return Err(GenerationError::new(format!(
+                return Err(EngineError::Generation(GenerationError::new(format!(
                     "text token {id} was not gathered into the compact embedding table; the \
                      utterance id set must cover every id the prompt can reach, or a cold-row \
                      source must be attached for continuation appends"
-                )));
+                ))));
             };
             embedded.extend_from_slice(
                 &self.overlay_rows[slot * embed_width..(slot + 1) * embed_width],
@@ -1178,7 +1189,7 @@ impl<'a> QwenGenerator<'a> {
         let intermediate = self.text.fc1_bias.len();
         let mut projected = vec![0.0_f32; ids.len() * hidden];
         if !ids.is_empty() {
-            talker::project_text_rows(
+            talker::project_text_rows_with_checkpoint(
                 &embedded,
                 ids.len(),
                 embed_width,
@@ -1189,14 +1200,15 @@ impl<'a> QwenGenerator<'a> {
                 self.text.fc2_weight,
                 self.text.fc2_bias,
                 &mut projected,
-            );
+                checkpoint,
+            )?;
         }
         if taps_active() {
             tap_emit(&format!("ftts-tapP p={:016x}", tap_hash_f32(&projected)));
         }
+        checkpoint()?;
         Ok(projected.chunks(hidden).map(<[f32]>::to_vec).collect())
     }
-
     /// Begins an utterance from an externally assembled prefill.
     ///
     /// This is the conformance seam for the exact ladder: the oracle fixtures capture the fully
@@ -1226,7 +1238,18 @@ impl<'a> QwenGenerator<'a> {
     /// Splitting a causal prefill at any row is exact: every query in this segment sees all
     /// cached prefix keys plus only preceding keys in this segment. The model's existing
     /// cached-vs-batched bit-exact gate proves that this execution shape preserves the bytes.
-    fn run_prefill_segment(&mut self, mut hidden: Vec<f32>, seq: usize) -> (Vec<f32>, Vec<f32>) {
+    fn run_prefill_segment(&mut self, hidden: Vec<f32>, seq: usize) -> (Vec<f32>, Vec<f32>) {
+        self.run_prefill_segment_with_checkpoint(hidden, seq, &|| Ok(()))
+            .expect("an unconditional prefill checkpoint cannot fail")
+    }
+
+    fn run_prefill_segment_with_checkpoint(
+        &mut self,
+        mut hidden: Vec<f32>,
+        seq: usize,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
+        checkpoint()?;
         debug_assert!(seq > 0, "a prefill segment cannot be empty");
         let hidden_size = self.talker_config.hidden_size;
         debug_assert_eq!(hidden.len(), seq * hidden_size, "prefill segment shape");
@@ -1243,7 +1266,7 @@ impl<'a> QwenGenerator<'a> {
             sin: &sin,
         };
         match self.int8.as_ref().filter(|route| !route.talker.is_empty()) {
-            Some(route) => talker::forward_talker_q8_masked(
+            Some(route) => talker::forward_talker_q8_masked_with_checkpoint(
                 &self.talker_config,
                 &self.talker_weights,
                 &route.talker,
@@ -1254,8 +1277,9 @@ impl<'a> QwenGenerator<'a> {
                 &mut self.kv,
                 &mut logits,
                 route.mode,
-            ),
-            None => talker::forward_talker_masked(
+                checkpoint,
+            )?,
+            None => talker::forward_talker_masked_with_checkpoint(
                 &self.talker_config,
                 &self.talker_weights,
                 rotary,
@@ -1264,9 +1288,10 @@ impl<'a> QwenGenerator<'a> {
                 seq,
                 &mut self.kv,
                 &mut logits,
-            ),
+                checkpoint,
+            )?,
         }
-        (hidden, logits)
+        Ok((hidden, logits))
     }
 
     fn park_prefill(
@@ -1326,98 +1351,151 @@ impl<'a> QwenGenerator<'a> {
         speaker_independent_prefix_len: usize,
         shared_prefix: Option<&TalkerPromptPrefix>,
     ) -> Result<Option<TalkerPromptPrefix>, GenerationError> {
-        self.timings = GenerationTimings::default();
-        let prefill_started = StageTimer::start();
-        if self.prompt_mode.clone_mode != CloneMode::XVector {
-            return Err(GenerationError::new(
-                "shared cross-voice prefixes require x-vector prompt assembly",
-            ));
-        }
-        if !matches!(mode, UtteranceStart::Fresh) {
-            return Err(GenerationError::new(
-                "shared cross-voice prefixes are only valid for fresh utterances",
-            ));
-        }
-        self.utterance = None;
+        self.begin_xvector_with_shared_prefix_with_checkpoint(
+            target_text,
+            mode,
+            speaker_independent_prefix_len,
+            shared_prefix,
+            &|| Ok(()),
+        )
+        .map_err(initialization_error)
+    }
 
-        let assembly = prompt::assemble_prompt(PromptAssemblyInput {
-            mode: self.prompt_mode,
-            header: self.header.clone(),
-            target_text: target_text.to_vec(),
-            reference_text: None,
-            reference_codec: None,
-            tts_eos: self.tts_eos.clone(),
-            hold_tts_eos: false,
-        })
-        .map_err(generation_error)?;
-        let hidden_size = self.talker_config.hidden_size;
-        let seq = assembly.prefill.len();
-        if speaker_independent_prefix_len == 0
-            || speaker_independent_prefix_len >= seq
-            || speaker_independent_prefix_len > assembly.target_independent_prefix_len
-        {
-            return Err(GenerationError::new(format!(
-                "speaker-independent prefix length {speaker_independent_prefix_len} is invalid \
-                 for a {seq}-position prompt with target-independent boundary {}",
-                assembly.target_independent_prefix_len
+    /// Initializes a shared-prefix voice while observing cancellation and deadlines.
+    ///
+    /// An interrupted prefix or suffix is discarded, and a new shared snapshot is
+    /// returned only after the entire utterance has been initialized successfully.
+    pub fn begin_xvector_with_shared_prefix_with_checkpoint(
+        &mut self,
+        target_text: &[HiddenState],
+        mode: UtteranceStart,
+        speaker_independent_prefix_len: usize,
+        shared_prefix: Option<&TalkerPromptPrefix>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<Option<TalkerPromptPrefix>, EngineError> {
+        if let Err(error) = checkpoint() {
+            self.utterance = None;
+            self.kv.clear();
+            return Err(error);
+        }
+        if self.prompt_mode.clone_mode != CloneMode::XVector {
+            return Err(EngineError::Generation(GenerationError::new(
+                "shared cross-voice prefixes require x-vector prompt assembly",
             )));
         }
-
-        let mut hidden = Vec::with_capacity(seq * hidden_size);
-        for state in &assembly.prefill {
-            if state.len() != hidden_size {
-                return Err(generation_error(PromptError::WidthMismatch {
-                    expected: hidden_size,
-                    actual: state.len(),
-                }));
-            }
-            hidden.extend_from_slice(state);
+        if !matches!(mode, UtteranceStart::Fresh) {
+            return Err(EngineError::Generation(GenerationError::new(
+                "shared cross-voice prefixes are only valid for fresh utterances",
+            )));
         }
-        if taps_active() {
-            tap_emit(&format!("ftts-tapP h={:016x}", tap_hash_f32(&hidden)));
-        }
+        let initialized = (|| {
+            checkpoint()?;
+            self.timings = GenerationTimings::default();
+            let prefill_started = StageTimer::start();
+            self.utterance = None;
 
-        let prefix_values = speaker_independent_prefix_len * hidden_size;
-        let input_hash = tap_hash_f32(&hidden[..prefix_values]);
-        let identity = self.prompt_prefix_identity();
-        let newly_prepared = if let Some(prefix) = shared_prefix {
-            if prefix.positions != speaker_independent_prefix_len
-                || prefix.kv.len() != speaker_independent_prefix_len
-                || prefix.input_hash != input_hash
-                || prefix.identity != identity
+            let assembly = prompt::assemble_prompt(PromptAssemblyInput {
+                mode: self.prompt_mode,
+                header: self.header.clone(),
+                target_text: target_text.to_vec(),
+                reference_text: None,
+                reference_codec: None,
+                tts_eos: self.tts_eos.clone(),
+                hold_tts_eos: false,
+            })
+            .map_err(|error| EngineError::Generation(generation_error(error)))?;
+            let hidden_size = self.talker_config.hidden_size;
+            let seq = assembly.prefill.len();
+            if speaker_independent_prefix_len == 0
+                || speaker_independent_prefix_len >= seq
+                || speaker_independent_prefix_len > assembly.target_independent_prefix_len
             {
-                return Err(GenerationError::new(
-                    "shared cross-voice prefix does not match this prompt, model, or route",
-                ));
+                return Err(EngineError::Generation(GenerationError::new(format!(
+                    "speaker-independent prefix length {speaker_independent_prefix_len} is invalid \
+                     for a {seq}-position prompt with target-independent boundary {}",
+                    assembly.target_independent_prefix_len
+                ))));
             }
-            self.kv = prefix.kv.clone();
-            None
-        } else {
-            self.kv.clear();
-            let _ = self.run_prefill_segment(
-                hidden[..prefix_values].to_vec(),
-                speaker_independent_prefix_len,
-            );
-            let prefix = TalkerPromptPrefix {
-                kv: self.kv.clone(),
-                positions: speaker_independent_prefix_len,
-                input_hash,
-                identity,
-            };
-            Some(prefix)
-        };
 
-        let suffix_seq = seq - speaker_independent_prefix_len;
-        let (suffix_hidden, logits) =
-            self.run_prefill_segment(hidden[prefix_values..].to_vec(), suffix_seq);
-        self.park_prefill(&suffix_hidden, logits, assembly.trailing_text_hidden, seq);
-        self.timings.prefill = prefill_started.elapsed();
-        Ok(newly_prepared)
+            let mut hidden = Vec::with_capacity(seq * hidden_size);
+            for state in &assembly.prefill {
+                checkpoint()?;
+                if state.len() != hidden_size {
+                    return Err(EngineError::Generation(generation_error(
+                        PromptError::WidthMismatch {
+                            expected: hidden_size,
+                            actual: state.len(),
+                        },
+                    )));
+                }
+                hidden.extend_from_slice(state);
+            }
+            if taps_active() {
+                tap_emit(&format!("ftts-tapP h={:016x}", tap_hash_f32(&hidden)));
+            }
+
+            let prefix_values = speaker_independent_prefix_len * hidden_size;
+            let input_hash = tap_hash_f32(&hidden[..prefix_values]);
+            let identity = self.prompt_prefix_identity();
+            let newly_prepared = if let Some(prefix) = shared_prefix {
+                if prefix.positions != speaker_independent_prefix_len
+                    || prefix.kv.len() != speaker_independent_prefix_len
+                    || prefix.input_hash != input_hash
+                    || prefix.identity != identity
+                {
+                    return Err(EngineError::Generation(GenerationError::new(
+                        "shared cross-voice prefix does not match this prompt, model, or route",
+                    )));
+                }
+                checkpoint()?;
+                self.kv = prefix.kv.clone();
+                None
+            } else {
+                self.kv.clear();
+                let _ = self.run_prefill_segment_with_checkpoint(
+                    hidden[..prefix_values].to_vec(),
+                    speaker_independent_prefix_len,
+                    checkpoint,
+                )?;
+                checkpoint()?;
+                let prefix = TalkerPromptPrefix {
+                    kv: self.kv.clone(),
+                    positions: speaker_independent_prefix_len,
+                    input_hash,
+                    identity,
+                };
+                Some(prefix)
+            };
+
+            let suffix_seq = seq - speaker_independent_prefix_len;
+            let (suffix_hidden, logits) = self.run_prefill_segment_with_checkpoint(
+                hidden[prefix_values..].to_vec(),
+                suffix_seq,
+                checkpoint,
+            )?;
+            checkpoint()?;
+            self.park_prefill(&suffix_hidden, logits, assembly.trailing_text_hidden, seq);
+            self.timings.prefill = prefill_started.elapsed();
+            checkpoint()?;
+            Ok(newly_prepared)
+        })();
+        if initialized.is_err() {
+            self.utterance = None;
+            self.kv.clear();
+        }
+        initialized
     }
 }
 
 fn generation_error(error: impl std::fmt::Display) -> GenerationError {
     GenerationError::new(error.to_string())
+}
+
+fn initialization_error(error: EngineError) -> GenerationError {
+    match error {
+        EngineError::Generation(error) => error,
+        other => generation_error(other),
+    }
 }
 
 impl FrameGenerator for QwenGenerator<'_> {
@@ -1472,76 +1550,110 @@ impl FrameGenerator for QwenGenerator<'_> {
         prepared: &PreparedText,
         mode: UtteranceStart,
     ) -> Result<(), GenerationError> {
-        self.timings = GenerationTimings::default();
-        let prefill_started = StageTimer::start();
-        // Direct generator callers also need geometry/wrapper validation before
-        // text projection or mutating any prior utterance. An incomplete ICL
-        // prefix can then be retried with more text or as a finished request.
-        self.prompt_geometry(prepared, mode)?;
-        self.utterance = None;
-        self.mtp_drafter = FrankenMtpDrafter::new();
-        self.mtp_monitor.reset();
+        self.begin_utterance_with_checkpoint(prepared, mode, &|| Ok(()))
+            .map_err(initialization_error)
+    }
 
-        let ids = prompt::extract_prompt_text_ids(
-            &prepared.token_ids,
-            self.reference.as_ref().map(|r| r.wrapped_ids.as_slice()),
-        )
-        .map_err(generation_error)?;
-        let target_text = self.project_text_ids(&ids.target)?;
-        let reference_text = match &ids.reference {
-            Some(reference_ids) => Some(self.project_text_ids(reference_ids)?),
-            None => None,
-        };
-
-        let assembly = prompt::assemble_prompt(PromptAssemblyInput {
-            mode: self.prompt_mode,
-            header: self.header.clone(),
-            target_text,
-            reference_text,
-            reference_codec: self.reference.as_ref().map(|r| r.codec.clone()),
-            tts_eos: self.tts_eos.clone(),
-            hold_tts_eos: matches!(mode, UtteranceStart::Continuation),
-        })
-        .map_err(generation_error)?;
-
-        let hidden_size = self.talker_config.hidden_size;
-        let seq = assembly.prefill.len();
-        if seq == 0 {
-            return Err(GenerationError::new("assembled prompt prefill is empty"));
+    fn begin_utterance_with_checkpoint(
+        &mut self,
+        prepared: &PreparedText,
+        mode: UtteranceStart,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        if let Err(error) = checkpoint() {
+            self.utterance = None;
+            self.kv.clear();
+            return Err(error);
         }
-        let mut hidden = Vec::with_capacity(seq * hidden_size);
-        for state in &assembly.prefill {
-            if state.len() != hidden_size {
-                return Err(generation_error(PromptError::WidthMismatch {
-                    expected: hidden_size,
-                    actual: state.len(),
-                }));
+        // Reject invalid wrappers or incomplete ICL before changing a prior utterance.
+        // Such input can be retried; interrupted partial prefill must instead be discarded.
+        self.prompt_geometry(prepared, mode)
+            .map_err(EngineError::Generation)?;
+        let initialized = (|| {
+            checkpoint()?;
+            self.timings = GenerationTimings::default();
+            let prefill_started = StageTimer::start();
+            self.utterance = None;
+            self.mtp_drafter = FrankenMtpDrafter::new();
+            self.mtp_monitor.reset();
+
+            let ids = prompt::extract_prompt_text_ids(
+                &prepared.token_ids,
+                self.reference.as_ref().map(|r| r.wrapped_ids.as_slice()),
+            )
+            .map_err(|error| EngineError::Generation(generation_error(error)))?;
+            let target_text = self.project_text_ids_with_checkpoint(&ids.target, checkpoint)?;
+            let reference_text = match &ids.reference {
+                Some(reference_ids) => {
+                    Some(self.project_text_ids_with_checkpoint(reference_ids, checkpoint)?)
+                }
+                None => None,
+            };
+            checkpoint()?;
+            let assembly = prompt::assemble_prompt(PromptAssemblyInput {
+                mode: self.prompt_mode,
+                header: self.header.clone(),
+                target_text,
+                reference_text,
+                reference_codec: self.reference.as_ref().map(|r| r.codec.clone()),
+                tts_eos: self.tts_eos.clone(),
+                hold_tts_eos: matches!(mode, UtteranceStart::Continuation),
+            })
+            .map_err(|error| EngineError::Generation(generation_error(error)))?;
+
+            let hidden_size = self.talker_config.hidden_size;
+            let seq = assembly.prefill.len();
+            if seq == 0 {
+                return Err(EngineError::Generation(GenerationError::new(
+                    "assembled prompt prefill is empty",
+                )));
             }
-            hidden.extend_from_slice(state);
-        }
-
-        if taps_active() {
-            tap_emit(&format!("ftts-tapP h={:016x}", tap_hash_f32(&hidden)));
-        }
-        self.run_prefill(hidden, seq, assembly.trailing_text_hidden);
-        if matches!(mode, UtteranceStart::Continuation)
-            && let Some(utterance) = self.utterance.as_mut()
-        {
-            utterance.continuation = true;
-            utterance.text_finished = false;
-            if self.prompt_mode == PromptMode::STREAMING_ICL {
-                // At an admissible start, prefill plus trailing rows equals
-                // header + reference text + target. Geometry reserved one EOS.
-                utterance.icl_append_budget = Some(
-                    ftts_core::admission::MAX_CONTEXT_TOKENS as usize
-                        - seq
-                        - utterance.trailing_text_hidden.len()
-                        - 1,
-                );
+            let mut hidden = Vec::with_capacity(seq * hidden_size);
+            for state in &assembly.prefill {
+                checkpoint()?;
+                if state.len() != hidden_size {
+                    return Err(EngineError::Generation(generation_error(
+                        PromptError::WidthMismatch {
+                            expected: hidden_size,
+                            actual: state.len(),
+                        },
+                    )));
+                }
+                hidden.extend_from_slice(state);
             }
+
+            if taps_active() {
+                tap_emit(&format!("ftts-tapP h={:016x}", tap_hash_f32(&hidden)));
+            }
+            self.kv.clear();
+            let (hidden, logits) =
+                self.run_prefill_segment_with_checkpoint(hidden, seq, checkpoint)?;
+            checkpoint()?;
+            self.park_prefill(&hidden, logits, assembly.trailing_text_hidden, seq);
+            if matches!(mode, UtteranceStart::Continuation)
+                && let Some(utterance) = self.utterance.as_mut()
+            {
+                utterance.continuation = true;
+                utterance.text_finished = false;
+                if self.prompt_mode == PromptMode::STREAMING_ICL {
+                    // At an admissible start, prefill plus trailing rows equals
+                    // header + reference text + target. Geometry reserved one EOS.
+                    utterance.icl_append_budget = Some(
+                        ftts_core::admission::MAX_CONTEXT_TOKENS as usize
+                            - seq
+                            - utterance.trailing_text_hidden.len()
+                            - 1,
+                    );
+                }
+            }
+            self.timings.prefill = prefill_started.elapsed();
+            checkpoint()
+        })();
+        if initialized.is_err() {
+            self.utterance = None;
+            self.kv.clear();
         }
-        self.timings.prefill = prefill_started.elapsed();
-        Ok(())
+        initialized
     }
 
     fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
@@ -2759,6 +2871,277 @@ mod tests {
                 assert_eq!(actual.icl_append_budget, expected.icl_append_budget);
             }
             _ => panic!("{label}: utterance presence differs"),
+        }
+    }
+
+    #[test]
+    fn interrupted_prefill_discards_partial_kv_and_retries_bit_exactly() {
+        microdecoder::set_spec_mtp_override(Some(false));
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let text = prepared(&[1, 2, 1, 3]);
+        for quantized in [false, true] {
+            for icl in [false, true] {
+                let make = || {
+                    let mut generator = shared_batch_generator(
+                        &weights,
+                        &layers,
+                        &residual,
+                        &heads,
+                        &route,
+                        42,
+                        SamplingMode::Production,
+                    );
+                    if !quantized {
+                        generator.int8 = None;
+                    }
+                    if icl {
+                        generator.prompt_mode = PromptMode::STREAMING_ICL;
+                        generator.reference = Some(ReferencePrompt {
+                            wrapped_ids: vec![151_644, 77_091, 198, 1, 2, 151_645, 198],
+                            codec: vec![vec![0.25; HIDDEN]; 3],
+                        });
+                    }
+                    generator
+                };
+                let mode = if icl {
+                    UtteranceStart::Continuation
+                } else {
+                    UtteranceStart::Fresh
+                };
+                let calls = std::cell::Cell::new(0);
+                make()
+                    .begin_utterance_with_checkpoint(&text, mode, &|| {
+                        calls.set(calls.get() + 1);
+                        Ok(())
+                    })
+                    .unwrap();
+                let total = calls.get();
+                assert!(total > TALKER_LAYER_COUNT + 4);
+                // These include the first check, partial-layer KV, the completed
+                // layer stack before its head, and the final check after parking.
+                for stop_at in [
+                    1,
+                    total - TALKER_LAYER_COUNT,
+                    total - TALKER_LAYER_COUNT / 2,
+                    total - 3,
+                    total,
+                ] {
+                    for error in [
+                        EngineError::Cancelled,
+                        EngineError::BudgetExceeded(ftts_core::EngineStage::Synthesis),
+                    ] {
+                        let calls = std::cell::Cell::new(0);
+                        let mut interrupted = make();
+                        let actual = interrupted
+                            .begin_utterance_with_checkpoint(&text, mode, &|| {
+                                let next = calls.get() + 1;
+                                calls.set(next);
+                                if next == stop_at {
+                                    Err(error.clone())
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                            .unwrap_err();
+                        assert_eq!(actual, error);
+                        assert_eq!(calls.get(), stop_at, "no work after interruption");
+                        assert!(interrupted.kv.is_empty(), "all KV layers must be cleared");
+                        assert!(interrupted.utterance.is_none());
+                        assert!(interrupted.next_frame().is_err());
+
+                        interrupted
+                            .begin_utterance_with_checkpoint(&text, mode, &|| Ok(()))
+                            .unwrap();
+                        let mut expected = make();
+                        expected.begin_utterance(&text, mode).unwrap();
+                        assert_shared_batch_state(&interrupted, &expected, "retried prefill");
+                        for frame in 0..3 {
+                            assert_eq!(
+                                interrupted.next_frame().unwrap(),
+                                expected.next_frame().unwrap(),
+                                "Q8={quantized}, ICL={icl}, checkpoint={stop_at}, frame={frame}"
+                            );
+                            assert_shared_batch_state(
+                                &interrupted,
+                                &expected,
+                                "retried frame state",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checked_prefill_preserves_prior_state_on_preflight_input_refusal() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let mut generator = shared_batch_generator(
+            &weights,
+            &layers,
+            &residual,
+            &heads,
+            &route,
+            42,
+            SamplingMode::CanonicalGreedy,
+        );
+        generator
+            .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+            .unwrap();
+        let mut expected = shared_batch_generator(
+            &weights,
+            &layers,
+            &residual,
+            &heads,
+            &route,
+            42,
+            SamplingMode::CanonicalGreedy,
+        );
+        expected
+            .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+            .unwrap();
+        let mut malformed = prepared(&[1, 2]);
+        malformed.token_ids.clear();
+        let error = generator
+            .begin_utterance_with_checkpoint(&malformed, UtteranceStart::Fresh, &|| Ok(()))
+            .unwrap_err();
+        assert!(matches!(error, EngineError::Generation(_)));
+        assert_shared_batch_state(&generator, &expected, "preflight refusal");
+
+        // A cancelled start has different semantics: it must invalidate parked state.
+        assert_eq!(
+            generator.begin_utterance_with_checkpoint(
+                &prepared(&[1, 2]),
+                UtteranceStart::Fresh,
+                &|| Err(EngineError::Cancelled),
+            ),
+            Err(EngineError::Cancelled)
+        );
+        assert!(generator.kv.is_empty());
+        assert!(generator.utterance.is_none());
+    }
+
+    #[test]
+    fn shared_prefix_suffix_cancellation_never_publishes_or_retains_partial_state() {
+        microdecoder::set_spec_mtp_override(Some(false));
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        for quantized in [false, true] {
+            let make = || {
+                let mut generator = shared_batch_generator(
+                    &weights,
+                    &layers,
+                    &residual,
+                    &heads,
+                    &route,
+                    42,
+                    SamplingMode::Production,
+                );
+                if !quantized {
+                    generator.int8 = None;
+                }
+                generator
+            };
+            let projected = make().project_text_ids(&[1, 2]).unwrap();
+            let snapshot = make()
+                .begin_xvector_with_shared_prefix(&projected, UtteranceStart::Fresh, 4, None)
+                .unwrap()
+                .unwrap();
+            let original_prefix_kv = snapshot.kv.clone();
+            for cached in [false, true] {
+                let prefix = cached.then_some(&snapshot);
+                let calls = std::cell::Cell::new(0);
+                make()
+                    .begin_xvector_with_shared_prefix_with_checkpoint(
+                        &projected,
+                        UtteranceStart::Fresh,
+                        4,
+                        prefix,
+                        &|| {
+                            calls.set(calls.get() + 1);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                let total = calls.get();
+                for stop_at in [total - TALKER_LAYER_COUNT / 2, total] {
+                    let mut interrupted = make();
+                    let calls = std::cell::Cell::new(0);
+                    let result = interrupted.begin_xvector_with_shared_prefix_with_checkpoint(
+                        &projected,
+                        UtteranceStart::Fresh,
+                        4,
+                        prefix,
+                        &|| {
+                            let next = calls.get() + 1;
+                            calls.set(next);
+                            if next == stop_at {
+                                Err(EngineError::Cancelled)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    );
+                    let Err(error) = result else {
+                        panic!("cancelled suffix must not return a publishable prefix");
+                    };
+                    assert_eq!(error, EngineError::Cancelled);
+                    assert_eq!(calls.get(), stop_at);
+                    assert!(interrupted.kv.is_empty());
+                    assert!(interrupted.utterance.is_none());
+                    assert_eq!(snapshot.kv, original_prefix_kv, "shared input is immutable");
+
+                    let recovered = interrupted
+                        .begin_xvector_with_shared_prefix_with_checkpoint(
+                            &projected,
+                            UtteranceStart::Fresh,
+                            4,
+                            prefix,
+                            &|| Ok(()),
+                        )
+                        .unwrap();
+                    assert_eq!(recovered.is_some(), !cached);
+                    let mut expected = make();
+                    expected
+                        .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+                        .unwrap();
+                    assert_shared_batch_state(&interrupted, &expected, "shared prefix retry");
+                    for _ in 0..3 {
+                        assert_eq!(
+                            interrupted.next_frame().unwrap(),
+                            expected.next_frame().unwrap()
+                        );
+                    }
+                    assert_shared_batch_state(
+                        &interrupted,
+                        &expected,
+                        "shared prefix retry frames",
+                    );
+                }
+            }
         }
     }
 

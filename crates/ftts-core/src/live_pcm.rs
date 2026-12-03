@@ -168,13 +168,14 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             pending_credit: 0,
             flush: false,
         };
+        let checkpoint = || row.progress.checkpoint(&self.engine.config);
         let id = self.scheduler.admit_with_policy(
             request.generator,
             &request.prepared,
             request.start_mode,
             policy,
+            &checkpoint,
         )?;
-        let checkpoint = || row.progress.checkpoint(&self.engine.config);
         let initialized = checkpoint()
             .and_then(|()| row.packet.begin(&checkpoint))
             .and_then(|()| checkpoint());
@@ -1156,6 +1157,75 @@ mod tests {
         (0..frames)
             .flat_map(|frame| std::iter::repeat_n((base + frame as u32) as f32, SAMPLES_PER_FRAME))
             .collect()
+    }
+
+    #[test]
+    fn live_prefill_cancellation_releases_capacity_without_starting_the_decoder() {
+        use crate::tests::CheckpointGenerator;
+        use std::sync::atomic::AtomicBool;
+
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine
+            .live_pcm_session(BatchSchedulerConfig {
+                max_admitted_streams: 1,
+                ..scheduler_config()
+            })
+            .unwrap();
+        let completed = Arc::new(AtomicBool::new(false));
+        let wrap = |request: LivePcmRequest<Generator, Decoder>, cancel| LivePcmRequest {
+            prepared: request.prepared,
+            generator: CheckpointGenerator {
+                inner: request.generator,
+                cancel,
+                delay: Duration::ZERO,
+                completed: Arc::clone(&completed),
+            },
+            decoder: request.decoder,
+            cancellation: request.cancellation,
+            packet_frames: request.packet_frames,
+            start_mode: request.start_mode,
+        };
+        let cancelled = request(10, 1, 1, UtteranceStart::Fresh, &trace);
+        let token = cancelled.cancellation.clone();
+        assert_eq!(
+            session.admit(wrap(cancelled, Some(token))),
+            Err(EngineError::Cancelled)
+        );
+        assert!(session.is_empty());
+        assert_eq!(session.reserved_memory_bytes(), 0);
+        assert_eq!(trace.decoder_begins.load(Ordering::Relaxed), 0);
+        assert!(!completed.load(Ordering::Acquire));
+
+        let id = session
+            .admit(wrap(request(50, 1, 1, UtteranceStart::Fresh, &trace), None))
+            .unwrap();
+        assert_eq!(id, StreamId(1));
+        let mut audio = Vec::new();
+        let mut done = Vec::new();
+        for _ in 0..4 {
+            done.extend(
+                session
+                    .step(&mut |row, pcm: &[f32], _| {
+                        assert_eq!(row, id);
+                        audio.extend_from_slice(pcm);
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+            if session.is_empty() {
+                break;
+            }
+        }
+        assert!(session.is_empty());
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            done[0].result.as_ref().unwrap().synthesis.generated_frames,
+            1
+        );
+        assert_eq!(audio, expected(50, 1));
+        assert_eq!(trace.decoder_begins.load(Ordering::Relaxed), 1);
+        assert!(completed.load(Ordering::Acquire));
     }
 
     #[test]

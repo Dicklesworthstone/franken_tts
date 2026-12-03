@@ -287,12 +287,31 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         start_mode: UtteranceStart,
         speculation_enabled: bool,
     ) -> Result<StreamId, EngineError> {
+        self.admit_with_checkpoint(
+            generator,
+            prepared,
+            start_mode,
+            speculation_enabled,
+            &|| Ok(()),
+        )
+    }
+
+    /// Admits a stream with cooperative cancellation and deadline checks during prefill.
+    pub fn admit_with_checkpoint(
+        &mut self,
+        generator: G,
+        prepared: &PreparedText,
+        start_mode: UtteranceStart,
+        speculation_enabled: bool,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<StreamId, EngineError> {
         self.admit_with_policy(
             generator,
             prepared,
             start_mode,
             speculation_enabled,
             self.admission_policy,
+            checkpoint,
         )
     }
 
@@ -308,8 +327,36 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         speculation_enabled: bool,
         reservation: AdmissionPlan,
     ) -> Result<StreamId, EngineError> {
+        self.admit_reserved_with_checkpoint(
+            generator,
+            prepared,
+            start_mode,
+            speculation_enabled,
+            reservation,
+            &|| Ok(()),
+        )
+    }
+
+    /// Admits a reserved stream with checkpoints during initialization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_reserved_with_checkpoint(
+        &mut self,
+        generator: G,
+        prepared: &PreparedText,
+        start_mode: UtteranceStart,
+        speculation_enabled: bool,
+        reservation: AdmissionPlan,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<StreamId, EngineError> {
         let policy = BatchAdmission::reserved_policy(self.admission_policy, reservation)?;
-        self.admit_with_policy(generator, prepared, start_mode, speculation_enabled, policy)
+        self.admit_with_policy(
+            generator,
+            prepared,
+            start_mode,
+            speculation_enabled,
+            policy,
+            checkpoint,
+        )
     }
 
     fn admit_with_policy(
@@ -319,7 +366,9 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         start_mode: UtteranceStart,
         speculation_enabled: bool,
         policy: AdmissionPolicy,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
     ) -> Result<StreamId, EngineError> {
+        checkpoint()?;
         if self.streams.len() >= self.config.max_admitted_streams {
             return Err(EngineError::Busy);
         }
@@ -329,9 +378,8 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         let queued_at =
             (!cfg!(target_family = "wasm") && self.ready_queue.is_empty()).then(Instant::now);
         let admission = BatchAdmission::new(policy, &generator, prepared, start_mode)?;
-        generator
-            .begin_utterance(prepared, start_mode)
-            .map_err(EngineError::Generation)?;
+        generator.begin_utterance_with_checkpoint(prepared, start_mode, checkpoint)?;
+        checkpoint()?;
 
         let id = StreamId(self.next_stream_id);
         self.next_stream_id += 1;
@@ -791,6 +839,44 @@ mod tests {
                 Ok(None)
             }
         }
+    }
+
+    #[test]
+    fn interrupted_prefill_leaves_ragged_capacity_and_ids_available() {
+        let mut scheduler = RaggedBatchScheduler::new(BatchSchedulerConfig {
+            max_admitted_streams: 1,
+            ..Default::default()
+        });
+        let calls = std::cell::Cell::new(0);
+        let error = scheduler
+            .admit_with_checkpoint(
+                ConfigurableSpecGenerator::new(1, 2, Vec::new()),
+                &sample_prep(),
+                UtteranceStart::Fresh,
+                false,
+                &|| {
+                    let next = calls.get() + 1;
+                    calls.set(next);
+                    if next == 3 {
+                        Err(EngineError::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error, EngineError::Cancelled);
+        assert_eq!(calls.get(), 3, "the post-prefill checkpoint must run");
+        assert!(scheduler.streams.is_empty());
+        let id = scheduler
+            .admit(
+                ConfigurableSpecGenerator::new(2, 2, Vec::new()),
+                &sample_prep(),
+                UtteranceStart::Fresh,
+                false,
+            )
+            .unwrap();
+        assert_eq!(id, StreamId(1));
     }
 
     #[test]

@@ -2246,6 +2246,32 @@ impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
         Ok(())
     }
 
+    fn begin_utterance_with_checkpoint(
+        &mut self,
+        prepared: &PreparedText,
+        mode: UtteranceStart,
+        checkpoint: &dyn Fn() -> Result<(), ftts_core::EngineError>,
+    ) -> Result<(), ftts_core::EngineError> {
+        let Some(plan) = self.plan else {
+            return self
+                .inner
+                .begin_utterance_with_checkpoint(prepared, mode, checkpoint);
+        };
+        let newly_prepared = self
+            .inner
+            .begin_xvector_with_shared_prefix_with_checkpoint(
+                &plan.projected_target,
+                mode,
+                plan.header_template.speaker_independent_prefix_len(),
+                plan.shared_prefix.get(),
+                checkpoint,
+            )?;
+        if let Some(prefix) = newly_prepared {
+            let _ = plan.shared_prefix.set(prefix);
+        }
+        Ok(())
+    }
+
     fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
         // Keep rolling admission on the model's target-token count: prepared chunks also
         // contain assistant wrappers, which do not add speech or consume trailing rows.

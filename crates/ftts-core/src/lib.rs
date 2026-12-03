@@ -268,10 +268,12 @@ impl SynthesisBudget {
             .synthesis_frame_budget
             .checked_mul(u32::try_from(work_frames.max(1)).unwrap_or(u32::MAX))
             .unwrap_or(Duration::MAX);
-        let (last_progress, interval) = self.last_progress_active.get().map_or(
-            (Duration::ZERO, config.synthesis_stage_budget),
-            |last| (last, frame_interval),
-        );
+        let (last_progress, interval) = self
+            .last_progress_active
+            .get()
+            .map_or((Duration::ZERO, config.synthesis_stage_budget), |last| {
+                (last, frame_interval)
+            });
         if active_elapsed > aggregate || active_elapsed.saturating_sub(last_progress) > interval {
             return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
         }
@@ -820,6 +822,26 @@ pub trait FrameGenerator {
         prepared: &PreparedText,
         mode: UtteranceStart,
     ) -> Result<(), GenerationError>;
+
+    /// Initializes one utterance while observing a caller-owned checkpoint.
+    ///
+    /// Model implementations should checkpoint between bounded prefill stages and
+    /// discard partially initialized state on interruption. Individual kernels remain
+    /// nonpreemptible. The default preserves existing generators and checks before and
+    /// after their synchronous initialization, with cancellation or deadline errors
+    /// taking precedence over a simultaneous model failure.
+    fn begin_utterance_with_checkpoint(
+        &mut self,
+        prepared: &PreparedText,
+        mode: UtteranceStart,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        checkpoint()?;
+        let initialized = self
+            .begin_utterance(prepared, mode)
+            .map_err(EngineError::Generation);
+        checkpoint().and(initialized)
+    }
 
     /// Counts new target-text tokens before admitting a continuation append.
     ///
@@ -1643,9 +1665,9 @@ impl TtsEngine {
         checkpoint(generated_frames, stalled_total)?;
         consumer.begin(&|| checkpoint(generated_frames, stalled_total))?;
         checkpoint(generated_frames, stalled_total)?;
-        frame_generator
-            .begin_utterance(&prepared, mode)
-            .map_err(EngineError::Generation)?;
+        frame_generator.begin_utterance_with_checkpoint(&prepared, mode, &|| {
+            checkpoint(generated_frames, stalled_total)
+        })?;
         while generated_frames < plan.predicted_max_frames {
             checkpoint(generated_frames, stalled_total)?;
             // Apply any text controls that arrived while frames were being generated, so
@@ -2385,7 +2407,10 @@ mod tests {
             .unwrap();
         let packet_work = audio::MAX_CODEC_PACKET_FRAMES;
         let later = Duration::from_secs(41);
-        assert_eq!(budget.check_work(4_096, later, packet_work, &config), Ok(()));
+        assert_eq!(
+            budget.check_work(4_096, later, packet_work, &config),
+            Ok(())
+        );
         assert_eq!(
             budget.check(4_096, later, &config),
             Err(EngineError::BudgetExceeded(EngineStage::Synthesis)),
@@ -2696,6 +2721,172 @@ mod tests {
             self.remaining -= 1;
             Ok(FrameStep::Frame(CodeFrame { codes: vec![0; 16] }))
         }
+    }
+
+    /// Makes bypassing the cooperative initialization hook an explicit test failure.
+    pub(crate) struct CheckpointGenerator<G> {
+        pub(crate) inner: G,
+        pub(crate) cancel: Option<CancellationToken>,
+        pub(crate) delay: Duration,
+        pub(crate) completed: Arc<AtomicBool>,
+    }
+
+    impl<G: FrameGenerator> FrameGenerator for CheckpointGenerator<G> {
+        fn prompt_geometry(
+            &self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<PromptGeometry, GenerationError> {
+            self.inner.prompt_geometry(prepared, mode)
+        }
+
+        fn begin_utterance(
+            &mut self,
+            _prepared: &PreparedText,
+            _mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            panic!("engine bypassed the cooperative prefill hook")
+        }
+
+        fn begin_utterance_with_checkpoint(
+            &mut self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+            checkpoint: &dyn Fn() -> Result<(), EngineError>,
+        ) -> Result<(), EngineError> {
+            checkpoint()?;
+            if let Some(token) = &self.cancel {
+                token.cancel();
+            }
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+            checkpoint()?;
+            self.inner
+                .begin_utterance(prepared, mode)
+                .map_err(EngineError::Generation)?;
+            self.completed.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.inner.append_text(prepared)
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.inner.finish_text()
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            self.inner.next_frame()
+        }
+    }
+
+    #[test]
+    fn cooperative_prefill_preserves_cancellation_and_releases_engine_for_reuse() {
+        let engine = engine_with_budget(Duration::from_secs(5));
+        let cancellation = CancellationToken::new();
+        let completed = Arc::new(AtomicBool::new(false));
+        let mut generator = CheckpointGenerator {
+            inner: ScriptedFrameGenerator::emitting(1),
+            cancel: Some(cancellation.clone()),
+            delay: Duration::ZERO,
+            completed: Arc::clone(&completed),
+        };
+        let observer = RecordingObserver::default();
+        let error = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &cancellation,
+                &observer,
+                None,
+            )
+            .expect_err("cancellation must interrupt initialization");
+        assert_eq!(error, EngineError::Cancelled);
+        assert!(!completed.load(Ordering::Acquire));
+        assert!(
+            !observer
+                .events()
+                .iter()
+                .any(|event| { matches!(event, SynthesisEvent::FrameProgress { .. }) })
+        );
+
+        generator.cancel = None;
+        let result = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &CancellationToken::new(),
+                &RecordingObserver::default(),
+                None,
+            )
+            .expect("cancelled initialization releases engine ownership");
+        assert_eq!(result.generated_frames, 1);
+        assert!(completed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cooperative_prefill_keeps_the_startup_deadline_error() {
+        let engine = engine_with_budget(Duration::from_millis(2));
+        let completed = Arc::new(AtomicBool::new(false));
+        let mut generator = CheckpointGenerator {
+            inner: ScriptedFrameGenerator::emitting(1),
+            cancel: None,
+            delay: Duration::from_millis(10),
+            completed: Arc::clone(&completed),
+        };
+        let error = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &CancellationToken::new(),
+                &RecordingObserver::default(),
+                None,
+            )
+            .expect_err("prefill consumes the startup budget before its first frame");
+        assert_eq!(error, EngineError::BudgetExceeded(EngineStage::Synthesis));
+        assert!(!completed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn default_prefill_postcheck_keeps_cancellation_over_a_model_failure() {
+        struct CancellingFailure(CancellationToken);
+        impl FrameGenerator for CancellingFailure {
+            fn begin_utterance(
+                &mut self,
+                _prepared: &PreparedText,
+                _mode: UtteranceStart,
+            ) -> Result<(), GenerationError> {
+                self.0.cancel();
+                Err(GenerationError::new("simultaneous model failure"))
+            }
+
+            fn append_text(&mut self, _: &PreparedText) -> Result<(), GenerationError> {
+                unreachable!()
+            }
+
+            fn finish_text(&mut self) -> Result<(), GenerationError> {
+                unreachable!()
+            }
+
+            fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+                unreachable!()
+            }
+        }
+        let token = CancellationToken::new();
+        let prepared = TestTextPreparer
+            .prepare("", &NormalizationOptions::default())
+            .unwrap();
+        let error = CancellingFailure(token.clone())
+            .begin_utterance_with_checkpoint(&prepared, UtteranceStart::Fresh, &|| {
+                token.checkpoint()
+            })
+            .unwrap_err();
+        assert_eq!(error, EngineError::Cancelled);
     }
 
     struct GeneratorWithGeometry<G> {
