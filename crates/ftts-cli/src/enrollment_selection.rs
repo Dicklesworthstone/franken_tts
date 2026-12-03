@@ -8,7 +8,10 @@ use ftts_core::transcript::{
     TranscriptIssueCode, TranscriptReport, VerifierResponse, assess_transcription,
 };
 
-use crate::{EnrollArgs, FttsError, diagnostics, enrollment_budget::EnrollmentBudget, reference_source::ReferenceSource};
+use crate::{
+    EnrollArgs, FttsError, diagnostics, enrollment_budget::EnrollmentBudget,
+    reference_source::ReferenceSource,
+};
 
 #[derive(Debug)]
 pub(super) struct RejectedCandidate {
@@ -40,13 +43,9 @@ pub(super) fn select(
         &|| budget.checkpoint(),
         &|| source.verify_unchanged(),
         &mut |clip| {
-            crate::request_enrollment_recognition(
-                args,
-                "",
-                clip.len(),
-                Some(clip),
-                &|| budget.stop_requested(),
-            )
+            crate::request_enrollment_recognition(args, "", clip.len(), Some(clip), &|| {
+                budget.stop_requested()
+            })
         },
     )
 }
@@ -66,13 +65,19 @@ fn select_with(
         .enumerate()
     {
         checkpoint()?;
-        let start = usize::try_from(candidate.start_sample)
-            .map_err(|_| FttsError::Input("reference start is too large for this platform".into()))?;
+        let start = usize::try_from(candidate.start_sample).map_err(|_| {
+            FttsError::Input("reference start is too large for this platform".into())
+        })?;
         let end = usize::try_from(candidate.end_sample)
             .map_err(|_| FttsError::Input("reference end is too large for this platform".into()))?;
-        let clip = pcm.get(start..end).filter(|clip| !clip.is_empty()).ok_or_else(|| {
-            FttsError::Input("selected reference interval is outside the decoded recording".into())
-        })?;
+        let clip = pcm
+            .get(start..end)
+            .filter(|clip| !clip.is_empty())
+            .ok_or_else(|| {
+                FttsError::Input(
+                    "selected reference interval is outside the decoded recording".into(),
+                )
+            })?;
         let speech_samples: usize = diagnostics::voice_activity_regions(clip)
             .into_iter()
             .map(|(start, end)| end - start)
@@ -133,7 +138,9 @@ fn select_with(
     }
     checkpoint()?;
     let assessment = first_assessment.ok_or_else(|| {
-        FttsError::Input("automatic transcription selection needs a ranked reference excerpt".into())
+        FttsError::Input(
+            "automatic transcription selection needs a ranked reference excerpt".into(),
+        )
     })?;
     // The caller's existing mode policy refuses QUALITY or loudly selects QUICK.
     // Preserve the original top signal candidate and discard every rejected text.
@@ -191,7 +198,10 @@ mod tests {
         let mut calls = 0;
         let selection = select_with(&pcm, &candidates, &|| Ok(()), &|| Ok(()), &mut |clip| {
             let candidate = candidates[calls];
-            assert_eq!(clip, &pcm[candidate.start_sample as usize..candidate.end_sample as usize]);
+            assert_eq!(
+                clip,
+                &pcm[candidate.start_sample as usize..candidate.end_sample as usize]
+            );
             calls += 1;
             Ok(if calls == 1 {
                 response("Rejected words must not become the prompt.", 0.1)
@@ -221,7 +231,10 @@ mod tests {
         let mut calls = 0;
         let selection = select_with(&pcm, &candidates, &|| Ok(()), &|| Ok(()), &mut |_| {
             calls += 1;
-            Ok(response("Different rejected words for this candidate.", 0.2))
+            Ok(response(
+                "Different rejected words for this candidate.",
+                0.2,
+            ))
         })
         .unwrap();
         assert_eq!(calls, ReferenceSegment::MAX_CANDIDATES);
@@ -260,7 +273,10 @@ mod tests {
             })
             .unwrap_err();
             assert_eq!(calls, 1, "{failure}");
-            assert_eq!(error.exit_code(), crate::FttsExitCode::EnrollmentQualityRefusal);
+            assert_eq!(
+                error.exit_code(),
+                crate::FttsExitCode::EnrollmentQualityRefusal
+            );
         }
     }
 
@@ -272,7 +288,8 @@ mod tests {
                 let cancellation = CancelState::new();
                 let started = Instant::now();
                 let now = Cell::new(started);
-                let budget = EnrollmentBudget::started_at(Duration::from_secs(1), &cancellation, started);
+                let budget =
+                    EnrollmentBudget::started_at(Duration::from_secs(1), &cancellation, started);
                 let mut calls = 0;
                 let error = select_with(
                     &pcm,
@@ -296,7 +313,11 @@ mod tests {
                 assert_eq!(calls, 1);
                 assert_eq!(
                     error.exit_code(),
-                    if cancelled { crate::FttsExitCode::Cancelled } else { crate::FttsExitCode::BudgetTimeout },
+                    if cancelled {
+                        crate::FttsExitCode::Cancelled
+                    } else {
+                        crate::FttsExitCode::BudgetTimeout
+                    },
                 );
                 assert_eq!(cancellation.was_tripped(), cancelled);
             }

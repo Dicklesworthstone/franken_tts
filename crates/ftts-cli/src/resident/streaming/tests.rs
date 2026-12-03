@@ -9,6 +9,7 @@ fn request() -> WireRequest<'static> {
         language: SynthesisLanguage::French,
         text: "Bonjour.",
         normalize: "verbatim",
+        text_locale: None,
         trace: false,
         speaker: &[0.5],
         seed: 27,

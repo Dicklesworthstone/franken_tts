@@ -79,7 +79,7 @@ fn spawn_wait() -> Duration {
 }
 
 // Packet delivery and arithmetic policy are negotiated before any audio reaches the caller.
-const PROTOCOL: u64 = 9;
+const PROTOCOL: u64 = 10;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 type ResidentModel = Option<(LoadedModel, ftts_core::TtsEngine, (u64, u64))>;
@@ -117,6 +117,8 @@ pub struct WireRequest<'a> {
     pub text: &'a str,
     /// `NormalizeMode::as_str` form; parsed back with [`parse_normalize`].
     pub normalize: &'a str,
+    /// Explicit text locale, independent of the model's target speech language.
+    pub text_locale: Option<&'a str>,
     pub trace: bool,
     pub speaker: &'a [f32],
     pub seed: u64,
@@ -541,6 +543,9 @@ fn request_line(
     if let Some(frames) = streaming::request_packet_frames(packet_frames, finite_cohorts()) {
         header["stream_frames"] = json!(frames);
     }
+    if let Some(locale) = request.text_locale {
+        header["text_locale"] = json!(locale);
+    }
     if !rules.is_empty() {
         header["pronounce"] = Value::Array(
             rules
@@ -794,9 +799,13 @@ fn normalization_from_wire(
             );
         }
     }
-    let options =
-        crate::normalization_for_say(mode, &rules).map_err(|_| "invalid pronunciation options")?;
-    if !rules.is_empty() {
+    let locale = request
+        .get("text_locale")
+        .map(|field| field.as_str().ok_or("invalid text locale"))
+        .transpose()?;
+    let options = crate::normalization_for_text(mode, &rules, locale)
+        .map_err(|_| "invalid normalization options")?;
+    if !rules.is_empty() || locale.is_some() {
         // Check expansion before model hydration, just as the CLI does before connecting.
         crate::preview_normalized_text(text, &options)
             .map_err(|_| "normalized text exceeds request limits")?;
@@ -1404,6 +1413,7 @@ mod tests {
             language: SynthesisLanguage::French,
             text: "AB A é",
             normalize: "locale-aware",
+            text_locale: None,
             trace: false,
             speaker: &[0.5],
             seed: 8,
@@ -1460,6 +1470,78 @@ mod tests {
         let large =
             json!({"normalize":"locale-aware","pronounce":[format!("a={}", "b".repeat(1024))]});
         assert!(normalization_from_wire(&large, &"a".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn resident_locale_round_trip_preserves_original_text_and_icl_reference() {
+        let bundle = ModelBundle {
+            main: PathBuf::from("model/main"),
+            codec: PathBuf::from("model/codec"),
+            canonical_main: None,
+            root: PathBuf::from("model"),
+        };
+        let request = WireRequest {
+            language: SynthesisLanguage::French,
+            text: "Budget 105 and $2.50; GPU.",
+            normalize: "locale-aware",
+            text_locale: Some("en-GB"),
+            trace: true,
+            speaker: &[0.5],
+            seed: 8,
+        };
+        let rules = vec!["GPU=GPU 123".parse().unwrap()];
+        let line = request_line(
+            &bundle,
+            &request,
+            &rules,
+            Some(("Reference 105 and $2.50", &[0; 16])),
+            Some(1),
+            "token",
+        )
+        .unwrap();
+        let wire: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(wire["text"], request.text);
+        assert_eq!(wire["text_locale"], "en-GB");
+        assert_eq!(wire["language"], "french");
+        assert_eq!(wire["icl"]["transcript"], "Reference 105 and $2.50");
+        let options = normalization_from_wire(&wire, request.text).unwrap();
+        assert_eq!(
+            options,
+            crate::normalization_for_text(NormalizationMode::LocaleAware, &rules, Some("en-GB"))
+                .unwrap()
+        );
+        assert_eq!(
+            crate::preview_normalized_text(request.text, &options).unwrap(),
+            "Budget one hundred and five and two dollars and fifty cents; GPU 123."
+        );
+    }
+
+    #[test]
+    fn resident_refuses_invalid_locale_or_expansion_before_hydration() {
+        for locale in [
+            json!(null),
+            json!(5),
+            json!({}),
+            json!("en"),
+            json!("fr-FR"),
+        ] {
+            assert!(
+                normalization_from_wire(
+                    &json!({"normalize": "locale-aware", "text_locale": locale}),
+                    "105"
+                )
+                .is_err()
+            );
+        }
+        for mode in ["verbatim", "conservative"] {
+            assert!(
+                normalization_from_wire(&json!({"normalize": mode, "text_locale": "en-US"}), "105")
+                    .is_err()
+            );
+        }
+        let wire = json!({"normalize": "locale-aware", "text_locale": "en-GB"});
+        // Input fits the request budget; the spoken form does not.
+        assert!(normalization_from_wire(&wire, &"999999999999 ".repeat(10_000)).is_err());
     }
 
     #[test]
@@ -1559,6 +1641,7 @@ mod tests {
             language: SynthesisLanguage::French,
             text: "Hello.",
             normalize: "verbatim",
+            text_locale: None,
             trace: false,
             speaker: &speaker,
             seed: 5,

@@ -542,6 +542,11 @@ struct SayArgs {
     #[arg(long, value_name = "SURFACE=SPOKEN")]
     pronounce: Vec<PronunciationOverride>,
 
+    /// Expand written numbers and currency amounts using this explicit text locale.
+    /// Requires --normalize locale-aware; independent of the target --language.
+    #[arg(long, value_name = "LOCALE", value_parser = ["en-US", "en-GB"], ignore_case = true)]
+    text_locale: Option<String>,
+
     /// Text to synthesize. Use `-` to read UTF-8 text from stdin.
     #[arg(value_name = "TEXT")]
     text: Option<String>,
@@ -614,6 +619,11 @@ struct MakeVideoArgs {
     /// Requires --normalize locale-aware and cannot be used with existing --audio.
     #[arg(long, value_name = "SURFACE=SPOKEN", conflicts_with = "audio")]
     pronounce: Vec<PronunciationOverride>,
+
+    /// Locale for number and currency expansion in synthesized text.
+    /// Requires --normalize locale-aware and cannot be used with existing --audio.
+    #[arg(long, value_name = "LOCALE", value_parser = ["en-US", "en-GB"], ignore_case = true, conflicts_with = "audio")]
+    text_locale: Option<String>,
 
     /// Text to synthesize. Use `-` to read UTF-8 text from stdin.
     #[arg(value_name = "TEXT")]
@@ -1424,11 +1434,34 @@ fn normalization_for_say(
     mode: NormalizationMode,
     rules: &[PronunciationOverride],
 ) -> Result<NormalizationOptions, FttsError> {
+    normalization_for_text(mode, rules, None)
+}
+
+fn normalization_for_text(
+    mode: NormalizationMode,
+    rules: &[PronunciationOverride],
+    locale: Option<&str>,
+) -> Result<NormalizationOptions, FttsError> {
+    validate_pronunciation_mode(mode, rules)?;
+    if locale.is_some() && mode != NormalizationMode::LocaleAware {
+        return Err(FttsError::Usage(
+            "--text-locale requires --normalize locale-aware".to_owned(),
+        ));
+    }
+    let locale = locale
+        .map(|locale| {
+            ["en-US", "en-GB"]
+                .into_iter()
+                .find(|supported| supported.eq_ignore_ascii_case(locale))
+                .map(str::to_owned)
+                .ok_or_else(|| FttsError::Usage("--text-locale expects en-US or en-GB".to_owned()))
+        })
+        .transpose()?;
     let mut options = NormalizationOptions {
         mode,
+        locale,
         ..NormalizationOptions::default()
     };
-    validate_pronunciation_mode(mode, rules)?;
     if rules.is_empty() {
         return Ok(options);
     }
@@ -1522,17 +1555,19 @@ fn dispatch(
     capabilities: IoCapabilities,
 ) -> Result<(), FttsError> {
     let pronunciation_rules = match &cli.command {
-        Command::Say(args) => Some(args.pronounce.as_slice()),
-        Command::MakeVideo(args) => Some(args.pronounce.as_slice()),
-        Command::Talk(args) => Some(args.pronounce.as_slice()),
+        Command::MakeVideo(args) => Some((args.pronounce.as_slice(), args.text_locale.as_deref())),
+        Command::Talk(args) => Some((args.pronounce.as_slice(), None)),
+        // Say validates inside its run wrapper, before input/model/output access,
+        // so a refusal still emits the promised run_error event on stderr.
         _ => None,
     };
-    if let Some(rules) = pronunciation_rules {
+    if let Some((rules, locale)) = pronunciation_rules {
         // Missing or incompatible normalization is still a usage error, before
         // reading text, resolving a video label/model, or opening output artifacts.
-        validate_pronunciation_mode(
+        normalization_for_text(
             cli.normalize.unwrap_or(NormalizeMode::Verbatim).into(),
             rules,
+            locale,
         )?;
     }
     match &cli.command {
@@ -2591,6 +2626,7 @@ fn run_make_video(
             chunk_characters: None,
             language: args.language,
             pronounce: args.pronounce.clone(),
+            text_locale: args.text_locale.clone(),
             text: args.text.clone(),
             output_positional: None,
             file: args.file.clone(),
@@ -2792,7 +2828,11 @@ fn run_say_events(
         return document::run(cli, args, environment, stdin, run, output, emit);
     }
     let settings = EffectiveSettings::resolve(cli, environment)?;
-    let normalization = normalization_for_say(settings.normalize.into(), &args.pronounce)?;
+    let normalization = normalization_for_text(
+        settings.normalize.into(),
+        &args.pronounce,
+        args.text_locale.as_deref(),
+    )?;
 
     // Refuse contradictory format requests before reading text, resolving a model,
     // or creating an output. An omitted format follows the file extension.
@@ -3024,6 +3064,7 @@ fn run_say_events(
                 language: request.language,
                 text: &request.text,
                 normalize: settings.normalize.as_str(),
+                text_locale: request.normalization_options.locale.as_deref(),
                 trace: request.trace_normalization,
                 speaker: voice_conditioning.embedding(),
                 seed,
@@ -4395,7 +4436,8 @@ fn run_enroll_with_cancellation(
     let selected = enrollment_segments(args, &raw_pcm);
     checkpoint()?;
     let mut candidates = selected?;
-    let selected_transcription = if args.select_segment && args.transcribe && !candidates.is_empty() {
+    let selected_transcription = if args.select_segment && args.transcribe && !candidates.is_empty()
+    {
         let selection = enrollment_selection::select(args, &raw_pcm, &candidates, &source, &budget);
         checkpoint()?;
         let selection = selection?;
@@ -5686,6 +5728,7 @@ fn run_voices(
         chunk_characters: None,
         language: SynthesisLanguage::English,
         pronounce: Vec::new(),
+        text_locale: None,
         text: Some(PREVIEW_SENTENCE.to_owned()),
         output_positional: None,
         file: None,
@@ -6920,7 +6963,7 @@ mod tests {
     // updating this snapshot. The snapshot exists to make CLI-surface changes deliberate rather
     // than accidental, so it is re-baselined only alongside a real, intended command — never
     // widened to stop failing.
-    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,batch,prepare-telephony,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=document,chunk-chars,language,pronounce,file,model,voice,output,stream,format,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
+    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,batch,prepare-telephony,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=document,chunk-chars,language,pronounce,text-locale,file,model,voice,output,stream,format,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
 
     #[test]
     fn clap_surface_matches_snapshot() {
@@ -6976,6 +7019,7 @@ mod tests {
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
+                text_locale: None,
                 output_positional: None,
                 text: Some(expected.clone()),
                 file: None,
@@ -6997,6 +7041,7 @@ mod tests {
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
+                text_locale: None,
                 output_positional: None,
                 text: None,
                 file: Some(root),
@@ -7018,6 +7063,7 @@ mod tests {
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
+                text_locale: None,
                 output_positional: None,
                 text: Some("-".to_owned()),
                 file: None,
@@ -7979,6 +8025,7 @@ mod tests {
             chunk_characters: None,
             language: SynthesisLanguage::English,
             pronounce: Vec::new(),
+            text_locale: None,
             text: Some("checked text".to_owned()),
             output_positional: None,
             file: None,
@@ -9398,7 +9445,6 @@ mod tests {
         assert!(matches!(error, FttsError::Cancelled(_)));
     }
 
-
     #[cfg(unix)]
     #[test]
     fn automatic_enrollment_recognition_retries_bind_the_chosen_pcm_and_keep_explicit_rank_exact() {
@@ -9441,10 +9487,18 @@ mod tests {
             let source_bytes = ftts_core::audio::encode_reference_wav(&pcm, 24_000).unwrap();
             fs::write(&recording, &source_bytes).unwrap();
             let model = dir.join("model.safetensors");
-            fs::write(&model, b"selection must finish before native weights can load").unwrap();
+            fs::write(
+                &model,
+                b"selection must finish before native weights can load",
+            )
+            .unwrap();
             let codec_directory = dir.join("speech_tokenizer");
             fs::create_dir(&codec_directory).unwrap();
-            fs::write(codec_directory.join("model.safetensors"), b"unused codec fixture").unwrap();
+            fs::write(
+                codec_directory.join("model.safetensors"),
+                b"unused codec fixture",
+            )
+            .unwrap();
             let output = dir.join("existing.ftvoice");
             fs::write(&output, b"original voice").unwrap();
             let verifier = dir.join("recognize");
@@ -9458,9 +9512,20 @@ mod tests {
             .unwrap();
             fs::set_permissions(&verifier, fs::Permissions::from_mode(0o700)).unwrap();
             let mut argv = vec![
-                "ftts", "enroll", recording.to_str().unwrap(), "--model", model.to_str().unwrap(),
-                "-o", output.to_str().unwrap(), "--mode", mode, "--overwrite", "--consent-attest",
-                "--transcribe", "--transcript-verifier", verifier.to_str().unwrap(),
+                "ftts",
+                "enroll",
+                recording.to_str().unwrap(),
+                "--model",
+                model.to_str().unwrap(),
+                "-o",
+                output.to_str().unwrap(),
+                "--mode",
+                mode,
+                "--overwrite",
+                "--consent-attest",
+                "--transcribe",
+                "--transcript-verifier",
+                verifier.to_str().unwrap(),
             ];
             if explicit_rank {
                 argv.extend(["--segment-rank", "2"]);
@@ -9482,30 +9547,56 @@ mod tests {
             )
             .expect_err("fake model cannot complete enrollment");
             let log = String::from_utf8(log).unwrap();
-            let attempts = if explicit_rank { 1 } else if accept_second { 2 } else { candidates.len() };
+            let attempts = if explicit_rank {
+                1
+            } else if accept_second {
+                2
+            } else {
+                candidates.len()
+            };
             assert_eq!(
-                fs::read_to_string(verifier.with_extension("count")).unwrap().trim(),
+                fs::read_to_string(verifier.with_extension("count"))
+                    .unwrap()
+                    .trim(),
                 attempts.to_string(),
             );
             let selected = candidates[usize::from(explicit_rank || accept_second)];
-            assert!(log.contains(&format!(
-                "selected reference excerpt {:.2}–{:.2} s",
-                selected.start_sample as f64 / rate as f64,
-                selected.end_sample as f64 / rate as f64,
-            )), "{log}");
+            assert!(
+                log.contains(&format!(
+                    "selected reference excerpt {:.2}–{:.2} s",
+                    selected.start_sample as f64 / rate as f64,
+                    selected.end_sample as f64 / rate as f64,
+                )),
+                "{log}"
+            );
             assert!(!log.contains(accepted_text.trim()));
             assert!(!log.contains(rejected_text));
             if accept_second {
                 assert!(log.contains("using recognition-backed reference rank 2"));
-                assert!(log.contains("rejected higher-ranked excerpts are not part of this voice recipe"));
-                assert!(log.contains("reference transcript supplied by the selected speech recognizer"));
+                assert!(
+                    log.contains(
+                        "rejected higher-ranked excerpts are not part of this voice recipe"
+                    )
+                );
+                assert!(
+                    log.contains("reference transcript supplied by the selected speech recognizer")
+                );
                 assert!(!log.contains("QUICK mode"));
-                assert!(!matches!(error, FttsError::EnrollmentQualityRefusal(_)), "{error}");
+                assert!(
+                    !matches!(error, FttsError::EnrollmentQualityRefusal(_)),
+                    "{error}"
+                );
             } else if mode == "auto" {
                 assert!(log.contains("QUICK mode"));
-                assert!(!matches!(error, FttsError::EnrollmentQualityRefusal(_)), "{error}");
+                assert!(
+                    !matches!(error, FttsError::EnrollmentQualityRefusal(_)),
+                    "{error}"
+                );
             } else {
-                assert!(matches!(error, FttsError::EnrollmentQualityRefusal(_)), "{error}");
+                assert!(
+                    matches!(error, FttsError::EnrollmentQualityRefusal(_)),
+                    "{error}"
+                );
             }
             for attempt in 1..=attempts {
                 let request: VerifierRequest = serde_json::from_slice(
@@ -9519,7 +9610,9 @@ mod tests {
                 assert_eq!(observed, expected);
                 assert_eq!(
                     ftts_artifacts::sha256::hex_digest(&fs::read(&observed_path).unwrap()),
-                    ftts_artifacts::sha256::hex_digest(&ftts_core::audio::encode_reference_wav(expected, 24_000).unwrap()),
+                    ftts_artifacts::sha256::hex_digest(
+                        &ftts_core::audio::encode_reference_wav(expected, 24_000).unwrap()
+                    ),
                 );
                 assert_eq!(request.sample_count, expected.len() as u64);
                 assert!(request.transcript.is_empty());
@@ -9533,20 +9626,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn automatic_enrollment_stops_operational_failures_and_source_changes_during_rejected_content() {
+    fn automatic_enrollment_stops_operational_failures_and_source_changes_during_rejected_content()
+    {
         use std::os::unix::fs::PermissionsExt;
 
         let rate = ftts_core::audio::SAMPLE_RATE_HZ as usize;
         let pcm: Vec<f32> = (0..24 * rate)
-            .map(|i| if i % rate < rate * 2 / 3 { (i as f32 * 0.04).sin() * 0.3 } else { 0.0 })
+            .map(|i| {
+                if i % rate < rate * 2 / 3 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
             .collect();
         assert!(segments::ranked(&pcm).len() >= 2);
         for change_source in [false, true] {
             let dir = voice_writer_test_dir("automatic-selection-integrity");
             let recording = dir.join("reference.wav");
-            fs::write(&recording, ftts_core::audio::encode_reference_wav(&pcm, 24_000).unwrap()).unwrap();
+            fs::write(
+                &recording,
+                ftts_core::audio::encode_reference_wav(&pcm, 24_000).unwrap(),
+            )
+            .unwrap();
             let model = dir.join("model.safetensors");
-            fs::write(&model, b"must not load after failed recognition or changed source").unwrap();
+            fs::write(
+                &model,
+                b"must not load after failed recognition or changed source",
+            )
+            .unwrap();
             let output = dir.join("existing.ftvoice");
             fs::write(&output, b"original voice").unwrap();
             let verifier = dir.join("recognize");
@@ -9560,18 +9668,48 @@ mod tests {
             )).unwrap();
             fs::set_permissions(&verifier, fs::Permissions::from_mode(0o700)).unwrap();
             let Command::Enroll(args) = Cli::parse_from([
-                "ftts", "enroll", recording.to_str().unwrap(), "--model", model.to_str().unwrap(),
-                "-o", output.to_str().unwrap(), "--overwrite", "--consent-attest", "--select-segment",
-                "--transcribe", "--transcript-verifier", verifier.to_str().unwrap(),
-            ]).command else { unreachable!() };
+                "ftts",
+                "enroll",
+                recording.to_str().unwrap(),
+                "--model",
+                model.to_str().unwrap(),
+                "-o",
+                output.to_str().unwrap(),
+                "--overwrite",
+                "--consent-attest",
+                "--select-segment",
+                "--transcribe",
+                "--transcript-verifier",
+                verifier.to_str().unwrap(),
+            ])
+            .command
+            else {
+                unreachable!()
+            };
             let mut log = Vec::new();
             let error = run_enroll_with_cancellation(
-                &args, VoicePackProfile::Private, &Environment::default(), &mut io::empty(),
-                &mut log, IoCapabilities::default(), &CancelState::new(),
-            ).unwrap_err();
-            assert_eq!(fs::read_to_string(verifier.with_extension("calls")).unwrap(), "called\n");
+                &args,
+                VoicePackProfile::Private,
+                &Environment::default(),
+                &mut io::empty(),
+                &mut log,
+                IoCapabilities::default(),
+                &CancelState::new(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                fs::read_to_string(verifier.with_extension("calls")).unwrap(),
+                "called\n"
+            );
             assert!(!String::from_utf8(log).unwrap().contains("QUICK mode"));
-            assert!(error.to_string().contains(if change_source { "changed during enrollment" } else { "invalid verifier JSON" }), "{error}");
+            assert!(
+                error.to_string().contains(if change_source {
+                    "changed during enrollment"
+                } else {
+                    "invalid verifier JSON"
+                }),
+                "{error}"
+            );
             assert_eq!(fs::read(output).unwrap(), b"original voice");
             assert!(!dir.join("existing.ftvoice.bak").exists());
         }

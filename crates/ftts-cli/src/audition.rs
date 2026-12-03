@@ -1730,7 +1730,8 @@ fn require_report_schema(report: &mut Value, minimum: u64) {
 }
 
 fn probe_description(request: &SynthesisRequest, seed: u64) -> Value {
-    let default_probe = request.text == PROBE_TEXT && request.language == SynthesisLanguage::English;
+    let default_probe =
+        request.text == PROBE_TEXT && request.language == SynthesisLanguage::English;
     let id = if default_probe {
         PROBE_ID.to_owned()
     } else {
@@ -1738,9 +1739,13 @@ fn probe_description(request: &SynthesisRequest, seed: u64) -> Value {
         // separate a fixed vocabulary of policy fields from the terminal text.
         let identity = format!(
             "ftts-reference-audition-v1\0verbatim\0{}\0{}",
-            request.language.as_str(), request.text
+            request.language.as_str(),
+            request.text
         );
-        format!("custom-reference-audition-v1-{}", sha256::hex_digest(identity.as_bytes()))
+        format!(
+            "custom-reference-audition-v1-{}",
+            sha256::hex_digest(identity.as_bytes())
+        )
     };
     let mut probe = json!({
         "id": id,
@@ -1954,15 +1959,21 @@ mod tests {
     fn custom_probe_language_is_independent_of_reference_language_and_normalization() {
         let text = "朝の光が部屋いっぱいに広がりました。次の文を読んでください。";
         let args = parse_args(&[
-            "--probe-text", text,
-            "--probe-language", "ja",
-            "--reference-language", "french",
+            "--probe-text",
+            text,
+            "--probe-language",
+            "ja",
+            "--reference-language",
+            "french",
         ]);
         args.validate().unwrap();
         let request = args.probe_request();
         assert_eq!(request.text, text);
         assert_eq!(request.language, SynthesisLanguage::Japanese);
-        assert_eq!(request.normalization_options, NormalizationOptions::default());
+        assert_eq!(
+            request.normalization_options,
+            NormalizationOptions::default()
+        );
         let mut report = completion_report(&[], VoiceProfile::Private, 17, &request, false, vec![]);
         add_baseline_comparison(&mut report, &[(1, 2)]);
         add_identity_comparison(&mut report, vec![(2, 0.8)], None);
@@ -1973,18 +1984,27 @@ mod tests {
         assert_eq!(report["probe"]["language"], "japanese");
         assert_eq!(report["probe"]["normalization"], "verbatim");
         assert_eq!(report["reference_language"], "french");
-        assert_eq!(report["probe"]["text_sha256"], sha256::hex_digest(text.as_bytes()));
+        assert_eq!(
+            report["probe"]["text_sha256"],
+            sha256::hex_digest(text.as_bytes())
+        );
         assert_eq!(report["whole_recording_baselines"][0]["candidate"], 2);
-        assert_eq!(report["identity_comparison"]["ranked_candidates"][0]["candidate"], 2);
+        assert_eq!(
+            report["identity_comparison"]["ranked_candidates"][0]["candidate"],
+            2
+        );
     }
 
     #[test]
     fn probe_identity_binds_text_and_language_and_preserves_the_default_comparison() {
         let original = default_probe();
-        assert_eq!(probe_description(&original, 17), json!({
-            "id": PROBE_ID, "text": PROBE_TEXT, "language": "english",
-            "normalization": "verbatim", "seed": 17,
-        }));
+        assert_eq!(
+            probe_description(&original, 17),
+            json!({
+                "id": PROBE_ID, "text": PROBE_TEXT, "language": "english",
+                "normalization": "verbatim", "seed": 17,
+            })
+        );
         let text = "Please say this name clearly.";
         let custom = parse_args(&["--probe-text", text]).probe_request();
         let described = probe_description(&custom, 17);
@@ -2021,7 +2041,9 @@ mod tests {
             assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         }
         let boundary = "é".repeat(MAX_PROBE_TEXT_BYTES / 2);
-        parse_args(&["--probe-text", &boundary]).validate_probe().unwrap();
+        parse_args(&["--probe-text", &boundary])
+            .validate_probe()
+            .unwrap();
     }
 
     fn recognized(text: &str) -> VerifierResponse {
@@ -2564,7 +2586,14 @@ mod tests {
 
     #[test]
     fn quality_reports_preserve_scoring_and_controls_without_claiming_listening_quality() {
-        let mut report = completion_report(&[], VoiceProfile::Private, 17, &default_probe(), false, vec![]);
+        let mut report = completion_report(
+            &[],
+            VoiceProfile::Private,
+            17,
+            &default_probe(),
+            false,
+            vec![],
+        );
         add_baseline_comparison(&mut report, &[(1, 2)]);
         add_identity_comparison(&mut report, vec![(2, 0.8)], None);
         add_quality_metadata(&mut report, Some("french".into()));
@@ -2705,7 +2734,14 @@ mod tests {
     #[test]
     fn baseline_manifest_links_controls_and_names_the_shared_scoring_target() {
         for scored in [false, true] {
-            let mut report = completion_report(&[], VoiceProfile::Private, 19, &default_probe(), false, vec![]);
+            let mut report = completion_report(
+                &[],
+                VoiceProfile::Private,
+                19,
+                &default_probe(),
+                false,
+                vec![],
+            );
             add_baseline_comparison(&mut report, &[(1, 1), (2, 5)]);
             if scored {
                 add_identity_comparison(&mut report, vec![(1, 0.75), (2, 0.5), (5, 0.6)], None);
@@ -2962,7 +2998,14 @@ mod tests {
             assert_eq!(saved.embedding[0], 0.01 * id as f32);
             sources.push(source);
         }
-        let report = completion_report(&sources, VoiceProfile::Private, 17, &default_probe(), false, entries);
+        let report = completion_report(
+            &sources,
+            VoiceProfile::Private,
+            17,
+            &default_probe(),
+            false,
+            entries,
+        );
         assert_eq!(report["schema_version"], 2);
         assert_eq!(report["candidate_order"], "source_input_order");
         assert!(report.get("source_audio_sha256").is_none());
@@ -3061,7 +3104,14 @@ mod tests {
             embedding: vec![1.0],
         };
         for controls in [false, true] {
-            let mut report = completion_report(&[], VoiceProfile::Private, 19, &default_probe(), true, vec![]);
+            let mut report = completion_report(
+                &[],
+                VoiceProfile::Private,
+                19,
+                &default_probe(),
+                true,
+                vec![],
+            );
             if controls {
                 add_baseline_comparison(&mut report, &[(1, 3)]);
             }
@@ -3105,7 +3155,14 @@ mod tests {
         );
         assert_eq!(
             report,
-            completion_report(&sources, VoiceProfile::Private, 17, &default_probe(), false, vec![entry],)
+            completion_report(
+                &sources,
+                VoiceProfile::Private,
+                17,
+                &default_probe(),
+                false,
+                vec![entry],
+            )
         );
         assert_eq!(report["schema_version"], 1);
         assert_eq!(report["source_audio_sha256"], "a".repeat(64));

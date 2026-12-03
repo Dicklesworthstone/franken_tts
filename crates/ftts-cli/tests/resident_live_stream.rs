@@ -653,6 +653,114 @@ fn finite_cohort_file_requests_deliver_exact_pcm_and_preserve_a_capped_result() 
 }
 
 #[test]
+fn finite_resident_preserves_text_locale_and_independent_target_language() {
+    let Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    } = register_fixture_with_batch("finite-text-locale", "fast", 2);
+    let wav = root.join("locale.wav");
+    let source = "Invoice 101 costs $1.05 at 2.5%.";
+    let expected =
+        "Invoice one hundred and one costs one dollar and five cents at two point five percent.";
+    let server = thread::spawn(move || {
+        let (mut stream, request) = receive_request(listener);
+        assert_eq!(request["token"], TOKEN);
+        assert_eq!(request["text"], source, "the daemon owns normalization");
+        assert_eq!(request["text_locale"], "en-GB");
+        assert_eq!(request["language"], "french");
+        assert_eq!(request["normalize"], "locale-aware");
+        assert_eq!(request["batch_max"], 2);
+        assert_eq!(request["max_streams"], 1);
+        assert!(request.get("stream_frames").is_none());
+        write_line(
+            &mut stream,
+            json!({
+                "ok": true, "language": "french", "math_mode": "fast", "frames": 1,
+                "samples": SAMPLES_PER_FRAME, "stop_reason": "end_of_speech",
+                "frame_limit": 32, "prepared_token_count": 19, "ttfa_ms": 0,
+            }),
+        );
+        stream
+            .write_all(&1.0_f32.to_le_bytes().repeat(SAMPLES_PER_FRAME))
+            .unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args([
+            "--math-mode",
+            "fast",
+            "--normalize",
+            "locale-aware",
+            "say",
+            "--robot",
+            "--language",
+            "french",
+            "--text-locale",
+            "en-GB",
+            "--output",
+        ])
+        .arg(&wav)
+        .arg("--model")
+        .arg(&model)
+        .arg("--voice")
+        .arg(&voice)
+        .arg(source)
+        .env("FTTS_RESIDENT_DIR", &state)
+        .env("FTTS_RESIDENT_BATCH_MAX", "2")
+        .env("FTTS_RESIDENT_MAX_STREAMS", "1")
+        .env_remove("FTTS_RESIDENT_MAX_CONNECTIONS")
+        .env_remove("FTTS_RESIDENT_QUEUE_MS")
+        .env_remove("FTTS_RESIDENT_QUEUE_TIMEOUT_SECS")
+        .env_remove("FTTS_CANONICAL_NORM")
+        .env_remove("FTTS_MATH_MODE")
+        .env_remove("FTTS_MEMORY_BUDGET_MB")
+        .env_remove("FTTS_MAX_FRAMES")
+        .env("FTTS_NO_RESIDENT", "0")
+        .env("FTTS_TRIM_TAIL", "0")
+        .env("FTTS_RESIDENT_SPAWN_WAIT_SECS", "1")
+        .env("FTTS_RESIDENT_CLIENT_TIMEOUT_SECS", "10")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    server
+        .join()
+        .unwrap_or_else(|_| panic!("locale resident exchange failed: {stderr}"));
+    assert!(output.status.success(), "{stderr}");
+    let bytes = fs::read(&wav).unwrap();
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(bytes.len(), 44 + SAMPLES_PER_FRAME * 2);
+    assert_eq!(
+        &bytes[44..],
+        i16::MAX.to_le_bytes().repeat(SAMPLES_PER_FRAME)
+    );
+    let diagnostics = String::from_utf8(output.stdout).unwrap() + &stderr;
+    assert!(!diagnostics.contains(source));
+    assert!(!diagnostics.contains(expected));
+    let events: Vec<Value> = diagnostics
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for event in &events {
+        assert!(ftts_cli::validate_event(event).is_empty(), "{event}");
+    }
+    assert!(events.iter().any(|event| event["event"] == "stage"
+        && event["name"] == "resident-hit"
+        && event["state"] == "end"));
+    let prepared = events
+        .iter()
+        .find(|event| event["event"] == "text_prepared")
+        .unwrap();
+    assert_eq!(prepared["char_count"], expected.chars().count());
+    let last = events.last().unwrap();
+    assert_eq!(last["event"], "run_complete");
+    assert_eq!(last["prepared_token_count"], 19);
+    assert_eq!(last["samples"], SAMPLES_PER_FRAME);
+}
+
+#[test]
 fn interrupted_file_requests_keep_a_valid_staged_wav_and_skip_the_encoder() {
     for (ending, frames, exit_code) in [(Ending::Truncated, 2, 1), (Ending::Capped, 3, 5)] {
         let (out, pcm, events) = run_case(Some("out.mp3"), ending);

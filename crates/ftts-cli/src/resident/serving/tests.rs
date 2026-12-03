@@ -342,6 +342,7 @@ fn disconnected_peer_releases_its_slot_before_a_cold_owner_finishes() {
         language: SynthesisLanguage::English,
         text: "hello",
         normalize: "verbatim",
+        text_locale: None,
         trace: false,
         speaker: &speaker,
         seed: 0,

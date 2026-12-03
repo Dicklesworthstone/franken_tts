@@ -120,7 +120,11 @@ pub(super) fn run(
     emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
 ) -> Result<(), FttsError> {
     let settings = EffectiveSettings::resolve(cli, environment)?;
-    let normalization = normalization_for_say(settings.normalize.into(), &args.pronounce)?;
+    let normalization = normalization_for_text(
+        settings.normalize.into(),
+        &args.pronounce,
+        args.text_locale.as_deref(),
+    )?;
     let requested_output = args.output.as_ref().or(args.output_positional.as_ref());
     let plan = requested_output
         .map(|path| OutputPlan::for_path_and_format(path, args.format))
