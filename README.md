@@ -898,12 +898,20 @@ apply to every job. This command loads its own model and does not use the reside
 daemon.
 
 The default batch size is one, which still avoids loading the model for every
-utterance. Increase `--batch-size` up to 64 when memory permits: compatible rows
-share talker, residual-decoder, and codec execution while preserving independent
-state. Aggregate admission can reject an oversized cohort; choose a smaller batch
-or an appropriate `FTTS_MEMORY_BUDGET_MB`. A higher batch size is not a guaranteed
-speedup. The WAVs preserve every delivered sample after ordinary PCM16 conversion;
-batch does not apply `say`'s optional file-tail processing.
+utterance. Increase `--batch-size` up to 64 when memory permits: it bounds the
+number of live requests, each with independent generation, codec, and output state.
+Compatible rows share talker, residual-decoder, and codec execution. As soon as a
+job finishes, its WAV is finalized and its slot accepts the next queued job,
+without waiting for longer peers. At most one new admission attempt runs before
+the next audio quantum, including attempts refused for invalid input or budget.
+
+Memory admission checks the current live requests with shared weights counted
+once. A refused job receives its own error while active peers continue. It is not
+retried automatically when another request releases its reservation; choose a
+smaller batch size or an appropriate `FTTS_MEMORY_BUDGET_MB` if requests cannot
+fit together. A higher batch size is not a guaranteed speedup. The WAVs preserve
+every delivered sample after ordinary PCM16 conversion; batch does not apply
+`say`'s optional file-tail processing.
 
 Stdout carries only `contract: "batch"`, `schema_version: 1` NDJSON. Every job
 receives its original zero-based index, ID, language, seed, output path, finalized
