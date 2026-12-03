@@ -119,7 +119,9 @@ required before claiming a performance improvement.
 continuous batching, set `FTTS_RESIDENT_MAX_STREAMS` above one **before the daemon
 starts**. For example, `export FTTS_RESIDENT_MAX_STREAMS=4` lets simultaneous `ftts say`
 processes share a live execution cohort. New requests can join while earlier speech is
-still running. This setting takes precedence over `FTTS_RESIDENT_BATCH_MAX` and selects
+still running. While speech is active, at most one new admission attempt runs before
+the next audio quantum, so a burst of prefills or refused requests cannot monopolize
+the model owner. This setting takes precedence over `FTTS_RESIDENT_BATCH_MAX` and selects
 a separate resident identity, so a warm singleton or finite helper cannot silently serve
 it. One compute owner drives the shared talker, residual decoder and codec;
 each request keeps its own text, language, voice reference, sampler, KV and codec state.

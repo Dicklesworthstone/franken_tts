@@ -13,16 +13,18 @@
 
 #![cfg(feature = "ultra-tests")]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ftts_cli::FttsError;
 use ftts_cli::synth::{
-    self, BatchSynthesisRequest, LoadedModel, ModelBundle, PcmPacketSink, VoiceConditioning,
+    self, BatchSynthesisRequest, LoadedModel, ModelBundle, PcmPacketSink, QwenLiveContext,
+    QwenLiveSession, VoiceConditioning,
 };
 use ftts_core::admission::AdmissionPolicy;
 use ftts_core::audio::SAMPLES_PER_FRAME;
-use ftts_core::batching::{BatchSchedulerConfig, BatchingPolicy};
+use ftts_core::batching::{BatchSchedulerConfig, BatchingPolicy, StreamId};
 use ftts_core::{CancellationToken, EngineConfig, SynthesisLanguage, SynthesisRequest, TtsEngine};
 
 const TEST: &str = "heterogeneous_batch_matches_singleton_raw_pcm";
@@ -138,6 +140,28 @@ fn row(case: &Case) -> BatchSynthesisRequest<'_> {
     }
 }
 
+// These temporary text/voice allocations must be releasable before any step.
+// The live generator/decoder borrow only the shared model and weight views.
+fn admit_owned(live: &mut QwenLiveSession<'_, '_>, case: &Case) -> StreamId {
+    let request = case.request.clone();
+    let voice = case.voice.clone();
+    let arrival = BatchSynthesisRequest {
+        request: &request,
+        voice: &voice,
+        seed: case.seed,
+        cancellation: CancellationToken::new(),
+        packet_frames: case.packet_frames,
+    };
+    let expected = live
+        .admission_plan(&arrival)
+        .expect("live preflight succeeds");
+    let id = live
+        .admit(&arrival)
+        .expect("owned live request is admitted");
+    assert_eq!(live.stream_admission(id), Some(expected));
+    id
+}
+
 fn assert_same_samples(index: usize, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "row {index} sample count");
     if let Some((sample, (actual, expected))) = actual
@@ -162,6 +186,10 @@ fn heterogeneous_batch_matches_singleton_raw_pcm() {
     let Some(bundle) = model_bundle() else {
         skipped("batch.xvector", "no model directory; set FTTS_MODEL_DIR");
         skipped("batch.icl", "no model directory; set FTTS_MODEL_DIR");
+        skipped(
+            "live.late_arrival",
+            "no model directory; set FTTS_MODEL_DIR",
+        );
         return;
     };
     // This binary has one test, so the process-wide arithmetic policy cannot
@@ -235,6 +263,22 @@ fn heterogeneous_batch_matches_singleton_raw_pcm() {
         !model.int8_route_ready(),
         "an all-refused batch must not build the route"
     );
+    let context = QwenLiveContext::new(&model);
+    {
+        let mut live = context
+            .session(&engine, config)
+            .expect("live lease acquired");
+        assert!(matches!(live.admit(&rejected[0]), Err(FttsError::Input(_))));
+        assert!(matches!(
+            live.admit(&rejected[1]),
+            Err(FttsError::Cancelled(_))
+        ));
+        assert!(live.is_empty());
+        assert!(
+            !model.int8_route_ready(),
+            "refused arrivals must not build the route"
+        );
+    }
 
     let references = cases
         .iter()
@@ -328,6 +372,93 @@ fn heterogeneous_batch_matches_singleton_raw_pcm() {
                 "frame_limit": FRAME_CAP,
                 "packet_frames": cases[case_index].packet_frames,
                 "samples": result.sample_count,
+                "tolerance": "exact f32 bits against same-build singleton raw PCM",
+            })
+        );
+    }
+
+    // Arrive between generation quanta, including after the first request's
+    // temporary inputs have dropped. Compare every stream to the same singleton
+    // reference used above, with independent seeded sampling and codec history.
+    let mut live = context
+        .session(&engine, config)
+        .expect("live lease acquired");
+    let mut ids = BTreeMap::new();
+    let mut captures = (0..cases.len())
+        .map(|_| Capture::default())
+        .collect::<Vec<_>>();
+    let first = admit_owned(&mut live, &cases[0]);
+    ids.insert(first, 0);
+    let first_step = live
+        .step(|id, samples, frames| {
+            captures[ids[&id]].push(samples, frames);
+            Ok(())
+        })
+        .expect("first live quantum runs");
+    assert!(
+        first_step.is_empty(),
+        "first utterance remains active for the late arrival"
+    );
+    assert_eq!(live.stream_count(), 1);
+    assert!(
+        !captures[0].samples.is_empty(),
+        "first stream began before later arrivals"
+    );
+    for (index, case) in cases.iter().enumerate().skip(1) {
+        ids.insert(admit_owned(&mut live, case), index);
+    }
+    let mut completed = BTreeMap::new();
+    for _ in 0..FRAME_CAP + 2 {
+        for completion in live
+            .step(|id, samples, frames| {
+                captures[ids[&id]].push(samples, frames);
+                Ok(())
+            })
+            .expect("live cohort advances")
+        {
+            assert!(
+                completed
+                    .insert(ids[&completion.stream_id], completion)
+                    .is_none()
+            );
+        }
+        if live.is_empty() {
+            break;
+        }
+    }
+    assert!(live.is_empty(), "all bounded utterances retired");
+    assert_eq!(live.reserved_memory_bytes(), 0);
+    assert_eq!(completed.len(), cases.len());
+    for (index, (reference, reference_capture)) in references.iter().enumerate() {
+        let result = completed[&index]
+            .result
+            .as_ref()
+            .expect("live stream succeeds");
+        let capture = &captures[index];
+        assert_eq!(result.synthesis.generated_frames, reference.frames);
+        assert_eq!(result.synthesis.stop_reason, reference.stop_reason);
+        assert_eq!(result.synthesis.frame_limit, reference.frame_limit);
+        assert_eq!(
+            result.synthesis.prepared_token_count,
+            reference.prepared_token_count
+        );
+        assert_eq!(result.sample_count, capture.samples.len() as u64);
+        assert_eq!(result.packet_count, capture.packet_frames.len() as u64);
+        assert_eq!(capture.packet_frames, reference_capture.packet_frames);
+        assert_same_samples(index, &capture.samples, &reference_capture.samples);
+        eprintln!(
+            "receipt: {}",
+            serde_json::json!({
+                "test": TEST,
+                "seam": if cases[index].voice.is_xvector() { "live.xvector" } else { "live.icl" },
+                "outcome": "passed",
+                "row": index,
+                "seed": cases[index].seed,
+                "language": cases[index].request.language.as_str(),
+                "math": "strict",
+                "frames": result.synthesis.generated_frames,
+                "samples": result.sample_count,
+                "arrival": if index == 0 { "initial" } else { "between quanta" },
                 "tolerance": "exact f32 bits against same-build singleton raw PCM",
             })
         );

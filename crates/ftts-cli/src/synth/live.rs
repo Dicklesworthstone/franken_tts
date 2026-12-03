@@ -75,6 +75,28 @@ pub struct QwenLiveSession<'context, 'model> {
 }
 
 impl<'context, 'model> QwenLiveSession<'context, 'model> {
+    /// Inspect one arrival's inference reservation before allocating transport output.
+    ///
+    /// This returns the same per-stream plan used at admission, including owned
+    /// ICL reference capacity. It does not reserve capacity or include existing
+    /// streams or caller-retained PCM. A buffered owner must combine those costs
+    /// before admission; `admit` repeats the aggregate inference check.
+    pub fn admission_plan(
+        &self,
+        row: &BatchSynthesisRequest<'_>,
+    ) -> Result<AdmissionPlan, FttsError> {
+        let model = self.context.model;
+        prepare_live_text(
+            &model.tokenizer,
+            row,
+            self.policy,
+            self.max_streams,
+            LiveReservation::default(),
+            |frames| model.codec.batch_packet_scratch_bytes(frames),
+        )
+        .map(|plan| plan.admission)
+    }
+
     /// Admit a fresh x-vector or transcript-backed ICL utterance.
     ///
     /// Input references are needed only for this call. The live row owns every

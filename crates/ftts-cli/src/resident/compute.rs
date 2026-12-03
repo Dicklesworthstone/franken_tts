@@ -544,10 +544,24 @@ fn drive_live(
             if session.is_empty() {
                 coalesce_initial(jobs, receiver, config, shared);
             }
-            while session.stream_count() < config.max_streams && !jobs.pending.is_empty() {
+            // Native admission gathers text rows and prefills both model and ICL
+            // codec state synchronously. Fill an initially empty cohort, but do
+            // not make active speech wait for every free slot's prefill. Refused
+            // arrivals also spend this budget, so a burst of invalid requests
+            // cannot postpone the next generation quantum.
+            let mut admission_attempts = if session.is_empty() {
+                config.max_streams
+            } else {
+                1
+            };
+            while admission_attempts > 0
+                && session.stream_count() < config.max_streams
+                && !jobs.pending.is_empty()
+            {
                 if shared.stopping.load(Ordering::Acquire) || is_retiring() {
                     break;
                 }
+                admission_attempts -= 1;
                 jobs.admitting = jobs.pending.pop_front();
                 let queued = jobs.admitting.as_mut().expect("pending live request");
                 if let Some(error) = queued_error(&queued.job, queued.begun, config.queue_timeout) {

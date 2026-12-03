@@ -517,9 +517,10 @@ impl CodecDecoder for ToyDecoder {
 struct ToySession<'a> {
     inner: LivePcmSession<'a, ToyGenerator, ToyDecoder>,
     trace: Rc<ToyTrace>,
-    injection: Option<(mpsc::SyncSender<Job>, Job)>,
+    injection: Option<(mpsc::SyncSender<Job>, Vec<Job>)>,
     cancel_after_step: Option<(usize, CancellationToken)>,
     steps: usize,
+    admission_steps: Vec<usize>,
     admitted: Vec<(StreamId, u32, usize)>,
     completion_order: Vec<StreamId>,
 }
@@ -541,6 +542,7 @@ impl<'a> ToySession<'a> {
             injection: None,
             cancel_after_step: None,
             steps: 0,
+            admission_steps: Vec::new(),
             admitted: Vec::new(),
             completion_order: Vec::new(),
         }
@@ -550,6 +552,7 @@ impl<'a> ToySession<'a> {
 impl LiveSession for ToySession<'_> {
     fn admit(&mut self, request: &synth::BatchSynthesisRequest<'_>) -> Result<StreamId, FttsError> {
         self.trace.check_owner();
+        self.admission_steps.push(self.steps);
         let base = u32::try_from(request.seed).unwrap();
         let previous_rows = self.inner.stream_count();
         let id = self
@@ -605,7 +608,9 @@ impl LiveSession for ToySession<'_> {
                 !self.inner.is_empty(),
                 "late arrival must overlap the first request"
             );
-            inbox.try_send(arriving).unwrap();
+            for job in arriving {
+                inbox.try_send(job).unwrap();
+            }
             // Drop the last sender while rows remain active: they must still drain.
         }
         if self
@@ -688,7 +693,7 @@ fn real_live_scheduler_admits_late_arrivals_and_drains_after_the_input_channel_c
     let (mut later, later_reply) = job("2", Duration::ZERO);
     later.request.seed = 50;
     let (inbox, receiver) = mpsc::sync_channel(4);
-    session.injection = Some((inbox, later));
+    session.injection = Some((inbox, vec![later]));
     let mut jobs = LiveJobs {
         pending: VecDeque::from([QueuedJob {
             job: first,
@@ -784,7 +789,126 @@ fn real_live_scheduler_isolates_cancelled_and_saturated_rows_while_a_peer_finish
         Some(&session.admitted[1].0)
     );
     assert_eq!(session.trace.generation_cohort.get(), 3);
+    assert_eq!(session.admission_steps, [0, 0, 0]);
     assert_eq!(session.trace.ended.borrow().len(), 3);
     assert!(jobs.active.is_empty());
+    assert_eq!(session.inner.reserved_memory_bytes(), 0);
+}
+
+#[test]
+fn active_audio_advances_between_prefills_from_a_full_arrival_burst() {
+    let engine = toy_engine();
+    let mut session = ToySession::new(&engine, 32);
+    let (mut first, first_reply) = job_with_packet("24", Duration::ZERO, 4);
+    first.request.seed = 10;
+    let mut arrivals = Vec::new();
+    let mut replies = Vec::new();
+    for seed in 50..81 {
+        let (mut arriving, reply) = job("2", Duration::ZERO);
+        arriving.request.seed = seed;
+        arrivals.push(arriving);
+        replies.push((seed as u32, reply));
+    }
+    let (inbox, receiver) = mpsc::sync_channel(32);
+    session.injection = Some((inbox, arrivals));
+    let mut jobs = LiveJobs {
+        pending: VecDeque::from([QueuedJob {
+            job: first,
+            begun: false,
+        }]),
+        ..Default::default()
+    };
+    drive_live(
+        &mut session,
+        &mut jobs,
+        &receiver,
+        Duration::ZERO,
+        ServingConfig {
+            max_connections: 32,
+            ..toy_serving_config(32)
+        },
+        &Shared::default(),
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(session.admitted.len(), 32);
+    assert_eq!(session.admission_steps.len(), 32);
+    assert_eq!(session.admission_steps[0], 0);
+    assert_eq!(session.admission_steps[1], 4);
+    assert!(
+        session.admission_steps[1..]
+            .windows(2)
+            .all(|steps| steps[0] < steps[1]),
+        "every late prefill must leave an audio quantum before the next arrival"
+    );
+    assert!(session.trace.generation_cohort.get() >= 2);
+    assert!(session.trace.codec_cohort.get() >= 2);
+    assert_eq!(accepted_pcm(&first_reply), expected_pcm(10, 24));
+    assert_eq!(terminal(&first_reply)["ok"], true);
+    for (seed, reply) in replies {
+        assert_eq!(accepted_pcm(&reply), expected_pcm(seed, 2));
+        assert_eq!(terminal(&reply)["ok"], true);
+    }
+    assert_eq!(session.trace.ended.borrow().len(), 32);
+    assert!(jobs.active.is_empty());
+    assert!(jobs.pending.is_empty());
+    assert_eq!(session.inner.reserved_memory_bytes(), 0);
+}
+
+#[test]
+fn refused_arrivals_spend_the_active_quantum_admission_budget() {
+    let engine = toy_engine();
+    let mut session = ToySession::new(&engine, 4);
+    let (mut first, first_reply) = job("12", Duration::ZERO);
+    first.request.seed = 10;
+    let mut arrivals = Vec::new();
+    let mut refused_replies = Vec::new();
+    for seed in 100..103 {
+        // The real core rejects this prompt before generator/codec initialization.
+        let (mut refused, reply) = job("32768", Duration::ZERO);
+        refused.request.seed = seed;
+        arrivals.push(refused);
+        refused_replies.push(reply);
+    }
+    let (mut healthy, healthy_reply) = job("2", Duration::ZERO);
+    healthy.request.seed = 50;
+    arrivals.push(healthy);
+    let (inbox, receiver) = mpsc::sync_channel(8);
+    session.injection = Some((inbox, arrivals));
+    let mut jobs = LiveJobs {
+        pending: VecDeque::from([QueuedJob {
+            job: first,
+            begun: false,
+        }]),
+        ..Default::default()
+    };
+    drive_live(
+        &mut session,
+        &mut jobs,
+        &receiver,
+        Duration::ZERO,
+        ServingConfig {
+            max_connections: 8,
+            ..toy_serving_config(4)
+        },
+        &Shared::default(),
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(session.admission_steps, [0, 2, 3, 4, 5]);
+    assert_eq!(*session.trace.begun.borrow(), [10, 50]);
+    assert_eq!(session.trace.ended.borrow().len(), 2);
+    assert_eq!(accepted_pcm(&first_reply), expected_pcm(10, 12));
+    assert_eq!(terminal(&first_reply)["ok"], true);
+    assert_eq!(accepted_pcm(&healthy_reply), expected_pcm(50, 2));
+    assert_eq!(terminal(&healthy_reply)["ok"], true);
+    for reply in refused_replies {
+        assert!(accepted_pcm(&reply).is_empty());
+        assert_eq!(terminal(&reply)["exit_code"], 5);
+    }
+    assert!(jobs.active.is_empty());
+    assert!(jobs.pending.is_empty());
     assert_eq!(session.inner.reserved_memory_bytes(), 0);
 }
