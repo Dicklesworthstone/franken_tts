@@ -1587,10 +1587,21 @@ impl TtsEngine {
             checkpoint(generated_frames, stalled_total)?;
             match step.map_err(EngineError::Generation)? {
                 FrameStep::Frame(frame) => {
-                    consumer.consume(frame, &|| checkpoint(generated_frames, stalled_total))?;
-                    observer.on_event(SynthesisEvent::FrameProgress {
-                        frame: generated_frames,
-                    });
+                    let delivery =
+                        consumer.consume(frame, &|| checkpoint(generated_frames, stalled_total));
+                    if delivery.is_ok() {
+                        // Ownership has transferred even if cancellation or expiry
+                        // raced the callback. Preserve that delivery evidence.
+                        observer.on_event(SynthesisEvent::FrameProgress {
+                            frame: generated_frames,
+                        });
+                    }
+                    // Check the deadline that authorized this frame before earning
+                    // another frame's allowance. A slow consumer or progress observer
+                    // must not extend its own deadline, including at the frame cap.
+                    // Cancellation/expiry also outrank a callback error at this seam.
+                    checkpoint(generated_frames, stalled_total)?;
+                    delivery?;
                     generated_frames += 1;
                 }
                 FrameStep::Finished => {
@@ -2559,6 +2570,211 @@ mod tests {
             SynthesisEvent::FrameProgress { frame: 0 },
             SynthesisEvent::Health {
                 event: HealthEvent::Cancelled
+            },
+        ]));
+    }
+
+    #[test]
+    fn slow_frame_delivery_cannot_pay_for_itself_with_new_deadline_credit() {
+        let engine = TtsEngine::new(EngineConfig {
+            synthesis_stage_budget: Duration::from_millis(100),
+            synthesis_frame_budget: Duration::from_secs(1),
+            admission: admission::AdmissionPolicy {
+                max_new_tokens: 1,
+                ..admission::AdmissionPolicy::default()
+            },
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        // Exercise a successful sink, a failed sink, and an observer that stalls
+        // after a successful delivery. All must use the pre-delivery deadline.
+        for (fail_callback, delay_observer) in [(false, false), (true, false), (false, true)] {
+            let recorded = RecordingObserver::default();
+            let observer = |event| {
+                let is_progress = matches!(event, SynthesisEvent::FrameProgress { .. });
+                recorded.on_event(event);
+                if delay_observer && is_progress {
+                    thread::sleep(Duration::from_millis(150));
+                }
+            };
+            let mut generator = ScriptedFrameGenerator::endless();
+            let mut deliveries = 0;
+            let outcome = engine.synthesize_to(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &CancellationToken::new(),
+                &observer,
+                None,
+                |_| {
+                    deliveries += 1;
+                    if !delay_observer {
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                    if fail_callback {
+                        Err(GenerationError::new("late sink failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(
+                outcome,
+                Err(EngineError::BudgetExceeded(EngineStage::Synthesis)),
+                "failed={fail_callback}, observer_delay={delay_observer}"
+            );
+            assert_eq!(deliveries, 1, "the deadline must expire inside delivery");
+            assert_eq!(generator.polls, 1, "no subsequent frame may be attempted");
+            let events = recorded.events();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, SynthesisEvent::FrameProgress { .. }))
+                    .count(),
+                usize::from(!fail_callback),
+                "accepted ownership must remain visible even when delivery was late"
+            );
+            assert!(events.ends_with(&[SynthesisEvent::Health {
+                event: HealthEvent::BudgetExceeded,
+            }]));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, SynthesisEvent::StageFinished { .. }))
+            );
+        }
+        engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut ScriptedFrameGenerator::emitting(1),
+                &CancellationToken::new(),
+                &|_| {},
+                None,
+            )
+            .expect("an expired delivery must release the engine lease");
+    }
+
+    #[test]
+    fn a_failing_frame_consumer_preserves_cancellation_precedence() {
+        let engine = engine_with_frame_ceiling(1);
+        for cancel in [false, true] {
+            let token = CancellationToken::new();
+            let observer = RecordingObserver::default();
+            let sink_error = GenerationError::new("sink failed during delivery");
+            let outcome = engine.synthesize_to(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut ScriptedFrameGenerator::endless(),
+                &token,
+                &observer,
+                None,
+                |_| {
+                    if cancel {
+                        token.cancel();
+                    }
+                    Err(sink_error.clone())
+                },
+            );
+            assert_eq!(
+                outcome,
+                Err(if cancel {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::Generation(sink_error)
+                })
+            );
+            assert!(!observer.events().iter().any(|event| matches!(
+                event,
+                SynthesisEvent::FrameProgress { .. } | SynthesisEvent::StageFinished { .. }
+            )));
+            if cancel {
+                assert!(observer.events().ends_with(&[SynthesisEvent::Health {
+                    event: HealthEvent::Cancelled,
+                }]));
+            }
+        }
+    }
+
+    #[test]
+    fn late_pcm_delivery_keeps_packet_evidence_and_releases_decoder_state() {
+        struct Decoder {
+            ended: bool,
+        }
+        impl CodecDecoder for Decoder {
+            fn codes_per_frame(&self) -> usize {
+                16
+            }
+
+            fn begin_utterance(
+                &mut self,
+                checkpoint: &dyn Fn() -> Result<(), EngineError>,
+            ) -> Result<(), EngineError> {
+                checkpoint()
+            }
+
+            fn decode_packet(
+                &mut self,
+                _codes: &[u32],
+                frames: usize,
+                output: &mut Vec<f32>,
+                checkpoint: &dyn Fn() -> Result<(), EngineError>,
+            ) -> Result<(), EngineError> {
+                checkpoint()?;
+                output.resize(frames * audio::SAMPLES_PER_FRAME, 0.25);
+                Ok(())
+            }
+
+            fn end_utterance(&mut self) {
+                self.ended = true;
+            }
+        }
+        let engine = TtsEngine::new(EngineConfig {
+            synthesis_stage_budget: Duration::from_millis(100),
+            synthesis_frame_budget: Duration::from_secs(1),
+            admission: admission::AdmissionPolicy {
+                max_new_tokens: 1,
+                ..admission::AdmissionPolicy::default()
+            },
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let observer = RecordingObserver::default();
+        let mut decoder = Decoder { ended: false };
+        let mut delivered = Vec::new();
+        let outcome = engine.synthesize_pcm_to(
+            SynthesisRequest::new(""),
+            &TestTextPreparer,
+            &mut ScriptedFrameGenerator::endless(),
+            &mut decoder,
+            1,
+            &CancellationToken::new(),
+            &observer,
+            None,
+            |samples, frames| {
+                assert_eq!(frames, 1);
+                delivered.extend_from_slice(samples);
+                thread::sleep(Duration::from_millis(150));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            outcome,
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+        );
+        assert_eq!(delivered, vec![0.25; audio::SAMPLES_PER_FRAME]);
+        assert!(
+            decoder.ended,
+            "expiry must release request-local codec state"
+        );
+        assert!(observer.events().ends_with(&[
+            SynthesisEvent::PacketEmitted {
+                frame_count: 1,
+                sample_count: audio::SAMPLES_PER_FRAME,
+            },
+            SynthesisEvent::FrameProgress { frame: 0 },
+            SynthesisEvent::Health {
+                event: HealthEvent::BudgetExceeded,
             },
         ]));
     }
