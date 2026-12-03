@@ -20,6 +20,7 @@
 //! mismatch, malformed reply) can fall back to an in-process load until audio reaches the
 //! caller. A broken stream after delivery reports an error to avoid replaying speech.
 
+mod batching;
 mod peer;
 mod reply;
 mod streaming;
@@ -78,6 +79,8 @@ fn spawn_wait() -> Duration {
 // Packet delivery and arithmetic policy are negotiated before any audio reaches the caller.
 const PROTOCOL: u64 = 8;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+type ResidentModel = Option<(LoadedModel, ftts_core::TtsEngine, (u64, u64))>;
 
 /// The arithmetic route already selected for this process, including the legacy
 /// canonical-norm environment switch. A resident cannot change it per request because
@@ -178,8 +181,21 @@ fn root_digest(root: &Path) -> u64 {
 }
 
 fn state_filename(root: &Path, canonical: bool) -> String {
+    state_filename_with_batch(
+        root,
+        canonical,
+        batching::Config::from_environment().max_batch_size,
+    )
+}
+
+fn state_filename_with_batch(root: &Path, canonical: bool, batch_max: usize) -> String {
     let suffix = if canonical { "-strict" } else { "" };
-    format!("resident-{:016x}{suffix}.json", root_digest(root))
+    let batch = if batch_max > 1 {
+        format!("-batch{batch_max}")
+    } else {
+        String::new()
+    };
+    format!("resident-{:016x}{suffix}{batch}.json", root_digest(root))
 }
 
 fn state_path(root: &Path) -> Option<PathBuf> {
@@ -220,6 +236,7 @@ fn write_state(root: &Path, port: u16, token: &str) -> std::io::Result<PathBuf> 
         "version": env!("CARGO_PKG_VERSION"),
         "bundle_root": root.to_string_lossy(),
         "math_mode": process_math_mode(),
+        "batch_max": batching::Config::from_environment().max_batch_size,
     })
     .to_string();
     // Write-then-rename so a client never reads a half-written file. The staging file is
@@ -480,6 +497,7 @@ fn request_line(
         "cancel_on_disconnect": true,
         "synthesis_limits": synthesis_limits(&ftts_core::process_engine_config()),
         "math_mode": process_math_mode(),
+        "batch_max": batching::Config::from_environment().max_batch_size,
         "token": token,
         "version": env!("CARGO_PKG_VERSION"),
         "bundle_root": bundle.root.to_string_lossy(),
@@ -678,6 +696,10 @@ pub fn run_daemon(bundle_root: &Path) -> Result<(), FttsError> {
     );
 
     let idle = idle_period();
+    let batching = batching::Config::from_environment();
+    if batching.max_batch_size > 1 {
+        return batching::run(listener, bundle, token, port, state_file, idle, batching);
+    }
     let mut resident: Option<(LoadedModel, ftts_core::TtsEngine, (u64, u64))> = None;
     let mut deadline = Instant::now() + idle;
 
@@ -696,8 +718,11 @@ pub fn run_daemon(bundle_root: &Path) -> Result<(), FttsError> {
                 // in place, so an unwind can leave it either untouched or fully valid — there is no
                 // half-initialized state for a later request to observe.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle_connection(stream, &bundle, &token, port, &mut resident);
+                    handle_connection(stream, &bundle, &token, port, &mut resident)
                 }));
+                if matches!(outcome, Ok(true)) {
+                    return Ok(());
+                }
                 if outcome.is_err() {
                     // The panic hook has already printed the location; say what it cost.
                     eprintln!("resident daemon: request panicked; connection dropped, model kept");
@@ -817,14 +842,23 @@ fn normalization_from_wire(
     Ok(options)
 }
 
-#[allow(clippy::type_complexity)]
+/// Returns true when this daemon must retire after the connection finishes.
 fn handle_connection(
-    stream: TcpStream,
+    mut stream: TcpStream,
     bundle: &ModelBundle,
     token: &str,
     port: u16,
-    resident: &mut Option<(LoadedModel, ftts_core::TtsEngine, (u64, u64))>,
-) {
+    resident: &mut ResidentModel,
+) -> bool {
+    let Some(request) = read_request(&mut stream) else {
+        return false;
+    };
+    handle_request(stream, request, bundle, token, port, resident)
+}
+
+/// Read exactly one bounded request before the shared model owner sees it.
+/// The concurrent resident route runs this on a bounded set of I/O workers.
+fn read_request(stream: &mut TcpStream) -> Option<Value> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     // A write timeout is the daemon's survival: replies are written inline in the accept
@@ -846,16 +880,15 @@ fn handle_connection(
     //
     // Larger ICL requests run inline.
     const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
-    let mut stream = stream;
     let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0_u8; 4096];
     let newline = loop {
         if Instant::now() >= deadline {
-            return; // transport-shaped failure: drop, like every other read error here
+            return None; // transport-shaped failure: drop, like every other read error here
         }
         match stream.read(&mut chunk) {
-            Ok(0) => return, // EOF without a terminated request
+            Ok(0) => return None, // EOF without a terminated request
             Ok(count) => {
                 buffer.extend_from_slice(&chunk[..count]);
                 if let Some(position) = chunk[..count].iter().position(|&byte| byte == b'\n') {
@@ -871,21 +904,163 @@ fn handle_connection(
                     let reply =
                         json!({ "ok": false, "kind": "request", "message": "request too large" });
                     let _ = stream.write_all(format!("{reply}\n").as_bytes());
-                    return;
+                    return None;
                 }
             }
-            Err(_) => return, // per-syscall timeout or hard error
+            Err(_) => return None, // per-syscall timeout or hard error
         }
     };
-    let Ok(request) = serde_json::from_slice::<Value>(&buffer[..newline]) else {
-        return;
-    };
+    serde_json::from_slice::<Value>(&buffer[..newline]).ok()
+}
 
+/// Returns true to retire; callers drain other connection owners before exiting.
+fn handle_request(
+    mut stream: TcpStream,
+    request: Value,
+    bundle: &ModelBundle,
+    token: &str,
+    port: u16,
+    resident: &mut ResidentModel,
+) -> bool {
     let refuse = |stream: &mut TcpStream, kind: &str, message: &str| {
         let reply = json!({ "ok": false, "kind": kind, "message": message });
         let _ = stream.write_all(format!("{reply}\n").as_bytes());
     };
 
+    let prepared = match prepare_request(&request, bundle, token) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            refuse(&mut stream, error.kind, &error.message);
+            if error.retire {
+                if let Some(state) = state_path(&bundle.root) {
+                    remove_state_if_ours(&state, port);
+                }
+                return true;
+            }
+            return false;
+        }
+    };
+    let stamp_now = artifact_stamp(bundle);
+    if resident
+        .as_ref()
+        .is_some_and(|(_, _, loaded_stamp)| *loaded_stamp != stamp_now)
+    {
+        refuse(&mut stream, "stale", "model artifact changed since load");
+        if let Some(state) = state_path(&bundle.root) {
+            remove_state_if_ours(&state, port);
+        }
+        return true;
+    }
+    if let Err(error) = hydrate(bundle, resident, stamp_now) {
+        let _ = writeln!(stream, "{}", error.reply());
+        return false;
+    }
+    let (loaded, engine, _) = resident.as_ref().expect("hydrated just above");
+    let cancellation = ftts_core::CancellationToken::new();
+    let observer = |_event: ftts_core::SynthesisEvent| {};
+    if prepared.stream_frames.is_some() {
+        let ack = json!({
+            "stream": true,
+            "language": prepared.request.language.as_str(),
+            "math_mode": process_math_mode(),
+        });
+        if writeln!(stream, "{ack}").is_err() {
+            return false;
+        }
+    }
+    let mut sink = prepared
+        .stream_frames
+        .map(|packet_frames| streaming::PacketWriter {
+            writer: &stream,
+            packet_frames,
+            sent_samples: 0,
+            write_failed: false,
+        });
+    let mut render = || {
+        crate::synth::synthesize(
+            loaded,
+            engine,
+            &prepared.request,
+            &prepared.voice,
+            prepared.seed,
+            &cancellation,
+            &observer,
+            usize::from(prepared.stream_frames.unwrap_or(4)),
+            None,
+            sink.as_mut()
+                .map(|writer| writer as &mut dyn crate::synth::PcmPacketSink),
+        )
+    };
+    // Older clients may half-close the request and still expect the full reply.
+    let result = if prepared.cancel_on_disconnect {
+        match peer::while_connected(&stream, || cancellation.cancel(), render) {
+            Ok(result) => result,
+            Err(_) => return false,
+        }
+    } else {
+        render()
+    };
+    let sent_samples = match sink {
+        Some(writer) if writer.write_failed => return false,
+        Some(writer) => Some(writer.sent_samples),
+        None => None,
+    };
+    match result {
+        Ok(audio) => {
+            if writeln!(stream, "{}", audio_header(&audio, sent_samples)).is_err() {
+                return false;
+            }
+            if sent_samples.is_none() {
+                let _ = reply::write_pcm(&mut stream, &audio.pcm);
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(stream, "{}", synthesis_failure(&error));
+        }
+    }
+    false
+}
+
+struct PreparedRequest {
+    request: SynthesisRequest,
+    voice: VoiceConditioning,
+    seed: u64,
+    stream_frames: Option<u8>,
+    cancel_on_disconnect: bool,
+}
+
+impl PreparedRequest {
+    fn batch_eligible(&self) -> bool {
+        self.stream_frames.is_none() && matches!(self.voice, VoiceConditioning::XVector(_))
+    }
+}
+
+struct RequestRefusal {
+    kind: &'static str,
+    message: String,
+    retire: bool,
+}
+
+impl RequestRefusal {
+    fn new(kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            retire: false,
+        }
+    }
+
+    fn reply(&self) -> Value {
+        json!({ "ok": false, "kind": self.kind, "message": self.message })
+    }
+}
+
+/// The serial and concurrent resident paths share every pre-model request check.
+fn prepare_request(
+    request: &Value,
+    bundle: &ModelBundle,
+    token: &str,
+) -> Result<PreparedRequest, RequestRefusal> {
     // Token first: an unauthenticated peer learns nothing but "no". Compared in constant
     // time (XOR-fold over the full length) so a loopback peer cannot walk the token byte by
     // byte off an early-exit comparison — theoretical against 128 bits, free to close.
@@ -901,21 +1076,18 @@ fn handle_connection(
         .and_then(Value::as_str)
         .is_some_and(token_matches)
     {
-        refuse(&mut stream, "auth", "bad token");
-        return;
+        return Err(RequestRefusal::new("auth", "bad token"));
     }
     if request.get("protocol").and_then(Value::as_u64) != Some(PROTOCOL)
         || request.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION"))
     {
         // A different binary version must not be served by this process; the client falls
         // back inline and this daemon retires so the next spawn matches.
-        refuse(&mut stream, "version", "resident daemon version mismatch");
-        // Ownership-checked for the same reason as the idle exit: the state file may
-        // already belong to a successor daemon spawned between the client's read and now.
-        if let Some(state) = state_path(&bundle.root) {
-            remove_state_if_ours(&state, port);
-        }
-        std::process::exit(0);
+        return Err(RequestRefusal {
+            kind: "version",
+            message: "resident daemon version mismatch".into(),
+            retire: true,
+        });
     }
 
     // A daemon inherits its limits when it starts. An inline fallback uses the caller's
@@ -923,23 +1095,29 @@ fn handle_connection(
     if request.get("synthesis_limits")
         != Some(&synthesis_limits(&ftts_core::process_engine_config()))
     {
-        refuse(
-            &mut stream,
+        return Err(RequestRefusal::new(
             "policy",
             "resident synthesis limits differ from the client's",
-        );
-        return;
+        ));
     }
 
     // Strict and fast requests must never share arithmetic silently. Keep the healthy
     // daemon warm for matching callers and let a mismatched client run inline.
-    if !math_mode_matches(&request) {
-        refuse(
-            &mut stream,
+    if !math_mode_matches(request) {
+        return Err(RequestRefusal::new(
             "policy",
             "resident arithmetic mode differs from the client's",
-        );
-        return;
+        ));
+    }
+    let requested_batch_max = request
+        .get("batch_max")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if requested_batch_max != batching::Config::from_environment().max_batch_size as u64 {
+        return Err(RequestRefusal::new(
+            "policy",
+            "resident batching policy differs from the client's",
+        ));
     }
 
     // The client says which bundle root it thinks it is talking to; a daemon keyed by a
@@ -950,34 +1128,18 @@ fn handle_connection(
             fs::canonicalize(wire_root).unwrap_or_else(|_| PathBuf::from(wire_root));
         let own_canonical = fs::canonicalize(&bundle.root).unwrap_or_else(|_| bundle.root.clone());
         if wire_canonical != own_canonical {
-            refuse(
-                &mut stream,
+            return Err(RequestRefusal::new(
                 "request",
                 "resident daemon serves a different bundle root",
-            );
-            return;
+            ));
         }
     }
 
-    // A re-pulled or re-converted artifact invalidates the resident weights.
-    let stamp_now = artifact_stamp(bundle);
-    if let Some((_, _, loaded_stamp)) = resident.as_ref()
-        && *loaded_stamp != stamp_now
-    {
-        refuse(&mut stream, "stale", "model artifact changed since load");
-        if let Some(state) = state_path(&bundle.root) {
-            remove_state_if_ours(&state, port);
-        }
-        std::process::exit(0);
-    }
-
-    let Some(language) = language_from_wire(&request) else {
-        refuse(
-            &mut stream,
+    let Some(language) = language_from_wire(request) else {
+        return Err(RequestRefusal::new(
             "request",
             "missing or unsupported synthesis language",
-        );
-        return;
+        ));
     };
     let text = request.get("text").and_then(Value::as_str).unwrap_or("");
     let trace = request
@@ -1000,22 +1162,18 @@ fn handle_connection(
             let mut vector = Vec::with_capacity(values.len());
             for value in values {
                 let Some(number) = value.as_f64() else {
-                    refuse(
-                        &mut stream,
+                    return Err(RequestRefusal::new(
                         "request",
                         "speaker vector contains a non-numeric entry",
-                    );
-                    return;
+                    ));
                 };
                 #[allow(clippy::cast_possible_truncation)]
                 let narrowed = number as f32;
                 if !narrowed.is_finite() {
-                    refuse(
-                        &mut stream,
+                    return Err(RequestRefusal::new(
                         "request",
                         "speaker vector contains a non-finite value",
-                    );
-                    return;
+                    ));
                 }
                 vector.push(narrowed);
             }
@@ -1023,23 +1181,20 @@ fn handle_connection(
         }
         None => Vec::new(),
     };
-    let normalization = match normalization_from_wire(&request, text) {
+    let normalization = match normalization_from_wire(request, text) {
         Ok(options) => options,
         Err(message) => {
-            refuse(&mut stream, "request", message);
-            return;
+            return Err(RequestRefusal::new("request", message));
         }
     };
     if text.is_empty() || speaker.is_empty() {
-        refuse(&mut stream, "request", "empty text or speaker");
-        return;
+        return Err(RequestRefusal::new("request", "empty text or speaker"));
     }
 
-    let voice = match decode_voice(&request, speaker) {
+    let voice = match decode_voice(request, speaker) {
         Ok(voice) => voice,
         Err(message) => {
-            refuse(&mut stream, "request", message);
-            return;
+            return Err(RequestRefusal::new("request", message));
         }
     };
 
@@ -1048,124 +1203,74 @@ fn handle_connection(
         Some(value) => match value.as_u64() {
             Some(n @ (1 | 2 | 4)) => Some(n as u8),
             _ => {
-                refuse(&mut stream, "request", "stream_frames must be 1, 2, or 4");
-                return;
+                return Err(RequestRefusal::new(
+                    "request",
+                    "stream_frames must be 1, 2, or 4",
+                ));
             }
         },
     };
 
-    // Lazy hydration: the expensive part, done once and kept.
+    Ok(PreparedRequest {
+        request: SynthesisRequest::new(text.to_owned())
+            .with_language(language)
+            .with_normalization_options(normalization)
+            .with_normalization_trace(trace),
+        voice,
+        seed,
+        stream_frames,
+        cancel_on_disconnect: request.get("cancel_on_disconnect").and_then(Value::as_bool)
+            == Some(true),
+    })
+}
+
+struct HydrationFailure {
+    kind: &'static str,
+    error: FttsError,
+}
+
+impl HydrationFailure {
+    fn reply(&self) -> Value {
+        if self.kind == "synthesis" {
+            synthesis_failure(&self.error)
+        } else {
+            json!({ "ok": false, "kind": self.kind, "message": self.error.to_string() })
+        }
+    }
+}
+
+fn hydrate(
+    bundle: &ModelBundle,
+    resident: &mut ResidentModel,
+    stamp_now: (u64, u64),
+) -> Result<(), HydrationFailure> {
     if resident.is_none() {
-        let loaded = match LoadedModel::load(bundle) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                let reply = json!({
-                    "ok": false,
-                    "kind": "synthesis",
-                    "exit_code": error.exit_code().as_u8(),
-                    "message": error.to_string(),
-                });
-                let _ = stream.write_all(format!("{reply}\n").as_bytes());
-                return;
-            }
-        };
-        let engine = match ftts_core::TtsEngine::from_process_environment() {
-            Ok(engine) => engine,
-            Err(error) => {
-                refuse(
-                    &mut stream,
-                    "engine",
-                    &format!("engine start failed: {error}"),
-                );
-                return;
-            }
-        };
+        let loaded = LoadedModel::load(bundle).map_err(|error| HydrationFailure {
+            kind: "synthesis",
+            error,
+        })?;
+        let engine =
+            ftts_core::TtsEngine::from_process_environment().map_err(|error| HydrationFailure {
+                kind: "engine",
+                error: FttsError::Generic(format!("engine start failed: {error}")),
+            })?;
         *resident = Some((loaded, engine, stamp_now));
     }
-    let (loaded, engine, _) = resident.as_ref().expect("hydrated just above");
+    Ok(())
+}
 
-    let synthesis_request = SynthesisRequest::new(text.to_owned())
-        .with_language(language)
-        .with_normalization_options(normalization)
-        .with_normalization_trace(trace);
-    let cancellation = ftts_core::CancellationToken::new();
-    let observer = |_event: ftts_core::SynthesisEvent| {};
-    if stream_frames.is_some() {
-        let ack = json!({
-            "stream": true,
-            "language": language.as_str(),
-            "math_mode": process_math_mode(),
-        });
-        if writeln!(stream, "{ack}").is_err() {
-            return;
-        }
-    }
-    let mut sink = stream_frames.map(|packet_frames| streaming::PacketWriter {
-        writer: &stream,
-        packet_frames,
-        sent_samples: 0,
-        write_failed: false,
-    });
-    let mut render = || {
-        crate::synth::synthesize(
-            loaded,
-            engine,
-            &synthesis_request,
-            &voice,
-            seed,
-            &cancellation,
-            &observer,
-            usize::from(stream_frames.unwrap_or(4)),
-            None,
-            sink.as_mut()
-                .map(|writer| writer as &mut dyn crate::synth::PcmPacketSink),
-        )
-    };
-    // Older clients may half-close the request and still expect the full reply.
-    // Watch only callers which explicitly keep the write half alive.
-    let result = if request.get("cancel_on_disconnect").and_then(Value::as_bool) == Some(true) {
-        match peer::while_connected(&stream, || cancellation.cancel(), render) {
-            Ok(result) => result,
-            Err(_) => return, // transport failure: the client can retry inline
-        }
-    } else {
-        render()
-    };
-    let sent_samples = match sink {
-        Some(writer) if writer.write_failed => return,
-        Some(writer) => Some(writer.sent_samples),
-        None => None,
-    };
-    match result {
-        Ok(audio) => {
-            let header = json!({
-                "ok": true,
-                "language": audio.language.as_str(),
-                "math_mode": process_math_mode(),
-                "samples": sent_samples.unwrap_or(audio.pcm.len()),
-                "frames": audio.frames,
-                "stop_reason": audio.stop_reason.as_str(),
-                "frame_limit": audio.frame_limit,
-                "prepared_token_count": audio.prepared_token_count,
-                "ttfa_ms": audio.ttfa.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-            });
-            if stream.write_all(format!("{header}\n").as_bytes()).is_err() {
-                return;
-            }
-            if sent_samples.is_none() {
-                let _ = reply::write_pcm(&mut stream, &audio.pcm);
-            }
-        }
-        Err(error) => {
-            let reply = json!({
-                "ok": false,
-                "kind": "synthesis",
-                "exit_code": error.exit_code().as_u8(),
-                "message": error.to_string(),
-            });
-            let _ = stream.write_all(format!("{reply}\n").as_bytes());
-        }
-    }
+fn audio_header(audio: &SynthesizedAudio, sent_samples: Option<usize>) -> Value {
+    json!({
+        "ok": true, "language": audio.language.as_str(), "math_mode": process_math_mode(),
+        "samples": sent_samples.unwrap_or(audio.pcm.len()), "frames": audio.frames,
+        "stop_reason": audio.stop_reason.as_str(), "frame_limit": audio.frame_limit,
+        "prepared_token_count": audio.prepared_token_count,
+        "ttfa_ms": audio.ttfa.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+    })
+}
+
+fn synthesis_failure(error: &FttsError) -> Value {
+    json!({ "ok": false, "kind": "synthesis", "exit_code": error.exit_code().as_u8(), "message": error.to_string() })
 }
 
 #[cfg(test)]

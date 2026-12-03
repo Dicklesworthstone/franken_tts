@@ -3085,6 +3085,36 @@ fn prepare_batch_text(
     })
 }
 
+fn prepare_batch_request(
+    model: &LoadedModel,
+    engine: &TtsEngine,
+    row: &BatchSynthesisRequest<'_>,
+) -> Result<BatchTextPlan, FttsError> {
+    // Reject cancellation and invalid cadence before sizing the codec workspace.
+    row.cancellation.checkpoint().map_err(engine_error)?;
+    codec_packet_code_capacity(row.packet_frames)?;
+    prepare_batch_text(
+        &model.tokenizer,
+        row,
+        engine.admission_policy(),
+        model.codec.batch_packet_scratch_bytes(row.packet_frames),
+    )
+}
+
+/// Exact per-row inference reservations, before gathering model rows or creating generators.
+/// Buffered transports add their retained output to these plans and count shared weights once.
+/// Dispatch repeats this preflight so cancellation and caller policy remain authoritative.
+pub(crate) fn batch_admission_plans(
+    model: &LoadedModel,
+    engine: &TtsEngine,
+    requests: &[BatchSynthesisRequest<'_>],
+) -> Vec<Result<ftts_core::admission::AdmissionPlan, FttsError>> {
+    requests
+        .iter()
+        .map(|row| prepare_batch_request(model, engine, row).map(|plan| plan.admission))
+        .collect()
+}
+
 /// Reserve shared weights once plus the actual private footprint of each row.
 /// Unequal utterances must not be forced into equal budget slices.
 fn admit_batch_plans<'a>(
@@ -3159,21 +3189,7 @@ pub fn synthesize_batch_to(
         (0..requests.len()).map(|_| None).collect();
     let mut text_plans = Vec::with_capacity(requests.len());
     for (index, row) in requests.iter().enumerate() {
-        // Cancellation precedes invalid cadence; validate cadence before asking
-        // any model geometry helper to size its workspace.
-        let plan = row
-            .cancellation
-            .checkpoint()
-            .map_err(engine_error)
-            .and_then(|()| codec_packet_code_capacity(row.packet_frames))
-            .and_then(|_| {
-                prepare_batch_text(
-                    &model.tokenizer,
-                    row,
-                    engine.admission_policy(),
-                    model.codec.batch_packet_scratch_bytes(row.packet_frames),
-                )
-            });
+        let plan = prepare_batch_request(model, engine, row);
         match plan {
             Ok(plan) => text_plans.push(Some(plan)),
             Err(error) => {

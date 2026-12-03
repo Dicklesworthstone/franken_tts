@@ -96,6 +96,23 @@ The two encoders are bit-identical by pinned test (`crates/ftts-voicecard`), and
 
 The first `ftts say` of a session pays the model load; when it finishes, the loaded model stays behind in a small helper process, and the next `say` starts synthesizing at once instead of spending seconds reloading weights. The helper is spawned from the same binary, listens only on a loopback port recorded in a file that only your user can read, keeps no record of what it spoke, and exits on its own after ten minutes without a request (`FTTS_RESIDENT_IDLE_SECS` adjusts the window). Output is byte-identical with and without it, which the e2e suite asserts; a re-pulled model or an upgraded binary retires the old helper automatically. Opt out per run with `--no-resident`, or globally with `FTTS_NO_RESIDENT=1`.
 
+Set `FTTS_RESIDENT_BATCH_MAX=4` in concurrent clients to let the resident collect up to four
+buffered x-vector requests into one shared-model synthesis cohort. Values from 1 to 8 are
+supported; the default and invalid-value fallback are 1. Each client keeps its own text, voice,
+language, seed, cancellation, and result. The helper gathers complete authenticated requests
+for up to 5 ms and uses one model owner for synthesis. Requests arriving during generation
+wait for the next cohort. Raw streaming and ICL requests form FIFO boundaries and use the
+serial route.
+
+Concurrent mode bounds request/reply ownership to twice the configured cohort size. It also
+reserves output memory before synthesis, caps retained PCM across active reply writers at
+64 MiB, and charges that reservation alongside the engine's shared weights and private state.
+Memory admission can refuse a request even when the cohort has a free slot. Each reply has its
+own five-second write deadline, so a stalled buffered client does not hold another client's
+completed audio. Batch size is part of the resident identity and handshake; a client requesting
+batching cannot silently reuse a serial-only helper. Real-weight batch/singleton PCM parity and
+hardware throughput measurements remain required before claiming a performance improvement.
+
 ## The iOS app
 
 `ios/` holds a native SwiftUI version of the playground, built on the same Rust engine
