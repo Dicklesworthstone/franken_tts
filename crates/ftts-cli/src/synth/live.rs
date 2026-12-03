@@ -9,8 +9,8 @@ use ftts_core::admission::{AdmissionPlan, AdmissionPolicy, AdmissionRejection};
 use ftts_core::batching::{BatchSchedulerConfig, BatchSchedulerMetrics, StreamId, StreamStatus};
 use ftts_core::{LivePcmCompletion, LivePcmRequest, LivePcmSession};
 use ftts_model_qwen::microdecoder::LayerWeights;
-use std::collections::BTreeMap;
 use ftts_model_qwen::streaming::QwenStreamingDecoder;
+use std::collections::BTreeMap;
 
 use super::*;
 
@@ -234,7 +234,8 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         let reference_codes = (!row.voice.is_xvector()).then_some(plan.reference_codes);
         let decoder =
             QwenStreamingDecoder::new_owned(&model.codec, reference_codes).map_err(engine_error)?;
-        let id = self.inner
+        let id = self
+            .inner
             .admit(LivePcmRequest {
                 prepared: plan.prepared,
                 generator,
@@ -265,13 +266,14 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
     /// core append begins. This byte bound is not a wall-clock deadline.
     pub fn append_text(&mut self, id: StreamId, text: &str) -> Result<(), FttsError> {
         let tokenizer = &self.context.model.tokenizer;
-        self.text_inputs.append(&mut self.inner, id, |normalization| {
-            let raw = prepare_continuation_chunk(tokenizer, text, normalization)?;
-            Ok(PreparedText::new(
-                TalkerCheckpoint::wrap_target_ids(&raw.token_ids),
-                raw.normalization_trace,
-            ))
-        })
+        self.text_inputs
+            .append(&mut self.inner, id, |normalization| {
+                let raw = prepare_continuation_chunk(tokenizer, text, normalization)?;
+                Ok(PreparedText::new(
+                    TalkerCheckpoint::wrap_target_ids(&raw.token_ids),
+                    raw.normalization_trace,
+                ))
+            })
     }
 
     /// Close a continuation's text exactly once, allowing its natural EOS.
@@ -575,9 +577,17 @@ mod tests {
             budget_bytes: exact,
             ..policy()
         };
-        let second = prepare_live_text(&tokenizer, &row, UtteranceStart::Fresh, bounded, 2, current, |_| 4096)
-            .unwrap()
-            .admission;
+        let second = prepare_live_text(
+            &tokenizer,
+            &row,
+            UtteranceStart::Fresh,
+            bounded,
+            2,
+            current,
+            |_| 4096,
+        )
+        .unwrap()
+        .admission;
         assert_eq!(require_live_memory(current, &second, exact).unwrap(), exact);
         assert!(matches!(
             prepare_live_text(
@@ -689,9 +699,15 @@ mod tests {
             streams: 2,
             bytes: 0,
         };
-        let error = prepare_live_text(&tokenizer, &row, UtteranceStart::Fresh, policy(), 2, occupied, |_| {
-            panic!("capacity refusal must precede codec work")
-        })
+        let error = prepare_live_text(
+            &tokenizer,
+            &row,
+            UtteranceStart::Fresh,
+            policy(),
+            2,
+            occupied,
+            |_| panic!("capacity refusal must precede codec work"),
+        )
         .err()
         .unwrap();
         assert!(matches!(error, FttsError::Generic(_)));
@@ -712,9 +728,15 @@ mod tests {
         }
         row.cancellation.cancel();
         assert!(matches!(
-            prepare_live_text(&tokenizer, &row, UtteranceStart::Fresh, policy(), 2, occupied, |_| {
-                panic!("cancellation must precede codec work")
-            }),
+            prepare_live_text(
+                &tokenizer,
+                &row,
+                UtteranceStart::Fresh,
+                policy(),
+                2,
+                occupied,
+                |_| { panic!("cancellation must precede codec work") }
+            ),
             Err(FttsError::Cancelled(_))
         ));
     }

@@ -1430,6 +1430,7 @@ fn validate_pronunciation_mode(
     Ok(())
 }
 
+#[cfg(test)]
 fn normalization_for_say(
     mode: NormalizationMode,
     rules: &[PronunciationOverride],
@@ -1556,7 +1557,7 @@ fn dispatch(
 ) -> Result<(), FttsError> {
     let pronunciation_rules = match &cli.command {
         Command::MakeVideo(args) => Some((args.pronounce.as_slice(), args.text_locale.as_deref())),
-        Command::Talk(args) => Some((args.pronounce.as_slice(), None)),
+        Command::Talk(args) => Some((args.pronounce.as_slice(), args.text_locale.as_deref())),
         // Say validates inside its run wrapper, before input/model/output access,
         // so a refusal still emits the promised run_error event on stderr.
         _ => None,
@@ -1668,7 +1669,11 @@ fn run_talk_command(
     environment: &Environment,
 ) -> Result<(), FttsError> {
     let settings = EffectiveSettings::resolve(cli, environment)?;
-    let normalization = normalization_for_say(settings.normalize.into(), &args.pronounce)?;
+    let normalization = normalization_for_text(
+        settings.normalize.into(),
+        &args.pronounce,
+        args.text_locale.as_deref(),
+    )?;
     install_talk_signal_handler();
     let model = resolve_model(args.model.as_deref(), environment)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
@@ -1718,6 +1723,11 @@ struct TalkArgs {
     /// Requires --normalize locale-aware. Incomplete phrases wait for more text or flush.
     #[arg(long, value_name = "SURFACE=SPOKEN")]
     pronounce: Vec<PronunciationOverride>,
+
+    /// Locale for number and currency expansion in every utterance.
+    /// Requires --normalize locale-aware. Partial numeric tokens wait for more text or flush.
+    #[arg(long, value_name = "LOCALE", value_parser = ["en-US", "en-GB"], ignore_case = true)]
+    text_locale: Option<String>,
 
     /// Model directory (defaults to the standard cache location).
     #[arg(long, value_name = "DIR")]
@@ -6736,7 +6746,24 @@ mod tests {
                             .contains("--pronounce requires --normalize locale-aware")
                     );
                     assert!(output.is_empty());
-                    assert!(errors.is_empty());
+                    if command == "say" {
+                        let event: Value = serde_json::from_slice(&errors)
+                            .expect("one structured pronunciation refusal on stderr");
+                        assert_eq!(event["event"], "run_error");
+                        assert_eq!(event["exit_code"], 2);
+                        assert!(
+                            event["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("--pronounce requires --normalize locale-aware")
+                        );
+                        assert!(
+                            robot::validate_ndjson(std::str::from_utf8(&errors).unwrap())
+                                .is_empty()
+                        );
+                    } else {
+                        assert!(errors.is_empty());
+                    }
                 }
             }
         }

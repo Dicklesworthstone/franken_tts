@@ -1,10 +1,10 @@
 //! Native text-control glue exercised with the real core lease and scheduler.
 use super::*;
-use ftts_core::{
-    CodeFrame, CodecDecoder, CodecPacket, EngineConfig, FrameStep, LanguageSpan,
-    NormalizationMode, PronunciationEntry,
-};
 use ftts_core::audio::SAMPLES_PER_FRAME;
+use ftts_core::{
+    CodeFrame, CodecDecoder, CodecPacket, EngineConfig, FrameStep, LanguageSpan, NormalizationMode,
+    PronunciationEntry,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -58,14 +58,23 @@ struct Generator {
 }
 
 impl FrameGenerator for Generator {
-    fn begin_utterance(&mut self, prepared: &PreparedText, mode: UtteranceStart) -> Result<(), GenerationError> {
-        self.tokens = ftts_model_qwen::prompt::target_text_ids(&prepared.token_ids)
-            .map_err(|error| GenerationError::new(error.to_string()))?.to_vec();
+    fn begin_utterance(
+        &mut self,
+        prepared: &PreparedText,
+        mode: UtteranceStart,
+    ) -> Result<(), GenerationError> {
+        self.tokens = ftts_model_qwen::prompt::extract_prompt_text_ids(&prepared.token_ids, None)
+            .map_err(|error| GenerationError::new(error.to_string()))?
+            .target;
         self.finished = mode == UtteranceStart::Fresh;
         Ok(())
     }
 
-    fn prompt_geometry(&self, _: &PreparedText, _: UtteranceStart) -> Result<PromptGeometry, GenerationError> {
+    fn prompt_geometry(
+        &self,
+        _: &PreparedText,
+        _: UtteranceStart,
+    ) -> Result<PromptGeometry, GenerationError> {
         Ok(PromptGeometry {
             prefill_positions: 10,
             kv_dtype: Some(ftts_core::admission::KvDtype::F32),
@@ -74,18 +83,21 @@ impl FrameGenerator for Generator {
     }
 
     fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
-        ftts_model_qwen::prompt::target_text_ids(&prepared.token_ids)
-            .map(|tokens| tokens.len() as u64)
+        ftts_model_qwen::prompt::prompt_text_lengths(&prepared.token_ids, None)
+            .map(|(target, _)| target as u64)
             .map_err(|error| GenerationError::new(error.to_string()))
     }
 
     fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
-        let added = ftts_model_qwen::prompt::target_text_ids(&prepared.token_ids)
-            .map_err(|error| GenerationError::new(error.to_string()))?;
-        self.trace.appends.borrow_mut().push(added.to_vec());
-        self.tokens.extend_from_slice(added);
+        let added = ftts_model_qwen::prompt::extract_prompt_text_ids(&prepared.token_ids, None)
+            .map_err(|error| GenerationError::new(error.to_string()))?
+            .target;
+        self.trace.appends.borrow_mut().push(added.clone());
+        self.tokens.extend(added);
         if self.fail_append {
-            Err(GenerationError::new("fixture append failed after allocating rows"))
+            Err(GenerationError::new(
+                "fixture append failed after allocating rows",
+            ))
         } else {
             Ok(())
         }
@@ -99,20 +111,31 @@ impl FrameGenerator for Generator {
     fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
         if let Some(&token) = self.tokens.get(self.next) {
             self.next += 1;
-            Ok(FrameStep::Frame(CodeFrame { codes: vec![self.base + token] }))
+            Ok(FrameStep::Frame(CodeFrame {
+                codes: vec![self.base + token],
+            }))
         } else if !self.finished {
             Ok(FrameStep::AwaitingText)
         } else if !self.tail_emitted {
             self.tail_emitted = true;
-            Ok(FrameStep::Frame(CodeFrame { codes: vec![self.base + 9_000] }))
+            Ok(FrameStep::Frame(CodeFrame {
+                codes: vec![self.base + 9_000],
+            }))
         } else {
             Ok(FrameStep::Finished)
         }
     }
 
-    fn next_frames(generators: &mut [&mut Self], outputs: &mut [Result<FrameStep, GenerationError>]) {
+    fn next_frames(
+        generators: &mut [&mut Self],
+        outputs: &mut [Result<FrameStep, GenerationError>],
+    ) {
         if let Some(first) = generators.first() {
-            first.trace.generation_cohorts.borrow_mut().push(generators.len());
+            first
+                .trace
+                .generation_cohorts
+                .borrow_mut()
+                .push(generators.len());
         }
         for (generator, output) in generators.iter_mut().zip(outputs) {
             *output = generator.next_frame();
@@ -122,14 +145,22 @@ impl FrameGenerator for Generator {
 
 struct Decoder(Rc<Trace>);
 impl CodecDecoder for Decoder {
-    fn codes_per_frame(&self) -> usize { 1 }
+    fn codes_per_frame(&self) -> usize {
+        1
+    }
 
-    fn begin_utterance(&mut self, checkpoint: &dyn Fn() -> Result<(), EngineError>) -> Result<(), EngineError> {
+    fn begin_utterance(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         checkpoint()
     }
 
     fn decode_packet(
-        &mut self, codes: &[u32], frames: usize, output: &mut Vec<f32>,
+        &mut self,
+        codes: &[u32],
+        frames: usize,
+        output: &mut Vec<f32>,
         checkpoint: &dyn Fn() -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         checkpoint()?;
@@ -141,12 +172,25 @@ impl CodecDecoder for Decoder {
         Ok(())
     }
 
-    fn decode_packets(packets: &mut [CodecPacket<'_, Self>], outputs: &mut [Result<(), EngineError>]) {
+    fn decode_packets(
+        packets: &mut [CodecPacket<'_, Self>],
+        outputs: &mut [Result<(), EngineError>],
+    ) {
         if let Some(first) = packets.first() {
-            first.decoder.0.codec_cohorts.borrow_mut().push(packets.len());
+            first
+                .decoder
+                .0
+                .codec_cohorts
+                .borrow_mut()
+                .push(packets.len());
         }
         for (packet, output) in packets.iter_mut().zip(outputs) {
-            *output = packet.decoder.decode_packet(packet.codes, packet.frames, packet.output, packet.checkpoint);
+            *output = packet.decoder.decode_packet(
+                packet.codes,
+                packet.frames,
+                packet.output,
+                packet.checkpoint,
+            );
         }
     }
 
@@ -183,12 +227,22 @@ fn scheduler() -> BatchSchedulerConfig {
     }
 }
 
-fn request(prepared: PreparedText, mode: UtteranceStart, base: u32, trace: &Rc<Trace>) -> LivePcmRequest<Generator, Decoder> {
+fn request(
+    prepared: PreparedText,
+    mode: UtteranceStart,
+    base: u32,
+    trace: &Rc<Trace>,
+) -> LivePcmRequest<Generator, Decoder> {
     LivePcmRequest {
         prepared,
         generator: Generator {
-            trace: Rc::clone(trace), base, tokens: Vec::new(), next: 0,
-            finished: false, tail_emitted: false, fail_append: false,
+            trace: Rc::clone(trace),
+            base,
+            tokens: Vec::new(),
+            next: 0,
+            finished: false,
+            tail_emitted: false,
+            fail_append: false,
         },
         decoder: Decoder(Rc::clone(trace)),
         cancellation: CancellationToken::new(),
@@ -204,45 +258,69 @@ fn drain(
 ) -> BTreeMap<StreamId, LivePcmCompletion> {
     let mut results = BTreeMap::new();
     for _ in 0..70 {
-        for completed in inputs.step(session, |id, samples, _| {
-            audio.entry(id).or_default().extend_from_slice(samples);
-            Ok(())
-        }).unwrap() {
+        for completed in inputs
+            .step(session, |id, samples, _| {
+                audio.entry(id).or_default().extend_from_slice(samples);
+                Ok(())
+            })
+            .unwrap()
+        {
             assert!(results.insert(completed.stream_id, completed).is_none());
         }
-        if session.is_empty() { break; }
+        if session.is_empty() {
+            break;
+        }
     }
-    assert!(session.is_empty(), "fixture must finish within its frame cap");
+    assert!(
+        session.is_empty(),
+        "fixture must finish within its frame cap"
+    );
     assert_eq!(session.reserved_memory_bytes(), 0);
     assert!(inputs.streams.is_empty());
     results
 }
 
 fn expected(base: u32, tokens: &[u32]) -> Vec<f32> {
-    tokens.iter().map(|token| base + token).chain([base + 9_000])
-        .flat_map(|code| std::iter::repeat_n(code as f32, SAMPLES_PER_FRAME)).collect()
+    tokens
+        .iter()
+        .map(|token| base + token)
+        .chain([base + 9_000])
+        .flat_map(|code| std::iter::repeat_n(code as f32, SAMPLES_PER_FRAME))
+        .collect()
 }
 
 #[test]
 fn continuation_preparation_is_bounded_and_does_not_renormalize_replacements() {
     let tokenizer = tokenizer();
     let too_long = "x".repeat(MAX_LIVE_TEXT_CHUNK_BYTES + 1);
-    let error = prepare_continuation_chunk(&tokenizer, &too_long, &NormalizationOptions::default()).unwrap_err();
-    assert!(error.to_string().contains("UTF-8 bytes"), "size refusal must precede unknown-token work");
+    let error = prepare_continuation_chunk(&tokenizer, &too_long, &NormalizationOptions::default())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("UTF-8 bytes"),
+        "size refusal must precede unknown-token work"
+    );
 
     let expansion = pronunciation(&"b".repeat(MAX_LIVE_TEXT_CHUNK_BYTES + 1));
     assert!(prepare_continuation_chunk(&tokenizer, "a", &expansion).is_err());
 
-    let nfc = prepare_continuation_chunk(&tokenizer, "e\u{301}", &NormalizationOptions::default()).unwrap();
+    let nfc = prepare_continuation_chunk(&tokenizer, "e\u{301}", &NormalizationOptions::default())
+        .unwrap();
     assert_eq!(nfc.token_ids, [1000]);
     assert_eq!(nfc.normalization_trace.changes.len(), 1);
     let literal = prepare_continuation_chunk(&tokenizer, "a", &pronunciation("e\u{301}")).unwrap();
-    assert_eq!(literal.token_ids, [1001], "literal pronunciation output must not receive a second NFC pass");
+    assert_eq!(
+        literal.token_ids,
+        [1001],
+        "literal pronunciation output must not receive a second NFC pass"
+    );
     assert_eq!(literal.normalization_trace.changes.len(), 1);
 
     let ranged = NormalizationOptions {
         mode: NormalizationMode::LocaleAware,
-        language_spans: vec![LanguageSpan { range: 0..1, language: "en".into() }],
+        language_spans: vec![LanguageSpan {
+            range: 0..1,
+            language: "en".into(),
+        }],
         ..Default::default()
     };
     let error = prepare_continuation_chunk(&tokenizer, "a", &ranged).unwrap_err();
@@ -251,15 +329,31 @@ fn continuation_preparation_is_bounded_and_does_not_renormalize_replacements() {
     let request = SynthesisRequest::new("a").with_normalization_options(pronunciation(""));
     let voice = VoiceConditioning::XVector(vec![0.25; TALKER_HIDDEN]);
     let row = BatchSynthesisRequest {
-        request: &request, voice: &voice, seed: 1,
-        cancellation: CancellationToken::new(), packet_frames: 1,
+        request: &request,
+        voice: &voice,
+        seed: 1,
+        cancellation: CancellationToken::new(),
+        packet_frames: 1,
     };
     assert!(prepare_batch_text(&tokenizer, &row, config().admission, 0).is_ok());
     assert!(matches!(
-        prepare_live_text(&tokenizer, &row, UtteranceStart::Continuation, config().admission, 2, LiveReservation::default(), |_| 0),
+        prepare_live_text(
+            &tokenizer,
+            &row,
+            UtteranceStart::Continuation,
+            config().admission,
+            2,
+            LiveReservation::default(),
+            |_| 0
+        ),
         Err(FttsError::Input(_))
     ));
-    assert!(prepare_continuation_chunk(&tokenizer, "", &NormalizationOptions::default()).unwrap().token_ids.is_empty());
+    assert!(
+        prepare_continuation_chunk(&tokenizer, "", &NormalizationOptions::default())
+            .unwrap()
+            .token_ids
+            .is_empty()
+    );
 }
 
 #[test]
@@ -273,22 +367,67 @@ fn continuation_icl_preflight_requires_the_initial_alignment_prefix() {
         embedding: vec![0.25; TALKER_HIDDEN],
     };
     let mut row = BatchSynthesisRequest {
-        request: &short, voice: &voice, seed: 7,
-        cancellation: CancellationToken::new(), packet_frames: 2,
+        request: &short,
+        voice: &voice,
+        seed: 7,
+        cancellation: CancellationToken::new(),
+        packet_frames: 2,
     };
     let policy = config().admission;
-    assert!(prepare_live_text(&tokenizer, &row, UtteranceStart::Fresh, policy, 2, LiveReservation::default(), |_| 0).is_ok());
+    assert!(
+        prepare_live_text(
+            &tokenizer,
+            &row,
+            UtteranceStart::Fresh,
+            policy,
+            2,
+            LiveReservation::default(),
+            |_| 0
+        )
+        .is_ok()
+    );
     assert!(matches!(
-        prepare_live_text(&tokenizer, &row, UtteranceStart::Continuation, policy, 2, LiveReservation::default(), |_| 0),
+        prepare_live_text(
+            &tokenizer,
+            &row,
+            UtteranceStart::Continuation,
+            policy,
+            2,
+            LiveReservation::default(),
+            |_| 0
+        ),
         Err(FttsError::Input(_))
     ));
     row.request = &enough;
-    let continuation = prepare_live_text(&tokenizer, &row, UtteranceStart::Continuation, policy, 2, LiveReservation::default(), |_| 0).unwrap();
-    let fresh = prepare_live_text(&tokenizer, &row, UtteranceStart::Fresh, policy, 2, LiveReservation::default(), |_| 0).unwrap();
+    let continuation = prepare_live_text(
+        &tokenizer,
+        &row,
+        UtteranceStart::Continuation,
+        policy,
+        2,
+        LiveReservation::default(),
+        |_| 0,
+    )
+    .unwrap();
+    let fresh = prepare_live_text(
+        &tokenizer,
+        &row,
+        UtteranceStart::Fresh,
+        policy,
+        2,
+        LiveReservation::default(),
+        |_| 0,
+    )
+    .unwrap();
     assert_eq!(continuation.admission, fresh.admission);
     assert_eq!(continuation.prepared, fresh.prepared);
     assert_eq!(continuation.reference_codes, fresh.reference_codes);
-    assert_eq!(ftts_model_qwen::prompt::target_text_ids(&continuation.prepared.token_ids).unwrap().len(), 3);
+    assert_eq!(
+        ftts_model_qwen::prompt::prompt_text_lengths(&continuation.prepared.token_ids, None)
+            .unwrap()
+            .0,
+        3
+    );
 }
 
 #[test]
@@ -301,40 +440,75 @@ fn native_controls_resume_a_stalled_row_and_preserve_whole_text_pcm_and_peer_sta
     let whole = wrapped(&tokenizer, "ba", &caller_options);
     let mut session = engine.live_pcm_session(scheduler()).unwrap();
     let mut inputs = LiveTextInputs::default();
-    let a = session.admit(request(initial, UtteranceStart::Continuation, 10, &trace)).unwrap();
+    let a = session
+        .admit(request(initial, UtteranceStart::Continuation, 10, &trace))
+        .unwrap();
     inputs.register(a, caller_options.clone());
     // A caller's later options mutation cannot change an admitted row's lexicon.
     caller_options.pronunciation_lexicon[0].spoken = "a".into();
-    let peer = session.admit(request(
-        wrapped(&tokenizer, "ab", &NormalizationOptions::default()),
-        UtteranceStart::Fresh, 50, &trace,
-    )).unwrap();
+    let peer = session
+        .admit(request(
+            wrapped(&tokenizer, "ab", &NormalizationOptions::default()),
+            UtteranceStart::Fresh,
+            50,
+            &trace,
+        ))
+        .unwrap();
     let mut audio = BTreeMap::<StreamId, Vec<f32>>::new();
     for _ in 0..2 {
-        assert!(inputs.step(&mut session, |id, pcm, _| {
-            audio.entry(id).or_default().extend_from_slice(pcm);
-            Ok(())
-        }).unwrap().is_empty());
+        assert!(
+            inputs
+                .step(&mut session, |id, pcm, _| {
+                    audio.entry(id).or_default().extend_from_slice(pcm);
+                    Ok(())
+                })
+                .unwrap()
+                .is_empty()
+        );
     }
     assert_eq!(session.stream_status(a), Some(StreamStatus::AwaitingText));
     let stalled_plan = session.stream_admission(a);
-    inputs.append(&mut session, a, |options| Ok(wrapped(&tokenizer, "", options))).unwrap();
+    inputs
+        .append(&mut session, a, |options| {
+            Ok(wrapped(&tokenizer, "", options))
+        })
+        .unwrap();
     assert_eq!(session.stream_status(a), Some(StreamStatus::AwaitingText));
     assert_eq!(session.stream_admission(a), stalled_plan);
     assert!(trace.appends.borrow().is_empty());
-    inputs.append(&mut session, a, |options| {
-        assert_eq!(options.pronunciation_lexicon[0].spoken, "b");
-        Ok(wrapped(&tokenizer, "a", options))
-    }).unwrap();
+    inputs
+        .append(&mut session, a, |options| {
+            assert_eq!(options.pronunciation_lexicon[0].spoken, "b");
+            Ok(wrapped(&tokenizer, "a", options))
+        })
+        .unwrap();
     session.finish_text(a).unwrap();
     let completed = drain(&mut session, &mut inputs, &mut audio);
     let result = completed[&a].result.as_ref().unwrap();
-    assert_eq!(result.synthesis.utterance_start, UtteranceStart::Continuation);
+    assert_eq!(
+        result.synthesis.utterance_start,
+        UtteranceStart::Continuation
+    );
     assert_eq!(result.synthesis.prepared_token_count, whole.token_ids.len());
-    assert_eq!(result.synthesis.normalization.mode, NormalizationMode::LocaleAware);
+    assert_eq!(
+        result.synthesis.normalization.mode,
+        NormalizationMode::LocaleAware
+    );
     assert_eq!(result.synthesis.normalization.change_count, 1);
-    assert_eq!(result.synthesis.normalization.rules, whole.normalization_trace.summary().rules);
-    assert_eq!(completed[&peer].result.as_ref().unwrap().synthesis.normalization.change_count, 0);
+    assert_eq!(
+        result.synthesis.normalization.rules,
+        whole.normalization_trace.summary().rules
+    );
+    assert_eq!(
+        completed[&peer]
+            .result
+            .as_ref()
+            .unwrap()
+            .synthesis
+            .normalization
+            .change_count,
+        0
+    );
     assert_eq!(audio[&a], expected(10, &[1, 1]));
     assert_eq!(audio[&peer], expected(50, &[0, 1]));
     assert!(trace.generation_cohorts.borrow().contains(&2));
@@ -346,13 +520,20 @@ fn native_controls_resume_a_stalled_row_and_preserve_whole_text_pcm_and_peer_sta
     drop(session);
     let mut reference = engine.live_pcm_session(scheduler()).unwrap();
     let mut reference_inputs = LiveTextInputs::default();
-    let baseline = reference.admit(request(whole, UtteranceStart::Fresh, 10, &trace)).unwrap();
+    let baseline = reference
+        .admit(request(whole, UtteranceStart::Fresh, 10, &trace))
+        .unwrap();
     let mut baseline_audio = BTreeMap::new();
     let baseline_results = drain(&mut reference, &mut reference_inputs, &mut baseline_audio);
     assert_eq!(audio[&a], baseline_audio[&baseline]);
     assert_eq!(
         result.synthesis.generated_frames,
-        baseline_results[&baseline].result.as_ref().unwrap().synthesis.generated_frames
+        baseline_results[&baseline]
+            .result
+            .as_ref()
+            .unwrap()
+            .synthesis
+            .generated_frames
     );
 }
 
@@ -364,28 +545,75 @@ fn native_controls_reject_terminal_ids_before_preparation_and_retire_failed_stat
     let options = NormalizationOptions::default();
     let mut session = engine.live_pcm_session(scheduler()).unwrap();
     let mut inputs = LiveTextInputs::default();
-    let fresh = session.admit(request(wrapped(&tokenizer, "ab", &options), UtteranceStart::Fresh, 10, &trace)).unwrap();
-    let finished = session.admit(request(wrapped(&tokenizer, "a", &options), UtteranceStart::Continuation, 20, &trace)).unwrap();
+    let fresh = session
+        .admit(request(
+            wrapped(&tokenizer, "ab", &options),
+            UtteranceStart::Fresh,
+            10,
+            &trace,
+        ))
+        .unwrap();
+    let finished = session
+        .admit(request(
+            wrapped(&tokenizer, "a", &options),
+            UtteranceStart::Continuation,
+            20,
+            &trace,
+        ))
+        .unwrap();
     inputs.register(finished, options.clone());
     session.finish_text(finished).unwrap();
-    let cancelled_request = request(wrapped(&tokenizer, "a", &options), UtteranceStart::Continuation, 30, &trace);
+    let cancelled_request = request(
+        wrapped(&tokenizer, "a", &options),
+        UtteranceStart::Continuation,
+        30,
+        &trace,
+    );
     let cancellation = cancelled_request.cancellation.clone();
     let cancelled = session.admit(cancelled_request).unwrap();
     inputs.register(cancelled, options.clone());
     cancellation.cancel();
     for id in [StreamId(u64::MAX), fresh, finished, cancelled] {
-        assert!(inputs.append(&mut session, id, |_| panic!("closed row must not prepare text")).is_err());
+        assert!(
+            inputs
+                .append(&mut session, id, |_| panic!(
+                    "closed row must not prepare text"
+                ))
+                .is_err()
+        );
     }
-    assert!(inputs.cancel(&mut session, cancelled).unwrap().result.is_err());
+    assert!(
+        inputs
+            .cancel(&mut session, cancelled)
+            .unwrap()
+            .result
+            .is_err()
+    );
     assert!(!inputs.streams.contains_key(&cancelled));
 
-    let mut broken_request = request(wrapped(&tokenizer, "a", &options), UtteranceStart::Continuation, 40, &trace);
+    let mut broken_request = request(
+        wrapped(&tokenizer, "a", &options),
+        UtteranceStart::Continuation,
+        40,
+        &trace,
+    );
     broken_request.generator.fail_append = true;
     let broken = session.admit(broken_request).unwrap();
     inputs.register(broken, options);
-    let error = inputs.append(&mut session, broken, |options| Ok(wrapped(&tokenizer, "b", options))).unwrap_err();
-    assert!(inputs.streams.contains_key(&broken), "failed model state remains owned until core retirement");
-    let second = inputs.append(&mut session, broken, |_| panic!("pending model error must not prepare again")).unwrap_err();
+    let error = inputs
+        .append(&mut session, broken, |options| {
+            Ok(wrapped(&tokenizer, "b", options))
+        })
+        .unwrap_err();
+    assert!(
+        inputs.streams.contains_key(&broken),
+        "failed model state remains owned until core retirement"
+    );
+    let second = inputs
+        .append(&mut session, broken, |_| {
+            panic!("pending model error must not prepare again")
+        })
+        .unwrap_err();
     assert_eq!(second.to_string(), error.to_string());
     let mut audio = BTreeMap::new();
     let completed = drain(&mut session, &mut inputs, &mut audio);
@@ -406,7 +634,12 @@ fn cancellation_during_failed_preparation_takes_precedence_over_input_error() {
     let options = NormalizationOptions::default();
     let mut session = engine.live_pcm_session(scheduler()).unwrap();
     let mut inputs = LiveTextInputs::default();
-    let request = request(wrapped(&tokenizer, "a", &options), UtteranceStart::Continuation, 10, &trace);
+    let request = request(
+        wrapped(&tokenizer, "a", &options),
+        UtteranceStart::Continuation,
+        10,
+        &trace,
+    );
     let cancellation = request.cancellation.clone();
     let id = session.admit(request).unwrap();
     inputs.register(id, options);
@@ -434,8 +667,17 @@ fn native_append_refusal_preserves_both_rows_and_can_retry_after_peer_retirement
         let engine = TtsEngine::new(bounded.clone()).unwrap();
         let trace = Rc::new(Trace::default());
         let mut session = engine.live_pcm_session(scheduler()).unwrap();
-        session.admit(request(initial.clone(), UtteranceStart::Continuation, 10, &trace)).unwrap();
-        session.admit(request(initial.clone(), UtteranceStart::Fresh, 20, &trace)).unwrap();
+        session
+            .admit(request(
+                initial.clone(),
+                UtteranceStart::Continuation,
+                10,
+                &trace,
+            ))
+            .unwrap();
+        session
+            .admit(request(initial.clone(), UtteranceStart::Fresh, 20, &trace))
+            .unwrap();
         session.reserved_memory_bytes()
     };
     bounded.admission.budget_bytes = budget;
@@ -443,23 +685,46 @@ fn native_append_refusal_preserves_both_rows_and_can_retry_after_peer_retirement
     let trace = Rc::new(Trace::default());
     let mut session = engine.live_pcm_session(scheduler()).unwrap();
     let mut inputs = LiveTextInputs::default();
-    let a = session.admit(request(initial.clone(), UtteranceStart::Continuation, 10, &trace)).unwrap();
+    let a = session
+        .admit(request(
+            initial.clone(),
+            UtteranceStart::Continuation,
+            10,
+            &trace,
+        ))
+        .unwrap();
     inputs.register(a, options.clone());
-    let peer = session.admit(request(initial, UtteranceStart::Fresh, 20, &trace)).unwrap();
-    let original = (session.stream_admission(a), session.stream_admission(peer), session.reserved_memory_bytes());
+    let peer = session
+        .admit(request(initial, UtteranceStart::Fresh, 20, &trace))
+        .unwrap();
+    let original = (
+        session.stream_admission(a),
+        session.stream_admission(peer),
+        session.reserved_memory_bytes(),
+    );
     assert!(matches!(
-        inputs.append(&mut session, a, |options| Ok(wrapped(&tokenizer, "aaaa", options))),
+        inputs.append(&mut session, a, |options| Ok(wrapped(
+            &tokenizer, "aaaa", options
+        ))),
         Err(FttsError::BudgetTimeout(_))
     ));
     assert_eq!(
-        (session.stream_admission(a), session.stream_admission(peer), session.reserved_memory_bytes()),
+        (
+            session.stream_admission(a),
+            session.stream_admission(peer),
+            session.reserved_memory_bytes()
+        ),
         original
     );
     assert!(trace.appends.borrow().is_empty());
     assert_eq!(session.stream_status(a), Some(StreamStatus::Active));
     assert_eq!(session.stream_status(peer), Some(StreamStatus::Active));
     inputs.cancel(&mut session, peer).unwrap();
-    inputs.append(&mut session, a, |options| Ok(wrapped(&tokenizer, "aaaa", options))).unwrap();
+    inputs
+        .append(&mut session, a, |options| {
+            Ok(wrapped(&tokenizer, "aaaa", options))
+        })
+        .unwrap();
     assert_eq!(*trace.appends.borrow(), [vec![0; 4]]);
     session.finish_text(a).unwrap();
     let mut audio = BTreeMap::new();

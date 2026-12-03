@@ -29,7 +29,8 @@ const MAX_ID_BYTES: usize = 64;
 #[derive(Debug, clap::Args)]
 pub(crate) struct BatchArgs {
     /// Local NDJSON file: one object per nonempty line with id, text, and optional
-    /// voice, language, seed. Relative voice paths use the current working directory.
+    /// voice, language, seed, text_locale, pronounce. Relative voice paths use the
+    /// current working directory. Text overrides require --normalize locale-aware.
     #[arg(value_name = "MANIFEST")]
     manifest: PathBuf,
     /// New directory for numbered 24 kHz mono PCM WAVs. Its parent must exist.
@@ -96,7 +97,17 @@ fn parse_manifest(
             .as_object()
             .ok_or_else(|| manifest_error(line, "expected an object"))?;
         for key in object.keys() {
-            if !["id", "text", "voice", "language", "seed"].contains(&key.as_str()) {
+            if ![
+                "id",
+                "text",
+                "voice",
+                "language",
+                "seed",
+                "text_locale",
+                "pronounce",
+            ]
+            .contains(&key.as_str())
+            {
                 return Err(manifest_error(line, format!("unknown field {key:?}")));
             }
         }
@@ -159,9 +170,49 @@ fn parse_manifest(
             })
             .transpose()?
             .unwrap_or(default_seed);
-        let options = crate::normalization_for_say(settings.normalize.into(), &[])?;
-        crate::preview_normalized_text(text, &options)
+        let locale = object
+            .get("text_locale")
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    manifest_error(line, "text_locale must be an en-US or en-GB string")
+                })
+            })
+            .transpose()?;
+        let rules = object
+            .get("pronounce")
+            .map(|value| {
+                let rules = value
+                    .as_array()
+                    .ok_or_else(|| manifest_error(line, "pronounce must be an array of strings"))?;
+                if rules.len() > crate::pronunciation::MAX_RULES {
+                    return Err(manifest_error(
+                        line,
+                        "pronounce supports at most 64 SURFACE=SPOKEN rules",
+                    ));
+                }
+                rules
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                manifest_error(line, "each pronounce rule must be a string")
+                            })?
+                            .parse::<crate::pronunciation::PronunciationOverride>()
+                            .map_err(|error| manifest_error(line, error))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let options = crate::normalization_for_text(settings.normalize.into(), &rules, locale)
             .map_err(|error| manifest_error(line, error))?;
+        let normalized =
+            ftts_model_qwen::tokenizer::normalize_text_bounded(text, &options, MAX_TEXT_BYTES)
+                .map_err(|error| manifest_error(line, error))?;
+        if normalized.text.contains('\0') {
+            return Err(manifest_error(line, "normalized text must not contain NUL"));
+        }
         jobs.push(Job {
             index: jobs.len(),
             id: id.to_owned(),
@@ -735,10 +786,14 @@ pub(crate) fn schema_document() -> Value {
                 "text": {"type": "string", "max_utf8_bytes": MAX_TEXT_BYTES, "non_whitespace": true},
                 "voice": {"type": "string", "max_utf8_bytes": 4096},
                 "language": {"type": "string", "default": "english", "values": SynthesisLanguage::ALL.map(SynthesisLanguage::as_str), "iso_aliases": true},
-                "seed": {"type": "integer", "minimum": 0, "maximum": u64::MAX}
+                "seed": {"type": "integer", "minimum": 0, "maximum": u64::MAX},
+                "text_locale": {"type": "string", "values": ["en-US", "en-GB"], "case_insensitive": true, "requires_normalize": "locale-aware", "independent_of_speech_language": true},
+                "pronounce": {"type": "array", "maxItems": crate::pronunciation::MAX_RULES, "items": {"type": "string", "format": "SURFACE=SPOKEN"}, "requires_normalize": "locale-aware", "matching": "literal, longest match, unique surfaces after NFC; replacements are not rescanned"}
             },
             "max_jobs": MAX_JOBS, "max_bytes": MAX_MANIFEST_BYTES,
             "max_line_bytes": MAX_LINE_BYTES, "unique_ids": true,
+            "normalized_text_max_utf8_bytes": MAX_TEXT_BYTES,
+            "normalization_default": "global --normalize mode; no automatic numeric expansion without a row text_locale",
             "relative_voice_paths": "current working directory"
         },
         "events": {
@@ -909,6 +964,174 @@ mod tests {
             .map(|i| format!("{{\"id\":\"{i}\",\"text\":\"x\"}}\n"))
             .collect::<String>();
         assert!(parse_manifest(too_many.as_bytes(), &settings(), 0).is_err());
+    }
+
+    #[test]
+    fn manifest_text_overrides_preserve_source_and_apply_independently_per_row() {
+        let settings = EffectiveSettings {
+            normalize: crate::NormalizeMode::LocaleAware,
+            ..settings()
+        };
+        let manifest = [
+            json!({"id":"us", "text":"GPU costs $12.50", "language":"fr",
+                "text_locale":"EN-us", "pronounce":["GPU=gee pee you"]}),
+            json!({"id":"gb", "text":"101 budget", "text_locale":"en-GB",
+                "pronounce":["budget=$12.50"]}),
+            json!({"id":"literal", "text":"101 budget", "pronounce":[]}),
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+        let jobs = parse_manifest(manifest.as_bytes(), &settings, 17).unwrap();
+        assert_eq!(jobs[0].request.text, "GPU costs $12.50");
+        assert_eq!(jobs[0].request.language, SynthesisLanguage::French);
+        assert_eq!(
+            jobs[0].request.normalization_options.locale.as_deref(),
+            Some("en-US")
+        );
+        assert_eq!(jobs[1].request.text, "101 budget");
+        assert_eq!(
+            jobs[1].request.normalization_options.locale.as_deref(),
+            Some("en-GB")
+        );
+        assert_eq!(jobs[2].request.normalization_options.locale, None);
+        for (job, expected) in jobs.iter().zip([
+            "gee pee you costs twelve dollars and fifty cents",
+            "one hundred and one $12.50",
+            "101 budget",
+        ]) {
+            assert_eq!(
+                ftts_model_qwen::tokenizer::normalize_text(
+                    &job.request.text,
+                    &job.request.normalization_options,
+                )
+                .unwrap()
+                .text,
+                expected,
+                "job {} retains its own explicit text policy",
+                job.id
+            );
+        }
+        let schema = schema_document();
+        assert_eq!(
+            schema["manifest"]["properties"]["text_locale"]["type"],
+            "string"
+        );
+        assert_eq!(
+            schema["manifest"]["properties"]["pronounce"]["maxItems"],
+            64
+        );
+        assert_eq!(
+            schema["manifest"]["normalized_text_max_utf8_bytes"],
+            MAX_TEXT_BYTES
+        );
+    }
+
+    #[test]
+    fn manifest_text_overrides_refuse_malformed_values_and_incompatible_modes() {
+        let locale_settings = EffectiveSettings {
+            normalize: crate::NormalizeMode::LocaleAware,
+            ..settings()
+        };
+        let first = json!({"id":"first", "text":"valid earlier row"});
+        let invalid = [
+            json!({"text_locale":null}),
+            json!({"text_locale":7}),
+            json!({"text_locale":[]}),
+            json!({"text_locale":"en"}),
+            json!({"text_locale":"fr-FR"}),
+            json!({"pronounce":null}),
+            json!({"pronounce":"GPU=gee pee you"}),
+            json!({"pronounce":{}}),
+            json!({"pronounce":[null]}),
+            json!({"pronounce":[false]}),
+            json!({"pronounce":["GPU"]}),
+            json!({"pronounce":["=spoken"]}),
+            json!({"pronounce":["GPU="]}),
+            json!({"pronounce":["GPU=gee", "GPU=other"]}),
+            json!({"pronounce":["Café=coffee", "Cafe\u{301}=other"]}),
+            json!({"pronounce":[format!("GPU={}", "x".repeat(1025))]}),
+            json!({"pronounce":(0..65).map(|i| format!("word{i}=spoken")).collect::<Vec<_>>()}),
+            json!({"pronounce":["GPU=bad\u{0}output"]}),
+        ];
+        for overrides in invalid {
+            let mut row = json!({"id":"bad", "text":"GPU Café"});
+            row.as_object_mut()
+                .unwrap()
+                .extend(overrides.as_object().unwrap().clone());
+            let manifest = format!("{first}\n{row}");
+            let error = parse_manifest(manifest.as_bytes(), &locale_settings, 0).unwrap_err();
+            assert_eq!(error.exit_code(), FttsExitCode::Input, "{row}");
+            assert!(error.to_string().contains("line 2:"), "{error}");
+        }
+        for mode in [
+            crate::NormalizeMode::Verbatim,
+            crate::NormalizeMode::Conservative,
+        ] {
+            let settings = EffectiveSettings {
+                normalize: mode,
+                ..settings()
+            };
+            for row in [
+                json!({"id":"a", "text":"12", "text_locale":"en-US"}),
+                json!({"id":"a", "text":"GPU", "pronounce":["GPU=gee"]}),
+            ] {
+                let error = parse_manifest(row.to_string().as_bytes(), &settings, 0).unwrap_err();
+                assert!(error.to_string().contains("locale-aware"), "{error}");
+            }
+            let empty = json!({"id":"a", "text":"12", "pronounce":[]});
+            assert!(parse_manifest(empty.to_string().as_bytes(), &settings, 0).is_ok());
+        }
+    }
+
+    #[test]
+    fn manifest_expansion_respects_the_per_job_byte_budget_before_model_or_output() {
+        let settings = EffectiveSettings {
+            normalize: crate::NormalizeMode::LocaleAware,
+            ..settings()
+        };
+        let replacement = "b".repeat(1024);
+        let exact = json!({"id":"exact", "text":"a".repeat(64),
+            "pronounce":[format!("a={replacement}")]});
+        let jobs = parse_manifest(exact.to_string().as_bytes(), &settings, 0).unwrap();
+        assert_eq!(jobs[0].request.text.len(), 64);
+        let oversized = json!({"id":"oversized", "text":"a".repeat(65),
+            "pronounce":[format!("a={replacement}")]});
+        let numeric = json!({"id":"numeric", "text":"999999999999 ".repeat(1000),
+            "text_locale":"en-US"});
+        for row in [&oversized, &numeric] {
+            let error = parse_manifest(row.to_string().as_bytes(), &settings, 0).unwrap_err();
+            assert_eq!(error.exit_code(), FttsExitCode::Input);
+            assert!(error.to_string().contains("65536"), "{error}");
+        }
+
+        let directory = scratch_directory();
+        let manifest = directory.join("oversized.ndjson");
+        fs::write(&manifest, format!("{exact}\n{oversized}")).unwrap();
+        let destination = directory.join("must-not-exist");
+        let absent_model = directory.join("unavailable-model");
+        let cli = Cli::try_parse_from([
+            "ftts",
+            "--normalize",
+            "locale-aware",
+            "batch",
+            manifest.to_str().unwrap(),
+            "--output-dir",
+            destination.to_str().unwrap(),
+            "--model",
+            absent_model.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::Command::Batch(args) = &cli.command else {
+            panic!("batch command")
+        };
+        let mut output = Vec::new();
+        let error = run(&cli, args, &Environment::default(), &mut output).unwrap_err();
+        assert_eq!(error.exit_code(), FttsExitCode::Input);
+        assert!(error.to_string().contains("line 2:"), "{error}");
+        assert!(!destination.exists());
+        let values = receipts(&output);
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0]["event"], "batch_error");
     }
 
     #[test]

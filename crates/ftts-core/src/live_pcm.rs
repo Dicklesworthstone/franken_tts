@@ -1325,7 +1325,10 @@ mod tests {
         for _ in 0..2 {
             assert!(session.check_text_input(fresh).is_err());
             assert!(session.check_text_input(finished).is_err());
-            assert_eq!(session.check_text_input(cancelled), Err(EngineError::Cancelled));
+            assert_eq!(
+                session.check_text_input(cancelled),
+                Err(EngineError::Cancelled)
+            );
             assert_eq!(
                 session.check_text_input(expired),
                 Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
@@ -1381,8 +1384,21 @@ mod tests {
         row.generator.finish_tail = 1;
         let id = session.admit(row).unwrap();
         let mut audio = Vec::new();
-        assert!(session.step(|_, pcm, _| { audio.extend_from_slice(pcm); Ok(()) }).unwrap().is_empty());
-        assert!(session.step(|_, _, _| panic!("text stall has no additional audio")).unwrap().is_empty());
+        assert!(
+            session
+                .step(|_, pcm, _| {
+                    audio.extend_from_slice(pcm);
+                    Ok(())
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            session
+                .step(|_, _, _| panic!("text stall has no additional audio"))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(session.stream_status(id), Some(StreamStatus::AwaitingText));
         let waited = Duration::from_secs(120);
         {
@@ -1396,7 +1412,16 @@ mod tests {
         session.check_text_input(id).unwrap();
         assert_eq!(session.rows[&id].progress.waiting_since, waiting_since);
         assert_eq!(trace.finishes.load(Ordering::Relaxed), 0);
-        assert!(session.step(|row, pcm, _| { assert_eq!(row, id); audio.extend_from_slice(pcm); Ok(()) }).unwrap().is_empty());
+        assert!(
+            session
+                .step(|row, pcm, _| {
+                    assert_eq!(row, id);
+                    audio.extend_from_slice(pcm);
+                    Ok(())
+                })
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(session.stream_status(id), Some(StreamStatus::Active));
         assert_eq!(session.stream_count(), 1);
         assert!(session.check_text_input(id).is_err());
@@ -1407,7 +1432,10 @@ mod tests {
         let done = session.step(|_, _, _| panic!("only EOS remains")).unwrap();
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].stream_id, id);
-        assert_eq!(done[0].result.as_ref().unwrap().synthesis.stop_reason, StopReason::EndOfSpeech);
+        assert_eq!(
+            done[0].result.as_ref().unwrap().synthesis.stop_reason,
+            StopReason::EndOfSpeech
+        );
         assert_eq!(done[0].sample_count, 2 * SAMPLES_PER_FRAME as u64);
         assert_eq!(audio, expected(10, 2));
     }
@@ -1425,18 +1453,23 @@ mod tests {
         first.prepared.normalization_trace.mode = NormalizationMode::LocaleAware;
         first.prepared.normalization_trace.changes = vec![change("z_rule")];
         let one = plan(&config, &first);
-        let token_bytes = crate::admission::TALKER_KV_VALUES_PER_TOKEN
-            * config.admission.kv_dtype.size_bytes();
+        let token_bytes =
+            crate::admission::TALKER_KV_VALUES_PER_TOKEN * config.admission.kv_dtype.size_bytes();
         config.admission.budget_bytes = aggregate_bytes([one, one]).unwrap() + 2 * token_bytes;
         let engine = TtsEngine::new(config).unwrap();
         let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
         let id = session.admit(first).unwrap();
-        let peer = session.admit(request(30, 1, 1, UtteranceStart::Fresh, &trace)).unwrap();
+        let peer = session
+            .admit(request(30, 1, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
         let before = session.rows[&id].progress.normalization.clone();
         let reservation = session.stream_admission(id);
         let mut refused = prepared(4);
         refused.normalization_trace.changes = vec![change("refused_rule")];
-        assert!(matches!(session.append_text(id, &refused), Err(EngineError::BatchResourceAdmission { .. })));
+        assert!(matches!(
+            session.append_text(id, &refused),
+            Err(EngineError::BatchResourceAdmission { .. })
+        ));
         assert_eq!(session.rows[&id].progress.normalization, before);
         assert_eq!(session.stream_admission(id), reservation);
         session.check_text_input(id).unwrap();
@@ -1449,12 +1482,18 @@ mod tests {
         let mut audio = Vec::new();
         let mut done = Vec::new();
         for _ in 0..4 {
-            done.extend(session.step(|row, pcm, _| {
-                assert_eq!(row, id);
-                audio.extend_from_slice(pcm);
-                Ok(())
-            }).unwrap());
-            if session.is_empty() { break; }
+            done.extend(
+                session
+                    .step(|row, pcm, _| {
+                        assert_eq!(row, id);
+                        audio.extend_from_slice(pcm);
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+            if session.is_empty() {
+                break;
+            }
         }
         assert!(session.is_empty());
         assert_eq!(done.len(), 1);

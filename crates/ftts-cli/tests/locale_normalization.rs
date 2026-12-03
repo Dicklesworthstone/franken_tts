@@ -303,3 +303,189 @@ fn invalid_locale_options_fail_before_input_model_or_output_access() {
         }
     }
 }
+
+#[test]
+fn batch_rows_accept_locale_and_pronunciation_preflight_and_describe_them() {
+    let fixture = Fixture::new("batch-rows");
+    let manifest = fixture.root.join("jobs.ndjson");
+    let destination = fixture.root.join("batch-output");
+    let rows = [
+        serde_json::json!({"id":"us", "text":SOURCE, "language":"french",
+            "text_locale":"EN-us", "pronounce":["Invoice=The bill"]}),
+        serde_json::json!({"id":"gb", "text":"There are 101 private records.",
+            "text_locale":"en-GB"}),
+        serde_json::json!({"id":"literal", "text":"The private budget is $12.50.",
+            "pronounce":["$12.50=the agreed amount"]}),
+    ];
+    fs::write(
+        &manifest,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let result = cli()
+        .args(["--normalize", "locale-aware", "batch"])
+        .arg(&manifest)
+        .args(["--check", "--model"])
+        .arg(&fixture.model)
+        .arg("--output-dir")
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    for row in &rows {
+        assert!(!stdout.contains(row["text"].as_str().unwrap()));
+    }
+    let receipts: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["contract"], "batch");
+    assert_eq!(receipts[0]["event"], "batch_check_complete");
+    assert_eq!(receipts[0]["jobs"], 3);
+    assert_eq!(receipts[0]["model_loaded"], false);
+    assert_eq!(receipts[0]["audio_generated"], false);
+    assert!(!destination.exists());
+
+    let result = cli().args(["robot", "schema", "batch"]).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let schema: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(schema["contract"], "batch");
+    let properties = &schema["manifest"]["properties"];
+    assert_eq!(
+        properties["text_locale"]["values"],
+        serde_json::json!(["en-US", "en-GB"])
+    );
+    assert_eq!(
+        properties["text_locale"]["requires_normalize"],
+        "locale-aware"
+    );
+    assert_eq!(properties["pronounce"]["type"], "array");
+    assert_eq!(properties["pronounce"]["maxItems"], 64);
+    assert_eq!(properties["pronounce"]["items"]["format"], "SURFACE=SPOKEN");
+    assert_eq!(schema["manifest"]["normalized_text_max_utf8_bytes"], 65_536);
+}
+
+#[test]
+fn batch_rejects_later_row_text_options_before_model_or_output() {
+    let fixture = Fixture::new("batch-refusals");
+    let first = serde_json::json!({"id":"first", "text":"A valid private first row."});
+    let replacement = "x".repeat(1024);
+    let cases = [
+        (
+            "verbatim",
+            serde_json::json!({"text":"101", "text_locale":"en-US"}),
+        ),
+        (
+            "conservative",
+            serde_json::json!({"text":"GPU", "pronounce":["GPU=gee"]}),
+        ),
+        (
+            "locale-aware",
+            serde_json::json!({"text":"101", "text_locale":null}),
+        ),
+        (
+            "locale-aware",
+            serde_json::json!({"text":"GPU", "pronounce":null}),
+        ),
+        (
+            "locale-aware",
+            serde_json::json!({"text":"GPU", "pronounce":[7]}),
+        ),
+        (
+            "locale-aware",
+            serde_json::json!({"text":"Café", "pronounce":["Café=one", "Cafe\u{301}=two"]}),
+        ),
+        (
+            "locale-aware",
+            serde_json::json!({"text":"GPU", "pronounce":(0..65).map(|i| format!("word{i}=spoken")).collect::<Vec<_>>()}),
+        ),
+        (
+            "locale-aware",
+            serde_json::json!({"text":"a".repeat(65), "pronounce":[format!("a={replacement}")]}),
+        ),
+        (
+            "locale-aware",
+            serde_json::json!({"text":"999999999999 ".repeat(1000), "text_locale":"en-US"}),
+        ),
+    ];
+    for (index, (mode, mut row)) in cases.into_iter().enumerate() {
+        row["id"] = Value::String("bad".to_owned());
+        let manifest = fixture.root.join(format!("invalid-{index}.ndjson"));
+        let destination = fixture.root.join(format!("forbidden-output-{index}"));
+        fs::write(&manifest, format!("{first}\n{row}")).unwrap();
+        let result = cli()
+            .args(["--normalize", mode, "batch"])
+            .arg(&manifest)
+            .arg("--model")
+            .arg(fixture.root.join("must-not-load-missing.fttsq"))
+            .arg("--output-dir")
+            .arg(&destination)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(4),
+            "case {index}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let receipts: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(receipts.len(), 1, "case {index}: {stdout}");
+        assert_eq!(receipts[0]["event"], "batch_error");
+        assert_eq!(receipts[0]["error"]["exit_code"], 4);
+        let message = receipts[0]["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("batch manifest line 2:"),
+            "case {index}: {message}"
+        );
+        assert!(
+            !destination.exists(),
+            "a later bad row must refuse the entire manifest"
+        );
+    }
+}
+
+#[test]
+fn talk_locale_options_fail_before_model_lookup_or_pcm_output() {
+    let fixture = Fixture::new("talk-refusals");
+    let output_path = fixture.output.with_extension("pcm");
+    for (mode, locale) in [
+        (None, "en-US"),
+        (Some("verbatim"), "en-GB"),
+        (Some("conservative"), "en-US"),
+        (Some("locale-aware"), "fr-FR"),
+    ] {
+        let mut command = cli();
+        if let Some(mode) = mode {
+            command.args(["--normalize", mode]);
+        }
+        let result = command
+            .args(["talk", "--text-locale", locale, "--model"])
+            .arg(fixture.root.join("must-not-load.fttsq"))
+            .arg("--pcm-out")
+            .arg(&output_path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(2), "{mode:?}: {stderr}");
+        assert!(stderr.contains("--text-locale"), "{mode:?}: {stderr}");
+        assert!(result.stdout.is_empty(), "usage errors precede the session");
+        assert!(!output_path.parent().unwrap().exists());
+    }
+}

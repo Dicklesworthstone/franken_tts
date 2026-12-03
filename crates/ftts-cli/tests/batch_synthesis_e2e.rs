@@ -190,8 +190,14 @@ fn heterogeneous_batch_matches_singleton_raw_pcm() {
             "live.late_arrival",
             "no model directory; set FTTS_MODEL_DIR",
         );
-        skipped("live.continuation.xvector", "no model directory; set FTTS_MODEL_DIR");
-        skipped("live.continuation.icl", "no model directory; set FTTS_MODEL_DIR");
+        skipped(
+            "live.continuation.xvector",
+            "no model directory; set FTTS_MODEL_DIR",
+        );
+        skipped(
+            "live.continuation.icl",
+            "no model directory; set FTTS_MODEL_DIR",
+        );
         return;
     };
     // This binary has one test, so the process-wide arithmetic policy cannot
@@ -467,19 +473,23 @@ fn heterogeneous_batch_matches_singleton_raw_pcm() {
     }
 
     drop(live);
-    native_continuations_match_identical_whole_token_streams(&bundle, &model, &engine, &cases, config);
+    native_continuations_match_identical_whole_token_streams(
+        &bundle, &model, &engine, &cases, config,
+    );
 }
 
 fn fixture_tokenizer(root: &Path) -> ftts_model_qwen::tokenizer::QwenTokenizer {
     use ftts_model_qwen::tokenizer::{QwenTokenizer, TokenizerFiles};
     let vocab = std::fs::read_to_string(root.join("vocab.json")).expect("fixture vocabulary");
     let merges = std::fs::read_to_string(root.join("merges.txt")).expect("fixture merges");
-    let config = std::fs::read_to_string(root.join("tokenizer_config.json")).expect("fixture tokenizer config");
+    let config = std::fs::read_to_string(root.join("tokenizer_config.json"))
+        .expect("fixture tokenizer config");
     QwenTokenizer::from_files_using_environment(TokenizerFiles {
         vocab_json: &vocab,
         merges_txt: &merges,
         tokenizer_config_json: &config,
-    }).expect("fixture tokenizer uses the model's environment policy")
+    })
+    .expect("fixture tokenizer uses the model's environment policy")
 }
 
 fn continuation_prefix(
@@ -488,14 +498,24 @@ fn continuation_prefix(
 ) -> String {
     let target_tokens = match voice {
         VoiceConditioning::XVector(_) => 2,
-        VoiceConditioning::Icl { transcript, codec_codes, .. } => {
+        VoiceConditioning::Icl {
+            transcript,
+            codec_codes,
+            ..
+        } => {
             let wrapped = ftts_model_qwen::prompt::wrap_reference_transcript(transcript);
-            let ids = tokenizer.encode(&wrapped).expect("reference text tokenizes");
-            let reference = ftts_model_qwen::prompt::reference_text_ids(&ids).expect("reference wrapper");
-            ftts_model_qwen::prompt::icl_continuation_min_target_tokens(reference.len(), codec_codes.len() / 16)
-                .expect("bounded ICL alignment")
-                .saturating_add(1)
-                .max(2)
+            let ids = tokenizer
+                .encode(&wrapped)
+                .expect("reference text tokenizes");
+            let reference =
+                ftts_model_qwen::prompt::reference_text_ids(&ids).expect("reference wrapper");
+            ftts_model_qwen::prompt::icl_continuation_min_target_tokens(
+                reference.len(),
+                codec_codes.len() / 16,
+            )
+            .expect("bounded ICL alignment")
+            .saturating_add(1)
+            .max(2)
         }
     };
     let mut prefix = "a".to_owned();
@@ -518,42 +538,86 @@ fn native_continuations_match_identical_whole_token_streams(
     use ftts_core::{TextPreparer, UtteranceStart};
     let tokenizer = fixture_tokenizer(&bundle.root);
     if !source_cases.iter().any(|case| !case.voice.is_xvector()) {
-        skipped("live.continuation.icl", "no transcript-backed QUALITY voice fixture");
+        skipped(
+            "live.continuation.icl",
+            "no transcript-backed QUALITY voice fixture",
+        );
     }
     let suffix = " blue.";
-    let cases = source_cases.iter().map(|source| {
-        let prefix = continuation_prefix(&tokenizer, &source.voice);
-        let full = format!("{prefix}{suffix}");
-        let request = SynthesisRequest::new(full)
-            .with_language(source.request.language)
-            .with_normalization_trace(true);
-        let initial_ids = tokenizer.prepare(&prefix, &request.normalization_options).unwrap().token_ids;
-        let appended_ids = tokenizer.prepare(suffix, &request.normalization_options).unwrap().token_ids;
-        let whole = tokenizer.prepare(&request.text, &request.normalization_options).unwrap();
-        let joined: Vec<_> = initial_ids.iter().chain(&appended_ids).copied().collect();
-        assert_eq!(joined, whole.token_ids, "INVALID fixture: text chunk boundaries change token IDs");
-        if source.voice.is_xvector() {
-            assert!(appended_ids.iter().any(|id| !initial_ids.contains(id)), "x-vector append must gather a previously absent cold row");
-            assert!(initial_ids.len() < FRAME_CAP as usize, "bounded x-vector run must reach appended rows");
-        }
-        (Case {
-            request, voice: source.voice.clone(), seed: source.seed, packet_frames: 1,
-        }, prefix, whole.normalization_trace.summary())
-    }).collect::<Vec<_>>();
+    let cases = source_cases
+        .iter()
+        .map(|source| {
+            let prefix = continuation_prefix(&tokenizer, &source.voice);
+            let full = format!("{prefix}{suffix}");
+            let request = SynthesisRequest::new(full)
+                .with_language(source.request.language)
+                .with_normalization_trace(true);
+            let initial_ids = tokenizer
+                .prepare(&prefix, &request.normalization_options)
+                .unwrap()
+                .token_ids;
+            let appended_ids = tokenizer
+                .prepare(suffix, &request.normalization_options)
+                .unwrap()
+                .token_ids;
+            let whole = tokenizer
+                .prepare(&request.text, &request.normalization_options)
+                .unwrap();
+            let joined: Vec<_> = initial_ids.iter().chain(&appended_ids).copied().collect();
+            assert_eq!(
+                joined, whole.token_ids,
+                "INVALID fixture: text chunk boundaries change token IDs"
+            );
+            if source.voice.is_xvector() {
+                assert!(
+                    appended_ids.iter().any(|id| !initial_ids.contains(id)),
+                    "x-vector append must gather a previously absent cold row"
+                );
+                assert!(
+                    initial_ids.len() < FRAME_CAP as usize,
+                    "bounded x-vector run must reach appended rows"
+                );
+            }
+            (
+                Case {
+                    request,
+                    voice: source.voice.clone(),
+                    seed: source.seed,
+                    packet_frames: 1,
+                },
+                prefix,
+                whole.normalization_trace.summary(),
+            )
+        })
+        .collect::<Vec<_>>();
 
-    let references = cases.iter().map(|(case, _, _)| {
-        let mut capture = Capture::default();
-        let audio = synth::synthesize(
-            model, engine, &case.request, &case.voice, case.seed,
-            &CancellationToken::new(), &|_| {}, case.packet_frames, None, Some(&mut capture),
-        ).expect("whole-token continuation reference synthesizes");
-        (audio, capture)
-    }).collect::<Vec<_>>();
+    let references = cases
+        .iter()
+        .map(|(case, _, _)| {
+            let mut capture = Capture::default();
+            let audio = synth::synthesize(
+                model,
+                engine,
+                &case.request,
+                &case.voice,
+                case.seed,
+                &CancellationToken::new(),
+                &|_| {},
+                case.packet_frames,
+                None,
+                Some(&mut capture),
+            )
+            .expect("whole-token continuation reference synthesizes");
+            (audio, capture)
+        })
+        .collect::<Vec<_>>();
 
     let context = QwenLiveContext::new(model);
     let mut live = context.session(engine, config).expect("continuation lease");
     let mut ids = BTreeMap::new();
-    let mut captures = (0..cases.len() + 1).map(|_| Capture::default()).collect::<Vec<_>>();
+    let mut captures = (0..cases.len() + 1)
+        .map(|_| Capture::default())
+        .collect::<Vec<_>>();
     let mut continuation_ids = Vec::new();
     for (index, (case, prefix, _)) in cases.iter().enumerate() {
         // All caller-owned text/voice allocations in this block drop before generation.
@@ -564,11 +628,18 @@ fn native_continuations_match_identical_whole_token_streams(
                 .with_normalization_trace(true);
             let voice = case.voice.clone();
             let arrival = BatchSynthesisRequest {
-                request: &request, voice: &voice, seed: case.seed,
-                cancellation: CancellationToken::new(), packet_frames: case.packet_frames,
+                request: &request,
+                voice: &voice,
+                seed: case.seed,
+                cancellation: CancellationToken::new(),
+                packet_frames: case.packet_frames,
             };
-            let expected = live.continuation_admission_plan(&arrival).expect("aligned continuation preflight");
-            let id = live.admit_continuation(&arrival).expect("aligned continuation admission");
+            let expected = live
+                .continuation_admission_plan(&arrival)
+                .expect("aligned continuation preflight");
+            let id = live
+                .admit_continuation(&arrival)
+                .expect("aligned continuation admission");
             assert_eq!(live.stream_admission(id), Some(expected));
             id
         };
@@ -578,64 +649,119 @@ fn native_continuations_match_identical_whole_token_streams(
     // A complete-text peer shares the same weights and keeps an independent sampler.
     let peer = admit_owned(&mut live, &cases[0].0);
     ids.insert(peer, cases.len());
-    assert!(live.step(|id, pcm, frames| {
-        captures[ids[&id]].push(pcm, frames);
-        Ok(())
-    }).expect("initial shared continuation quantum").is_empty());
-
-    let peer_plan = live.stream_admission(peer);
-    assert!(live.append_text(peer, suffix).is_err(), "fresh rows never accept continuation controls");
-    for &id in &continuation_ids {
-        live.append_text(id, suffix).expect("new cold rows append to one native stream");
-        live.finish_text(id).expect("finish one continuation");
-        assert!(live.finish_text(id).is_err(), "finish is not repeatable");
-        assert!(live.append_text(id, suffix).is_err(), "finished text is immutable");
-    }
-    assert_eq!(live.stream_admission(peer), peer_plan, "peer state must not be charged for another row's text");
-    let mut completed = BTreeMap::new();
-    for _ in 0..FRAME_CAP + 2 {
-        for completion in live.step(|id, pcm, frames| {
+    assert!(
+        live.step(|id, pcm, frames| {
             captures[ids[&id]].push(pcm, frames);
             Ok(())
-        }).expect("continued native cohorts advance") {
-            assert!(completed.insert(ids[&completion.stream_id], completion).is_none());
+        })
+        .expect("initial shared continuation quantum")
+        .is_empty()
+    );
+
+    let peer_plan = live.stream_admission(peer);
+    assert!(
+        live.append_text(peer, suffix).is_err(),
+        "fresh rows never accept continuation controls"
+    );
+    for &id in &continuation_ids {
+        live.append_text(id, suffix)
+            .expect("new cold rows append to one native stream");
+        live.finish_text(id).expect("finish one continuation");
+        assert!(live.finish_text(id).is_err(), "finish is not repeatable");
+        assert!(
+            live.append_text(id, suffix).is_err(),
+            "finished text is immutable"
+        );
+    }
+    assert_eq!(
+        live.stream_admission(peer),
+        peer_plan,
+        "peer state must not be charged for another row's text"
+    );
+    let mut completed = BTreeMap::new();
+    for _ in 0..FRAME_CAP + 2 {
+        for completion in live
+            .step(|id, pcm, frames| {
+                captures[ids[&id]].push(pcm, frames);
+                Ok(())
+            })
+            .expect("continued native cohorts advance")
+        {
+            assert!(
+                completed
+                    .insert(ids[&completion.stream_id], completion)
+                    .is_none()
+            );
         }
-        if live.is_empty() { break; }
+        if live.is_empty() {
+            break;
+        }
     }
     assert!(live.is_empty());
     assert_eq!(live.reserved_memory_bytes(), 0);
     assert_eq!(completed.len(), cases.len() + 1);
     for (index, (case, _, normalization)) in cases.iter().enumerate() {
-        let result = completed[&index].result.as_ref().expect("continuation succeeds");
+        let result = completed[&index]
+            .result
+            .as_ref()
+            .expect("continuation succeeds");
         let (reference, reference_capture) = &references[index];
-        assert_eq!(result.synthesis.utterance_start, UtteranceStart::Continuation);
-        assert_eq!(result.synthesis.prepared_token_count, reference.prepared_token_count);
+        assert_eq!(
+            result.synthesis.utterance_start,
+            UtteranceStart::Continuation
+        );
+        assert_eq!(
+            result.synthesis.prepared_token_count,
+            reference.prepared_token_count
+        );
         assert_eq!(result.synthesis.normalization, *normalization);
         assert_eq!(result.synthesis.generated_frames, reference.frames);
         assert_eq!(result.synthesis.stop_reason, reference.stop_reason);
         assert_eq!(result.synthesis.frame_limit, reference.frame_limit);
         assert_eq!(result.sample_count, captures[index].samples.len() as u64);
-        assert_eq!(captures[index].packet_frames, reference_capture.packet_frames);
+        assert_eq!(
+            captures[index].packet_frames,
+            reference_capture.packet_frames
+        );
         assert_same_samples(index, &captures[index].samples, &reference_capture.samples);
-        assert!(live.append_text(continuation_ids[index], suffix).is_err(), "retired rows retain no input state");
-        eprintln!("receipt: {}", serde_json::json!({
-            "test": TEST,
-            "seam": if case.voice.is_xvector() { "live.continuation.xvector" } else { "live.continuation.icl" },
-            "outcome": "passed",
-            "row": index,
-            "seed": case.seed,
-            "language": case.request.language.as_str(),
-            "math": "strict",
-            "frames": result.synthesis.generated_frames,
-            "samples": result.sample_count,
-            "identical_token_stream": true,
-            "caller_inputs_dropped_before_step": true,
-            "tolerance": "exact f32 bits against same-build bounded whole-text PCM",
-        }));
+        assert!(
+            live.append_text(continuation_ids[index], suffix).is_err(),
+            "retired rows retain no input state"
+        );
+        eprintln!(
+            "receipt: {}",
+            serde_json::json!({
+                "test": TEST,
+                "seam": if case.voice.is_xvector() { "live.continuation.xvector" } else { "live.continuation.icl" },
+                "outcome": "passed",
+                "row": index,
+                "seed": case.seed,
+                "language": case.request.language.as_str(),
+                "math": "strict",
+                "frames": result.synthesis.generated_frames,
+                "samples": result.sample_count,
+                "identical_token_stream": true,
+                "caller_inputs_dropped_before_step": true,
+                "tolerance": "exact f32 bits against same-build bounded whole-text PCM",
+            })
+        );
     }
-    let peer_result = completed[&cases.len()].result.as_ref().expect("fresh peer succeeds");
+    let peer_result = completed[&cases.len()]
+        .result
+        .as_ref()
+        .expect("fresh peer succeeds");
     assert_eq!(peer_result.synthesis.utterance_start, UtteranceStart::Fresh);
-    assert_eq!(peer_result.synthesis.generated_frames, references[0].0.frames);
-    assert_eq!(peer_result.synthesis.prepared_token_count, references[0].0.prepared_token_count);
-    assert_same_samples(cases.len(), &captures[cases.len()].samples, &references[0].1.samples);
+    assert_eq!(
+        peer_result.synthesis.generated_frames,
+        references[0].0.frames
+    );
+    assert_eq!(
+        peer_result.synthesis.prepared_token_count,
+        references[0].0.prepared_token_count
+    );
+    assert_same_samples(
+        cases.len(),
+        &captures[cases.len()].samples,
+        &references[0].1.samples,
+    );
 }

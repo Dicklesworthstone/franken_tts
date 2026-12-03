@@ -777,24 +777,29 @@ fn split_tail<'a>(text: &'a str, tokenizer: &QwenTokenizer) -> (&'a str, &'a str
     text.split_at(cut.unwrap_or(0))
 }
 
-/// Keep literal pronunciation matches intact across incremental input. The final
-/// word is still provisional (including NFC composition with a later combining
-/// mark), so scan only through its latest separator. A possible longer rule
-/// holds its entire prefix; a selected rule is consumed atomically and its spoken
-/// replacement is never scanned again.
+/// Keep literal pronunciation matches and locale tokens intact across incremental
+/// input. The final word is still provisional (including NFC composition with a
+/// later combining mark), so scan only through its latest separator. A possible
+/// longer rule holds its entire prefix; a selected rule is consumed atomically
+/// and its spoken replacement is never scanned again.
 ///
 /// Cut before a literal space or East Asian clause mark after stable *spoken* text.
 /// This keeps the complete separator with the next word, including when a rule
 /// consumes spaces or inserts trailing spaces. Other whitespace stays buffered
 /// until such a boundary or an explicit flush. The original bytes are retained
 /// for the tokenizer's normalization trace and for retryable input refusals.
+/// With an explicit locale, only a whitespace boundary completes an automatic
+/// numeric token: a later digit, decimal point, currency symbol or punctuation
+/// can still change its interpretation. Clause marks therefore remain buffered
+/// with that token instead of committing a provisional numeric prefix.
 fn split_pronunciation_tail<'a>(
     text: &'a str,
     tokenizer: &QwenTokenizer,
     normalization: &ftts_core::NormalizationOptions,
 ) -> Result<(&'a str, &'a str), FttsError> {
+    let locale_tokens = normalization.locale.is_some();
     if normalization.mode != ftts_core::NormalizationMode::LocaleAware
-        || normalization.pronunciation_lexicon.is_empty()
+        || (normalization.pronunciation_lexicon.is_empty() && !locale_tokens)
     {
         return Ok(split_tail(text, tokenizer));
     }
@@ -809,7 +814,9 @@ fn split_pronunciation_tail<'a>(
     let stable_end = nfc
         .char_indices()
         .rev()
-        .find(|(_, character)| character.is_whitespace() || cjk_clause_mark(*character))
+        .find(|(_, character)| {
+            character.is_whitespace() || (!locale_tokens && cjk_clause_mark(*character))
+        })
         .map_or(0, |(at, character)| at + character.len_utf8());
     let stable = &nfc[..stable_end];
     let mut cursor = 0;
@@ -845,7 +852,9 @@ fn split_pronunciation_tail<'a>(
         } else {
             let character = remainder.chars().next().expect("nonempty remainder");
             let safe = (character == ' ' && last_spoken.is_some_and(|c| !c.is_whitespace()))
-                || (cjk_clause_mark(character) && last_spoken.is_some_and(clause_word_end));
+                || (!locale_tokens
+                    && cjk_clause_mark(character)
+                    && last_spoken.is_some_and(clause_word_end));
             if safe && !tokenizer.added_token_spans_separator(character) {
                 cut = cursor;
             }
@@ -2615,6 +2624,133 @@ mod tests {
             assert_eq!(spoken, expected_text, "one-scalar chunks: {text:?}");
             assert_eq!(ids, expected_ids, "one-scalar chunks: {text:?}");
         }
+    }
+
+    #[test]
+    fn locale_continuations_match_whole_text_at_every_unicode_split() {
+        use ftts_model_qwen::tokenizer::TokenizerRegex;
+        let fixtures: &[(&str, &[(&str, &str)])] = &[
+            ("Pay $12.50 or £1,234.05 and €0.25 now", &[]),
+            ("Count 0 21 101 1,000 and 1,234,567 then stop", &[]),
+            ("Read -0.25 +8 0.125 and 5% today", &[]),
+            ("Read ($12.50), [£1.01] and \"25%\" now", &[]),
+            ("Keep 1/2 2026-12-03 v1.2.3 0012 1e3 1-2 as written", &[]),
+            ("go。12。next 13，word 14! then Cafe\u{301}  15", &[]),
+            ("Pay $12.50\tthen\n£3.25\r\nand €2.00 now", &[]),
+            (
+                "Pay $12.50 then 5% today",
+                &[("$12.50", "the agreed price"), ("5% today", "five today")],
+            ),
+            (
+                "Pay $12.50 and £12 then 112 now",
+                &[("12", "a dozen"), ("a dozen", "changed")],
+            ),
+            (
+                "go New York then budget and GPU now",
+                &[
+                    ("New", "old"),
+                    ("New York", "NY"),
+                    ("budget", "$12.50"),
+                    ("GPU", "e\u{301}"),
+                ],
+            ),
+            (
+                "Pay $12.50 now 2 later",
+                &[(" $12.50", "amount "), ("2 later", "tomorrow")],
+            ),
+        ];
+        for mode in [TokenizerRegex::Official, TokenizerRegex::Native] {
+            let tokenizer = continuation_tokenizer(mode, r#"{"added_tokens_decoder":{}}"#);
+            for locale in ["en-US", "en-GB"] {
+                for &(text, rules) in fixtures {
+                    let mut options = pronunciation_options(rules);
+                    options.locale = Some(locale.to_owned());
+                    let expected_text = ftts_model_qwen::tokenizer::normalize_text(text, &options)
+                        .unwrap()
+                        .text;
+                    let expected_ids = chunk_target_ids(&tokenizer, text, &options).unwrap().0;
+                    for split in text
+                        .char_indices()
+                        .map(|(index, _)| index)
+                        .chain([text.len()])
+                    {
+                        let (spoken, ids) = chunked_pronunciation(
+                            &tokenizer,
+                            &options,
+                            &[&text[..split], &text[split..]],
+                        );
+                        assert_eq!(
+                            spoken, expected_text,
+                            "{mode}, {locale}, text={text:?}, split={split}"
+                        );
+                        assert_eq!(
+                            ids, expected_ids,
+                            "{mode}, {locale}, text={text:?}, split={split}"
+                        );
+                    }
+                    let chunks: Vec<_> = text
+                        .char_indices()
+                        .map(|(index, character)| &text[index..index + character.len_utf8()])
+                        .collect();
+                    let (spoken, ids) = chunked_pronunciation(&tokenizer, &options, &chunks);
+                    assert_eq!(
+                        spoken, expected_text,
+                        "{mode}, {locale}: one-scalar chunks: {text:?}"
+                    );
+                    assert_eq!(
+                        ids, expected_ids,
+                        "{mode}, {locale}: one-scalar chunks: {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locale_streaming_waits_for_the_complete_source_token() {
+        let tokenizer = pronunciation_tokenizer();
+        let mut options = pronunciation_options(&[]);
+        options.locale = Some("en-US".to_owned());
+        for text in [
+            "Pay $",
+            "Pay $12",
+            "Pay $12.",
+            "Pay $12.50",
+            "Pay $12.50。",
+            "Pay 1,",
+            "Pay -0.",
+            "Pay 25%",
+        ] {
+            assert_eq!(
+                split_pronunciation_tail(text, &tokenizer, &options).unwrap(),
+                ("Pay", &text[3..]),
+                "a partial token must not be spoken: {text:?}"
+            );
+        }
+        assert_eq!(
+            split_pronunciation_tail("Pay $12.50 ", &tokenizer, &options).unwrap(),
+            ("Pay $12.50", " ")
+        );
+        let (spoken, ids) = chunked_pronunciation(
+            &tokenizer,
+            &options,
+            &["Pay $", "12", ".", "50", " ", "now"],
+        );
+        assert_ne!(spoken, "Pay $12.50 now", "the completed amount is expanded");
+        assert_eq!(
+            ids,
+            chunk_target_ids(&tokenizer, "Pay $12.50 now", &options)
+                .unwrap()
+                .0
+        );
+
+        let mut options = pronunciation_options(&[("budget", "$12.50"), ("GPU", "e\u{301}")]);
+        options.locale = Some("en-US".to_owned());
+        assert_eq!(
+            chunked_pronunciation(&tokenizer, &options, &["budget ", "GPU", " now"]).0,
+            "$12.50 e\u{301} now",
+            "literal replacement bytes are not normalized or expanded again"
+        );
     }
 
     #[test]
