@@ -181,6 +181,15 @@ entry points remain available.
 
 **[frankentts.com](https://frankentts.com)** (also [frankentts.pages.dev](https://frankentts.pages.dev)) runs the whole pipeline as WebAssembly — type, pick a voice, clone your own by reading a half-minute script into the mic, listen, download. Nothing you type or record leaves the tab: the model downloads once (~1.77 GB — the artifact plus only the decoder half of the codec checkpoint; the encoder side is enrollment weight the browser never reads), resumable and SHA-256-verified into browser storage, and inference is local. Honest speed note: the single-threaded wasm build ran ~0.2–0.3× real time; with codec decode fanned across a worker team the spike receipt measured ~0.4× (`frankentts-kkuq`), and this repo's own Chromium gate currently measures ≈0.5× on the threaded build — a five-second line takes about ten seconds with a progress bar. Browser threads everywhere + relaxed-SIMD int8 dot are the tracked path to real time. Desktop browsers only (~3.5 GB peak memory). The site lives in `site/`; the bindings in `cra…
 
+**Read aloud by section** handles up to 6,000 characters as separate utterances, with a
+five-minute recording limit. **Play while generating** starts playback as PCM packets
+arrive. If you stop or a later section fails, completed sections stay available to
+replay or download as WAV or MP3. Live playback also retains validated packets from
+the interrupted section. The status shows the
+retained duration and completed section count, and marks the recording as interrupted;
+playback resumes only when you press Play. This recovers audio in the current tab, not
+synthesis progress after a reload.
+
 The playground also imports portable **`.ftvoice` packs**, including transcript-backed
 QUALITY voices created with native enrollment:
 

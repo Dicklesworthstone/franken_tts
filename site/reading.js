@@ -41,6 +41,7 @@ export function readingSections(text) {
 
 export async function readSections({
   text, signal, synthesize, onProgress, split = true, playWhileGenerating = false, onAudio = () => {},
+  onInterrupted = () => {},
   createContext = () => new AudioContext(),
 }) {
   const sections = split ? readingSections(text) : [text];
@@ -54,19 +55,37 @@ export async function readSections({
   const chunks = [];
   let total = 0;
   let elapsedMs = 0;
+  let completedSections = 0;
+  let accepting = true;
+  function recording(interrupted) {
+    return {
+      pcm: joinSpeech(chunks, total), sampleRate: SAMPLE_RATE, elapsedMs,
+      played: playedSamples === total,
+      resumeSample: scheduled && playedSamples < total ? playedSamples : null,
+      interrupted, completedSections, totalSections: sections.length,
+    };
+  }
   // A suspended device or a denied autoplay request must still produce a
   // downloadable recording. Never wait for a resume or ended event on it.
   function releasePlayback() {
     live = false;
     for (const entry of [...sources]) entry.finish(true);
   }
-  async function receive(packet, streamed) {
+  async function receive(packet, streamed, completesSection = false) {
     signal.throwIfAborted();
+    if (!accepting) throw new Error("This reading has ended.");
+    if (!(packet?.pcm instanceof ArrayBuffer) || packet.pcm.byteLength % 4 ||
+        packet.sampleRate !== SAMPLE_RATE || !packet.pcm.byteLength) {
+      throw new Error("The engine returned invalid reading audio.");
+    }
     const pcm = new Float32Array(packet.pcm);
-    if (packet.sampleRate !== SAMPLE_RATE || !pcm.length) throw new Error("The engine returned invalid reading audio.");
     if (pcm.length > SPEECH_SAMPLE_LIMIT - total) throw new Error("Recording exceeds five minutes. Read a shorter passage.");
+    if (!pcm.every(Number.isFinite)) throw new Error("The engine returned invalid reading audio.");
     chunks.push(pcm);
     total += pcm.length;
+    // A finished section counts when its validated PCM arrives, even if Stop
+    // interrupts playback or scheduling of the buffer we have already received.
+    if (completesSection) completedSections++;
     onAudio(total / SAMPLE_RATE);
     // Streamed packets schedule at most two one-second buffers ahead. The
     // acknowledgement waits here when playback lags, bounding both workers'
@@ -133,17 +152,26 @@ export async function readSections({
       } : undefined);
       signal.throwIfAborted();
       elapsedMs += result.elapsedMs;
-      if (!streamed) await receive(result, false);
+      if (!streamed) await receive(result, false, true);
+      else completedSections++;
     }
+    accepting = false;
     onProgress(sections.length, sections.length);
     await Promise.all(sources.map((entry) => entry.done));
     signal.throwIfAborted();
-    return {
-      pcm: joinSpeech(chunks, total), sampleRate: SAMPLE_RATE, elapsedMs,
-      played: playedSamples === total,
-      resumeSample: scheduled && playedSamples < total ? playedSamples : null,
-    };
+    return recording(false);
+  } catch (error) {
+    accepting = false;
+    releasePlayback();
+    // Keep complete, validated packets already received, including a partial
+    // current section. Recovery is a separate notification: cancellation and
+    // synthesis failure still reject with the original error, never success.
+    if (total) {
+      try { onInterrupted(recording(true), error); } catch { /* Preserve the original failure if recovery also fails. */ }
+    }
+    throw error;
   } finally {
+    accepting = false;
     signal.removeEventListener("abort", releasePlayback);
     releasePlayback();
     if (context) {

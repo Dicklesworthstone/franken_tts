@@ -1434,6 +1434,48 @@ ui.speak.addEventListener("click", async () => {
     // Progress paced to the measured rate: roughly 3.2 s of compute per second of speech.
     ui.synthBar.style.width = `${Math.min(90, 10 + seconds * 8)}%`;
   }, 500);
+  function publishRecording(result, language, interruption) {
+    const { pcm, sampleRate, elapsedMs } = result;
+    const samples = new Float32Array(pcm);
+    setWavBlob(pcmToWavBlob(samples, sampleRate));
+    lastSamples = samples;
+    lastSampleRate = sampleRate;
+    // This is the latest downloadable audio, which may be an explicitly marked
+    // interrupted recording. Only complete runs qualify for conformance checks.
+    globalThis.__fttsLastPcm = samples;
+    globalThis.__fttsLastSampleRate = sampleRate;
+    globalThis.__fttsLastLanguage = language;
+    globalThis.__fttsLastRecordingComplete = !interruption;
+    lastMp3Blob = null;
+    drawWaveform(samples);
+    ui.player.src = wavObjectUrl();
+    ui.player.classList.remove("hidden");
+    ui.playAgain.classList.remove("hidden");
+    ui.download.classList.remove("hidden");
+    ui.downloadMp3.classList.remove("hidden");
+    const audioSeconds = samples.length / sampleRate;
+    if (interruption) {
+      const partial = result.completedSections < result.totalSections;
+      const outcome = interruption.name === "AbortError" ? "stopped" : "interrupted";
+      ui.synthStatus.textContent = `Synthesis ${outcome}. ${audioSeconds.toFixed(1)}s retained · ${result.completedSections} of ${result.totalSections} sections generated. ${partial ? "Partial recording" : "Recording"} ready to play or download.`;
+      ui.synthBar.style.width = `${100 * result.completedSections / result.totalSections}%`;
+      // Stop/error preserves the received audio, never starts a new playback.
+      ui.player.pause();
+      ui.player.load();
+      ui.player.currentTime = (result.resumeSample ?? 0) / sampleRate;
+      return;
+    }
+    ui.synthStatus.textContent = `${audioSeconds.toFixed(1)}s of audio in ${(elapsedMs / 1000).toFixed(1)}s (${(audioSeconds / (elapsedMs / 1000)).toFixed(2)}× real time)`;
+    ui.synthBar.style.width = "100%";
+    if (result.resumeSample != null) {
+      // An interrupted audio device can resume on different speakers. Leave
+      // playback under listener control with the finished WAV cued to the tail.
+      ui.player.load();
+      const resumeAt = result.resumeSample / sampleRate;
+      ui.player.currentTime = resumeAt;
+      ui.synthStatus.textContent += ` · Playback interrupted. Press Play to continue at ${resumeAt.toFixed(1)}s.`;
+    } else if (!result.played) ui.player.play().catch(() => {});
+  }
   try {
     const payload = {
       text: ui.text.value,
@@ -1467,6 +1509,7 @@ ui.speak.addEventListener("click", async () => {
           signal: readingController.signal,
           synthesize: (text, onPacket) => call("synthesize", { ...payload, text }, [], onPacket),
           onAudio: (seconds) => { generatedSeconds = seconds; },
+          onInterrupted: (recording, error) => publishRecording(recording, payload.language, error),
           onProgress: (done, total) => {
             if (done === total) clearInterval(ticker);
             ui.synthStatus.textContent = done === total ? "Finishing playback…" : reading
@@ -1476,35 +1519,7 @@ ui.speak.addEventListener("click", async () => {
           },
         })
       : await call("synthesize", payload);
-    const { pcm, sampleRate, elapsedMs } = result;
-    const samples = new Float32Array(pcm);
-    setWavBlob(pcmToWavBlob(samples, sampleRate));
-    lastSamples = samples;
-    lastSampleRate = sampleRate;
-    // Expose the raw PCM for the conformance harness, which compares these exact samples against
-    // the CLI's for the same text/voice/seed. Reading the <audio> element instead would measure
-    // the WAV encoder and the browser's decoder rather than the engine.
-    globalThis.__fttsLastPcm = samples;
-    globalThis.__fttsLastSampleRate = sampleRate;
-    globalThis.__fttsLastLanguage = payload.language;
-    lastMp3Blob = null;
-    drawWaveform(samples);
-    ui.player.src = wavObjectUrl();
-    ui.player.classList.remove("hidden");
-    ui.playAgain.classList.remove("hidden");
-    ui.download.classList.remove("hidden");
-    ui.downloadMp3.classList.remove("hidden");
-    const audioSeconds = samples.length / sampleRate;
-    ui.synthStatus.textContent = `${audioSeconds.toFixed(1)}s of audio in ${(elapsedMs / 1000).toFixed(1)}s (${(audioSeconds / (elapsedMs / 1000)).toFixed(2)}× real time)`;
-    ui.synthBar.style.width = "100%";
-    if (result.resumeSample != null) {
-      // An interrupted audio device can resume on different speakers. Leave
-      // playback under listener control with the finished WAV cued to the tail.
-      ui.player.load();
-      const resumeAt = result.resumeSample / sampleRate;
-      ui.player.currentTime = resumeAt;
-      ui.synthStatus.textContent += ` · Playback interrupted. Press Play to continue at ${resumeAt.toFixed(1)}s.`;
-    } else if (!result.played) ui.player.play().catch(() => {});
+    publishRecording(result, payload.language);
   } catch (error) {
     if (error.name !== "AbortError") showError(error);
   } finally {

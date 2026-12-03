@@ -20,7 +20,9 @@ const bindings = `} = {
       for (let i = 0; i < (cancelledByTest ? 2 : 3); i++) {
         await emit(new Float32Array());
         await emit(new Float32Array(1920).fill((i % 3 + 1) / 8));
+        if (text === "fail-live") throw new Error("fixture synthesis failed");
       }
+      stage("fixture-ready-" + text);
       // Keep the requested cancellation race open until the actual Stop control
       // arrives, without accumulating fake PCM or depending on browser speed.
       while (cancelledByTest) await emit(new Float32Array());
@@ -67,6 +69,12 @@ try {
     });
     await context.addInitScript(() => {
       window.__testPlayback = [];
+      window.__testElementPlayback = 0;
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function (...args) {
+        window.__testElementPlayback++;
+        return play.apply(this, args);
+      };
       const start = AudioBufferSourceNode.prototype.start;
       AudioBufferSourceNode.prototype.start = function (...args) {
         window.__testPlayback.push(this.buffer.length);
@@ -109,16 +117,37 @@ try {
     assert.equal(await page.locator("#synth-status").textContent(), "Synthesis stopped.");
     await page.locator("#play-while-generating").check();
     await speak("cancel-live");
-    await page.waitForFunction(() => window.__testPlayback.length > 0);
+    await page.waitForFunction(() => window.__fttsStages.includes("fixture-ready-cancel-live"));
+    assert.ok(await page.evaluate(() => window.__testPlayback.length > 0));
+    const playsBeforeStop = await page.evaluate(() => window.__testElementPlayback);
     assert.equal(await page.evaluate(() => window.__fttsStages.includes("fixture-complete-cancel-live")), false);
     await page.locator("#stop-synthesis").click();
     await page.waitForFunction(() => !document.getElementById("speak").disabled &&
       document.getElementById("stop-synthesis").classList.contains("hidden"));
-    assert.equal(await page.locator("#player").getAttribute("src"), previous);
+    const interrupted = await page.locator("#player").getAttribute("src");
+    assert.notEqual(interrupted, previous);
     assert.equal(await page.locator("#load-model").isVisible(), false);
-    assert.equal(await page.locator("#synth-status").textContent(), "Synthesis stopped.");
+    assert.match(await page.locator("#synth-status").textContent(), /Synthesis stopped.*0 of 1 sections generated.*Partial recording ready/);
+    assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), false);
+    assert.deepEqual(await page.evaluate(() => [
+      window.__fttsLastPcm.length, window.__fttsLastPcm[0], window.__fttsLastPcm[1920],
+    ]), [3840, 0.125, 0.25]);
+    assert.equal(await page.evaluate(() => window.__testElementPlayback), playsBeforeStop,
+      "recovered audio is downloadable but never automatically replayed");
+    assert.equal(await page.locator("#download").isVisible(), true);
+    assert.equal(await page.locator("#download-mp3").isVisible(), true);
+    await speak("fail-live");
+    await page.waitForFunction(() => !document.getElementById("speak").disabled &&
+      document.getElementById("error").textContent.includes("fixture synthesis failed"));
+    const failed = await page.locator("#player").getAttribute("src");
+    assert.notEqual(failed, interrupted);
+    assert.match(await page.locator("#synth-status").textContent(), /Synthesis interrupted.*0 of 1 sections generated.*Partial recording ready/);
+    assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), false);
+    assert.equal(await page.evaluate(() => window.__fttsLastPcm.length), 1920);
+    assert.equal(await page.evaluate(() => window.__testElementPlayback), playsBeforeStop);
     await speak("after");
-    await page.waitForFunction((previous) => document.getElementById("player").src !== previous, previous);
+    await page.waitForFunction((previous) => document.getElementById("player").src !== previous, failed);
+    assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), true);
     assert.equal(workers, 1, "Stop must preserve the initialized worker and loaded model");
     const samples = await page.evaluate(() => [
       window.__fttsLastPcm.length, window.__fttsLastPcm[0],
@@ -128,7 +157,7 @@ try {
     assert.deepEqual(errors, []);
     await context.close();
   }
-  console.log("ok: buffered default, live packet playback, Stop in both modes, and warm engine reuse through desktop and serial browser routes");
+  console.log("ok: buffered default, live packet playback, recoverable live Stop/failure, and warm engine reuse through desktop and serial browser routes");
 } finally {
   await browser.close();
   server.close();

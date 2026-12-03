@@ -284,6 +284,7 @@ try {
     await page.evaluate(() => {
       globalThis.__fttsLastPcm = null;
       globalThis.__fttsLastSampleRate = null;
+      globalThis.__fttsLastRecordingComplete = false;
     });
     const started = Date.now();
     await page.click("#speak");
@@ -340,7 +341,12 @@ try {
       globalThis.__fttsLastPcm ? Array.from(globalThis.__fttsLastPcm) : null,
     );
     const rate = await page.evaluate(() => globalThis.__fttsLastSampleRate ?? null);
-    const pcmCheck = validateBrowserPcm(pcm, rate, EXPECTED_SAMPLE_RATE);
+    const recordingComplete = await page.evaluate(() => globalThis.__fttsLastRecordingComplete === true);
+    check("synthesis produced a complete recording", recordingComplete,
+      "An interrupted recording is recoverable audio, not a completed conformance run.");
+    const pcmCheck = recordingComplete
+      ? validateBrowserPcm(pcm, rate, EXPECTED_SAMPLE_RATE)
+      : { ok: false, reason: "synthesis did not complete" };
     check(
       "browser produced fresh non-empty finite 24 kHz PCM",
       pcmCheck.ok,

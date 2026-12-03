@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { readSections, readingSections } from "./reading.js";
+import { readSections, readingSections, SPEECH_SAMPLE_LIMIT } from "./reading.js";
 
 function deferred() {
   let resolve;
@@ -117,20 +117,30 @@ test("a suspended context still yields a complete recording without waiting for 
   assert.deepEqual([...new Float32Array(result.pcm)], [0.5, 0.5]);
 });
 
-test("a failed or oversized section stops playback and cannot publish a partial replay", async () => {
+test("a failed or oversized section preserves only earlier validated audio and still rejects", async () => {
   for (const result of [
     { pcm: new ArrayBuffer(0), sampleRate: 24000 },
     { pcm: new ArrayBuffer(4), sampleRate: 48000 },
+    { pcm: new ArrayBuffer(3), sampleRate: 24000 },
+    packet(Number.NaN),
+    packet(Number.POSITIVE_INFINITY),
     { pcm: new ArrayBuffer((24000 * 60 * 5 + 1) * 4), sampleRate: 24000 },
   ]) {
     const audio = playback();
+    const saved = [];
     const reading = readSections({
       text: "One. Two.", signal: new AbortController().signal, createContext: () => audio.context,
       onProgress: noop, synthesize: (text) => text === "One." ? packet(1) : result,
+      onInterrupted: (recording, error) => saved.push({ recording, error }),
     });
     await assert.rejects(reading, /invalid reading audio|exceeds five minutes/);
     assert.equal(audio.sources[0].onended, null);
     assert.equal(audio.context.closed, true);
+    assert.equal(saved.length, 1);
+    assert.deepEqual([...new Float32Array(saved[0].recording.pcm)], [1]);
+    assert.equal(saved[0].recording.completedSections, 1);
+    assert.equal(saved[0].recording.totalSections, 2);
+    assert.equal(saved[0].recording.interrupted, true);
   }
 });
 
@@ -411,3 +421,231 @@ test("the page cues a partly played reading at the unheard tail and waits for an
   assert.equal(ui.player.currentTime, 1.25);
   assert.match(ui.synthStatus.textContent, /Press Play to continue/);
 });
+
+const silentPlayback = () => ({ state: "suspended", resume: async () => {}, close: async () => {} });
+
+test("Stop during final playback recovers the complete generated recording without succeeding", async () => {
+  const audio = playback();
+  audio.context.currentTime = 10;
+  const controller = new AbortController();
+  const recovered = [];
+  const reason = new DOMException("Stopped by the listener", "AbortError");
+  const reading = readSections({
+    text: "One.", signal: controller.signal, createContext: () => audio.context,
+    onProgress: noop, synthesize: () => packet(...new Array(24000).fill(0.25)),
+    onInterrupted: (recording, error) => recovered.push({ recording, error }),
+  });
+  await audio.started[0].promise;
+  audio.context.currentTime = 10.25;
+  controller.abort(reason);
+  await assert.rejects(reading, (error) => error === reason);
+  assert.equal(recovered.length, 1);
+  const { recording, error } = recovered[0];
+  assert.equal(error, reason);
+  assert.equal(recording.interrupted, true);
+  assert.equal(recording.completedSections, 1);
+  assert.equal(recording.totalSections, 1);
+  assert.equal(recording.pcm.byteLength, 24000 * 4);
+  assert.equal(recording.resumeSample, 6000);
+  assert.equal(recording.played, false);
+  assert.equal(audio.context.closed, true);
+});
+
+test("a stopped live reading saves finished sections and the received part of its current section", async () => {
+  const controller = new AbortController();
+  const reason = new DOMException("Stop", "AbortError");
+  const recovered = [];
+  const requested = [];
+  const reading = readSections({
+    text: "One. Two. Three.", signal: controller.signal, playWhileGenerating: true,
+    createContext: silentPlayback, onProgress: noop,
+    onAudio: (seconds) => { if (seconds === 3 / 24000) controller.abort(reason); },
+    synthesize: async (text, emit) => {
+      requested.push(text);
+      await emit(text === "One." ? packet(0.25, -0.25) : packet(0.5));
+      return { elapsedMs: 4, streamed: true };
+    },
+    onInterrupted: (recording, error) => recovered.push({ recording, error }),
+  });
+  await assert.rejects(reading, (error) => error === reason);
+  assert.deepEqual(requested, ["One.", "Two."]);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].error, reason);
+  assert.deepEqual([...new Float32Array(recovered[0].recording.pcm)], [0.25, -0.25, 0.5]);
+  assert.equal(recovered[0].recording.completedSections, 1);
+  assert.equal(recovered[0].recording.totalSections, 3);
+  assert.equal(recovered[0].recording.elapsedMs, 4);
+});
+
+test("live backpressure cancellation preserves the whole received packet, including its unheard tail", async () => {
+  const audio = playback();
+  const controller = new AbortController();
+  const recovered = [];
+  const samples = new Float32Array(24000 * 5).fill(0.25);
+  const reading = readSections({
+    text: "One.", split: false, playWhileGenerating: true, signal: controller.signal,
+    createContext: () => audio.context, onProgress: noop,
+    synthesize: async (_text, emit) => {
+      await emit({ pcm: samples.buffer, sampleRate: 24000 });
+      return { elapsedMs: 4, streamed: true };
+    },
+    onInterrupted: (recording) => recovered.push(recording),
+  });
+  await audio.started[1].promise;
+  controller.abort();
+  await assert.rejects(reading, { name: "AbortError" });
+  assert.equal(recovered.length, 1);
+  assert.deepEqual(new Float32Array(recovered[0].pcm), samples);
+  assert.equal(recovered[0].completedSections, 0);
+  assert.equal(recovered[0].totalSections, 1);
+  assert.equal(audio.sources.length, 2);
+  assert.ok(audio.sources.every((source) => source.stopped));
+});
+
+test("late packets after rejection or completion cannot mutate or republish a recording", async () => {
+  for (const fail of [false, true]) {
+    let deliver;
+    const originalError = new Error("model failed");
+    const recovered = [];
+    const reading = readSections({
+      text: "One.", split: false, playWhileGenerating: true, signal: new AbortController().signal,
+      createContext: silentPlayback, onProgress: noop,
+      synthesize: async (_text, emit) => {
+        deliver = emit;
+        await emit(packet(0.25));
+        if (fail) throw originalError;
+        return { elapsedMs: 1, streamed: true };
+      },
+      onInterrupted: (recording, error) => recovered.push({ recording, error }),
+    });
+    let result;
+    if (fail) {
+      await assert.rejects(reading, (error) => error === originalError);
+      result = recovered[0].recording;
+      assert.equal(recovered[0].error, originalError);
+    } else {
+      result = await reading;
+      assert.equal(result.interrupted, false);
+      assert.equal(result.completedSections, 1);
+    }
+    await assert.rejects(deliver(packet(0.5)), /reading has ended/);
+    assert.deepEqual([...new Float32Array(result.pcm)], [0.25]);
+    assert.equal(recovered.length, Number(fail));
+  }
+});
+
+test("a five-minute recording survives the next packet being refused without exceeding its cap", async () => {
+  const recovered = [];
+  const reading = readSections({
+    text: "One.", split: false, playWhileGenerating: true, signal: new AbortController().signal,
+    createContext: silentPlayback, onProgress: noop,
+    synthesize: async (_text, emit) => {
+      await emit({ pcm: new Float32Array(SPEECH_SAMPLE_LIMIT).buffer, sampleRate: 24000 });
+      await emit(packet(0.25));
+    },
+    onInterrupted: (recording) => recovered.push(recording),
+  });
+  await assert.rejects(reading, /exceeds five minutes/);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].pcm.byteLength, SPEECH_SAMPLE_LIMIT * 4);
+  assert.equal(recovered[0].completedSections, 0);
+});
+
+test("zero-audio failure never recovers a previous run and a failing recovery callback preserves the original error", async () => {
+  const controller = new AbortController();
+  const recovered = [];
+  const options = {
+    text: "One.", signal: controller.signal, createContext: silentPlayback, onProgress: noop,
+    onInterrupted: (recording) => recovered.push(recording),
+  };
+  const first = await readSections({ ...options, synthesize: () => packet(0.25) });
+  assert.deepEqual([...new Float32Array(first.pcm)], [0.25]);
+  const originalError = new Error("model failed before audio");
+  await assert.rejects(readSections({
+    ...options, synthesize: () => { throw originalError; },
+  }), (error) => error === originalError);
+  await assert.rejects(readSections({
+    ...options, synthesize: () => packet(Number.NaN),
+  }), /invalid reading audio/);
+  controller.abort();
+  await assert.rejects(readSections({
+    ...options, synthesize: assert.fail,
+  }), { name: "AbortError" });
+  assert.deepEqual(recovered, []);
+  let recoveryAttempts = 0;
+  await assert.rejects(readSections({
+    text: "One. Two.", signal: new AbortController().signal, createContext: silentPlayback, onProgress: noop,
+    synthesize: (text) => { if (text === "Two.") throw originalError; return packet(0.5); },
+    onInterrupted: () => { recoveryAttempts++; throw new Error("cannot create a download"); },
+  }), (error) => error === originalError);
+  assert.equal(recoveryAttempts, 1);
+});
+
+for (const outcome of ["stop", "error", "no-audio"]) {
+  test(`the page ${outcome === "no-audio" ? "does not republish earlier audio on empty failure" : "publishes received audio after " + outcome + " without autoplay"}`, async () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const start = app.indexOf('ui.speak.addEventListener("click"');
+    const end = app.indexOf("// The enrollment script", start);
+    const ui = {};
+    for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
+      "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
+      const hidden = new Set(["hidden"]);
+      ui[id] = {
+        style: {}, classList: { add: (name) => hidden.add(name), remove: (name) => hidden.delete(name), contains: (name) => hidden.has(name) },
+        addEventListener: (type, fn) => { ui[id][type] = fn; },
+      };
+    }
+    Object.assign(ui.text, { value: "One. Two. Three.", maxLength: 6000 });
+    ui.readSections.checked = true;
+    ui.language.value = "french";
+    ui.voice.value = "matt";
+    ui.seed.value = "17";
+    ui.player.pause = noop;
+    ui.player.load = noop;
+    let plays = 0;
+    ui.player.play = async () => { plays++; };
+    const published = [];
+    const errors = [];
+    const globals = { __fttsLastPcm: Float32Array.of(-1), __fttsLastRecordingComplete: true };
+    const run = new Function("ui", "readSections", "call", "showError", "setWavBlob", "noop", "globalThis",
+      `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
+        clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
+        requireSynthesisLanguage = (v) => v, supportedLanguages = ["french"], wavObjectUrl = () => "blob:recovered",
+        pcmToWavBlob = (s) => [...s];
+      let readingController, engineBusy, lastSamples = Float32Array.of(-1), lastSampleRate = 48000, lastMp3Blob = "previous";`
+      + app.slice(start, end)
+      + "\nreturn { stop: () => { readingController.abort(); return readingController.signal.reason; }, state: () => ({ lastSamples, lastSampleRate, lastMp3Blob, engineBusy }) };");
+    const failure = new Error("neural inference failed");
+    let controls;
+    controls = run(ui, (options) => readSections({ ...options, createContext: silentPlayback }), async (_type, payload) => {
+      if (outcome === "no-audio") throw failure;
+      if (payload.text === "One.") return packet(0.25, -0.25);
+      if (outcome === "stop") throw controls.stop();
+      throw failure;
+    }, (error) => errors.push(error), (samples) => published.push(samples), noop, globals);
+    await ui.speak.click();
+    assert.equal(plays, 0);
+    assert.equal(controls.state().engineBusy, false);
+    if (outcome === "no-audio") {
+      assert.deepEqual(published, []);
+      assert.deepEqual([...globals.__fttsLastPcm], [-1]);
+      assert.equal(controls.state().lastMp3Blob, "previous");
+    } else {
+      assert.deepEqual(published, [[0.25, -0.25]]);
+      assert.deepEqual([...globals.__fttsLastPcm], [0.25, -0.25]);
+      assert.equal(globals.__fttsLastRecordingComplete, false);
+      assert.equal(globals.__fttsLastLanguage, "french");
+      assert.equal(controls.state().lastSampleRate, 24000);
+      assert.equal(controls.state().lastMp3Blob, null);
+      assert.equal(ui.player.src, "blob:recovered");
+      assert.equal(ui.player.currentTime, 0);
+      assert.match(ui.synthStatus.textContent, outcome === "stop" ? /Synthesis stopped/ : /Synthesis interrupted/);
+      assert.match(ui.synthStatus.textContent, /1 of 3 sections generated/);
+      assert.match(ui.synthStatus.textContent, /Partial recording ready to play or download/);
+      assert.doesNotMatch(ui.synthStatus.textContent, /real time/);
+      assert.equal(ui.download.classList.contains("hidden"), false);
+      assert.equal(ui.downloadMp3.classList.contains("hidden"), false);
+    }
+    assert.deepEqual(errors, outcome === "stop" ? [] : [failure]);
+  });
+}
