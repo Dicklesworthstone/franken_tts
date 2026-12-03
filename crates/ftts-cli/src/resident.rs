@@ -210,7 +210,7 @@ fn process_max_streams() -> usize {
 }
 
 /// Preserve the finite buffered cohort opt-in. Explicit live streams take precedence.
-fn finite_cohorts() -> bool {
+pub(crate) fn finite_cohorts() -> bool {
     process_max_streams() == 1 && batching::Config::from_environment().max_batch_size > 1
 }
 

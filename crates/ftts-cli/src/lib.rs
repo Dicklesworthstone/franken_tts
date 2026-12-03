@@ -2993,6 +2993,10 @@ fn run_say_events(
 
     emit_stage(run, emit, "synthesis", "begin", &mut seq)?;
     let resident_audio = if use_resident {
+        let buffered_cohort =
+            !raw_stream && voice_conditioning.is_xvector() && resident::finite_cohorts();
+        let packet_frames = settings.packet_frames.frames_per_packet();
+        let resident_started = std::time::Instant::now();
         let mut delivered_frames = 0;
         let mut last_progress = None;
         let mut deliver = |samples: &[f32], frames: u8| {
@@ -3029,15 +3033,56 @@ fn run_say_events(
                 } => Some((transcript.as_str(), codec_codes.as_slice())),
                 synth::VoiceConditioning::XVector(_) => None,
             },
-            Some(resident::StreamOutput {
-                packet_frames: settings.packet_frames.frames_per_packet(),
-                deliver: &mut deliver,
-            }),
+            if buffered_cohort {
+                None
+            } else {
+                Some(resident::StreamOutput {
+                    packet_frames,
+                    deliver: &mut deliver,
+                })
+            },
             // Strike-one must land while the daemon still renders: the poll slice
             // turns the consumed SIGINT into Cancelled within ~100 ms instead of
             // whenever the whole utterance happens to finish (g4zq).
             &|| cancel.was_tripped(),
         );
+        let result = result.and_then(|mut rendered| {
+            if buffered_cohort && let Some(audio) = rendered.as_mut() {
+                // Finite cohorts return a validated complete waveform. Route it
+                // through the same output/cancellation path as live packets and
+                // release the client buffer before retaining its result metadata.
+                let pcm = std::mem::take(&mut audio.pcm);
+                let mut ttfa = None;
+                let mut ttfa_audible = None;
+                for packet in
+                    pcm.chunks(usize::from(packet_frames) * ftts_core::audio::SAMPLES_PER_FRAME)
+                {
+                    if cancel.was_tripped() {
+                        return Err(FttsError::Cancelled(
+                            "cancelled during buffered resident audio delivery".into(),
+                        ));
+                    }
+                    // The wire validates complete native codec frames; the final
+                    // packet can contain fewer frames than the selected cadence.
+                    let frames = (packet.len() / ftts_core::audio::SAMPLES_PER_FRAME) as u8;
+                    deliver(packet, frames)?;
+                    let delivered = resident_started.elapsed();
+                    ttfa.get_or_insert(delivered);
+                    if ttfa_audible.is_none()
+                        && packet
+                            .iter()
+                            .any(|sample| sample.abs() > synth::AUDIBLE_FLOOR)
+                    {
+                        ttfa_audible = Some(delivered);
+                    }
+                }
+                // A buffered cohort's generation timestamp precedes delivery.
+                // Report when this caller actually received its first audio.
+                audio.ttfa = ttfa;
+                audio.ttfa_audible = ttfa_audible;
+            }
+            Ok(rendered)
+        });
         if cancel.was_tripped() {
             return Err(cancelled_run_disposition(audio, output_plan.as_ref()));
         }

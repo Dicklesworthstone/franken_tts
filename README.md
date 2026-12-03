@@ -101,7 +101,9 @@ the resident collect up to four buffered x-vector requests into one shared-model
 cohort. Values from 1 to 8 are supported; the default and invalid-value fallback are 1.
 Each client keeps its own text, voice, language, seed, cancellation and result. The helper
 gathers complete authenticated requests for up to 5 ms and uses one model owner for
-synthesis. Requests arriving during generation wait for the next cohort. Raw streaming
+synthesis. Ordinary x-vector `ftts say --output file.wav` requests join these cohorts
+when this mode is selected; completed PCM still passes through the normal file writer,
+progress reporting and cancellation checks. Requests arriving during generation wait for the next cohort. Raw streaming
 and ICL requests form FIFO boundaries and use the serial route.
 
 This finite mode bounds request/reply ownership to twice the configured cohort size. It

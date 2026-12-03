@@ -58,6 +58,10 @@ struct Fixture {
 }
 
 fn register_fixture(label: &str, math_mode: &str) -> Fixture {
+    register_fixture_with_batch(label, math_mode, 1)
+}
+
+fn register_fixture_with_batch(label: &str, math_mode: &str, batch_max: usize) -> Fixture {
     let root = std::env::temp_dir().join(format!(
         "ftts-test-resident-output-{label}-{}-{}",
         std::process::id(),
@@ -92,8 +96,13 @@ fn register_fixture(label: &str, math_mode: &str) -> Fixture {
         });
     fs::write(
         state.join(format!(
-            "resident-{digest:016x}{}.json",
-            if math_mode == "strict" { "-strict" } else { "" }
+            "resident-{digest:016x}{}{}.json",
+            if math_mode == "strict" { "-strict" } else { "" },
+            if batch_max > 1 {
+                format!("-batch{batch_max}")
+            } else {
+                String::new()
+            }
         )),
         json!({
             "token": TOKEN, "port": listener.local_addr().unwrap().port()
@@ -513,6 +522,134 @@ fn warm_file_reports_audio_and_progress_before_the_resident_finishes() {
     );
     assert_eq!(pcm.len(), 3 * SAMPLES_PER_FRAME * 2);
     assert_eq!(events.last().unwrap()["audio_bytes"], pcm.len());
+}
+
+#[test]
+fn finite_cohort_file_requests_deliver_exact_pcm_and_preserve_a_capped_result() {
+    for ending in [Ending::Clean, Ending::Capped] {
+        let Fixture {
+            root,
+            model,
+            state,
+            voice,
+            listener,
+        } = register_fixture_with_batch(&format!("finite-{ending:?}"), "fast", 2);
+        let wav = root.join("finite.wav");
+        let server = thread::spawn(move || {
+            let (mut stream, request) = receive_request(listener);
+            assert_eq!(request["token"], TOKEN);
+            assert_eq!(request["text"], TEXT);
+            assert_eq!(request["batch_max"], 2);
+            assert_eq!(request["max_streams"], 1);
+            assert_eq!(request["seed"], 37);
+            assert!(
+                request.get("stream_frames").is_none(),
+                "ordinary file output must remain eligible for a finite cohort"
+            );
+            write_line(
+                &mut stream,
+                json!({
+                    "ok": true, "language": "english", "math_mode": "fast", "frames": 3,
+                    "samples": 3 * SAMPLES_PER_FRAME,
+                    "stop_reason": if ending == Ending::Capped { "frame_cap_reached" } else { "end_of_speech" },
+                    "frame_limit": if ending == Ending::Capped { 3 } else { 32 },
+                    "prepared_token_count": 5,
+                    "ttfa_ms": 0,
+                }),
+            );
+            stream
+                .write_all(&1.0_f32.to_le_bytes().repeat(2 * SAMPLES_PER_FRAME))
+                .unwrap();
+            stream
+                .write_all(&(-1.0_f32).to_le_bytes().repeat(SAMPLES_PER_FRAME))
+                .unwrap();
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_ftts"))
+            .args([
+                "--math-mode",
+                "fast",
+                "say",
+                "--robot",
+                "--packet-frames",
+                "2",
+                "--seed",
+                "37",
+                "--language",
+                "english",
+                "--output",
+            ])
+            .arg(&wav)
+            .arg("--model")
+            .arg(&model)
+            .arg("--voice")
+            .arg(&voice)
+            .arg(TEXT)
+            .env("FTTS_RESIDENT_DIR", &state)
+            .env("FTTS_RESIDENT_BATCH_MAX", "2")
+            .env("FTTS_RESIDENT_MAX_STREAMS", "1")
+            .env_remove("FTTS_RESIDENT_MAX_CONNECTIONS")
+            .env_remove("FTTS_RESIDENT_QUEUE_MS")
+            .env_remove("FTTS_RESIDENT_QUEUE_TIMEOUT_SECS")
+            .env_remove("FTTS_CANONICAL_NORM")
+            .env_remove("FTTS_MATH_MODE")
+            .env("FTTS_NO_RESIDENT", "0")
+            .env("FTTS_TRIM_TAIL", "0")
+            .env("FTTS_RESIDENT_SPAWN_WAIT_SECS", "1")
+            .env("FTTS_RESIDENT_CLIENT_TIMEOUT_SECS", "10")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        server
+            .join()
+            .unwrap_or_else(|_| panic!("finite resident exchange failed: {stderr}"));
+        assert_eq!(
+            output.status.code(),
+            Some(if ending == Ending::Capped { 5 } else { 0 }),
+            "{stderr}"
+        );
+        let bytes = fs::read(&wav).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
+            bytes.len() - 8
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize,
+            bytes.len() - 44
+        );
+        let mut expected = i16::MAX.to_le_bytes().repeat(2 * SAMPLES_PER_FRAME);
+        expected.extend((-i16::MAX).to_le_bytes().repeat(SAMPLES_PER_FRAME));
+        assert_eq!(&bytes[44..], expected);
+        let diagnostics = String::from_utf8(output.stdout).unwrap() + &stderr;
+        let events: Vec<Value> = diagnostics
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.iter().any(|event| event["event"] == "stage"
+            && event["name"] == "resident-hit"
+            && event["state"] == "end"));
+        let chunks: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "audio_chunk")
+            .collect();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0]["packet_frames"], "2");
+        assert_eq!(chunks[0]["byte_offset"], 0);
+        assert_eq!(chunks[1]["packet_frames"], "1");
+        assert_eq!(chunks[1]["byte_offset"], 2 * SAMPLES_PER_FRAME * 2);
+        let last = events.last().unwrap();
+        if ending == Ending::Capped {
+            assert_eq!(last["event"], "run_error");
+            assert!(events.iter().all(|event| event["event"] != "run_complete"));
+        } else {
+            assert_eq!(last["event"], "run_complete");
+            assert_eq!(last["frames"], 3);
+            assert_eq!(last["samples"], 3 * SAMPLES_PER_FRAME);
+            assert_eq!(last["audio_bytes"], expected.len());
+            assert_eq!(last["prepared_token_count"], 5);
+        }
+    }
 }
 
 #[test]
