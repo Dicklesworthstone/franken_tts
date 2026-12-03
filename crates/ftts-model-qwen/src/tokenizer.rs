@@ -183,7 +183,9 @@ pub fn normalize_text(
 /// The limit counts UTF-8 bytes, including all unchanged text. A literal rewrite is
 /// measured before allocating its result; overflow is the same refusal as exceeding
 /// the limit. Spoken replacements remain literal and are never normalized or rewritten
-/// a second time. The trace contains one before/after entry per matched language segment.
+/// a second time. In locale-aware mode, explicit `en-US` / `en-GB` locales also
+/// read complete numeric tokens. The trace contains one atomic before/after entry
+/// per changed language segment, identifying numeric, literal, or combined rules.
 ///
 /// # Errors
 ///
@@ -224,6 +226,7 @@ pub fn normalize_text_bounded(
         NormalizationMode::Verbatim | NormalizationMode::Conservative => nfc,
         NormalizationMode::LocaleAware => apply_locale_lexicon(
             nfc,
+            options.locale.as_deref(),
             &options.language_spans,
             &options.pronunciation_lexicon,
             &mut changes,
@@ -493,6 +496,7 @@ pub fn unicode_version() -> String {
 
 fn apply_locale_lexicon(
     text: String,
+    locale: Option<&str>,
     spans: &[LanguageSpan],
     lexicon: &[PronunciationEntry],
     changes: &mut Vec<NormalizationChange>,
@@ -504,15 +508,17 @@ fn apply_locale_lexicon(
     }
 
     let mut output = String::with_capacity(text.len().min(max_output_bytes));
+    let default_language = locale.unwrap_or("und");
     let mut cursor = 0;
     for span in spans {
         append_locale_segment(
             &mut output,
             &text[cursor..span.range.start],
-            "und",
+            default_language,
             lexicon,
             changes,
             max_output_bytes,
+            segment_boundaries(&text, cursor..span.range.start),
         )?;
         append_locale_segment(
             &mut output,
@@ -521,16 +527,18 @@ fn apply_locale_lexicon(
             lexicon,
             changes,
             max_output_bytes,
+            segment_boundaries(&text, span.range.clone()),
         )?;
         cursor = span.range.end;
     }
     append_locale_segment(
         &mut output,
         &text[cursor..],
-        "und",
+        default_language,
         lexicon,
         changes,
         max_output_bytes,
+        segment_boundaries(&text, cursor..text.len()),
     )?;
     Ok(output)
 }
@@ -542,24 +550,39 @@ fn append_locale_segment(
     lexicon: &[PronunciationEntry],
     changes: &mut Vec<NormalizationChange>,
     max_output_bytes: usize,
+    boundaries: (bool, bool),
 ) -> Result<(), TokenizerError> {
     let remaining = max_output_bytes.checked_sub(output.len()).ok_or(
         TokenizerError::NormalizedTextTooLarge {
             limit_bytes: max_output_bytes,
         },
     )?;
-    let segment = replace_entries(text, language, lexicon, changes, remaining).map_err(
-        |error| match error {
+    let segment = replace_entries(text, language, lexicon, changes, remaining, boundaries)
+        .map_err(|error| match error {
             TokenizerError::NormalizedTextTooLarge { .. } => {
                 TokenizerError::NormalizedTextTooLarge {
                     limit_bytes: max_output_bytes,
                 }
             }
             other => other,
-        },
-    )?;
+        })?;
     output.push_str(&segment);
     Ok(())
+}
+
+fn segment_boundaries(text: &str, range: Range<usize>) -> (bool, bool) {
+    (
+        range.start == 0
+            || text[..range.start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace),
+        range.end == text.len()
+            || text[range.end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace),
+    )
 }
 
 fn validate_language_spans(text: &str, spans: &[LanguageSpan]) -> Result<(), TokenizerError> {
@@ -589,14 +612,21 @@ fn replace_entries(
     lexicon: &[PronunciationEntry],
     changes: &mut Vec<NormalizationChange>,
     max_output_bytes: usize,
+    boundaries: (bool, bool),
 ) -> Result<String, TokenizerError> {
     let candidates: Vec<_> = lexicon
         .iter()
         .filter(|entry| entry.language == language || entry.language == "und")
         .map(|entry| (entry.surface.as_str(), entry.spoken.as_str()))
         .collect();
-    let replacement = crate::pronunciation::replace_literals(text, &candidates, max_output_bytes)
-        .map_err(|error| match error {
+    let replacement = crate::locale::replace_segment(
+        text,
+        Some(language),
+        &candidates,
+        max_output_bytes,
+        boundaries,
+    )
+    .map_err(|error| match error {
         crate::pronunciation::ReplacementError::EmptySurface => {
             TokenizerError::EmptyPronunciationSurface
         }
@@ -604,11 +634,17 @@ fn replace_entries(
             TokenizerError::NormalizedTextTooLarge { limit_bytes }
         }
     })?;
-    if replacement.matched {
+    let rule = match (replacement.lexicon_matched, replacement.numbers_matched) {
+        (true, true) => Some("locale_numbers_and_pronunciation_lexicon"),
+        (true, false) => Some("pronunciation_lexicon"),
+        (false, true) => Some("locale_numbers"),
+        (false, false) => None,
+    };
+    if let Some(rule) = rule {
         // One atomic rewrite of this original segment. Recording sequential
         // intermediate states would imply the cascading semantics we prohibit.
         changes.push(NormalizationChange {
-            rule: "pronunciation_lexicon",
+            rule,
             before: text.to_owned(),
             after: replacement.text.clone(),
         });
@@ -733,6 +769,7 @@ mod tests {
             .expect("fixture tokenizer");
         let options = NormalizationOptions {
             mode: NormalizationMode::LocaleAware,
+            locale: None,
             language_spans: vec![LanguageSpan {
                 range: 0..3,
                 language: "en".to_owned(),
@@ -754,6 +791,7 @@ mod tests {
             .expect("fixture tokenizer");
         let options = NormalizationOptions {
             mode: NormalizationMode::LocaleAware,
+            locale: None,
             language_spans: vec![LanguageSpan {
                 range: 0..1,
                 language: "en".to_owned(),
@@ -783,6 +821,7 @@ mod tests {
             .expect("fixture tokenizer");
         let options = NormalizationOptions {
             mode: NormalizationMode::LocaleAware,
+            locale: None,
             language_spans: vec![LanguageSpan {
                 range: 1..2,
                 language: "en".to_owned(),
@@ -798,6 +837,7 @@ mod tests {
     fn pronunciation_options(rules: &[(&str, &str, &str)]) -> NormalizationOptions {
         NormalizationOptions {
             mode: NormalizationMode::LocaleAware,
+            locale: None,
             language_spans: Vec::new(),
             pronunciation_lexicon: rules
                 .iter()
@@ -953,6 +993,122 @@ mod tests {
             normalize_text("text", &options),
             Err(TokenizerError::EmptyPronunciationSurface)
         );
+    }
+
+    #[test]
+    fn explicit_locale_numeric_rules_keep_literal_overrides_atomic() {
+        let mut options = pronunciation_options(&[("und", "GPU", "GPU 123")]);
+        options.locale = Some("en-GB".to_owned());
+        let text = "Budget 105 and $2.50; GPU.";
+        let expected = "Budget one hundred and five and two dollars and fifty cents; GPU 123.";
+        let result = normalize_text(text, &options).unwrap();
+        assert_eq!(result.text, expected);
+        assert_eq!(
+            result.trace.changes,
+            vec![NormalizationChange {
+                rule: "locale_numbers_and_pronunciation_lexicon",
+                before: text.to_owned(),
+                after: expected.to_owned(),
+            }]
+        );
+
+        options.pronunciation_lexicon = vec![PronunciationEntry {
+            language: "und".to_owned(),
+            surface: "105".to_owned(),
+            spoken: "Cafe\u{301} $2.50".to_owned(),
+        }];
+        assert_eq!(
+            normalize_text("105 42", &options).unwrap().text,
+            "Cafe\u{301} $2.50 forty-two",
+            "the literal replacement bypasses numeric rules and a second NFC pass"
+        );
+    }
+
+    #[test]
+    fn locale_spans_override_the_global_region_without_moving_nfc_offsets() {
+        let options = NormalizationOptions {
+            mode: NormalizationMode::LocaleAware,
+            locale: Some("en-US".to_owned()),
+            language_spans: vec![
+                LanguageSpan {
+                    range: 3..6,
+                    language: "en-GB".to_owned(),
+                },
+                LanguageSpan {
+                    range: 11..14,
+                    language: "und".to_owned(),
+                },
+                LanguageSpan {
+                    range: 15..18,
+                    language: "fr-FR".to_owned(),
+                },
+            ],
+            pronunciation_lexicon: vec![],
+        };
+        let result = normalize_text("e\u{301} 101 101 101 101", &options).unwrap();
+        assert_eq!(result.text, "é one hundred and one one hundred one 101 101");
+        assert_eq!(
+            result.trace.summary().rules,
+            ["locale_numbers", "unicode_nfc"]
+        );
+    }
+
+    #[test]
+    fn language_boundaries_do_not_create_partial_numeric_tokens() {
+        let mut options = NormalizationOptions {
+            mode: NormalizationMode::LocaleAware,
+            locale: Some("en-US".to_owned()),
+            ..NormalizationOptions::default()
+        };
+        for range in [0..1, 1..4, 3..5] {
+            options.language_spans = vec![LanguageSpan {
+                range,
+                language: "en-GB".to_owned(),
+            }];
+            assert_eq!(
+                normalize_text("12345 12 34", &options).unwrap().text,
+                "12345 twelve thirty-four"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_locale_expansion_is_opt_in_and_bounded() {
+        let mut options = NormalizationOptions {
+            locale: Some("en-US".to_owned()),
+            ..NormalizationOptions::default()
+        };
+        for mode in [NormalizationMode::Verbatim, NormalizationMode::Conservative] {
+            options.mode = mode;
+            assert_eq!(
+                normalize_text("101 $1.05", &options).unwrap().text,
+                "101 $1.05"
+            );
+        }
+        options.mode = NormalizationMode::LocaleAware;
+        let expected = "one hundred one one dollar and five cents";
+        assert_eq!(
+            normalize_text_bounded("101 $1.05", &options, expected.len())
+                .unwrap()
+                .text,
+            expected
+        );
+        assert_eq!(
+            normalize_text_bounded("101 $1.05", &options, expected.len() - 1),
+            Err(TokenizerError::NormalizedTextTooLarge {
+                limit_bytes: expected.len() - 1,
+            })
+        );
+        assert_eq!(
+            normalize_text_bounded(&"999999999999 ".repeat(1000), &options, 65536),
+            Err(TokenizerError::NormalizedTextTooLarge { limit_bytes: 65536 })
+        );
+        for locale in [None, Some("en"), Some("fr-FR")] {
+            options.locale = locale.map(str::to_owned);
+            let result = normalize_text("101 $1.05", &options).unwrap();
+            assert_eq!(result.text, "101 $1.05");
+            assert!(result.trace.changes.is_empty());
+        }
     }
 
     #[test]

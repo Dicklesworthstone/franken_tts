@@ -467,7 +467,7 @@ pub enum NormalizationMode {
     Verbatim,
     /// Reserved for unambiguous policies; currently deliberately no-op beyond NFC.
     Conservative,
-    /// Apply explicit language-span pronunciation entries after NFC.
+    /// Apply explicit locale expansion and language-span pronunciation entries after NFC.
     LocaleAware,
 }
 
@@ -499,6 +499,11 @@ pub struct PronunciationEntry {
 pub struct NormalizationOptions {
     /// Requested policy. The default is the ConformanceExact verbatim route.
     pub mode: NormalizationMode,
+    /// Explicit locale for text outside language spans, independent of the target
+    /// speech language. `None` preserves literal text except for explicit lexicon
+    /// entries. The Qwen preparer supports `en-US` and `en-GB` numeric expansion;
+    /// unsupported locales retain their original numeric spelling.
+    pub locale: Option<String>,
     /// Explicit language overrides for locale-aware entries.
     pub language_spans: Vec<LanguageSpan>,
     /// Caller-supplied pronunciation entries for locale-aware handling.

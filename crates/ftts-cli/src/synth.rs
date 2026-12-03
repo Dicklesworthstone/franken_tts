@@ -4508,6 +4508,7 @@ mod tests {
         .unwrap();
         let options = NormalizationOptions {
             mode: ftts_core::NormalizationMode::LocaleAware,
+            locale: None,
             language_spans: Vec::new(),
             pronunciation_lexicon: vec![
                 ftts_core::PronunciationEntry {
