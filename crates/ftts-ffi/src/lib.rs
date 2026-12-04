@@ -2075,7 +2075,22 @@ pub unsafe extern "C" fn ftts_denoise_available(engine: *const FttsEngine) -> i3
     })
 }
 
-/// Denoises mono 24 kHz f32 PCM through the neural denoiser. Writes an owned buffer of
+fn validate_denoise_length(samples: usize) -> Result<(), &'static str> {
+    if samples == 0 {
+        return Err("denoising requires nonempty mono 24 kHz PCM");
+    }
+    if samples
+        .checked_mul(size_of::<f32>())
+        .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        return Err("denoising PCM byte length exceeds addressable memory");
+    }
+    Ok(())
+}
+
+/// Denoises finite, nonempty mono 24 kHz f32 PCM through the neural denoiser.
+/// Synthesized output is supported, including signals shorter or longer than an
+/// enrollment reference. The length must fit a Rust slice. Writes an owned buffer of
 /// the same length to `out_pcm` (release with [`ftts_pcm_free`]). Returns 0 on success;
 /// nonzero when the denoiser is absent or fails (the caller keeps its original audio).
 #[allow(unsafe_code)] // audited export, part of the C ABI surface
@@ -2103,9 +2118,23 @@ pub unsafe extern "C" fn ftts_denoise(
             set_error("null pointer to ftts_denoise");
             return 1;
         }
-        // SAFETY: per the contract above; the engine is only read.
+        if let Err(error) = validate_denoise_length(len) {
+            set_error(error);
+            return 1;
+        }
+        // SAFETY: the non-null buffer is readable for the validated, addressable
+        // length by the caller contract. No engine is borrowed before PCM validation.
         #[allow(unsafe_code)]
-        let (engine, pcm) = unsafe { (&*engine, std::slice::from_raw_parts(pcm, len)) };
+        let pcm = unsafe { std::slice::from_raw_parts(pcm, len) };
+        if let Some(index) = pcm.iter().position(|sample| !sample.is_finite()) {
+            set_error(format!(
+                "denoising PCM contains a non-finite sample at index {index}"
+            ));
+            return 1;
+        }
+        // SAFETY: the caller provides a live, externally serialized engine.
+        #[allow(unsafe_code)]
+        let engine = unsafe { &*engine };
         match denoise_pcm_24k(engine.loaded.bundle(), pcm) {
             Ok(Some(cleaned)) => {
                 let mut cleaned = cleaned.into_boxed_slice();
@@ -2176,7 +2205,9 @@ pub unsafe extern "C" fn ftts_select_reference_segment(
     })
 }
 
-/// Enrolls a voice from mono 24 kHz f32 PCM, writing the x-vector into `out`. 0 on success.
+/// Enrolls a voice from 385..=1,440,000 finite mono 24 kHz f32 samples, writing the
+/// x-vector into `out`. The sixty-second bound and finiteness are checked before
+/// copying audio, denoising or loading encoder weights. 0 on success.
 #[allow(unsafe_code)] // audited export, part of the C ABI surface
 #[unsafe(no_mangle)]
 /// # Safety
@@ -2193,10 +2224,21 @@ pub unsafe extern "C" fn ftts_enroll(
             set_error("null pointer to ftts_enroll");
             return 1;
         }
-        // SAFETY: engine from ftts_engine_open with serialized access; pcm points at len
-        // floats; out has room for SPEAKER_WIDTH floats — all per the header contract.
+        if let Err(error) = ftts_model_qwen::speaker::validate_reference_length(len) {
+            set_error(error.to_string());
+            return 1;
+        }
+        // SAFETY: the caller supplies a readable buffer for this validated length;
+        // its byte count fits isize. The engine and output remain untouched.
         #[allow(unsafe_code)]
-        let (engine, pcm) = unsafe { (&mut *engine, std::slice::from_raw_parts(pcm, len)) };
+        let pcm = unsafe { std::slice::from_raw_parts(pcm, len) };
+        if let Err(error) = ftts_model_qwen::speaker::validate_reference_pcm(pcm) {
+            set_error(error.to_string());
+            return 1;
+        }
+        // SAFETY: engine comes from ftts_engine_open and the caller serializes access.
+        #[allow(unsafe_code)]
+        let engine = unsafe { &mut *engine };
         // Exactly the CLI's enrollment pipeline, cleanup included. Denoising engages
         // automatically when the FastEnhancer weights are in the model directory - the
         // same default `ftts enroll` applies - and inside the pipeline the neural route
@@ -2962,6 +3004,106 @@ mod tests {
                 },
                 FTTS_SYNTH_CANCELLED,
             );
+        }
+    }
+
+    #[test]
+    fn invalid_reference_lengths_never_read_inputs_or_replace_voice_outputs() {
+        let maximum = ftts_model_qwen::speaker::MAX_QUICK_REFERENCE_SAMPLES;
+        let minimum = ftts_model_qwen::enrollment::limits(false).min_samples;
+        for len in [0, minimum - 1, maximum + 1, usize::MAX] {
+            let mut vector = [0.125; SPEAKER_WIDTH];
+            // SAFETY: enrollment must reject these scalar lengths before
+            // dereferencing either input. The writable output buffer is real.
+            unsafe {
+                assert_ne!(
+                    ftts_enroll(
+                        std::ptr::dangling_mut(),
+                        std::ptr::dangling(),
+                        len,
+                        vector.as_mut_ptr(),
+                    ),
+                    0
+                );
+                assert_eq!(vector, [0.125; SPEAKER_WIDTH]);
+            }
+            assert!(last_error().contains("reference has"));
+        }
+    }
+
+    #[test]
+    fn denoising_accepts_short_and_long_output_without_enrollment_duration_limits() {
+        let addressable_samples = isize::MAX as usize / size_of::<f32>();
+        // Check scalar counts only: the policy must accept long generated output
+        // without allocating one of these potentially enormous buffers in a test.
+        for len in [
+            1,
+            8,
+            ftts_model_qwen::enrollment::limits(false).min_samples - 1,
+            ftts_model_qwen::speaker::MAX_QUICK_REFERENCE_SAMPLES + 1,
+            addressable_samples,
+        ] {
+            validate_denoise_length(len).unwrap();
+        }
+    }
+
+    #[test]
+    fn invalid_denoising_lengths_never_read_inputs_and_clear_output() {
+        let addressable_samples = isize::MAX as usize / size_of::<f32>();
+        for len in [0, addressable_samples + 1, usize::MAX] {
+            let mut output_pcm = std::ptr::dangling_mut::<f32>();
+            // SAFETY: denoising must reject these scalar lengths before reading
+            // either input. The output pointer slot is writable and disjoint.
+            assert_ne!(
+                unsafe {
+                    ftts_denoise(
+                        std::ptr::dangling(),
+                        std::ptr::dangling(),
+                        len,
+                        &raw mut output_pcm,
+                    )
+                },
+                0
+            );
+            assert!(output_pcm.is_null());
+            assert!(last_error().contains("denoising"));
+        }
+    }
+
+    #[test]
+    fn nonfinite_reference_pcm_is_refused_before_model_access_or_cleanup() {
+        for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut pcm = vec![0.25; 1920];
+            pcm[19] = sample;
+            let mut vector = [0.125; SPEAKER_WIDTH];
+            let mut output_pcm = std::ptr::dangling_mut::<f32>();
+            // SAFETY: PCM and output storage are valid. Input validation must
+            // return before borrowing the deliberately unusable engine pointer.
+            unsafe {
+                assert_ne!(
+                    ftts_enroll(
+                        std::ptr::dangling_mut(),
+                        pcm.as_ptr(),
+                        pcm.len(),
+                        vector.as_mut_ptr(),
+                    ),
+                    0
+                );
+                assert_eq!(vector, [0.125; SPEAKER_WIDTH]);
+                assert!(last_error().contains("non-finite sample at index 19"));
+                assert_ne!(
+                    ftts_denoise(
+                        std::ptr::dangling(),
+                        pcm.as_ptr(),
+                        pcm.len(),
+                        &raw mut output_pcm,
+                    ),
+                    0
+                );
+                assert!(output_pcm.is_null());
+                assert!(last_error().contains("non-finite sample at index 19"));
+            }
+            assert_eq!(pcm[19].to_bits(), sample.to_bits());
         }
     }
 
