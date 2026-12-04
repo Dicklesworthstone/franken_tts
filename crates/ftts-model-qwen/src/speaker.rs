@@ -87,6 +87,13 @@ pub const ASP_EPS: f32 = 1e-12;
 /// The only sample rate accepted by the pinned speaker encoder.
 pub const SPEAKER_SAMPLE_RATE_HZ: u32 = 24_000;
 
+/// Maximum reference accepted by the native and browser quick-enrollment APIs.
+///
+/// This preserves the browser's sixty-second recording contract while bounding
+/// cleanup and encoder allocations for callers that bypass its JavaScript UI.
+/// Transcript-backed ICL enrollment has its own, shorter thirty-second bound.
+pub const MAX_QUICK_REFERENCE_SAMPLES: usize = 60 * SPEAKER_SAMPLE_RATE_HZ as usize;
+
 const SPEAKER_FFT_SIZE: usize = 1_024;
 const SPEAKER_HOP_SAMPLES: usize = 256;
 const SPEAKER_REFLECT_PAD_SAMPLES: usize = (SPEAKER_FFT_SIZE - SPEAKER_HOP_SAMPLES) / 2;
@@ -108,6 +115,8 @@ pub struct LogMel {
 pub enum FeatureError {
     /// Torch reflect padding requires an input longer than either padding side.
     TooShort { samples: usize },
+    /// A reference exceeds the caller's bounded cleanup and encoder input contract.
+    TooLong { samples: usize, maximum: usize },
     /// A non-finite PCM value would poison an entire FFT window and speaker embedding.
     NonFinite { index: usize },
 }
@@ -120,6 +129,11 @@ impl fmt::Display for FeatureError {
                 "reference has {samples} samples; speaker mel extraction needs more than \
                  {SPEAKER_REFLECT_PAD_SAMPLES} samples for the pinned reflect pad"
             ),
+            Self::TooLong { samples, maximum } => write!(
+                formatter,
+                "reference has {samples} samples; quick enrollment accepts \
+                 at most {maximum} mono 24 kHz samples (60 seconds); select a shorter excerpt"
+            ),
             Self::NonFinite { index } => write!(
                 formatter,
                 "reference PCM has a non-finite sample at index {index}"
@@ -129,6 +143,44 @@ impl fmt::Display for FeatureError {
 }
 
 impl std::error::Error for FeatureError {}
+
+/// Validate a quick-enrollment reference length without dereferencing caller memory.
+/// Native boundaries call this before constructing slices or copying the PCM.
+///
+/// # Errors
+///
+/// Refuses invalid reflect padding, more than sixty seconds of audio, and lengths
+/// whose byte count cannot be represented by a Rust slice.
+pub fn validate_reference_length(samples: usize) -> Result<(), FeatureError> {
+    if samples < SPEAKER_MIN_AUDIO_SAMPLES {
+        return Err(FeatureError::TooShort { samples });
+    }
+    if samples > MAX_QUICK_REFERENCE_SAMPLES
+        || samples
+            .checked_mul(size_of::<f32>())
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        return Err(FeatureError::TooLong {
+            samples,
+            maximum: MAX_QUICK_REFERENCE_SAMPLES,
+        });
+    }
+    Ok(())
+}
+
+/// Check a borrowed reference before denoising, feature extraction or model loading.
+/// The samples are inspected without allocating or changing their values.
+///
+/// # Errors
+///
+/// Refuses invalid or excessive lengths and the first non-finite sample.
+pub fn validate_reference_pcm(pcm: &[f32]) -> Result<(), FeatureError> {
+    validate_reference_length(pcm.len())?;
+    if let Some(index) = pcm.iter().position(|sample| !sample.is_finite()) {
+        return Err(FeatureError::NonFinite { index });
+    }
+    Ok(())
+}
 
 /// Compute the pinned ECAPA front end from mono 24 kHz PCM.
 ///
@@ -964,6 +1016,54 @@ mod tests {
             log_mel_from_24khz_pcm(&pcm),
             Err(FeatureError::NonFinite { index: 17 })
         );
+    }
+
+    #[test]
+    fn reference_preflight_bounds_input_before_allocation_or_sample_access() {
+        for samples in [0, SPEAKER_MIN_AUDIO_SAMPLES - 1] {
+            assert_eq!(
+                validate_reference_length(samples),
+                Err(FeatureError::TooShort { samples })
+            );
+        }
+        for samples in [MAX_QUICK_REFERENCE_SAMPLES + 1, usize::MAX] {
+            assert_eq!(
+                validate_reference_length(samples),
+                Err(FeatureError::TooLong {
+                    samples,
+                    maximum: MAX_QUICK_REFERENCE_SAMPLES,
+                })
+            );
+        }
+        for samples in [SPEAKER_MIN_AUDIO_SAMPLES, MAX_QUICK_REFERENCE_SAMPLES] {
+            validate_reference_length(samples).unwrap();
+            let pcm = vec![-0.0; samples];
+            validate_reference_pcm(&pcm).unwrap();
+            assert!(
+                pcm.iter()
+                    .all(|value| value.to_bits() == (-0.0f32).to_bits())
+            );
+        }
+    }
+
+    #[test]
+    fn reference_preflight_identifies_nonfinite_audio_without_sanitizing_it() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut pcm = vec![0.25; SPEAKER_MIN_AUDIO_SAMPLES];
+            pcm[17] = value;
+            pcm[27] = f32::NAN;
+            let original_bits: Vec<_> = pcm.iter().map(|sample| sample.to_bits()).collect();
+            assert_eq!(
+                validate_reference_pcm(&pcm),
+                Err(FeatureError::NonFinite { index: 17 })
+            );
+            assert_eq!(
+                pcm.iter()
+                    .map(|sample| sample.to_bits())
+                    .collect::<Vec<_>>(),
+                original_bits
+            );
+        }
     }
 
     #[test]
