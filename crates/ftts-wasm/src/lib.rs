@@ -1952,8 +1952,13 @@ impl WasmEngine {
     ///
     /// # Errors
     ///
-    /// Throws when the PCM is too short for the mel front end or hydration fails.
+    /// Throws before cleanup if PCM is too short, exceeds sixty seconds at 24 kHz,
+    /// or contains a non-finite sample; also propagates hydration failures.
     pub fn enroll(&mut self, pcm: &[f32]) -> Result<Vec<f32>, JsValue> {
+        // Embedders can call the Wasm API without the playground's JS validation.
+        // Refuse malformed references before hydrating or running the denoiser.
+        ftts_model_qwen::speaker::validate_reference_pcm(pcm)
+            .map_err(|error| js_error("enrollment refused", error))?;
         // The in-memory safetensors backing only exists off-unix (`SafetensorsFile::from_bytes`),
         // like every other browser-only path in this crate. The unix compilation exists to keep
         // the workspace gate honest, not to serve users — there `enroll` is the raw path.
@@ -1988,8 +1993,11 @@ impl WasmEngine {
     ///
     /// # Errors
     ///
-    /// Throws when the PCM is too short for the mel front end or hydration fails.
+    /// Throws before encoder work if PCM is too short, exceeds sixty seconds at
+    /// 24 kHz, or contains a non-finite sample; also propagates hydration failures.
     pub fn enroll_raw(&mut self, pcm: &[f32]) -> Result<Vec<f32>, JsValue> {
+        ftts_model_qwen::speaker::validate_reference_pcm(pcm)
+            .map_err(|error| js_error("enrollment refused", error))?;
         if self.speaker_encoder.is_none() {
             // Hydration builds this eagerly precisely so the artifact can be released; reaching
             // here means it did not, and the bytes it would need are gone.
