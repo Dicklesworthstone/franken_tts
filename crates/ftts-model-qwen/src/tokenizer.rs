@@ -91,6 +91,7 @@ pub struct TokenizerFiles<'a> {
 /// Pure-Rust byte-level BPE with Qwen's added-token table.
 #[derive(Debug)]
 pub struct QwenTokenizer {
+    fingerprint: [u8; 32],
     vocabulary_len: usize,
     decoder: HashMap<u32, String>,
     bpe: BytePairEncoder,
@@ -270,7 +271,23 @@ impl QwenTokenizer {
         let pretokenizer = Regex::new(regex_mode.expression())
             .map_err(|error| TokenizerError::Regex(error.to_string()))?;
 
+        // Bind already-prepared token IDs to the actual bytes used to build this
+        // tokenizer. Reading the files again later would miss a stale warm owner
+        // or a replacement between client preparation and resident admission.
+        let mut fingerprint = ftts_artifacts::sha256::Sha256::new();
+        fingerprint.update(b"franken_tts-tokenizer-v1\0");
+        for bytes in [
+            files.vocab_json.as_bytes(),
+            files.merges_txt.as_bytes(),
+            files.tokenizer_config_json.as_bytes(),
+            regex_mode.expression().as_bytes(),
+        ] {
+            fingerprint.update(&(bytes.len() as u64).to_le_bytes());
+            fingerprint.update(&ftts_artifacts::sha256::digest(bytes));
+        }
+
         Ok(Self {
+            fingerprint: fingerprint.finish(),
             vocabulary_len: vocab.len(),
             decoder,
             bpe,
@@ -289,6 +306,14 @@ impl QwenTokenizer {
 
     pub fn regex_mode(&self) -> TokenizerRegex {
         self.regex_mode
+    }
+
+    /// Identity of the exact source files and pre-tokenizer used at construction.
+    /// Prepared-token transports compare this before sharing a warm model; no
+    /// caller text or voice data contributes to it, and no files are read here.
+    #[must_use]
+    pub fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
     }
 
     pub fn vocabulary_len(&self) -> usize {
@@ -673,6 +698,45 @@ mod tests {
         assert_eq!(tokenizer.encode("ab<s>ab").expect("encode"), vec![2, 4, 2]);
         assert_eq!(tokenizer.decode(&[2, 4, 2]).expect("decode"), "ab<s>ab");
         assert_eq!(tokenizer.tokenizer_len(), 5);
+    }
+
+    #[test]
+    fn prepared_token_identity_binds_loaded_files_and_regex() {
+        let baseline =
+            QwenTokenizer::from_files(fixture_files(), TokenizerRegex::Official).unwrap();
+        let identical =
+            QwenTokenizer::from_files(fixture_files(), TokenizerRegex::Official).unwrap();
+        assert_eq!(baseline.fingerprint(), identical.fingerprint());
+        for (files, mode) in [
+            (fixture_files(), TokenizerRegex::Native),
+            (
+                TokenizerFiles {
+                    vocab_json: r#"{"a":0,"b":1,"ab":2,"ÿ":3,"c":5}"#,
+                    ..fixture_files()
+                },
+                TokenizerRegex::Official,
+            ),
+            (
+                TokenizerFiles {
+                    merges_txt: "#version: 0.2\n",
+                    ..fixture_files()
+                },
+                TokenizerRegex::Official,
+            ),
+            (
+                TokenizerFiles {
+                    tokenizer_config_json: r#"{"added_tokens_decoder":{"4":{"content":"<other>"}}}"#,
+                    ..fixture_files()
+                },
+                TokenizerRegex::Official,
+            ),
+        ] {
+            let changed = QwenTokenizer::from_files(files, mode).unwrap();
+            assert_ne!(baseline.fingerprint(), changed.fingerprint());
+        }
+        // Creating another tokenizer must not alter an already-loaded identity.
+        assert_eq!(baseline.fingerprint(), identical.fingerprint());
+        assert_eq!(baseline.encode("ab<s>").unwrap(), vec![2, 4]);
     }
 
     #[test]
