@@ -222,7 +222,7 @@ fn receive_packets(
     }
 }
 
-fn terminal_audio(
+pub(super) fn terminal_audio(
     record: &Value,
     request: &WireRequest<'_>,
     frames: u64,

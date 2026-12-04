@@ -480,7 +480,7 @@ enum Command {
     Pull(PullArgs),
     /// Hold a live conversation session: NDJSON ops on stdin, schema-v2 events on
     /// stdout, raw s16le 24 kHz PCM on fd 3 (Unix) or --pcm-out. One warm model for
-    /// the whole exchange; the resident daemon is never involved. See
+    /// the whole exchange, or opt into the shared daemon with --resident. See
     /// `ftts robot schema --contract session` for the wire contract.
     Talk(TalkArgs),
     /// Emit versioned, line-oriented robot contract data.
@@ -1704,11 +1704,17 @@ fn run_talk_command(
         args.language,
         args.icl,
         args.format,
+        args.resident,
     )
 }
 
 #[derive(Debug, clap::Args)]
 struct TalkArgs {
+    /// Share the resident daemon's model with other clients instead of loading
+    /// private weights. Connection failures fail the utterance without replay.
+    #[arg(long)]
+    resident: bool,
+
     /// Use the transcript and codec frames from QUALITY .ftvoice packs. With
     /// continue:true, synthesis starts once enough target text has arrived to align
     /// with the reference. A final say or flush also starts a shorter turn.
@@ -6338,6 +6344,33 @@ mod tests {
             assert_eq!(args.format, expected);
         }
         assert!(Cli::try_parse_from(["ftts", "talk", "--format", "mulaw-24khz"]).is_err());
+    }
+
+    #[test]
+    fn talk_resident_is_explicit_and_combines_with_icl_and_telephony() {
+        let cli = Cli::try_parse_from(["ftts", "talk"]).unwrap();
+        let Command::Talk(args) = cli.command else {
+            panic!("talk args")
+        };
+        assert!(!args.resident);
+        let cli = Cli::try_parse_from([
+            "ftts",
+            "talk",
+            "--resident",
+            "--icl",
+            "--format",
+            "mulaw-8khz",
+            "--language",
+            "auto",
+        ])
+        .unwrap();
+        let Command::Talk(args) = cli.command else {
+            panic!("talk args")
+        };
+        assert!(args.resident);
+        assert!(args.icl);
+        assert_eq!(args.format, talk::TalkAudioFormat::Mulaw8Khz);
+        assert_eq!(args.language, SynthesisLanguage::Auto);
     }
 
     #[test]

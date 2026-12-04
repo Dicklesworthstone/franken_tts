@@ -18,9 +18,10 @@
 //!   utterance) and is the only producer of lifecycle decisions. Ops touching the
 //!   active utterance travel through the engine's bounded text feed / the cancel
 //!   token; a `say` starting a new utterance becomes a job for the synthesis thread.
-//! - **synthesis thread**: the single parallel owner — runs `synth::synthesize` per
-//!   utterance over the shared warm [`LoadedModel`] (the int8 route is a process asset
-//!   cached inside it), with the engine's continuation feed and a packet sink.
+//! - **synthesis thread**: runs each utterance over a private warm [`LoadedModel`]
+//!   by default. With `--resident`, it forwards the same continuation feed and
+//!   packet sink to the daemon's shared model owner; this process loads only the
+//!   tokenizer and voice conditioning.
 //! - **PCM writer**: consumes decoded packets, writes + flushes the audio channel,
 //!   keeps the delivered-byte accounting, and emits `audio` events.
 //! - **stdout writer**: the one owner of stdout, so NDJSON lines stay atomic.
@@ -36,8 +37,8 @@
 //! both streams concurrently. Coalescable events (`progress`, `buffer`) may be dropped.
 //!
 //! Statelessness: no transcript, no audio, no history is persisted anywhere; session
-//! lifetime is the process. stdin EOF == `shutdown`. The resident daemon is never
-//! consulted or spawned — this process IS the warm engine for its conversation.
+//! lifetime is the process. stdin EOF == `shutdown`. Resident execution is an
+//! explicit opt-in and never falls back to loading private model weights.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -62,7 +63,7 @@ use ftts_core::{
     BoundedSender, CancellationToken, SynthesisEvent, SynthesisRequest, TextControl, TextPreparer,
     TtsEngine, text_control_queue,
 };
-use ftts_model_qwen::tokenizer::QwenTokenizer;
+use ftts_model_qwen::tokenizer::{QwenTokenizer, TokenizerFiles};
 
 /// Interactive packet size: the session exists for conversation, so first audio must
 /// not wait for a 4-frame packet (the profile contract, bead frankentts-6xcf).
@@ -490,6 +491,87 @@ struct SpeakJob {
     feed_rx: ftts_core::BoundedReceiver<TextControl>,
     cancellation: CancellationToken,
     text_ledger: Arc<Mutex<SessionTextLedger>>,
+}
+
+/// The router needs a tokenizer and admission policy, not model weights. Keep the
+/// two execution routes behind this boundary so their text ledger, cancellation,
+/// and audio delivery fences remain identical.
+enum TalkBackend {
+    Inline(Box<LoadedModel>),
+    Resident(Box<QwenTokenizer>),
+}
+
+impl TalkBackend {
+    fn load(bundle: &synth::ModelBundle, resident: bool) -> Result<Self, FttsError> {
+        if !resident {
+            return LoadedModel::load_with_human_progress(bundle)
+                .map(Box::new)
+                .map(Self::Inline);
+        }
+        crate::resident::talk_client::validate_configuration(bundle)?;
+        let read = |name: &str| {
+            let path = bundle.root.join(name);
+            std::fs::read_to_string(&path).map_err(|error| {
+                FttsError::ArtifactFormat(format!("cannot read {}: {error}", path.display()))
+            })
+        };
+        let vocab = read("vocab.json")?;
+        let merges = read("merges.txt")?;
+        let config = read("tokenizer_config.json")?;
+        QwenTokenizer::from_files_using_environment(TokenizerFiles {
+            vocab_json: &vocab,
+            merges_txt: &merges,
+            tokenizer_config_json: &config,
+        })
+        .map(Box::new)
+        .map(Self::Resident)
+        .map_err(|error| FttsError::Input(format!("cannot load talk tokenizer: {error}")))
+    }
+
+    fn tokenizer(&self) -> &QwenTokenizer {
+        match self {
+            Self::Inline(loaded) => loaded.shared_tokenizer(),
+            Self::Resident(tokenizer) => tokenizer,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize(
+        &self,
+        bundle: &synth::ModelBundle,
+        engine: &TtsEngine,
+        request: &SynthesisRequest,
+        job: &SpeakJob,
+        observer: &dyn ftts_core::SynthesisObserver,
+        sink: &mut dyn PcmPacketSink,
+    ) -> Result<synth::SynthesizedAudio, FttsError> {
+        let feed = job.live_text.then_some(&job.feed_rx);
+        match self {
+            Self::Inline(loaded) => synth::synthesize(
+                loaded,
+                engine,
+                request,
+                &job.voice,
+                job.effective_seed,
+                &job.cancellation,
+                observer,
+                PACKET_FRAMES,
+                feed,
+                Some(sink),
+            ),
+            Self::Resident(tokenizer) => crate::resident::talk_client::synthesize(
+                bundle,
+                request,
+                &job.voice,
+                job.effective_seed,
+                tokenizer.fingerprint(),
+                &job.cancellation,
+                observer,
+                feed,
+                sink,
+            ),
+        }
+    }
 }
 
 /// The observer releases this lock before emitting events or entering transport code.
@@ -1036,6 +1118,7 @@ pub fn run_talk(
         language,
         false,
         format,
+        false,
     )
 }
 
@@ -1049,6 +1132,7 @@ pub(crate) fn run_talk_with_conditioning(
     language: ftts_core::SynthesisLanguage,
     report_conditioning: bool,
     format: TalkAudioFormat,
+    resident: bool,
 ) -> Result<(), FttsError> {
     talk_transport::claim_stdio(&TALK_STDIO_CLAIMED).map_err(transport_error)?;
     let transport = Transport::new(talk_transport::STALL_TIMEOUT);
@@ -1057,7 +1141,7 @@ pub(crate) fn run_talk_with_conditioning(
     let audio = open_audio_with_deadline(pcm_out, &transport)?;
     // Eager model hydration has no transport deadline: no writer owns an outstanding
     // output yet, and loading a large model is not evidence of an output stall.
-    let loaded = LoadedModel::load_with_human_progress(bundle)?;
+    let backend = TalkBackend::load(bundle, resident)?;
     let engine = TtsEngine::from_process_environment()
         .map_err(|error| FttsError::Generic(format!("cannot start the engine: {error}")))?;
     let sid = session_id();
@@ -1136,7 +1220,7 @@ pub(crate) fn run_talk_with_conditioning(
         // --- synthesis thread -----------------------------------------------------
         let synth_events = event_tx.clone();
         let synth_router = router_tx.clone();
-        let loaded_ref = &loaded;
+        let backend_ref = &backend;
         let engine_ref = &engine;
         let pcm_tx_synth = pcm_tx.clone();
         let sid_synth = sid.clone();
@@ -1215,17 +1299,13 @@ pub(crate) fn run_talk_with_conditioning(
                 let request = SynthesisRequest::new(job.text.clone())
                     .with_language(language)
                     .with_normalization_options(job.normalization.clone());
-                let result = synth::synthesize(
-                    loaded_ref,
+                let result = backend_ref.synthesize(
+                    bundle,
                     engine_ref,
                     &request,
-                    &job.voice,
-                    job.effective_seed,
-                    &job.cancellation,
+                    &job,
                     &observer,
-                    PACKET_FRAMES,
-                    job.live_text.then_some(&job.feed_rx),
-                    Some(sink.as_mut()),
+                    sink.as_mut(),
                 );
                 // No engine consumes further controls after synthesis returns. Close
                 // the feed before PCM drain so later appends are refused immediately.
@@ -1284,7 +1364,7 @@ pub(crate) fn run_talk_with_conditioning(
             &sid,
             &bundle.root.display().to_string(),
             &engine,
-            loaded.shared_tokenizer(),
+            backend.tokenizer(),
             &normalization,
             language,
             report_conditioning,

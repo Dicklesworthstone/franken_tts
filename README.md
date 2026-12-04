@@ -366,6 +366,16 @@ arrives. `flush` also starts speech when the entire first chunk is withheld,
 including CJK text without spaces; `cancel` discards that pending text even
 before synthesis starts.
 
+Use `ftts talk --resident` to share the daemon's loaded model with other `talk`
+and `say` clients. The talk process loads its tokenizer and voice conditioning,
+while the daemon owns synthesis, ongoing text appends, and cancellation. Set
+`FTTS_RESIDENT_MAX_STREAMS=4` before starting the clients to allow four active
+utterances under the shared model; the default still admits one at a time.
+The resident mode is explicit: a connection or protocol failure fails the
+utterance, and does not load private weights or replay partially delivered speech.
+It cannot be combined with the legacy finite-cohort resident configuration.
+The default `ftts talk` continues to own its model for the conversation.
+
 Use `ftts talk --icl` to use the transcript and reference codec tokens in a
 QUALITY `.ftvoice` pack. Open the pack by path and send `say` chunks with
 `continue:true`. Talk holds the first stable target tokens until the reference

@@ -27,6 +27,7 @@ mod peer;
 mod reply;
 mod serving;
 mod streaming;
+pub(crate) mod talk_client;
 pub(crate) use streaming::StreamOutput;
 
 use std::fs;
