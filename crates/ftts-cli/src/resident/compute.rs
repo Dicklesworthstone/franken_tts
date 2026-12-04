@@ -140,7 +140,9 @@ fn validate_tokenizer(request: &LiveRequest, fingerprint: &[u8; 32]) -> Result<(
         digest.len() == 64
             && digest
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .zip(fingerprint)
                 .all(|(digits, byte)| {
                     digits[0].to_ascii_lowercase() == HEX[usize::from(byte >> 4)]

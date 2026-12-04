@@ -409,6 +409,43 @@ process after a transport failure; an OS write already in progress may remain
 blocked until the process exits. Idle input and model loading are not subject to
 this output deadline. Event sequence numbers follow their order on stdout.
 
+#### Run the conversation loop
+
+The reference orchestrator connects transcript events, an agent, `ftts talk`, and
+optional speaker playback. Its default replay uses canned replies and requires
+the installed speech model and voice, without requiring a microphone:
+
+```bash
+python3 scripts/talk_loop_demo.py --resident --play
+```
+
+Use `--llm 'exec:your-agent-command'` for a streaming agent. The trusted command
+receives one UTF-8 JSON line on stdin, followed by EOF:
+
+```json
+{"schema":"ftts-talk-agent-v1","messages":[{"role":"user","content":"Hello."}],"interrupted_assistant_turns":[]}
+```
+
+The command writes plain UTF-8 reply text to stdout and flushes it as it becomes
+available; diagnostics belong on stderr. Text reaches speech while the command
+is still running. `--llm-input user-text` supports older wrappers that accept only
+the current user text, without conversation history. The default JSON input
+includes earlier turns and replaces interrupted assistant content with the
+settled `spoken_text` prefix. Indices in `interrupted_assistant_turns` identify
+those prefixes as upper bounds, rather than exact records of what was heard.
+
+Confirmed barge-in stops the current agent and player, discards audio through
+the utterance's terminal byte boundary, and settles the speech receipt before
+starting another reply. Playback remains interruptible after synthesis finishes.
+The player consumes event-authorized PCM with a two-frame lead; device latency
+still requires measurement. Each run preserves its recording in a new file
+inside `--session-dir`.
+
+For live transcripts, pass `--listen 'fw robot listen ...'`. Live mode gates the
+microphone during playback by default. Enable `--barge-in` only with an echo
+canceller on the capture side. Replay tests and bounded process checks do not
+establish echo cancellation or a measured voice-to-voice latency target.
+
 ### Phone-ready G.711 audio
 
 Render an IVR prompt directly to a phone-ready file, or stream the same format on
