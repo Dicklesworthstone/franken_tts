@@ -45,6 +45,7 @@ pub(crate) struct BatchArgs {
     voice: Option<PathBuf>,
     /// Maximum live requests, each with separate KV, codec state and WAV output.
     /// Finished slots accept the next job without waiting for longer peers.
+    /// Jobs wait for memory released by peers when they fit individually.
     /// One model is loaded for the whole manifest even when this is one.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=64))]
     batch_size: u8,
@@ -423,6 +424,7 @@ fn run_inner(
         bundle: &bundle,
         default_voice: args.voice.as_deref(),
         packet_frames,
+        pending_voice: None,
     };
     render_jobs(
         &jobs,
@@ -438,11 +440,15 @@ fn run_inner(
 type PcmConsumer<'a> = dyn FnMut(StreamId, &[f32], usize) -> Result<(), GenerationError> + 'a;
 
 /// The driver owns files and receipts; the session owns every admitted model state.
-/// An admission error affects only that row. A failed session step terminates the
-/// driver, which retires every remaining stream before returning its error.
+/// `None` defers a valid arrival until an active request retires. An admission
+/// error affects only that row. A failed session step terminates the driver,
+/// which retires every remaining stream before returning its error.
 trait BatchSession {
-    fn admit(&mut self, job: &Job, cancellation: &CancellationToken)
-    -> Result<StreamId, FttsError>;
+    fn admit(
+        &mut self,
+        job: &Job,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<StreamId>, FttsError>;
     fn step(&mut self, consume: &mut PcmConsumer<'_>) -> Result<Vec<LivePcmCompletion>, FttsError>;
     fn cancel(&mut self, id: StreamId);
 }
@@ -453,6 +459,9 @@ struct NativeBatchSession<'inputs, 'context, 'model> {
     bundle: &'inputs synth::ModelBundle,
     default_voice: Option<&'inputs Path>,
     packet_frames: usize,
+    // A deferred arrival keeps its exact voice; retrying cannot repeat audio
+    // enrollment or observe replacement files while its peers are speaking.
+    pending_voice: Option<(usize, synth::VoiceConditioning)>,
 }
 
 impl BatchSession for NativeBatchSession<'_, '_, '_> {
@@ -460,20 +469,27 @@ impl BatchSession for NativeBatchSession<'_, '_, '_> {
         &mut self,
         job: &Job,
         cancellation: &CancellationToken,
-    ) -> Result<StreamId, FttsError> {
+    ) -> Result<Option<StreamId>, FttsError> {
         cancellation.checkpoint().map_err(synth::engine_error)?;
-        let voice = load_voice(
-            job.voice.as_deref().or(self.default_voice),
-            self.environment,
-            self.bundle,
-        )?;
-        self.inner.admit(&synth::BatchSynthesisRequest {
+        let voice = match self.pending_voice.take() {
+            Some((index, voice)) if index == job.index => voice,
+            _ => load_voice(
+                job.voice.as_deref().or(self.default_voice),
+                self.environment,
+                self.bundle,
+            )?,
+        };
+        let result = self.inner.try_admit(&synth::BatchSynthesisRequest {
             request: &job.request,
             voice: &voice,
             seed: job.seed,
             cancellation: cancellation.clone(),
             packet_frames: self.packet_frames,
-        })
+        });
+        if matches!(result, Ok(None)) {
+            self.pending_voice = Some((job.index, voice));
+        }
+        result
     }
 
     fn step(&mut self, consume: &mut PcmConsumer<'_>) -> Result<Vec<LivePcmCompletion>, FttsError> {
@@ -607,8 +623,9 @@ fn render_jobs(
     let mut active: BTreeMap<StreamId, (usize, Recording)> = BTreeMap::new();
     let mut receipts = JobReceipts::new(jobs.len());
     let mut next_job = 0;
+    let mut pending: Option<(usize, Recording, usize)> = None;
     let driven = (|| {
-        while next_job < jobs.len() || !active.is_empty() {
+        while next_job < jobs.len() || pending.is_some() || !active.is_empty() {
             if cancellation.is_cancelled() {
                 for (id, (index, recording)) in std::mem::take(&mut active) {
                     session.cancel(id);
@@ -616,6 +633,15 @@ fn render_jobs(
                         &jobs[index],
                         Some(recording),
                         Err(FttsError::Cancelled("batch job cancelled".into())),
+                    );
+                }
+                if let Some((index, recording, _)) = pending.take() {
+                    receipts.complete(
+                        &jobs[index],
+                        Some(recording),
+                        Err(FttsError::Cancelled(
+                            "batch job cancelled while waiting for memory".into(),
+                        )),
                     );
                 }
                 for job in &jobs[next_job..] {
@@ -632,25 +658,54 @@ fn render_jobs(
             }
             // Admit at most one row before the next generation quantum. Even a
             // long run of rejected arrivals must not starve a speaking peer.
-            if next_job < jobs.len() && active.len() < batch_size {
-                let index = next_job;
-                next_job += 1;
-                let job = &jobs[index];
-                match Recording::create(output_dir, job.index) {
-                    Ok(recording) => match session.admit(job, cancellation) {
-                        Ok(id) if !active.contains_key(&id) => {
+            // While one row waits, its reservation can only become available
+            // when a peer retires. Keep its file open and avoid re-preparing
+            // text or reloading its voice on every generation quantum.
+            let can_try = pending
+                .as_ref()
+                .map_or(next_job < jobs.len(), |(_, _, count)| active.len() < *count);
+            if can_try && active.len() < batch_size {
+                let candidate = if let Some((index, recording, _)) = pending.take() {
+                    Some((index, recording))
+                } else {
+                    let index = next_job;
+                    next_job += 1;
+                    match Recording::create(output_dir, jobs[index].index) {
+                        Ok(recording) => Some((index, recording)),
+                        Err(error) => {
+                            receipts.complete(&jobs[index], None, Err(error));
+                            None
+                        }
+                    }
+                };
+                if let Some((index, recording)) = candidate {
+                    let job = &jobs[index];
+                    match session.admit(job, cancellation) {
+                        Ok(Some(id)) if !active.contains_key(&id) => {
                             active.insert(id, (index, recording));
                         }
-                        Ok(_) => {
+                        Ok(Some(_)) => {
                             let error = FttsError::Generic(
                                 "batch session reused an active stream identifier".into(),
                             );
                             receipts.complete(job, Some(recording), Err(copy_error(&error)));
                             return Err(error);
                         }
+                        Ok(None) if !active.is_empty() => {
+                            pending = Some((index, recording, active.len()));
+                        }
+                        Ok(None) => {
+                            // A valid standalone request cannot need a peer to
+                            // retire from an empty session. Fail closed instead
+                            // of spinning forever on a broken session contract.
+                            let error = FttsError::Generic(
+                                "batch session deferred admission without an active request".into(),
+                            );
+                            receipts.complete(job, Some(recording), Err(copy_error(&error)));
+                            return Err(error);
+                        }
                         Err(error) => receipts.complete(job, Some(recording), Err(error)),
-                    },
-                    Err(error) => receipts.complete(job, None, Err(error)),
+                    }
                 }
             }
             receipts.emit_ready(stdout)?;
@@ -682,6 +737,9 @@ fn render_jobs(
         // and explicitly finalize every partial WAV before reporting its error.
         for (id, (index, recording)) in active {
             session.cancel(id);
+            receipts.complete(&jobs[index], Some(recording), Err(copy_error(&error)));
+        }
+        if let Some((index, recording, _)) = pending {
             receipts.complete(&jobs[index], Some(recording), Err(copy_error(&error)));
         }
         return Err(error);
@@ -854,7 +912,8 @@ pub(crate) fn schema_document() -> Value {
             "batch_size": "maximum live requests; vacated slots refill during generation",
             "admission_attempts_per_quantum": 1,
             "receipt_order": "manifest",
-            "admission_refusal": "only the rejected job fails; active requests continue"
+            "admission_refusal": "invalid or individually over-budget jobs fail; active requests continue",
+            "capacity_wait": "one valid job waits for active requests to retire; its voice and WAV are retained; retries occur only after capacity is released"
         },
         "audio": {"encoding": "pcm_s16le", "sample_rate_hz": SAMPLE_RATE_HZ, "channels": 1, "tail_trimming": false},
         "output_names": "one-based zero-padded 6-digit manifest index followed by .wav; IDs never become paths",
@@ -978,6 +1037,9 @@ mod tests {
         cancel_after_step: Option<(usize, CancellationToken)>,
         fail_at_step: Option<usize>,
         unknown_completion: bool,
+        memory_capacity: usize,
+        memory_costs: BTreeMap<usize, usize>,
+        defer_without_peers: bool,
     }
 
     impl FakeSession {
@@ -995,6 +1057,9 @@ mod tests {
                 cancel_after_step: None,
                 fail_at_step: None,
                 unknown_completion: false,
+                memory_capacity: usize::MAX,
+                memory_costs: BTreeMap::new(),
+                defer_without_peers: false,
             }
         }
     }
@@ -1004,16 +1069,31 @@ mod tests {
             &mut self,
             job: &Job,
             cancellation: &CancellationToken,
-        ) -> Result<StreamId, FttsError> {
+        ) -> Result<Option<StreamId>, FttsError> {
             cancellation.checkpoint().map_err(synth::engine_error)?;
             self.trace.push(("admit", job.index));
             if let Some(error) = self.refusals.get(&job.index) {
                 return Err(copy_error(error));
             }
+            let cost = self.memory_costs.get(&job.index).copied().unwrap_or(1);
+            if cost > self.memory_capacity {
+                return Err(FttsError::BudgetTimeout(
+                    "job exceeds standalone budget".into(),
+                ));
+            }
+            let reserved: usize = self
+                .active
+                .values()
+                .map(|(index, _)| self.memory_costs.get(index).copied().unwrap_or(1))
+                .sum();
+            if cost > self.memory_capacity - reserved || self.defer_without_peers {
+                self.trace.push(("defer", job.index));
+                return Ok(None);
+            }
             let id = StreamId(job.index as u64 + 1);
             self.active.insert(id, (job.index, 0));
             self.max_active = self.max_active.max(self.active.len());
-            Ok(id)
+            Ok(Some(id))
         }
 
         fn step(
@@ -1422,6 +1502,185 @@ mod tests {
         }
         assert_eq!(values[4]["completed"], 4);
         assert_eq!(values[4]["failed"], 0);
+    }
+
+    #[test]
+    fn temporary_memory_pressure_retries_only_after_a_peer_retires() {
+        let directory = scratch_directory();
+        let mut output = Vec::new();
+        let mut session = FakeSession::new(&[8, 4, 2, 1, 1]);
+        session.memory_capacity = 3;
+        session.memory_costs.insert(3, 2);
+        render_jobs(
+            &jobs(5),
+            &directory,
+            4,
+            &CancellationToken::new(),
+            &mut output,
+            &mut false,
+            &mut session,
+        )
+        .unwrap();
+        let attempts: Vec<_> = session
+            .trace
+            .iter()
+            .enumerate()
+            .filter_map(|(position, entry)| (*entry == ("admit", 3)).then_some(position))
+            .collect();
+        assert_eq!(
+            attempts.len(),
+            3,
+            "two capacity releases are needed to admit this row"
+        );
+        for pair in attempts.windows(2) {
+            assert!(
+                session.trace[pair[0] + 1..pair[1]]
+                    .iter()
+                    .any(|(kind, _)| *kind == "complete"),
+                "no retries while capacity is unchanged"
+            );
+        }
+        let last_attempt = *attempts.last().unwrap();
+        let long_finished = session
+            .trace
+            .iter()
+            .position(|entry| *entry == ("complete", 0))
+            .unwrap();
+        assert!(
+            last_attempt < long_finished,
+            "use available memory before all peers finish"
+        );
+        assert_eq!(
+            session
+                .trace
+                .iter()
+                .filter(|entry| **entry == ("defer", 3))
+                .count(),
+            2
+        );
+        assert!(session.active.is_empty());
+        let values = receipts(&output);
+        for (index, frames) in [8, 4, 2, 1, 1].into_iter().enumerate() {
+            assert_eq!(values[index]["index"], index);
+            assert_eq!(values[index]["status"], "completed");
+            assert_wav(
+                &directory.join(format!("{:06}.wav", index + 1)),
+                frames * SAMPLES_PER_FRAME,
+            );
+        }
+        assert_eq!(values[5]["failed"], 0);
+        assert_eq!(
+            fs::read_dir(directory).unwrap().count(),
+            5,
+            "reuse the pending WAV on every retry"
+        );
+    }
+
+    #[test]
+    fn individually_oversized_arrival_fails_without_blocking_later_jobs() {
+        let directory = scratch_directory();
+        let mut output = Vec::new();
+        let mut session = FakeSession::new(&[4, 1, 1]);
+        session.memory_capacity = 1;
+        session.memory_costs.insert(1, 2);
+        let error = render_jobs(
+            &jobs(3),
+            &directory,
+            2,
+            &CancellationToken::new(),
+            &mut output,
+            &mut false,
+            &mut session,
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), FttsExitCode::BudgetTimeout);
+        assert!(!session.trace.contains(&("defer", 1)));
+        assert!(session.trace.contains(&("defer", 2)));
+        let values = receipts(&output);
+        assert_eq!(values[0]["status"], "completed");
+        assert_eq!(values[1]["status"], "error");
+        assert_eq!(values[2]["status"], "completed");
+        assert_eq!(values[3]["failed"], 1);
+        assert_eq!(values[3]["completed"], 2);
+        assert_wav(&directory.join("000001.wav"), 4 * SAMPLES_PER_FRAME);
+        assert_wav(&directory.join("000002.wav"), 0);
+        assert_wav(&directory.join("000003.wav"), SAMPLES_PER_FRAME);
+    }
+
+    #[test]
+    fn cancellation_finalizes_the_waiting_wav_and_does_not_start_queued_jobs() {
+        let directory = scratch_directory();
+        let mut output = Vec::new();
+        let cancellation = CancellationToken::new();
+        let mut session = FakeSession::new(&[8, 1, 1]);
+        session.memory_capacity = 1;
+        session.cancel_after_step = Some((2, cancellation.clone()));
+        let error = render_jobs(
+            &jobs(3),
+            &directory,
+            2,
+            &cancellation,
+            &mut output,
+            &mut false,
+            &mut session,
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), FttsExitCode::Cancelled);
+        assert!(session.trace.contains(&("defer", 1)));
+        assert!(!session.trace.contains(&("admit", 2)));
+        assert!(session.active.is_empty());
+        let values = receipts(&output);
+        assert_eq!(values.len(), 4);
+        for value in &values[..3] {
+            assert_eq!(value["error"]["exit_code"], FttsExitCode::Cancelled.as_u8());
+        }
+        assert_wav(&directory.join("000001.wav"), 2 * SAMPLES_PER_FRAME);
+        assert_wav(&directory.join("000002.wav"), 0);
+        assert!(!directory.join("000003.wav").exists());
+    }
+
+    #[test]
+    fn session_failure_finalizes_active_and_waiting_wavs() {
+        let directory = scratch_directory();
+        let mut session = FakeSession::new(&[8, 1, 1]);
+        session.memory_capacity = 1;
+        session.fail_at_step = Some(2);
+        let error = render_jobs(
+            &jobs(3),
+            &directory,
+            2,
+            &CancellationToken::new(),
+            &mut Vec::new(),
+            &mut false,
+            &mut session,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("injected session failure"));
+        assert!(session.trace.contains(&("defer", 1)));
+        assert!(session.active.is_empty());
+        assert_wav(&directory.join("000001.wav"), SAMPLES_PER_FRAME);
+        assert_wav(&directory.join("000002.wav"), 0);
+        assert!(!directory.join("000003.wav").exists());
+    }
+
+    #[test]
+    fn deferral_without_active_peers_fails_instead_of_spinning() {
+        let directory = scratch_directory();
+        let mut session = FakeSession::new(&[1]);
+        session.defer_without_peers = true;
+        let error = render_jobs(
+            &jobs(1),
+            &directory,
+            2,
+            &CancellationToken::new(),
+            &mut Vec::new(),
+            &mut false,
+            &mut session,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("without an active request"));
+        assert_eq!(session.steps, 0);
+        assert_wav(&directory.join("000001.wav"), 0);
     }
 
     #[test]
