@@ -1310,6 +1310,11 @@ impl TtsEngine {
                 let (progress, consumer) = live[index]
                     .take()
                     .expect("a borrowed batch consumer must remain live");
+                // A later peer callback can cancel or exhaust an earlier row,
+                // including a terminal row with no output of its own. Recheck
+                // still-successful work after the entire cohort has returned;
+                // already-established failures retain their original outcome.
+                let outcome = outcome.and_then(|()| progress.checkpoint(self));
                 match outcome {
                     Ok(()) => match reason {
                         Some(reason) => {
@@ -2263,6 +2268,76 @@ mod tests {
     }
 
     #[test]
+    fn prepared_batch_later_callback_cancels_earlier_empty_eos_and_delivered_cap() {
+        for empty_eos in [false, true] {
+            let engine = facade_engine(1);
+            let calls = CohortCalls::default();
+            let first = facade_request(MockGenerator::new(1, usize::from(!empty_eos)), &calls);
+            let cancellation = first.cancellation.clone();
+            let peer = facade_request(MockGenerator::new(2, 2), &calls);
+            let mut delivered = Vec::new();
+            let results = engine
+                .synthesize_prepared_batch_to(
+                    vec![first, peer],
+                    facade_config(2, 2),
+                    |index, frame| {
+                        delivered.push((index, frame));
+                        if index == 1 {
+                            cancellation.cancel();
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(results[0], Err(EngineError::Cancelled));
+            assert_eq!(
+                results[1].as_ref().unwrap().stop_reason,
+                StopReason::FrameCapReached
+            );
+            assert_eq!(delivered.len(), 1 + usize::from(!empty_eos));
+            if !empty_eos {
+                assert_eq!(delivered[0], (0, singleton_frames(1, 1)[0].clone()));
+            }
+            assert_eq!(delivered.last().unwrap().0, 1);
+            assert_eq!(*calls.borrow(), vec![vec![1, 2]]);
+            assert!(
+                engine
+                    .synthesize_prepared_batch_to::<CohortGenerator>(
+                        Vec::new(),
+                        facade_config(1, 1),
+                        |_, _| Ok(())
+                    )
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_batch_later_callback_does_not_rewrite_established_sink_failure() {
+        let engine = facade_engine(1);
+        let calls = CohortCalls::default();
+        let first = facade_request(MockGenerator::new(1, 2), &calls);
+        let cancellation = first.cancellation.clone();
+        let peer = facade_request(MockGenerator::new(2, 2), &calls);
+        let failure = GenerationError::new("sink failed before the peer callback");
+        let mut delivered = Vec::new();
+        let results = engine
+            .synthesize_prepared_batch_to(vec![first, peer], facade_config(2, 2), |index, frame| {
+                if index == 0 {
+                    return Err(failure.clone());
+                }
+                cancellation.cancel();
+                delivered.push((index, frame));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(results[0], Err(EngineError::Generation(failure)));
+        assert!(results[1].is_ok());
+        assert_eq!(delivered, vec![(1, singleton_frames(2, 1)[0].clone())]);
+        assert_eq!(*calls.borrow(), vec![vec![1, 2]]);
+    }
+
+    #[test]
     fn prepared_batch_rejects_invalid_bounds_and_oversized_input_before_prefill() {
         let engine = facade_engine(2);
         for config in [
@@ -2592,6 +2667,44 @@ mod tests {
             vec![Err(EngineError::BudgetExceeded(EngineStage::Synthesis))]
         );
         assert_eq!(*calls.borrow(), vec![vec![1]]);
+    }
+
+    #[test]
+    fn prepared_batch_later_callback_expires_an_earlier_empty_eos() {
+        let engine = TtsEngine::new(crate::EngineConfig {
+            synthesis_stage_budget: Duration::from_millis(100),
+            synthesis_frame_budget: Duration::from_secs(1),
+            admission: AdmissionPolicy {
+                max_new_tokens: 1,
+                heuristic_eos_backstop: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let calls = CohortCalls::default();
+        let mut delivered = Vec::new();
+        let results = engine
+            .synthesize_prepared_batch_to(
+                vec![
+                    facade_request(MockGenerator::new(1, 0), &calls),
+                    facade_request(MockGenerator::new(2, 1), &calls),
+                ],
+                facade_config(2, 2),
+                |index, frame| {
+                    assert_eq!(index, 1);
+                    delivered.push(frame);
+                    std::thread::sleep(Duration::from_millis(150));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(delivered, singleton_frames(2, 1));
+        assert_eq!(
+            results,
+            vec![Err(EngineError::BudgetExceeded(EngineStage::Synthesis)); 2]
+        );
+        assert_eq!(*calls.borrow(), vec![vec![1, 2]]);
     }
 
     #[test]
