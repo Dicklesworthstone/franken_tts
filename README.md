@@ -906,10 +906,11 @@ without waiting for longer peers. At most one new admission attempt runs before
 the next audio quantum, including attempts refused for invalid input or budget.
 
 Memory admission checks the current live requests with shared weights counted
-once. A refused job receives its own error while active peers continue. It is not
-retried automatically when another request releases its reservation; choose a
-smaller batch size or an appropriate `FTTS_MEMORY_BUDGET_MB` if requests cannot
-fit together. A higher batch size is not a guaranteed speedup. The WAVs preserve
+once. A job that fits individually waits when active peers temporarily occupy
+its required memory, and retries after a peer retires. The waiting job keeps its
+selected voice and WAV; later manifest rows wait behind it. Invalid inputs and
+jobs that exceed `FTTS_MEMORY_BUDGET_MB` on their own receive individual errors
+while active peers continue. A higher batch size is not a guaranteed speedup. The WAVs preserve
 every delivered sample after ordinary PCM16 conversion; batch does not apply
 `say`'s optional file-tail processing.
 
