@@ -579,14 +579,19 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                             decoded?;
                             packet.validate_pcm()?;
                             checkpoint()?;
-                            consume_pcm(*id, &packet.pcm, packet.buffered_frames)
-                                .map_err(EngineError::Generation)?;
-                            packet.packet_count += 1;
-                            packet.sample_count += packet.pcm.len() as u64;
-                            packet.codes.clear();
-                            packet.buffered_frames = 0;
-                            // A slow packet cannot earn time retroactively.
-                            checkpoint()?;
+                            let delivered = consume_pcm(*id, &packet.pcm, packet.buffered_frames)
+                                .map_err(EngineError::Generation);
+                            if delivered.is_ok() {
+                                // Accepted audio remains caller-owned even when
+                                // cancellation or expiry prevents more work.
+                                packet.packet_count += 1;
+                                packet.sample_count += packet.pcm.len() as u64;
+                                packet.codes.clear();
+                                packet.buffered_frames = 0;
+                            }
+                            // Check failed callbacks too: cancellation or expiry
+                            // wins over a racing sink error, before any time credit.
+                            checkpoint().and(delivered)?;
                             progress
                                 .frame_credits
                                 .set(progress.frame_credits.get() + *credits);
@@ -1715,6 +1720,106 @@ mod tests {
     }
 
     #[test]
+    fn callback_cancellation_precedes_sink_errors_and_preserves_only_accepted_audio() {
+        for packet_frames in [1, 4] {
+            for accept_audio in [false, true] {
+                let trace = Arc::new(Trace::default());
+                let engine = TtsEngine::new(config()).unwrap();
+                let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+                let first = request(10, 1, packet_frames, UtteranceStart::Fresh, &trace);
+                let cancellation = first.cancellation.clone();
+                let a = session.admit(first).unwrap();
+                let b = session
+                    .admit(request(50, 1, 1, UtteranceStart::Fresh, &trace))
+                    .unwrap();
+                let mut calls = 0;
+                let mut accepted = Vec::new();
+                let mut peer_audio = Vec::new();
+                let mut done = Vec::new();
+                for _ in 0..4 {
+                    done.extend(
+                        session
+                            .step(|id, pcm, frames| {
+                                assert_eq!(frames, 1);
+                                if id == a {
+                                    calls += 1;
+                                    cancellation.cancel();
+                                    if !accept_audio {
+                                        return Err(GenerationError::new(
+                                            "sink failed while cancelling",
+                                        ));
+                                    }
+                                    accepted.extend_from_slice(pcm);
+                                } else {
+                                    assert_eq!(id, b);
+                                    peer_audio.extend_from_slice(pcm);
+                                }
+                                Ok(())
+                            })
+                            .unwrap(),
+                    );
+                    if session.is_empty() {
+                        break;
+                    }
+                }
+                assert!(session.is_empty());
+                assert_eq!(session.reserved_memory_bytes(), 0);
+                assert_eq!(calls, 1, "cancelled output is never retried");
+                assert_eq!(done.len(), 2);
+                let cancelled = done.iter().find(|row| row.stream_id == a).unwrap();
+                assert_eq!(cancelled.result, Err(EngineError::Cancelled));
+                assert_eq!(cancelled.packet_count, u64::from(accept_audio));
+                assert_eq!(cancelled.sample_count, accepted.len() as u64);
+                assert_eq!(
+                    accepted.len(),
+                    usize::from(accept_audio) * SAMPLES_PER_FRAME
+                );
+                let peer = done.iter().find(|row| row.stream_id == b).unwrap();
+                assert!(peer.result.is_ok());
+                assert_eq!(peer_audio, expected(50, 1));
+                assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 2);
+                drop(session);
+                engine
+                    .live_pcm_session::<Generator, Decoder>(scheduler_config())
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn failed_pcm_callback_cannot_hide_expiry_or_claim_delivery() {
+        let trace = Arc::new(Trace::default());
+        let mut config = config();
+        config.synthesis_stage_budget = Duration::from_millis(100);
+        let engine = TtsEngine::new(config).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let id = session
+            .admit(request(10, 1, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        let mut calls = 0;
+        let done = session
+            .step(|row, pcm, _| {
+                assert_eq!(row, id);
+                assert_eq!(pcm, expected(10, 1));
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(150));
+                Err(GenerationError::new("sink failed after the deadline"))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            done[0].result,
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+        );
+        assert_eq!(done[0].packet_count, 0);
+        assert_eq!(done[0].sample_count, 0);
+        assert!(session.is_empty());
+        assert_eq!(session.reserved_memory_bytes(), 0);
+        assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn explicit_cancel_does_not_cancel_shared_tokens_and_sink_failures_leave_peers_running() {
         let trace = Arc::new(Trace::default());
         let engine = TtsEngine::new(config()).unwrap();
@@ -1740,12 +1845,19 @@ mod tests {
                     return Err(GenerationError::new("sink failed"));
                 }
                 assert_eq!(id, c);
+                // The earlier sink failure was already established when its
+                // callback returned; a later peer must not rewrite that error.
+                shared.cancel();
                 audio.extend_from_slice(pcm);
                 Ok(())
             })
             .unwrap();
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].stream_id, b);
+        assert_eq!(
+            done[0].result,
+            Err(EngineError::Generation(GenerationError::new("sink failed")))
+        );
         assert_eq!(done[0].sample_count, 0);
         for _ in 0..4 {
             session
