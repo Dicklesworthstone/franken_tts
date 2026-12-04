@@ -55,6 +55,7 @@ struct Generator {
     finished: bool,
     tail_emitted: bool,
     fail_append: bool,
+    cancel_on_append: Option<CancellationToken>,
 }
 
 impl FrameGenerator for Generator {
@@ -94,6 +95,9 @@ impl FrameGenerator for Generator {
             .target;
         self.trace.appends.borrow_mut().push(added.clone());
         self.tokens.extend(added);
+        if let Some(cancellation) = &self.cancel_on_append {
+            cancellation.cancel();
+        }
         if self.fail_append {
             Err(GenerationError::new(
                 "fixture append failed after allocating rows",
@@ -243,6 +247,7 @@ fn request(
             finished: false,
             tail_emitted: false,
             fail_append: false,
+            cancel_on_append: None,
         },
         decoder: Decoder(Rc::clone(trace)),
         cancellation: CancellationToken::new(),
@@ -732,4 +737,239 @@ fn native_append_refusal_preserves_both_rows_and_can_retry_after_peer_retirement
     assert!(completed[&a].result.is_ok());
     assert_eq!(audio[&a], expected(10, &[0; 5]));
     assert_eq!(trace.decoder_ends.get(), 2);
+}
+
+#[test]
+fn prepared_controls_preserve_exact_tokens_and_empty_appends_leave_text_waiting() {
+    let tokenizer = tokenizer();
+    let engine = TtsEngine::new(config()).unwrap();
+    let trace = Rc::new(Trace::default());
+    let mut session = engine.live_pcm_session(scheduler()).unwrap();
+    let mut inputs = LiveTextInputs::default();
+    let id = session
+        .admit(request(
+            wrapped(&tokenizer, "b", &NormalizationOptions::default()),
+            UtteranceStart::Continuation,
+            10,
+            &trace,
+        ))
+        .unwrap();
+    // Prepared IDs must bypass even a captured lexicon that would replace "a".
+    inputs.register(id, pronunciation("b"));
+    let mut audio = BTreeMap::<StreamId, Vec<f32>>::new();
+    for _ in 0..2 {
+        inputs
+            .step(&mut session, |stream, pcm, _| {
+                audio.entry(stream).or_default().extend_from_slice(pcm);
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(session.stream_status(id), Some(StreamStatus::AwaitingText));
+    let before = (
+        session.stream_admission(id),
+        session.reserved_memory_bytes(),
+    );
+    let mut prepared = wrapped(&tokenizer, "", &NormalizationOptions::default());
+    assert_eq!(
+        inputs.append_prepared(&mut session, id, &prepared).unwrap(),
+        0
+    );
+    assert_eq!(session.stream_status(id), Some(StreamStatus::AwaitingText));
+    assert_eq!(
+        (
+            session.stream_admission(id),
+            session.reserved_memory_bytes(),
+        ),
+        before
+    );
+    assert!(trace.appends.borrow().is_empty());
+
+    // 1001 is a decomposed literal replacement in this tokenizer; token 0 is
+    // "a", and the vocabulary's final valid row must remain admissible.
+    let raw = [1001, 0, ftts_model_qwen::checkpoint::TEXT_VOCAB as u32 - 1];
+    prepared.token_ids = TalkerCheckpoint::wrap_target_ids(&raw);
+    let original = prepared.clone();
+    assert_eq!(
+        inputs.append_prepared(&mut session, id, &prepared).unwrap(),
+        raw.len()
+    );
+    assert_eq!(prepared, original);
+    assert_eq!(*trace.appends.borrow(), [raw.to_vec()]);
+    session.finish_text(id).unwrap();
+    let completed = drain(&mut session, &mut inputs, &mut audio);
+    assert!(completed[&id].result.is_ok());
+    assert_eq!(audio[&id], expected(10, &[1, raw[0], raw[1], raw[2]]));
+}
+
+#[test]
+fn prepared_controls_reject_invalid_wrappers_vocabulary_and_size_before_model_work() {
+    let tokenizer = tokenizer();
+    let engine = TtsEngine::new(config()).unwrap();
+    let trace = Rc::new(Trace::default());
+    let options = NormalizationOptions::default();
+    let mut session = engine.live_pcm_session(scheduler()).unwrap();
+    let mut inputs = LiveTextInputs::default();
+    let id = session
+        .admit(request(
+            wrapped(&tokenizer, "a", &options),
+            UtteranceStart::Continuation,
+            10,
+            &trace,
+        ))
+        .unwrap();
+    inputs.register(id, options.clone());
+    let original = (
+        session.stream_admission(id),
+        session.reserved_memory_bytes(),
+        session.stream_status(id),
+    );
+    let valid = wrapped(&tokenizer, "b", &options);
+    let mut prefix = valid.token_ids.clone();
+    prefix[0] = 0;
+    let mut suffix = valid.token_ids.clone();
+    *suffix.last_mut().unwrap() = 0;
+    for token_ids in [
+        Vec::new(),
+        prefix,
+        suffix,
+        TalkerCheckpoint::wrap_target_ids(&[ftts_model_qwen::checkpoint::TEXT_VOCAB as u32]),
+        TalkerCheckpoint::wrap_target_ids(&[u32::MAX]),
+        TalkerCheckpoint::wrap_target_ids(&vec![
+            0;
+            ftts_core::admission::MAX_CONTEXT_TOKENS as usize
+                + 1
+        ]),
+    ] {
+        let prepared = PreparedText::new(token_ids, valid.normalization_trace.clone());
+        assert!(matches!(
+            inputs.append_prepared(&mut session, id, &prepared),
+            Err(FttsError::Input(_))
+        ));
+        assert_eq!(
+            (
+                session.stream_admission(id),
+                session.reserved_memory_bytes(),
+                session.stream_status(id),
+            ),
+            original
+        );
+        assert!(trace.appends.borrow().is_empty());
+    }
+    assert_eq!(inputs.append_prepared(&mut session, id, &valid).unwrap(), 1);
+    session.finish_text(id).unwrap();
+    let mut audio = BTreeMap::new();
+    let completed = drain(&mut session, &mut inputs, &mut audio);
+    assert!(completed[&id].result.is_ok());
+    assert_eq!(audio[&id], expected(10, &[0, 1]));
+}
+
+#[test]
+fn prepared_controls_preserve_closed_stream_and_cancellation_errors() {
+    let tokenizer = tokenizer();
+    let engine = TtsEngine::new(config()).unwrap();
+    let trace = Rc::new(Trace::default());
+    let options = NormalizationOptions::default();
+    let mut session = engine.live_pcm_session(scheduler()).unwrap();
+    let mut inputs = LiveTextInputs::default();
+    let fresh = session
+        .admit(request(
+            wrapped(&tokenizer, "a", &options),
+            UtteranceStart::Fresh,
+            10,
+            &trace,
+        ))
+        .unwrap();
+    let finished = session
+        .admit(request(
+            wrapped(&tokenizer, "a", &options),
+            UtteranceStart::Continuation,
+            20,
+            &trace,
+        ))
+        .unwrap();
+    inputs.register(finished, options.clone());
+    session.finish_text(finished).unwrap();
+    let pending = request(
+        wrapped(&tokenizer, "a", &options),
+        UtteranceStart::Continuation,
+        30,
+        &trace,
+    );
+    let cancellation = pending.cancellation.clone();
+    let cancelled = session.admit(pending).unwrap();
+    inputs.register(cancelled, options.clone());
+    cancellation.cancel();
+    let mut malformed = wrapped(&tokenizer, "b", &options);
+    malformed.token_ids.clear();
+    for id in [StreamId(u64::MAX), fresh, finished, cancelled] {
+        let expected = engine_error(session.check_text_input(id).unwrap_err()).to_string();
+        let actual = inputs
+            .append_prepared(&mut session, id, &malformed)
+            .unwrap_err();
+        assert_eq!(actual.to_string(), expected);
+        if id == cancelled {
+            assert!(matches!(actual, FttsError::Cancelled(_)));
+        }
+    }
+    assert!(trace.appends.borrow().is_empty());
+    let mut audio = BTreeMap::new();
+    let completed = drain(&mut session, &mut inputs, &mut audio);
+    assert!(completed[&cancelled].result.is_err());
+    assert!(!audio.contains_key(&cancelled));
+    assert_eq!(audio[&fresh], expected(10, &[0]));
+    assert_eq!(audio[&finished], expected(20, &[0]));
+}
+
+#[test]
+fn prepared_control_receipts_distinguish_late_cancellation_from_failed_model_append() {
+    let tokenizer = tokenizer();
+    let mut bounded = config();
+    bounded.admission.max_new_tokens = 512;
+    bounded.admission.heuristic_eos_backstop = true;
+    let engine = TtsEngine::new(bounded).unwrap();
+    let trace = Rc::new(Trace::default());
+    let options = NormalizationOptions::default();
+    let initial = wrapped(&tokenizer, "a", &options);
+    let append = wrapped(&tokenizer, "b", &options);
+    let mut session = engine.live_pcm_session(scheduler()).unwrap();
+    let mut inputs = LiveTextInputs::default();
+    let mut affected = Vec::new();
+    for (base, fails) in [(10, false), (20, true)] {
+        let mut request = request(initial.clone(), UtteranceStart::Continuation, base, &trace);
+        request.generator.fail_append = fails;
+        request.generator.cancel_on_append = Some(request.cancellation.clone());
+        let id = session.admit(request).unwrap();
+        inputs.register(id, options.clone());
+        let before = session.stream_prepared_token_count(id).unwrap();
+        let before_reservation = session.stream_admission(id).unwrap().predicted_peak_bytes;
+        assert_eq!(before, initial.token_ids.len() as u64);
+        let error = inputs
+            .append_prepared(&mut session, id, &append)
+            .unwrap_err();
+        if !fails {
+            assert!(matches!(error, FttsError::Cancelled(_)));
+        }
+        assert_eq!(
+            session.stream_prepared_token_count(id),
+            Some(before + u64::from(!fails)),
+            "only a successful model append contributes accepted text"
+        );
+        // The failed generator may already have allocated new sparse rows; its
+        // conservative reservation is intentionally not an acceptance receipt.
+        assert!(session.stream_admission(id).unwrap().predicted_peak_bytes > before_reservation);
+        affected.push(id);
+    }
+    let peer = session
+        .admit(request(initial, UtteranceStart::Fresh, 30, &trace))
+        .unwrap();
+    let mut audio = BTreeMap::new();
+    let completed = drain(&mut session, &mut inputs, &mut audio);
+    for id in affected {
+        assert!(completed[&id].result.is_err());
+        assert!(!audio.contains_key(&id));
+        assert_eq!(session.stream_prepared_token_count(id), None);
+    }
+    assert_eq!(audio[&peer], expected(30, &[0]));
+    assert_eq!(trace.decoder_ends.get(), 3);
 }

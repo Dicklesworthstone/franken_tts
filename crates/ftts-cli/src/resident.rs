@@ -22,6 +22,7 @@
 
 mod batching;
 mod compute;
+mod control;
 mod peer;
 mod reply;
 mod serving;
@@ -79,7 +80,7 @@ fn spawn_wait() -> Duration {
 }
 
 // Packet delivery and arithmetic policy are negotiated before any audio reaches the caller.
-const PROTOCOL: u64 = 10;
+const PROTOCOL: u64 = 11;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 type ResidentModel = Option<(LoadedModel, ftts_core::TtsEngine, (u64, u64))>;
@@ -396,13 +397,27 @@ enum ConnectFailure {
 }
 
 fn connect(bundle: &ModelBundle) -> Option<TcpStream> {
+    connect_interruptible(bundle, &|| false)
+}
+
+/// A conversational caller must remain cancellable while a cold daemon starts.
+/// Once connected, the duplex client owns cancellation and delivery settlement.
+fn connect_interruptible(bundle: &ModelBundle, tripped: &dyn Fn() -> bool) -> Option<TcpStream> {
     // A live daemon answers immediately; under heavy load one connect can miss its
     // timeout, and treating that as death would orphan a healthy daemon and briefly
     // double model memory with a duplicate. Three attempts before giving up on it.
     let mut last = ConnectFailure::NoState;
     for attempt in 0..3 {
+        if tripped() {
+            return None;
+        }
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(300));
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(50));
+                if tripped() {
+                    return None;
+                }
+            }
         }
         match connect_once(bundle) {
             Ok(stream) => return Some(stream),
@@ -412,6 +427,9 @@ fn connect(bundle: &ModelBundle) -> Option<TcpStream> {
             }
             Err(failure) => last = failure,
         }
+    }
+    if tripped() {
+        return None;
     }
     match last {
         // Provably nothing listening: clear the stale state and spawn a fresh daemon.
@@ -432,6 +450,9 @@ fn connect(bundle: &ModelBundle) -> Option<TcpStream> {
     spawn_daemon(&bundle.root)?;
     let deadline = Instant::now() + spawn_wait();
     while Instant::now() < deadline {
+        if tripped() {
+            return None;
+        }
         if let Ok(stream) = connect_once(bundle) {
             return Some(stream);
         }
@@ -985,11 +1006,16 @@ struct PreparedRequest {
     seed: u64,
     stream_frames: Option<u8>,
     cancel_on_disconnect: bool,
+    talk: bool,
+    live_text: bool,
+    tokenizer_sha256: Option<String>,
 }
 
 impl PreparedRequest {
     fn batch_eligible(&self) -> bool {
-        self.stream_frames.is_none() && matches!(self.voice, VoiceConditioning::XVector(_))
+        !self.talk
+            && self.stream_frames.is_none()
+            && matches!(self.voice, VoiceConditioning::XVector(_))
     }
 }
 
@@ -1088,6 +1114,47 @@ fn prepare_request(
         ));
     }
 
+    let bool_field = |name| match request.get(name) {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| RequestRefusal::new("request", format!("{name} must be a boolean"))),
+    };
+    let talk = bool_field("talk")?;
+    let live_text = bool_field("live_text")?;
+    let cancel_on_disconnect =
+        request.get("cancel_on_disconnect").and_then(Value::as_bool) == Some(true);
+    if !talk && (request.get("live_text").is_some() || request.get("tokenizer_sha256").is_some()) {
+        return Err(RequestRefusal::new(
+            "request",
+            "continuation fields require an explicit talk connection",
+        ));
+    }
+    let tokenizer_sha256 = if talk {
+        if !cancel_on_disconnect {
+            return Err(RequestRefusal::new(
+                "request",
+                "talk connections require cancellation on disconnect",
+            ));
+        }
+        if finite_cohorts() {
+            return Err(RequestRefusal::new(
+                "policy",
+                "talk requires the live resident service; disable finite cohorts or set FTTS_RESIDENT_MAX_STREAMS above one",
+            ));
+        }
+        let fingerprint = request
+            .get("tokenizer_sha256")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                RequestRefusal::new("request", "talk requires a tokenizer SHA-256 identity")
+            })?;
+        Some(fingerprint.to_ascii_lowercase())
+    } else {
+        None
+    };
+
     // The client says which bundle root it thinks it is talking to; a daemon keyed by a
     // colliding or stale state file must refuse rather than synthesize with the wrong
     // model. Compared canonically so a different spelling of the same directory passes.
@@ -1181,6 +1248,12 @@ fn prepare_request(
             }
         },
     };
+    if talk && stream_frames.is_none() {
+        return Err(RequestRefusal::new(
+            "request",
+            "talk connections require packet replies",
+        ));
+    }
 
     Ok(PreparedRequest {
         request: SynthesisRequest::new(text.to_owned())
@@ -1190,8 +1263,10 @@ fn prepare_request(
         voice,
         seed,
         stream_frames,
-        cancel_on_disconnect: request.get("cancel_on_disconnect").and_then(Value::as_bool)
-            == Some(true),
+        cancel_on_disconnect,
+        talk,
+        live_text,
+        tokenizer_sha256,
     })
 }
 
@@ -1250,6 +1325,12 @@ struct LiveRequest {
     seed: u64,
     packet_frames: u8,
     cancel_on_disconnect: bool,
+    talk: bool,
+    live_text: bool,
+    tokenizer_sha256: Option<String>,
+    /// Bytes already read after the initial request's newline belong to the
+    /// duplex control reader; dropping them can silently lose appended text.
+    control_prefix: Vec<u8>,
 }
 
 /// Validate a bounded request before handing it to the sole model owner.
@@ -1351,6 +1432,14 @@ fn prepare_connection(
         seed: prepared.seed,
         packet_frames,
         cancel_on_disconnect: prepared.cancel_on_disconnect,
+        talk: prepared.talk,
+        live_text: prepared.live_text,
+        tokenizer_sha256: prepared.tokenizer_sha256,
+        control_prefix: if prepared.talk {
+            buffer[newline + 1..].to_vec()
+        } else {
+            Vec::new()
+        },
     });
 }
 
@@ -1358,6 +1447,119 @@ fn prepare_connection(
 mod tests {
     use super::*;
     use std::io::BufRead;
+
+    fn talk_request() -> (ModelBundle, Value) {
+        let root = PathBuf::from("nonexistent-resident-talk-test");
+        let bundle = ModelBundle {
+            main: root.join("model.fttsq"),
+            codec: root.join("codec.fttsq"),
+            canonical_main: None,
+            root,
+        };
+        let request = json!({
+            "protocol": PROTOCOL,
+            "version": env!("CARGO_PKG_VERSION"),
+            "token": "token",
+            "op": "synthesize",
+            "math_mode": process_math_mode(),
+            "synthesis_limits": synthesis_limits(&ftts_core::process_engine_config()),
+            "batch_max": batching::Config::from_environment().max_batch_size,
+            "max_streams": process_max_streams(),
+            "language": "japanese",
+            "text": "hello",
+            "normalize": "verbatim",
+            "speaker": vec![0.25; 1024],
+            "seed": 457,
+            "stream_frames": 1,
+            "cancel_on_disconnect": true,
+            "talk": true,
+            "live_text": true,
+            "tokenizer_sha256": "ab".repeat(32),
+        });
+        (bundle, request)
+    }
+
+    #[test]
+    fn talk_negotiates_duplex_and_tokenizer_identity_before_model_work() {
+        let (bundle, mut request) = talk_request();
+        for live_text in [false, true] {
+            request["live_text"] = json!(live_text);
+            request["tokenizer_sha256"] = json!("AB".repeat(32));
+            let prepared = prepare_request(&request, &bundle, "token")
+                .unwrap_or_else(|error| panic!("{}", error.message));
+            assert!(prepared.talk);
+            assert_eq!(prepared.live_text, live_text);
+            assert_eq!(prepared.tokenizer_sha256, Some("ab".repeat(32)));
+            assert_eq!(prepared.seed, 457);
+            assert_eq!(prepared.request.language, SynthesisLanguage::Japanese);
+            assert!(prepared.cancel_on_disconnect);
+            assert!(!prepared.batch_eligible());
+        }
+        for (name, value) in [
+            ("talk", Value::Null),
+            ("talk", json!(false)),
+            ("live_text", json!(1)),
+            ("live_text", Value::Null),
+            ("cancel_on_disconnect", json!(false)),
+            ("tokenizer_sha256", Value::Null),
+            ("tokenizer_sha256", json!("x".repeat(64))),
+            ("tokenizer_sha256", json!("a".repeat(63))),
+            ("stream_frames", Value::Null),
+        ] {
+            let mut invalid = request.clone();
+            invalid[name] = value;
+            let refusal = prepare_request(&invalid, &bundle, "token").err().unwrap();
+            assert_eq!(refusal.kind, "request", "{name}");
+            assert!(!refusal.retire);
+        }
+        request["talk"] = Value::Null;
+        assert_eq!(
+            prepare_request(&request, &bundle, "wrong-token")
+                .err()
+                .unwrap()
+                .kind,
+            "auth",
+            "authentication remains first even with malformed continuation metadata"
+        );
+    }
+
+    #[test]
+    fn initial_talk_request_preserves_pipelined_control_bytes() {
+        for padding in [0, 3900, 8100] {
+            let (bundle, mut request) = talk_request();
+            request["padding"] = json!("p".repeat(padding));
+            let command = b"{\"op\":\"finish\",\"sequence\":1}\n";
+            let mut bytes = serde_json::to_vec(&request).unwrap();
+            bytes.push(b'\n');
+            bytes.extend_from_slice(command);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            client.write_all(&bytes).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut dispatched = None;
+            prepare_connection(
+                &mut server,
+                &bundle,
+                "token",
+                0,
+                &std::sync::atomic::AtomicBool::new(false),
+                &std::sync::atomic::AtomicBool::new(false),
+                |request| dispatched = Some(request),
+            );
+            let request = dispatched.expect("authenticated duplex request");
+            assert!(request.talk && request.live_text);
+            let mut remaining = request.control_prefix;
+            server.read_to_end(&mut remaining).unwrap();
+            assert_eq!(remaining, command, "initial request padding {padding}");
+        }
+    }
+
+    #[test]
+    fn pre_cancelled_resident_connect_never_spawns_a_helper() {
+        let (bundle, _) = talk_request();
+        assert!(connect_interruptible(&bundle, &|| true).is_none());
+    }
 
     #[test]
     fn live_stream_count_has_a_distinct_resident_identity() {

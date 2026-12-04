@@ -408,6 +408,17 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         self.rows.get(&id).map(|row| row.plan)
     }
 
+    /// Initial prepared tokens plus continuation tokens accepted by the generator.
+    ///
+    /// Unlike a proposed memory reservation, this count advances only after a
+    /// successful model append. It remains observable if the following checkpoint
+    /// reports cancellation or expiry, so transports can acknowledge accepted text
+    /// before reporting that terminal outcome. Retired streams return `None`.
+    #[must_use]
+    pub fn stream_prepared_token_count(&self, id: StreamId) -> Option<u64> {
+        self.rows.get(&id).map(|row| row.progress.token_count)
+    }
+
     /// Current shared-weight-plus-private-state reservation, not measured process RSS.
     #[must_use]
     pub fn reserved_memory_bytes(&self) -> u64 {

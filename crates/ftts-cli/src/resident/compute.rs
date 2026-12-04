@@ -10,20 +10,24 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use ftts_core::batching::{BatchSchedulerConfig, BatchingPolicy, StreamId};
+use ftts_core::batching::{BatchSchedulerConfig, BatchingPolicy, StreamId, StreamStatus};
 use ftts_core::{
-    CancellationToken, GenerationError, LivePcmCompletion, SynthesisLanguage, TtsEngine,
+    CancellationToken, GenerationError, LivePcmCompletion, NormalizationMode, NormalizationTrace,
+    PreparedText, SynthesisLanguage, TtsEngine,
 };
 use serde_json::{Value, json};
 
 use super::serving::{Job, ReplySink, ServingConfig, Shared};
-use super::{artifact_stamp, process_math_mode, remove_state_if_ours, state_path};
+use super::{
+    LiveRequest, artifact_stamp, control, process_math_mode, remove_state_if_ours, state_path,
+};
 use crate::error::FttsError;
 use crate::synth::{
     self, LoadedModel, ModelBundle, PcmPacketSink, QwenLiveContext, SynthesizedAudio,
 };
 
 const OWNER_POLL: Duration = Duration::from_millis(100);
+const TEXT_POLL: Duration = Duration::from_millis(5);
 
 struct Resident {
     model: LoadedModel,
@@ -61,7 +65,7 @@ pub(super) fn run(
             first.reply.fail(error);
             continue;
         }
-        if let Err(error) = first.reply.begin(first.request.synthesis.language) {
+        if let Err(error) = begin_reply(&mut first) {
             first.reply.fail(error);
             continue;
         }
@@ -86,7 +90,7 @@ pub(super) fn run(
                 continue;
             }
         };
-        return if config.max_streams == 1 {
+        return if config.max_streams == 1 && !first.request.live_text {
             run_serial(
                 receiver, bundle, port, idle, config, shared, &resident, first,
             )
@@ -103,7 +107,9 @@ fn owner_panic() -> FttsError {
 }
 
 fn queued_error(job: &Job, begun: bool, timeout: Duration) -> Option<FttsError> {
-    if job.cancellation.is_cancelled() {
+    if let Some(error) = job.controls.as_ref().and_then(control::Inbox::take_failure) {
+        Some(error)
+    } else if job.cancellation.is_cancelled() {
         Some(FttsError::Cancelled(
             "resident request cancelled while queued".into(),
         ))
@@ -113,6 +119,38 @@ fn queued_error(job: &Job, begun: bool, timeout: Duration) -> Option<FttsError> 
         ))
     } else {
         None
+    }
+}
+
+fn begin_reply(job: &mut Job) -> Result<(), FttsError> {
+    if job.request.talk {
+        job.reply
+            .begin_talk(job.request.synthesis.language, job.request.live_text)
+    } else {
+        job.reply.begin(job.request.synthesis.language)
+    }
+}
+
+fn validate_tokenizer(request: &LiveRequest, fingerprint: &[u8; 32]) -> Result<(), FttsError> {
+    if !request.talk {
+        return Ok(());
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let matches = request.tokenizer_sha256.as_ref().is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .as_bytes()
+                .chunks_exact(2)
+                .zip(fingerprint)
+                .all(|(digits, byte)| {
+                    digits[0].to_ascii_lowercase() == HEX[usize::from(byte >> 4)]
+                        && digits[1].to_ascii_lowercase() == HEX[usize::from(byte & 15)]
+                })
+    });
+    if matches {
+        Ok(())
+    } else {
+        Err(FttsError::Input("resident tokenizer differs from the talk client; restart the resident daemon with the same tokenizer".into()))
     }
 }
 
@@ -222,6 +260,10 @@ fn successful_reply(audio: &SynthesizedAudio, samples: u64) -> Value {
         "stop_reason": audio.stop_reason.as_str(),
         "frame_limit": audio.frame_limit,
         "prepared_token_count": audio.prepared_token_count,
+        "utterance_start": match audio.utterance_start {
+            ftts_core::UtteranceStart::Fresh => "fresh",
+            ftts_core::UtteranceStart::Continuation => "continuation",
+        },
         "ttfa_ms": audio.ttfa.map(|time| u64::try_from(time.as_millis()).unwrap_or(u64::MAX)),
     })
 }
@@ -263,9 +305,22 @@ fn run_serial(
             job.reply.fail(error);
             continue;
         }
-        if let Err(error) = job.reply.begin(job.request.synthesis.language) {
+        if let Err(error) = validate_tokenizer(
+            &job.request,
+            resident.model.shared_tokenizer().fingerprint(),
+        ) {
             job.reply.fail(error);
             continue;
+        }
+        if let Err(error) = begin_reply(&mut job) {
+            job.reply.fail(error);
+            continue;
+        }
+        // A continuation needs a live native row even at singleton capacity.
+        // Keep the already hydrated model and its one owner; subsequent arrivals
+        // can share the same session without constructing a second engine.
+        if job.request.live_text {
+            return run_live(receiver, bundle, port, idle, config, shared, resident, job);
         }
         let rendered = catch_unwind(AssertUnwindSafe(|| {
             synth::synthesize(
@@ -281,12 +336,16 @@ fn run_serial(
                 Some(&mut SerialSink(&mut job.reply)),
             )
         }));
-        match rendered {
-            Ok(Ok(audio)) => job
-                .reply
-                .finish(successful_reply(&audio, job.reply.samples())),
-            Ok(Err(error)) => job.reply.fail(error),
-            Err(_) => job.reply.fail(owner_panic()),
+        if let Some(error) = job.controls.as_ref().and_then(control::Inbox::take_failure) {
+            job.reply.fail(error);
+        } else {
+            match rendered {
+                Ok(Ok(audio)) => job
+                    .reply
+                    .finish(successful_reply(&audio, job.reply.samples())),
+                Ok(Err(error)) => job.reply.fail(error),
+                Err(_) => job.reply.fail(owner_panic()),
+            }
         }
         last_activity = Instant::now();
     }
@@ -304,6 +363,8 @@ struct ActiveJob {
     seed: u64,
     started: Instant,
     ttfa: Option<Duration>,
+    controls: Option<control::Inbox>,
+    normalization: NormalizationMode,
 }
 
 #[derive(Default)]
@@ -363,6 +424,18 @@ type LivePacketCallback<'a> =
 /// by the real core scheduler with small deterministic model fixtures in tests.
 trait LiveSession {
     fn admit(&mut self, request: &synth::BatchSynthesisRequest<'_>) -> Result<StreamId, FttsError>;
+    fn admit_continuation(
+        &mut self,
+        request: &synth::BatchSynthesisRequest<'_>,
+    ) -> Result<StreamId, FttsError>;
+    fn append_prepared(
+        &mut self,
+        id: StreamId,
+        prepared: &PreparedText,
+    ) -> Result<usize, FttsError>;
+    fn finish_text(&mut self, id: StreamId) -> Result<(), FttsError>;
+    fn stream_prepared_token_count(&self, id: StreamId) -> Option<u64>;
+    fn stream_status(&self, id: StreamId) -> Option<StreamStatus>;
     fn step(
         &mut self,
         consume: &mut LivePacketCallback<'_>,
@@ -375,6 +448,33 @@ trait LiveSession {
 impl LiveSession for synth::QwenLiveSession<'_, '_> {
     fn admit(&mut self, request: &synth::BatchSynthesisRequest<'_>) -> Result<StreamId, FttsError> {
         synth::QwenLiveSession::admit(self, request)
+    }
+
+    fn admit_continuation(
+        &mut self,
+        request: &synth::BatchSynthesisRequest<'_>,
+    ) -> Result<StreamId, FttsError> {
+        synth::QwenLiveSession::admit_continuation(self, request)
+    }
+
+    fn append_prepared(
+        &mut self,
+        id: StreamId,
+        prepared: &PreparedText,
+    ) -> Result<usize, FttsError> {
+        synth::QwenLiveSession::append_prepared(self, id, prepared)
+    }
+
+    fn finish_text(&mut self, id: StreamId) -> Result<(), FttsError> {
+        synth::QwenLiveSession::finish_text(self, id)
+    }
+
+    fn stream_prepared_token_count(&self, id: StreamId) -> Option<u64> {
+        synth::QwenLiveSession::stream_prepared_token_count(self, id)
+    }
+
+    fn stream_status(&self, id: StreamId) -> Option<StreamStatus> {
+        synth::QwenLiveSession::stream_status(self, id)
     }
 
     fn step(
@@ -436,6 +536,7 @@ fn run_live(
                 idle,
                 config,
                 shared,
+                resident.model.shared_tokenizer().fingerprint(),
                 || retire_changed(bundle, port, resident, shared),
             )
         }));
@@ -488,6 +589,7 @@ fn coalesce_initial(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_live(
     session: &mut impl LiveSession,
     jobs: &mut LiveJobs,
@@ -495,6 +597,7 @@ fn drive_live(
     idle: Duration,
     config: ServingConfig,
     shared: &Shared,
+    tokenizer_fingerprint: &[u8; 32],
     mut is_retiring: impl FnMut() -> bool,
 ) -> Result<(), FttsError> {
     let mut last_activity = Instant::now();
@@ -512,6 +615,9 @@ fn drive_live(
             refuse_inbox(receiver, config, shared);
             return Ok(());
         }
+        // Apply at most one text control per row before the next model quantum.
+        // The acceptance receipt enters the same queue before any resulting PCM.
+        apply_controls(session, jobs);
         // Release canceled rows before admitting another request, so a dead
         // client's modeled reservation cannot spuriously refuse a healthy arrival.
         let cancelled: Vec<_> = jobs
@@ -569,21 +675,31 @@ fn drive_live(
                     jobs.admitting = None;
                     continue;
                 }
+                if let Err(error) = validate_tokenizer(&queued.job.request, tokenizer_fingerprint) {
+                    queued.job.reply.fail(error);
+                    jobs.admitting = None;
+                    continue;
+                }
                 let language = queued.job.request.synthesis.language;
-                if let Err(error) = queued.job.reply.begin(language) {
+                if let Err(error) = begin_reply(&mut queued.job) {
                     queued.job.reply.fail(error);
                     jobs.admitting = None;
                     continue;
                 }
                 queued.begun = true;
                 let started = Instant::now();
-                let admitted = session.admit(&synth::BatchSynthesisRequest {
+                let request = synth::BatchSynthesisRequest {
                     request: &queued.job.request.synthesis,
                     voice: &queued.job.request.voice,
                     seed: queued.job.request.seed,
                     cancellation: queued.job.cancellation.clone(),
                     packet_frames: usize::from(queued.job.request.packet_frames),
-                });
+                };
+                let admitted = if queued.job.request.live_text {
+                    session.admit_continuation(&request)
+                } else {
+                    session.admit(&request)
+                };
                 let mut queued = jobs.admitting.take().expect("admitted live request");
                 match admitted {
                     Ok(id) => {
@@ -596,6 +712,13 @@ fn drive_live(
                                 seed: queued.job.request.seed,
                                 started,
                                 ttfa: None,
+                                controls: queued.job.controls,
+                                normalization: queued
+                                    .job
+                                    .request
+                                    .synthesis
+                                    .normalization_options
+                                    .mode,
                             },
                         );
                     }
@@ -621,7 +744,128 @@ fn drive_live(
         for completion in completed {
             complete_live(jobs, completion);
         }
+        if !jobs.active.is_empty()
+            && jobs
+                .active
+                .keys()
+                .all(|id| session.stream_status(*id) == Some(StreamStatus::AwaitingText))
+        {
+            // Continue ticking native stall/cancel deadlines without spinning a
+            // CPU while every ongoing utterance is waiting on its caller.
+            std::thread::sleep(TEXT_POLL);
+        }
         last_activity = Instant::now();
+    }
+}
+
+fn apply_controls(session: &mut impl LiveSession, jobs: &mut LiveJobs) {
+    let mut failed = Vec::new();
+    for (&id, active) in &mut jobs.active {
+        if let Some(error) = active
+            .controls
+            .as_ref()
+            .and_then(control::Inbox::take_failure)
+        {
+            failed.push((id, error));
+            continue;
+        }
+        // Controls already accepted by the model have receipts in the output
+        // queue. Commands only received from the socket have no acceptance yet.
+        if active.cancellation.is_cancelled() {
+            continue;
+        }
+        if !active.reply.control_ready() {
+            continue;
+        }
+        let Some(command) = active
+            .controls
+            .as_ref()
+            .and_then(|inbox| inbox.commands.try_recv().ok())
+        else {
+            continue;
+        };
+        if let Err(error) = apply_control(session, id, active, command) {
+            failed.push((id, error));
+        }
+    }
+    for (id, error) in failed {
+        let _ = session.cancel(id);
+        if let Some(mut active) = jobs.active.remove(&id) {
+            active.cancellation.cancel();
+            let error = active
+                .controls
+                .as_ref()
+                .and_then(control::Inbox::take_failure)
+                .unwrap_or(error);
+            active.reply.fail(error);
+        }
+    }
+}
+
+fn apply_control(
+    session: &mut impl LiveSession,
+    id: StreamId,
+    active: &mut ActiveJob,
+    command: control::Command,
+) -> Result<(), FttsError> {
+    match command {
+        control::Command::Append {
+            sequence,
+            token_ids,
+        } => {
+            let requested_tokens = ftts_model_qwen::prompt::prompt_text_lengths(&token_ids, None)
+                .map_or(token_ids.len(), |(target, _)| target);
+            let prepared = PreparedText::new(
+                token_ids,
+                NormalizationTrace {
+                    mode: active.normalization,
+                    unicode_version: ftts_model_qwen::tokenizer::unicode_version(),
+                    // The router retains the caller-owned detailed trace; the wire
+                    // carries only the exact token IDs that it has already prepared.
+                    changes: Vec::new(),
+                },
+            );
+            let before = session.stream_prepared_token_count(id).ok_or_else(|| {
+                FttsError::Generic("resident text control has no active stream".into())
+            })?;
+            let result = session.append_prepared(id, &prepared);
+            let after = session.stream_prepared_token_count(id).ok_or_else(|| {
+                FttsError::Generic("resident text append lost its active stream".into())
+            })?;
+            let added = after.checked_sub(before).ok_or_else(|| {
+                FttsError::Generic("resident accepted text count moved backwards".into())
+            })?;
+            // A final checkpoint can fail after the generator accepted the text.
+            // The authoritative counter records that fact; a proposed memory
+            // reservation or the method's Result alone cannot prove acceptance.
+            if added > 0 || result.is_ok() {
+                active.reply.control(json!({
+                    "event": "text_append_accepted", "sequence": sequence, "added_tokens": added,
+                }))?;
+                let reported = result?;
+                if reported as u64 != added {
+                    return Err(FttsError::Generic(
+                        "resident accepted text count disagrees with append result".into(),
+                    ));
+                }
+            } else if let Err(error) = result {
+                active.reply.control(json!({
+                    "event": "text_append_rejected", "sequence": sequence,
+                    "requested_tokens": requested_tokens, "exit_code": error.exit_code().as_u8(),
+                    "message": error.to_string(),
+                }))?;
+                // Recoverable admission refusals leave this row intact. Native
+                // terminal errors retire on step; the talk client can also cancel
+                // after its ledger observes this explicit rejection.
+            }
+            Ok(())
+        }
+        control::Command::Finish { sequence } => {
+            session.finish_text(id)?;
+            active
+                .reply
+                .control(json!({"event": "text_finished", "sequence": sequence}))
+        }
     }
 }
 
@@ -629,6 +873,14 @@ fn complete_live(jobs: &mut LiveJobs, completion: LivePcmCompletion) {
     let Some(mut active) = jobs.active.remove(&completion.stream_id) else {
         return;
     };
+    if let Some(error) = active
+        .controls
+        .as_ref()
+        .and_then(control::Inbox::take_failure)
+    {
+        active.reply.fail(error);
+        return;
+    }
     match completion.result {
         Ok(result) => {
             if result.sample_count == 0 || result.synthesis.generated_frames == 0 {

@@ -428,3 +428,174 @@ fn retirement_drain_has_a_deadline_for_unresponsive_writers() {
     assert!(shared.retiring.load(Ordering::Acquire));
     assert_eq!(shared.connections.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn accepted_text_receipt_drains_after_cancellation_before_the_terminal_record() {
+    for live_text in [false, true] {
+        let cancellation = CancellationToken::new();
+        let (mut owner, receiver) = ReplySink::channel(1, cancellation.clone());
+        owner
+            .begin_talk(SynthesisLanguage::French, live_text)
+            .unwrap();
+        owner.packet(&vec![0.5; SAMPLES_PER_FRAME], 1).unwrap();
+        cancellation.cancel();
+        owner
+            .control(json!({"event":"text_append_accepted","sequence":1,"added_tokens":3}))
+            .unwrap();
+        owner.fail(FttsError::Cancelled("cancelled after native append".into()));
+        drop(owner);
+        let mut wire = Vec::new();
+        write_replies(
+            &mut wire,
+            receiver,
+            1,
+            Instant::now(),
+            Duration::from_secs(1),
+            &Shared::default(),
+            &cancellation,
+        )
+        .unwrap();
+        let mut reader = Cursor::new(wire);
+        let handshake = header(&mut reader);
+        assert_eq!(handshake["talk"], true);
+        assert_eq!(handshake["live_text"], live_text);
+        assert_eq!(handshake["language"], "french");
+        assert_eq!(header(&mut reader)["packet_frames"], 1);
+        assert_eq!(
+            super::super::reply::read_pcm(&mut reader, SAMPLES_PER_FRAME).unwrap(),
+            vec![0.5; SAMPLES_PER_FRAME]
+        );
+        let accepted = header(&mut reader);
+        assert_eq!(accepted["event"], "text_append_accepted");
+        assert_eq!(accepted["added_tokens"], 3);
+        let terminal = header(&mut reader);
+        assert_eq!(terminal["exit_code"], 6);
+        assert_eq!(terminal["accepted_append_tokens"], 3);
+        assert_eq!(reader.position() as usize, reader.get_ref().len());
+    }
+}
+
+#[test]
+fn duplex_connection_preserves_coalesced_controls_and_explicit_cancel_keeps_writer_alive() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let bundle = bundle();
+    let shared = Shared::default();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let speaker = vec![0.0; 1024];
+    let request = super::super::WireRequest {
+        language: SynthesisLanguage::English,
+        text: "hello",
+        normalize: "verbatim",
+        text_locale: None,
+        trace: false,
+        speaker: &speaker,
+        seed: 0,
+    };
+    let bytes = super::super::request_line(&bundle, &request, &[], None, Some(1), "token").unwrap();
+    let mut request: Value = serde_json::from_slice(&bytes).unwrap();
+    request["talk"] = json!(true);
+    request["live_text"] = json!(true);
+    request["tokenizer_sha256"] = json!("00".repeat(32));
+    let coalesced =
+        format!("{request}\n{{\"op\":\"append\",\"sequence\":1,\"token_ids\":[4,5]}}\n");
+    thread::scope(|scope| {
+        let _stop = StopOnDrop(&shared.stopping);
+        let worker =
+            scope.spawn(|| connection(server, &bundle, "token", 0, config(), &shared, &tx));
+        client.write_all(coalesced.as_bytes()).unwrap();
+        let mut job = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(job.request.talk && job.request.live_text);
+        job.reply
+            .begin_talk(SynthesisLanguage::English, true)
+            .unwrap();
+        let command = job
+            .controls
+            .as_ref()
+            .unwrap()
+            .commands
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            matches!(command,control::Command::Append{sequence:1,token_ids} if token_ids == [4,5])
+        );
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        assert_eq!(header(&mut reader)["talk"], true);
+        client.write_all(b"{\"op\":\"cancel\"}\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !job.cancellation.is_cancelled() {
+            assert!(
+                Instant::now() < deadline,
+                "explicit cancel did not reach its utterance"
+            );
+            thread::yield_now();
+        }
+        job.reply
+            .control(json!({"event":"text_append_accepted","sequence":1,"added_tokens":2}))
+            .unwrap();
+        job.reply
+            .fail(FttsError::Cancelled("cancelled fixture".into()));
+        drop(job);
+        assert_eq!(header(&mut reader)["event"], "text_append_accepted");
+        let terminal = header(&mut reader);
+        assert_eq!(terminal["exit_code"], 6);
+        assert_eq!(terminal["accepted_append_tokens"], 2);
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn terminal_text_proof_covers_unprocessed_cancel_failed_ack_and_abandoned_owner() {
+    let cancellation = CancellationToken::new();
+    let (mut unprocessed, receiver) = ReplySink::channel(1, cancellation.clone());
+    unprocessed.mark_talk();
+    cancellation.cancel();
+    unprocessed.fail(FttsError::Cancelled("cancelled before admission".into()));
+    drop(unprocessed);
+    let terminal = receiver.terminal.try_recv().unwrap();
+    assert_eq!(terminal["exit_code"], 6);
+    assert_eq!(terminal["accepted_append_tokens"], 0);
+
+    let (mut full, receiver) = ReplySink::channel(1, CancellationToken::new());
+    full.begin_talk(SynthesisLanguage::English, true).unwrap();
+    let pcm = vec![0.25; SAMPLES_PER_FRAME];
+    for _ in 1..OUTPUT_QUEUE_PACKETS {
+        full.packet(&pcm, 1).unwrap();
+    }
+    assert!(
+        full.control(json!({"event":"text_append_accepted","sequence":1,"added_tokens":2}))
+            .is_err()
+    );
+    full.fail(FttsError::Cancelled(
+        "engine observed output failure".into(),
+    ));
+    drop(full);
+    let terminal = receiver.terminal.try_recv().unwrap();
+    assert_eq!(terminal["exit_code"], 5);
+    assert_eq!(
+        terminal["accepted_append_tokens"], 2,
+        "a missing accepted ACK must remain detectable in the terminal proof"
+    );
+    assert!(
+        !receiver
+            .packets
+            .try_iter()
+            .any(|packet| matches!(packet, Outbound::Control(_)))
+    );
+
+    let (mut abandoned, receiver) = ReplySink::channel(1, CancellationToken::new());
+    abandoned
+        .begin_talk(SynthesisLanguage::English, true)
+        .unwrap();
+    abandoned
+        .control(json!({"event":"text_append_accepted","sequence":1,"added_tokens":1}))
+        .unwrap();
+    drop(abandoned);
+    let terminal = receiver.terminal.try_recv().unwrap();
+    assert_eq!(terminal["exit_code"], 1);
+    assert_eq!(terminal["accepted_append_tokens"], 1);
+}

@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use ftts_core::{CancellationToken, SynthesisLanguage, audio::SAMPLES_PER_FRAME};
 use serde_json::{Value, json};
 
-use super::{LiveRequest, compute, peer, prepare_connection, process_math_mode, streaming};
+use super::{
+    LiveRequest, compute, control, peer, prepare_connection, process_math_mode, streaming,
+};
 use crate::error::FttsError;
 use crate::synth::{ModelBundle, PcmPacketSink};
 
@@ -116,17 +118,51 @@ pub(super) struct Job {
     pub reply: ReplySink,
     pub cancellation: CancellationToken,
     pub received: Instant,
+    pub controls: Option<control::Inbox>,
 }
 
 pub(super) enum Outbound {
-    Begin(SynthesisLanguage),
-    Packet { pcm: Vec<f32>, frames: usize },
+    Begin {
+        language: SynthesisLanguage,
+        live_text: Option<bool>,
+    },
+    Packet {
+        pcm: Vec<f32>,
+        frames: usize,
+    },
+    Control(Value),
 }
 
 pub(super) struct ReplyReceiver {
-    pub packets: Receiver<Outbound>,
+    pub packets: PacketReceiver,
     pub terminal: Receiver<Value>,
     peer_closed: Arc<AtomicBool>,
+    talk: Arc<AtomicBool>,
+}
+
+pub(super) struct PacketReceiver {
+    packets: Receiver<Outbound>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl PacketReceiver {
+    fn recv_timeout(&self, timeout: Duration) -> Result<Outbound, RecvTimeoutError> {
+        self.packets.recv_timeout(timeout).inspect(|_| {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_recv(&self) -> Result<Outbound, mpsc::TryRecvError> {
+        self.packets.try_recv().inspect(|_| {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_iter(&self) -> impl Iterator<Item = Outbound> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
 }
 
 /// A full PCM queue fails just this request. The terminal has a separate one-slot
@@ -140,6 +176,9 @@ pub(super) struct ReplySink {
     started: bool,
     finished: bool,
     failure: Option<FttsError>,
+    queued: Arc<AtomicUsize>,
+    talk: Arc<AtomicBool>,
+    accepted_append_tokens: u64,
 }
 
 impl ReplySink {
@@ -149,6 +188,8 @@ impl ReplySink {
     ) -> (Self, ReplyReceiver) {
         let (packets, receive_packets) = mpsc::sync_channel(OUTPUT_QUEUE_PACKETS);
         let (terminal, receive_terminal) = mpsc::sync_channel(1);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let talk = Arc::new(AtomicBool::new(false));
         (
             Self {
                 packets,
@@ -159,21 +200,84 @@ impl ReplySink {
                 started: false,
                 finished: false,
                 failure: None,
+                queued: Arc::clone(&queued),
+                talk: Arc::clone(&talk),
+                accepted_append_tokens: 0,
             },
             ReplyReceiver {
-                packets: receive_packets,
+                packets: PacketReceiver {
+                    packets: receive_packets,
+                    queued,
+                },
                 terminal: receive_terminal,
                 peer_closed: Arc::new(AtomicBool::new(false)),
+                talk,
             },
         )
     }
 
     pub(super) fn begin(&mut self, language: SynthesisLanguage) -> Result<(), FttsError> {
+        self.begin_stream(language, None)
+    }
+
+    pub(super) fn begin_talk(
+        &mut self,
+        language: SynthesisLanguage,
+        live_text: bool,
+    ) -> Result<(), FttsError> {
+        self.mark_talk();
+        self.begin_stream(language, Some(live_text))
+    }
+
+    pub(super) fn mark_talk(&mut self) {
+        self.talk.store(true, Ordering::Release);
+    }
+
+    fn begin_stream(
+        &mut self,
+        language: SynthesisLanguage,
+        live_text: Option<bool>,
+    ) -> Result<(), FttsError> {
         if !self.started {
-            self.send(Outbound::Begin(language))?;
+            self.send(Outbound::Begin {
+                language,
+                live_text,
+            })?;
             self.started = true;
         }
         Ok(())
+    }
+
+    pub(super) fn control(&mut self, receipt: Value) -> Result<(), FttsError> {
+        if !self.started || self.finished {
+            return Err(FttsError::Generic(
+                "resident text receipt outside a live reply".into(),
+            ));
+        }
+        // A model append can accept text immediately before observing cancel.
+        // That acceptance must reach the client before its terminal cancellation.
+        if receipt["event"].as_str() == Some("text_append_accepted") {
+            let added = receipt["added_tokens"].as_u64().ok_or_else(|| {
+                FttsError::Generic("resident accepted text receipt has no token count".into())
+            })?;
+            // Count native acceptance even if its receipt cannot be queued. The
+            // terminal proof then refuses to certify a client that missed it.
+            self.accepted_append_tokens = self
+                .accepted_append_tokens
+                .checked_add(added)
+                .ok_or_else(|| {
+                    FttsError::Generic("resident accepted text count overflow".into())
+                })?;
+        }
+        self.send(Outbound::Control(receipt))
+    }
+
+    pub(super) fn control_ready(&self) -> bool {
+        // This owner is the sole producer. Once it observes a slot, the writer
+        // can only free more slots while native append work is running. Reserve
+        // this opportunity before mutating model text so acceptance cannot lose
+        // its receipt to an already full audio queue.
+        !self.finished && self.queued.load(Ordering::Acquire) < OUTPUT_QUEUE_PACKETS
     }
 
     pub(super) fn packet(&mut self, pcm: &[f32], frames: usize) -> Result<(), FttsError> {
@@ -197,9 +301,11 @@ impl ReplySink {
     }
 
     fn send(&mut self, value: Outbound) -> Result<(), FttsError> {
+        self.queued.fetch_add(1, Ordering::AcqRel);
         match self.packets.try_send(value) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
                 self.cancellation.cancel();
                 let message =
                     "resident output queue is full; the audio consumer must drain promptly";
@@ -207,6 +313,7 @@ impl ReplySink {
                 Err(FttsError::BudgetTimeout(message.into()))
             }
             Err(TrySendError::Disconnected(_)) => {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
                 self.cancellation.cancel();
                 Err(FttsError::Cancelled("resident client disconnected".into()))
             }
@@ -221,10 +328,13 @@ impl ReplySink {
         if self.finished {
             return;
         }
-        let response = self
+        let mut response = self
             .failure
             .take()
             .map_or(response, |error| error_reply(&error));
+        if self.talk.load(Ordering::Acquire) {
+            response["accepted_append_tokens"] = json!(self.accepted_append_tokens);
+        }
         let _ = self.terminal.try_send(response);
         self.finished = true;
     }
@@ -381,18 +491,31 @@ fn connection(
         &shared.stopping,
         |request| prepared = Some(request),
     );
-    let Some(request) = prepared else { return };
+    let Some(mut request) = prepared else { return };
     let cancellation = CancellationToken::new();
     let _cancel = CancelOnDrop(cancellation.clone());
-    let (reply, receiver) = ReplySink::channel(request.packet_frames, cancellation.clone());
+    let (mut reply, receiver) = ReplySink::channel(request.packet_frames, cancellation.clone());
+    if request.talk {
+        reply.mark_talk();
+    }
     let peer_closed = Arc::clone(&receiver.peer_closed);
     let watch_peer = request.cancel_on_disconnect;
     let packet_frames = request.packet_frames;
+    let talk = request.talk;
+    let live_text = request.live_text;
+    let control_prefix = std::mem::take(&mut request.control_prefix);
+    let (control_sender, controls) = if request.talk {
+        let (sender, inbox) = control::channel();
+        (Some(sender), Some(inbox))
+    } else {
+        (None, None)
+    };
     let job = Job {
         request,
         reply,
         cancellation: cancellation.clone(),
         received: Instant::now(),
+        controls,
     };
     if stream.set_write_timeout(Some(IO_POLL)).is_err() {
         return;
@@ -407,14 +530,20 @@ fn connection(
         match inbox.try_send(job) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                let response = error_reply(&FttsError::BudgetTimeout(
+                let mut response = error_reply(&FttsError::BudgetTimeout(
                     "resident request queue is full".into(),
                 ));
+                if talk {
+                    response["accepted_append_tokens"] = json!(0);
+                }
                 return writeln!(writer, "{response}");
             }
             Err(TrySendError::Disconnected(_)) => {
-                let response =
+                let mut response =
                     error_reply(&FttsError::Generic("resident model owner stopped".into()));
+                if talk {
+                    response["accepted_append_tokens"] = json!(0);
+                }
                 return writeln!(writer, "{response}");
             }
         }
@@ -428,7 +557,18 @@ fn connection(
             &cancellation,
         )
     };
-    if watch_peer {
+    if let Some(sender) = control_sender {
+        let _ = control::while_connected(
+            &stream,
+            control_prefix,
+            live_text,
+            sender,
+            &cancellation,
+            &peer_closed,
+            &shared.stopping,
+            serve,
+        );
+    } else if watch_peer {
         let _ = peer::while_connected(
             &stream,
             || {
@@ -520,13 +660,28 @@ fn write_replies(
             IO_POLL.min(queue_timeout.saturating_sub(received.elapsed()))
         };
         match receiver.packets.recv_timeout(wait) {
-            Ok(Outbound::Begin(language)) => {
+            Ok(Outbound::Begin {
+                language,
+                live_text,
+            }) => {
                 if started {
                     return Err(io::Error::other("duplicate resident stream header"));
                 }
                 started = true;
-                let header = json!({"ok": true, "stream": true, "language": language.as_str(), "math_mode": process_math_mode()});
+                let mut header = json!({"ok": true, "stream": true, "language": language.as_str(), "math_mode": process_math_mode()});
+                if let Some(live_text) = live_text {
+                    header["talk"] = json!(true);
+                    header["live_text"] = json!(live_text);
+                }
                 writeln!(writer.writer, "{header}")?;
+            }
+            Ok(Outbound::Control(receipt)) => {
+                if !started {
+                    return Err(io::Error::other(
+                        "resident text receipt precedes stream header",
+                    ));
+                }
+                writeln!(writer.writer, "{receipt}")?;
             }
             Ok(Outbound::Packet { pcm, frames }) => {
                 if !started {
@@ -537,9 +692,12 @@ fn write_replies(
             Err(RecvTimeoutError::Timeout) => {
                 if !started && received.elapsed() >= queue_timeout {
                     cancellation.cancel();
-                    let response = error_reply(&FttsError::BudgetTimeout(
+                    let mut response = error_reply(&FttsError::BudgetTimeout(
                         "resident request expired while waiting for model capacity".into(),
                     ));
+                    if receiver.talk.load(Ordering::Acquire) {
+                        response["accepted_append_tokens"] = json!(0);
+                    }
                     return writeln!(writer.writer, "{response}");
                 }
             }

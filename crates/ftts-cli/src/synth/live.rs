@@ -318,6 +318,22 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
             })
     }
 
+    /// Append the exact wrapped token IDs prepared by the local talk router.
+    ///
+    /// The authenticated resident transport uses this to preserve the router's
+    /// stable token boundaries and literal pronunciation output. No normalization
+    /// or tokenization is repeated. Validation precedes model row gathering, and
+    /// the core repeats cumulative/aggregate admission before changing the stream.
+    /// The returned count excludes the assistant wrapper; an empty body is a no-op.
+    pub(crate) fn append_prepared(
+        &mut self,
+        id: StreamId,
+        prepared: &PreparedText,
+    ) -> Result<usize, FttsError> {
+        self.text_inputs
+            .append_prepared(&mut self.inner, id, prepared)
+    }
+
     /// Close a continuation's text exactly once, allowing its natural EOS.
     ///
     /// The core also closes text after its configured stall timeout. A later
@@ -369,6 +385,16 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         self.inner.stream_admission(id)
     }
 
+    /// Exact accepted text count, including the initial assistant wrapper.
+    ///
+    /// A post-append cancellation/deadline error can follow a successful model
+    /// append. Transport owners compare this count around the call to acknowledge
+    /// accepted text without confusing it with a failed append's reserved memory.
+    #[must_use]
+    pub fn stream_prepared_token_count(&self, id: StreamId) -> Option<u64> {
+        self.inner.stream_prepared_token_count(id)
+    }
+
     /// Current configured payload reservation, with shared weights counted once.
     #[must_use]
     pub fn reserved_memory_bytes(&self) -> u64 {
@@ -400,10 +426,7 @@ impl LiveTextInputs {
         id: StreamId,
         prepare: impl FnOnce(&NormalizationOptions) -> Result<PreparedText, FttsError>,
     ) -> Result<(), FttsError> {
-        inner.check_text_input(id).map_err(engine_error)?;
-        let normalization = self.streams.get(&id).ok_or_else(|| {
-            FttsError::Usage("stream was not admitted as a native text continuation".into())
-        })?;
+        let normalization = self.check_input(inner, id)?;
         let prepared = prepare(normalization);
         // Preparation can observe cancellation or consume an active row's
         // rolling deadline. Preserve those causes even if tokenization failed.
@@ -413,6 +436,33 @@ impl LiveTextInputs {
         // The core repeats per-stream and aggregate admission before projection,
         // gathering new sparse rows or changing accepted text.
         inner.append_text(id, &prepared).map_err(engine_error)
+    }
+
+    fn append_prepared<G: FrameGenerator, D: ftts_core::CodecDecoder>(
+        &self,
+        inner: &mut LivePcmSession<'_, G, D>,
+        id: StreamId,
+        prepared: &PreparedText,
+    ) -> Result<usize, FttsError> {
+        self.check_input(inner, id)?;
+        let count = prepared_continuation_tokens(prepared);
+        // Cancellation/deadline changes during validation remain authoritative,
+        // including when the supplied token buffer is malformed.
+        inner.check_text_input(id).map_err(engine_error)?;
+        let count = count?;
+        inner.append_text(id, prepared).map_err(engine_error)?;
+        Ok(count)
+    }
+
+    fn check_input<G: FrameGenerator, D: ftts_core::CodecDecoder>(
+        &self,
+        inner: &LivePcmSession<'_, G, D>,
+        id: StreamId,
+    ) -> Result<&NormalizationOptions, FttsError> {
+        inner.check_text_input(id).map_err(engine_error)?;
+        self.streams.get(&id).ok_or_else(|| {
+            FttsError::Usage("stream was not admitted as a native text continuation".into())
+        })
     }
 
     fn step<G: FrameGenerator, D: ftts_core::CodecDecoder>(
@@ -440,6 +490,29 @@ impl LiveTextInputs {
             self.streams.remove(&completion.stream_id);
         }
     }
+}
+
+fn prepared_continuation_tokens(prepared: &PreparedText) -> Result<usize, FttsError> {
+    // This delegates to the model's exact target-wrapper validator without
+    // allocating a second token buffer. Keep wrapper knowledge in the model.
+    let (count, _) = ftts_model_qwen::prompt::prompt_text_lengths(&prepared.token_ids, None)
+        .map_err(|error| FttsError::Input(format!("invalid prepared live text chunk: {error}")))?;
+    let limit = ftts_core::admission::MAX_CONTEXT_TOKENS as usize;
+    if count > limit {
+        return Err(FttsError::Input(format!(
+            "prepared live text chunk exceeds {limit} target tokens"
+        )));
+    }
+    if let Some(id) = prepared
+        .token_ids
+        .iter()
+        .find(|&&id| id as usize >= ftts_model_qwen::checkpoint::TEXT_VOCAB)
+    {
+        return Err(FttsError::Input(format!(
+            "prepared live text chunk contains token {id} outside the text vocabulary"
+        )));
+    }
+    Ok(count)
 }
 
 pub(super) fn prepare_continuation_chunk(

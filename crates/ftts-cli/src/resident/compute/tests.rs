@@ -32,10 +32,15 @@ fn job_with_packet(text: &str, age: Duration, packet_frames: u8) -> (Job, ReplyR
                 seed: 27,
                 packet_frames,
                 cancel_on_disconnect: true,
+                talk: false,
+                live_text: false,
+                tokenizer_sha256: None,
+                control_prefix: Vec::new(),
             },
             reply,
             cancellation,
             received: Instant::now().checked_sub(age).unwrap(),
+            controls: None,
         },
         receiver,
     )
@@ -43,7 +48,7 @@ fn job_with_packet(text: &str, age: Duration, packet_frames: u8) -> (Job, ReplyR
 
 fn activate(mut job: Job) -> ActiveJob {
     let language = job.request.synthesis.language;
-    job.reply.begin(language).unwrap();
+    begin_reply(&mut job).unwrap();
     ActiveJob {
         reply: job.reply,
         cancellation: job.cancellation,
@@ -51,6 +56,8 @@ fn activate(mut job: Job) -> ActiveJob {
         seed: job.request.seed,
         started: Instant::now(),
         ttfa: Some(Duration::from_millis(17)),
+        controls: job.controls,
+        normalization: job.request.synthesis.normalization_options.mode,
     }
 }
 
@@ -151,7 +158,10 @@ fn expired_and_cancelled_queued_jobs_release_their_writers_without_displacing_he
     ));
     assert!(matches!(
         begun_reply.packets.try_recv(),
-        Ok(Outbound::Begin(SynthesisLanguage::French))
+        Ok(Outbound::Begin {
+            language: SynthesisLanguage::French,
+            live_text: None
+        })
     ));
 
     // Beginning a cold load removes only the queue deadline, never cancellation.
@@ -398,6 +408,8 @@ struct ToyGenerator {
     base: u32,
     next: usize,
     total: usize,
+    open: bool,
+    cancel_on_append: Option<CancellationToken>,
 }
 
 impl FrameGenerator for ToyGenerator {
@@ -407,24 +419,37 @@ impl FrameGenerator for ToyGenerator {
         mode: UtteranceStart,
     ) -> Result<(), GenerationError> {
         self.trace.check_owner();
-        assert_eq!(mode, UtteranceStart::Fresh);
+        self.open = mode == UtteranceStart::Continuation;
         self.total = prepared.token_ids.len();
         self.trace.begun.borrow_mut().push(self.base);
         Ok(())
     }
 
-    fn append_text(&mut self, _: &PreparedText) -> Result<(), GenerationError> {
-        panic!("resident fresh requests must not append text")
+    fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+        self.trace.check_owner();
+        assert!(self.open);
+        self.total += prepared.token_ids.len();
+        if let Some(cancellation) = &self.cancel_on_append {
+            cancellation.cancel();
+        }
+        Ok(())
     }
 
     fn finish_text(&mut self) -> Result<(), GenerationError> {
-        panic!("resident fresh requests already contain all text")
+        self.trace.check_owner();
+        assert!(self.open);
+        self.open = false;
+        Ok(())
     }
 
     fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
         self.trace.check_owner();
         if self.next == self.total {
-            return Ok(FrameStep::Finished);
+            return Ok(if self.open {
+                FrameStep::AwaitingText
+            } else {
+                FrameStep::Finished
+            });
         }
         let code = self.base + self.next as u32;
         self.next += 1;
@@ -523,6 +548,9 @@ struct ToySession<'a> {
     admission_steps: Vec<usize>,
     admitted: Vec<(StreamId, u32, usize)>,
     completion_order: Vec<StreamId>,
+    admitting_continuation: bool,
+    control_injection: Option<(usize, control::Sender, Vec<control::Command>)>,
+    cancel_on_append: Option<CancellationToken>,
 }
 
 impl<'a> ToySession<'a> {
@@ -545,6 +573,9 @@ impl<'a> ToySession<'a> {
             admission_steps: Vec::new(),
             admitted: Vec::new(),
             completion_order: Vec::new(),
+            admitting_continuation: false,
+            control_injection: None,
+            cancel_on_append: None,
         }
     }
 }
@@ -571,6 +602,8 @@ impl LiveSession for ToySession<'_> {
                     base,
                     next: 0,
                     total: 0,
+                    open: false,
+                    cancel_on_append: self.cancel_on_append.clone(),
                 },
                 decoder: ToyDecoder {
                     trace: Rc::clone(&self.trace),
@@ -578,11 +611,48 @@ impl LiveSession for ToySession<'_> {
                 },
                 cancellation: request.cancellation.clone(),
                 packet_frames: request.packet_frames,
-                start_mode: UtteranceStart::Fresh,
+                start_mode: if self.admitting_continuation {
+                    UtteranceStart::Continuation
+                } else {
+                    UtteranceStart::Fresh
+                },
             })
             .map_err(synth::engine_error)?;
         self.admitted.push((id, base, previous_rows));
         Ok(id)
+    }
+
+    fn admit_continuation(
+        &mut self,
+        request: &synth::BatchSynthesisRequest<'_>,
+    ) -> Result<StreamId, FttsError> {
+        self.admitting_continuation = true;
+        let result = self.admit(request);
+        self.admitting_continuation = false;
+        result
+    }
+
+    fn append_prepared(
+        &mut self,
+        id: StreamId,
+        prepared: &PreparedText,
+    ) -> Result<usize, FttsError> {
+        self.inner
+            .append_text(id, prepared)
+            .map_err(synth::engine_error)?;
+        Ok(prepared.token_ids.len())
+    }
+
+    fn finish_text(&mut self, id: StreamId) -> Result<(), FttsError> {
+        self.inner.finish_text(id).map_err(synth::engine_error)
+    }
+
+    fn stream_prepared_token_count(&self, id: StreamId) -> Option<u64> {
+        self.inner.stream_prepared_token_count(id)
+    }
+
+    fn stream_status(&self, id: StreamId) -> Option<StreamStatus> {
+        self.inner.stream_status(id)
     }
 
     fn step(
@@ -619,6 +689,16 @@ impl LiveSession for ToySession<'_> {
             .is_some_and(|(step, _)| *step == self.steps)
         {
             self.cancel_after_step.take().unwrap().1.cancel();
+        }
+        if self
+            .control_injection
+            .as_ref()
+            .is_some_and(|(step, _, _)| *step == self.steps)
+        {
+            let (_, sender, commands) = self.control_injection.take().unwrap();
+            for command in commands {
+                sender.command(command).unwrap();
+            }
         }
         Ok(completed)
     }
@@ -669,7 +749,7 @@ fn accepted_pcm(receiver: &ReplyReceiver) -> Vec<f32> {
     drained_packets(receiver)
         .into_iter()
         .flat_map(|packet| match packet {
-            Outbound::Begin(_) => Vec::new(),
+            Outbound::Begin { .. } | Outbound::Control(_) => Vec::new(),
             Outbound::Packet { pcm, frames } => {
                 assert_eq!(pcm.len(), frames * SAMPLES_PER_FRAME);
                 pcm
@@ -708,6 +788,7 @@ fn real_live_scheduler_admits_late_arrivals_and_drains_after_the_input_channel_c
         Duration::ZERO,
         toy_serving_config(2),
         &Shared::default(),
+        &[0; 32],
         || false,
     )
     .unwrap();
@@ -763,6 +844,7 @@ fn real_live_scheduler_isolates_cancelled_and_saturated_rows_while_a_peer_finish
         Duration::ZERO,
         toy_serving_config(3),
         &Shared::default(),
+        &[0; 32],
         || false,
     )
     .unwrap();
@@ -828,6 +910,7 @@ fn active_audio_advances_between_prefills_from_a_full_arrival_burst() {
             ..toy_serving_config(32)
         },
         &Shared::default(),
+        &[0; 32],
         || false,
     )
     .unwrap();
@@ -893,6 +976,7 @@ fn refused_arrivals_spend_the_active_quantum_admission_budget() {
             ..toy_serving_config(4)
         },
         &Shared::default(),
+        &[0; 32],
         || false,
     )
     .unwrap();
@@ -911,4 +995,298 @@ fn refused_arrivals_spend_the_active_quantum_admission_budget() {
     assert!(jobs.active.is_empty());
     assert!(jobs.pending.is_empty());
     assert_eq!(session.inner.reserved_memory_bytes(), 0);
+}
+
+fn talk_job(text: &str, live_text: bool) -> (Job, ReplyReceiver, control::Sender) {
+    let (mut job, reply) = job_with_packet(text, Duration::ZERO, 1);
+    let (sender, inbox) = control::channel();
+    job.request.talk = true;
+    job.request.live_text = live_text;
+    job.request.tokenizer_sha256 = Some("00".repeat(32));
+    job.reply.mark_talk();
+    job.controls = Some(inbox);
+    (job, reply, sender)
+}
+
+#[test]
+fn ongoing_text_resumes_the_same_native_row_and_receipts_precede_its_audio() {
+    for streams in [1, 2] {
+        let engine = toy_engine();
+        let mut session = ToySession::new(&engine, streams);
+        let (mut ongoing, ongoing_reply, controls) = talk_job("1", true);
+        ongoing.request.seed = 10;
+        session.control_injection = Some((
+            2,
+            controls,
+            vec![
+                control::Command::Append {
+                    sequence: 1,
+                    token_ids: vec![11, 12, 13],
+                },
+                control::Command::Finish { sequence: 2 },
+            ],
+        ));
+        let (mut peer, peer_reply) = job("3", Duration::ZERO);
+        peer.request.seed = 50;
+        let (inbox, receiver) = mpsc::sync_channel(4);
+        if streams > 1 {
+            inbox.send(peer).unwrap();
+        }
+        drop(inbox);
+        let mut jobs = LiveJobs {
+            pending: VecDeque::from([QueuedJob {
+                job: ongoing,
+                begun: false,
+            }]),
+            ..Default::default()
+        };
+        drive_live(
+            &mut session,
+            &mut jobs,
+            &receiver,
+            Duration::ZERO,
+            toy_serving_config(streams),
+            &Shared::default(),
+            &[0; 32],
+            || false,
+        )
+        .unwrap();
+        let response = terminal(&ongoing_reply);
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["utterance_start"], "continuation");
+        assert_eq!(response["prepared_token_count"], 4);
+        assert_eq!(response["accepted_append_tokens"], 3);
+        assert_eq!(response["frames"], 4);
+        let packets = drained_packets(&ongoing_reply);
+        assert!(matches!(
+            packets.first(),
+            Some(Outbound::Begin {
+                live_text: Some(true),
+                ..
+            })
+        ));
+        assert!(
+            matches!(&packets[1], Outbound::Packet {pcm, frames:1} if pcm == &expected_pcm(10,1))
+        );
+        assert!(
+            matches!(&packets[2], Outbound::Control(receipt) if receipt["event"] == "text_append_accepted" && receipt["sequence"] == 1 && receipt["added_tokens"] == 3)
+        );
+        let actual: Vec<_> = packets
+            .iter()
+            .filter_map(|packet| match packet {
+                Outbound::Packet { pcm, .. } => Some(pcm.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(actual, expected_pcm(10, 4));
+        assert!(packets.iter().any(|packet| matches!(packet, Outbound::Control(receipt) if receipt["event"] == "text_finished" && receipt["sequence"] == 2)));
+        assert_eq!(
+            session
+                .trace
+                .begun
+                .borrow()
+                .iter()
+                .filter(|&&base| base == 10)
+                .count(),
+            1,
+            "append must not prefill a fresh utterance"
+        );
+        if streams > 1 {
+            assert_eq!(terminal(&peer_reply)["ok"], true);
+            assert_eq!(accepted_pcm(&peer_reply), expected_pcm(50, 3));
+        }
+        assert!(jobs.active.is_empty());
+        assert_eq!(session.inner.reserved_memory_bytes(), 0);
+    }
+}
+
+#[test]
+fn text_rejection_is_acknowledged_without_losing_prior_audio_or_another_row() {
+    let engine = toy_engine();
+    let mut session = ToySession::new(&engine, 2);
+    let (ongoing, ongoing_reply, controls) = talk_job("1", true);
+    session.control_injection = Some((
+        2,
+        controls,
+        vec![
+            control::Command::Append {
+                sequence: 1,
+                token_ids: vec![1; 32768],
+            },
+            control::Command::Finish { sequence: 2 },
+        ],
+    ));
+    let (peer, peer_reply) = job("3", Duration::ZERO);
+    let (inbox, receiver) = mpsc::sync_channel(2);
+    inbox.send(peer).unwrap();
+    drop(inbox);
+    let mut jobs = LiveJobs {
+        pending: VecDeque::from([QueuedJob {
+            job: ongoing,
+            begun: false,
+        }]),
+        ..Default::default()
+    };
+    drive_live(
+        &mut session,
+        &mut jobs,
+        &receiver,
+        Duration::ZERO,
+        toy_serving_config(2),
+        &Shared::default(),
+        &[0; 32],
+        || false,
+    )
+    .unwrap();
+    assert_eq!(terminal(&ongoing_reply)["prepared_token_count"], 1);
+    let packets = drained_packets(&ongoing_reply);
+    assert!(packets.iter().any(|packet| matches!(packet, Outbound::Control(receipt) if receipt["event"] == "text_append_rejected" && receipt["requested_tokens"] == 32768 && receipt["exit_code"] == 5)));
+    assert!(packets.iter().any(
+        |packet| matches!(packet, Outbound::Control(receipt) if receipt["event"] == "text_finished")
+    ));
+    assert!(!packets.iter().any(|packet| matches!(packet, Outbound::Control(receipt) if receipt["event"] == "text_append_accepted")));
+    assert_eq!(terminal(&peer_reply)["ok"], true);
+    assert_eq!(accepted_pcm(&peer_reply), expected_pcm(27, 3));
+    assert_eq!(session.inner.reserved_memory_bytes(), 0);
+}
+
+#[test]
+fn late_native_cancellation_preserves_the_accepted_text_ack_before_terminal() {
+    let engine = toy_engine();
+    let mut session = ToySession::new(&engine, 2);
+    let (ongoing, ongoing_reply, controls) = talk_job("2", true);
+    session.cancel_on_append = Some(ongoing.cancellation.clone());
+    session.control_injection = Some((
+        1,
+        controls,
+        vec![control::Command::Append {
+            sequence: 1,
+            token_ids: vec![1, 2, 3],
+        }],
+    ));
+    let (peer, peer_reply) = job("3", Duration::ZERO);
+    let (inbox, receiver) = mpsc::sync_channel(2);
+    inbox.send(peer).unwrap();
+    drop(inbox);
+    let mut jobs = LiveJobs {
+        pending: VecDeque::from([QueuedJob {
+            job: ongoing,
+            begun: false,
+        }]),
+        ..Default::default()
+    };
+    drive_live(
+        &mut session,
+        &mut jobs,
+        &receiver,
+        Duration::ZERO,
+        toy_serving_config(2),
+        &Shared::default(),
+        &[0; 32],
+        || false,
+    )
+    .unwrap();
+    let cancelled = terminal(&ongoing_reply);
+    assert_eq!(cancelled["exit_code"], 6);
+    assert_eq!(cancelled["accepted_append_tokens"], 3);
+    let packets = drained_packets(&ongoing_reply);
+    assert_eq!(packets.len(), 3);
+    assert!(matches!(&packets[1], Outbound::Packet { frames: 1, .. }));
+    assert!(
+        matches!(&packets[2], Outbound::Control(receipt) if receipt["event"] == "text_append_accepted" && receipt["added_tokens"] == 3)
+    );
+    assert_eq!(terminal(&peer_reply)["ok"], true);
+    assert_eq!(accepted_pcm(&peer_reply), expected_pcm(27, 3));
+    assert!(jobs.active.is_empty());
+    assert_eq!(session.inner.reserved_memory_bytes(), 0);
+}
+
+#[test]
+fn tokenizer_mismatch_and_control_failure_are_refused_before_native_admission() {
+    let engine = toy_engine();
+    let mut session = ToySession::new(&engine, 2);
+    let (mut mismatched, mismatched_reply, _controls) = talk_job("1", true);
+    mismatched.request.tokenizer_sha256 = Some("ff".repeat(32));
+    let (broken, broken_reply, broken_controls) = talk_job("1", true);
+    broken_controls.fail(
+        FttsError::Input("invalid control fixture".into()),
+        &broken.cancellation,
+    );
+    let (healthy, healthy_reply) = job("2", Duration::ZERO);
+    let (inbox, receiver) = mpsc::sync_channel(3);
+    drop(inbox);
+    let mut jobs = LiveJobs {
+        pending: [mismatched, broken, healthy]
+            .into_iter()
+            .map(|job| QueuedJob { job, begun: false })
+            .collect(),
+        ..Default::default()
+    };
+    drive_live(
+        &mut session,
+        &mut jobs,
+        &receiver,
+        Duration::ZERO,
+        toy_serving_config(2),
+        &Shared::default(),
+        &[0; 32],
+        || false,
+    )
+    .unwrap();
+    assert_eq!(terminal(&mismatched_reply)["exit_code"], 4);
+    assert_eq!(terminal(&broken_reply)["exit_code"], 4);
+    assert!(drained_packets(&mismatched_reply).is_empty());
+    assert!(drained_packets(&broken_reply).is_empty());
+    assert_eq!(session.admitted.len(), 1);
+    assert_eq!(terminal(&healthy_reply)["ok"], true);
+    assert_eq!(accepted_pcm(&healthy_reply), expected_pcm(27, 2));
+}
+
+#[test]
+fn saturated_audio_waits_for_a_receipt_slot_before_accepting_more_text() {
+    let engine = toy_engine();
+    let mut session = ToySession::new(&engine, 1);
+    let (job, reply, controls) = talk_job("1", true);
+    let id = session
+        .admit_continuation(&synth::BatchSynthesisRequest {
+            request: &job.request.synthesis,
+            voice: &job.request.voice,
+            seed: job.request.seed,
+            cancellation: job.cancellation.clone(),
+            packet_frames: 1,
+        })
+        .unwrap();
+    let mut active = activate(job);
+    while active.reply.control_ready() {
+        active
+            .reply
+            .packet(&vec![0.0; SAMPLES_PER_FRAME], 1)
+            .unwrap();
+    }
+    controls
+        .command(control::Command::Append {
+            sequence: 1,
+            token_ids: vec![2, 3],
+        })
+        .unwrap();
+    let mut jobs = LiveJobs {
+        active: BTreeMap::from([(id, active)]),
+        ..Default::default()
+    };
+    apply_controls(&mut session, &mut jobs);
+    assert_eq!(session.stream_prepared_token_count(id), Some(1));
+    assert!(!jobs.active[&id].cancellation.is_cancelled());
+    assert!(matches!(
+        reply.packets.try_recv(),
+        Ok(Outbound::Begin { .. })
+    ));
+    apply_controls(&mut session, &mut jobs);
+    assert_eq!(session.stream_prepared_token_count(id), Some(3));
+    let packets: Vec<_> = reply.packets.try_iter().collect();
+    assert!(
+        matches!(packets.last(),Some(Outbound::Control(receipt)) if receipt["event"] == "text_append_accepted" && receipt["added_tokens"] == 2)
+    );
+    assert!(session.cancel(id).is_some());
 }

@@ -770,6 +770,9 @@ mod tests {
             seed,
             stream_frames: None,
             cancel_on_disconnect: true,
+            talk: false,
+            live_text: false,
+            tokenizer_sha256: None,
         }
     }
 
