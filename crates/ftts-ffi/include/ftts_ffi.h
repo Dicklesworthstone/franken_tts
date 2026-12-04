@@ -265,7 +265,10 @@ int32_t ftts_synthesize_voice_streaming(
 int32_t ftts_select_reference_segment(const float *pcm, size_t len,
                                       size_t *out_start, size_t *out_end);
 
-/* Enrolls a voice from mono 24 kHz f32 PCM into out[FTTS_SPEAKER_WIDTH]. 0 on success. */
+/* Enrolls a voice from finite mono 24 kHz f32 PCM into out[FTTS_SPEAKER_WIDTH].
+ * Accepts 385..1440000 samples (up to 60 seconds), checked before copying,
+ * cleanup or model work. Select an excerpt from longer recordings first.
+ * Returns 0 on success. On failure out is unchanged. */
 int32_t ftts_enroll(FttsEngine *engine, const float *pcm, size_t len, float *out);
 
 /* Enroll an ICL voice from one caller-selected mono 24 kHz reference (up to
@@ -302,9 +305,12 @@ void ftts_voice_bytes_free(uint8_t *bytes, size_t len);
 /* 1 when the neural denoiser artifact is in the engine's model directory. */
 int32_t ftts_denoise_available(const FttsEngine *engine);
 
-/* Denoises mono 24 kHz f32 PCM. Writes an owned buffer of the SAME length to out_pcm
+/* Denoises finite, nonempty mono 24 kHz f32 PCM, including synthesized output.
+ * Enrollment's duration limits do not apply. len * sizeof(float) must fit in
+ * PTRDIFF_MAX; length and finiteness are checked before model work.
+ * Writes an owned buffer of the SAME length to out_pcm
  * (release with ftts_pcm_free). 0 on success; nonzero when the denoiser is absent or
- * fails — the caller keeps its original audio. */
+ * fails — the caller keeps its original audio and out_pcm is cleared to NULL. */
 int32_t ftts_denoise(const FttsEngine *engine, const float *pcm, size_t len,
                      float **out_pcm);
 
