@@ -526,6 +526,10 @@ struct SayArgs {
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "text")]
     document: Option<document::DocumentFormat>,
 
+    /// Write a SubRip subtitle file with the spoken text and actual audio times of document chunks.
+    #[arg(long, requires = "document", value_name = "FILE.srt")]
+    subtitles: Option<PathBuf>,
+
     /// Maximum Unicode characters per document chunk (default 500).
     /// Smaller chunks reduce per-utterance memory and generation time.
     #[arg(long = "chunk-chars", value_name = "COUNT", requires = "document", value_parser = clap::value_parser!(u32).range(32..=4000))]
@@ -615,6 +619,10 @@ struct MakeVideoArgs {
     /// Use --document=jsonl to set the spoken language for each passage.
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "text", conflicts_with = "audio")]
     document: Option<document::DocumentFormat>,
+
+    /// Write a SubRip subtitle file with the spoken text and actual audio times of document chunks.
+    #[arg(long, requires = "document", value_name = "FILE.srt")]
+    subtitles: Option<PathBuf>,
 
     /// Maximum Unicode characters in each document passage (default 500).
     #[arg(long = "chunk-chars", value_name = "COUNT", requires = "document", value_parser = clap::value_parser!(u32).range(32..=4000))]
@@ -1653,23 +1661,33 @@ fn dispatch(
                 },
         }) => run_voice_extract_member(path, *member, output, stdout),
         Command::Voice(VoiceArgs {
-            command: VoiceCommand::Segments { path, reference_srt },
+            command:
+                VoiceCommand::Segments {
+                    path,
+                    reference_srt,
+                },
         }) => {
             let pcm = synth::decode_reference_audio_any(path)?;
             if let Some(path) = reference_srt {
                 let excerpts = captioned_reference::ranked(path, &pcm, &|| Ok(()))?;
-                let segments = excerpts.iter().map(|excerpt| {
-                    let mut segment = excerpt.segment.to_json();
-                    segment["transcript"] = json!(excerpt.transcript);
-                    segment
-                }).collect::<Vec<_>>();
-                return write_json_line(stdout, &json!({
-                    "schema_version": 2,
-                    "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
-                    "source_samples": pcm.len(),
-                    "selection": "caption_aligned",
-                    "reference_segments": segments,
-                }));
+                let segments = excerpts
+                    .iter()
+                    .map(|excerpt| {
+                        let mut segment = excerpt.segment.to_json();
+                        segment["transcript"] = json!(excerpt.transcript);
+                        segment
+                    })
+                    .collect::<Vec<_>>();
+                return write_json_line(
+                    stdout,
+                    &json!({
+                        "schema_version": 2,
+                        "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
+                        "source_samples": pcm.len(),
+                        "selection": "caption_aligned",
+                        "reference_segments": segments,
+                    }),
+                );
             }
             let candidates = segments::ranked(&pcm);
             write_json_line(
@@ -2709,6 +2727,7 @@ fn run_make_video(
     if let Some(staging_path) = &staging {
         let say_args = SayArgs {
             document: args.document,
+            subtitles: args.subtitles.clone(),
             chunk_characters: args.chunk_characters,
             language: args.language,
             pronounce: args.pronounce.clone(),
@@ -4467,8 +4486,13 @@ fn run_enroll_with_cancellation(
     );
     let checkpoint = || budget.checkpoint();
     checkpoint()?;
-    if args.reference_srt.is_some() && (args.mode == EnrollMode::Quick || privacy == VoicePackProfile::Minimal) {
-        return Err(FttsError::Usage("--reference-srt requires auto or quality mode and a private or portable voice pack".into()));
+    if args.reference_srt.is_some()
+        && (args.mode == EnrollMode::Quick || privacy == VoicePackProfile::Minimal)
+    {
+        return Err(FttsError::Usage(
+            "--reference-srt requires auto or quality mode and a private or portable voice pack"
+                .into(),
+        ));
     }
     if args.transcribe && (args.mode == EnrollMode::Quick || privacy == VoicePackProfile::Minimal) {
         return Err(FttsError::Usage(
@@ -4521,7 +4545,8 @@ fn run_enroll_with_cancellation(
             &args.reference_audio,
             &checkpoint,
         )?;
-        let pcm = synth::decode_reference_audio_any_with_checkpoint(&args.reference_audio, &checkpoint)?;
+        let pcm =
+            synth::decode_reference_audio_any_with_checkpoint(&args.reference_audio, &checkpoint)?;
         Ok::<_, FttsError>((source, pcm))
     })();
     checkpoint()?;
@@ -4536,7 +4561,10 @@ fn run_enroll_with_cancellation(
         })?;
         (vec![chosen.segment], Some(chosen.transcript))
     } else {
-        (enrollment_segments(args, &raw_pcm, &checkpoint)?, transcript)
+        (
+            enrollment_segments(args, &raw_pcm, &checkpoint)?,
+            transcript,
+        )
     };
     checkpoint()?;
     let selected_transcription = if args.select_segment && args.transcribe && !candidates.is_empty()
@@ -5001,19 +5029,19 @@ fn assemble_enrollment_pack(input: AssemblePackInput) -> ftts_artifacts::voice::
     }
 }
 
-/// A uniquely created sibling file containing one complete, synced pack. Cleanup touches only
-/// this invocation's staging file, never another enrollment's partial output.
-struct StagedVoicePack {
+/// A uniquely created sibling containing one complete, synced output. Cleanup touches only
+/// the staging file owned by this invocation.
+struct StagedOutput {
     path: PathBuf,
 }
 
-impl Drop for StagedVoicePack {
+impl Drop for StagedOutput {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-fn stage_voice_pack(path: &Path, bytes: &[u8]) -> Result<StagedVoicePack, FttsError> {
+fn stage_output(path: &Path, bytes: &[u8], artifact: &str) -> Result<StagedOutput, FttsError> {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..32 {
         let mut name = path.as_os_str().to_owned();
@@ -5035,25 +5063,25 @@ fn stage_voice_pack(path: &Path, bytes: &[u8]) -> Result<StagedVoicePack, FttsEr
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(FttsError::Input(format!(
-                    "cannot stage enrolled voice {}: {error}",
+                    "cannot stage {artifact} {}: {error}",
                     path.display()
                 )));
             }
         };
-        let staged = StagedVoicePack { path: staged };
+        let staged = StagedOutput { path: staged };
         let result = file.write_all(bytes).and_then(|()| file.sync_all());
         // Close before cleanup or publication; Windows cannot unlink an open staging file.
         drop(file);
         result.map_err(|error| {
             FttsError::Input(format!(
-                "cannot stage enrolled voice {}: {error}",
+                "cannot stage {artifact} {}: {error}",
                 path.display()
             ))
         })?;
         return Ok(staged);
     }
     Err(FttsError::Input(format!(
-        "cannot reserve a unique staging file for enrolled voice {}",
+        "cannot reserve a unique staging file for {artifact} {}",
         path.display()
     )))
 }
@@ -5066,7 +5094,7 @@ fn write_voice_pack_new(
     checkpoint: &dyn Fn() -> Result<(), FttsError>,
 ) -> Result<(), FttsError> {
     checkpoint()?;
-    let staged = stage_voice_pack(path, bytes)?;
+    let staged = stage_output(path, bytes, "enrolled voice")?;
     // Staging and fsync may outlive a cancellation. The link is the publication commit point.
     checkpoint()?;
     std::fs::hard_link(&staged.path, path).map_err(|error| {
@@ -5145,7 +5173,7 @@ fn replace_voice_pack(
     // Serialize source-open through rename: otherwise concurrent overwriters can
     // both back up the old inode and lose the first successfully published identity.
     let _overwrite_lease = acquire_voice_overwrite_lease(path)?;
-    let staged = stage_voice_pack(path, bytes)?;
+    let staged = stage_output(path, bytes, "enrolled voice")?;
     checkpoint()?;
     let mut source = std::fs::File::open(path).map_err(|error| {
         FttsError::Input(format!(
@@ -5829,6 +5857,7 @@ fn run_voices(
     }
     let say = SayArgs {
         document: None,
+        subtitles: None,
         chunk_characters: None,
         language: SynthesisLanguage::English,
         pronounce: Vec::new(),
@@ -6705,48 +6734,110 @@ mod tests {
             vec!["--document", "--chunk-chars", "4001"],
             vec!["--document", "--audio", "existing.wav"],
         ] {
-            assert!(Cli::try_parse_from(
-                ["ftts", "make-video", "-o", "clip.y4m"].into_iter().chain(invalid)
-            ).is_err());
+            assert!(
+                Cli::try_parse_from(
+                    ["ftts", "make-video", "-o", "clip.y4m"]
+                        .into_iter()
+                        .chain(invalid)
+                )
+                .is_err()
+            );
         }
 
         let cli = Cli::parse_from([
-            "ftts", "make-video", "--document", "--chunk-chars", "32",
-            "--file", "-", "--label", "Narrator", "-o", "clip.y4m",
-            "--model", "__ftts_missing_document_video_test_model__",
+            "ftts",
+            "make-video",
+            "--document",
+            "--chunk-chars",
+            "32",
+            "--file",
+            "-",
+            "--label",
+            "Narrator",
+            "-o",
+            "clip.y4m",
+            "--model",
+            "__ftts_missing_document_video_test_model__",
         ]);
-        let Command::MakeVideo(args) = &cli.command else { panic!("video args") };
+        let Command::MakeVideo(args) = &cli.command else {
+            panic!("video args")
+        };
         assert_eq!(args.chunk_characters, Some(32));
         let mut events = Vec::new();
         let mut errors = Vec::new();
         let text = b"A first passage from the script. Another passage follows the first.";
         let result = run_make_video(
-            &cli, args, &Environment::default(), &mut Cursor::new(text), &mut events,
-            &mut errors, IoCapabilities::default(),
+            &cli,
+            args,
+            &Environment::default(),
+            &mut Cursor::new(text),
+            &mut events,
+            &mut errors,
+            IoCapabilities::default(),
         );
         // Fail at the explicit missing model, after preparing the supplied document.
         assert!(matches!(result, Err(FttsError::ModelNotFound(_))));
         let events: Vec<Value> = serde_json::Deserializer::from_slice(&events)
-            .into_iter::<Value>().collect::<Result<_, _>>().unwrap();
-        assert!(events.iter().any(|event| event["name"] == "document_prepare"));
+            .into_iter::<Value>()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["name"] == "document_prepare")
+        );
         assert!(!events.iter().any(|event| event["name"] == "video_render"));
     }
 
     #[test]
     fn multilingual_document_preflight_uses_passage_languages_without_loading_weights() {
-        let cli = Cli::parse_from(["ftts", "say", "--document=jsonl", "--file", "-", "--language", "pt",
-            "--model", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"), "--check"]);
+        let cli = Cli::parse_from([
+            "ftts",
+            "say",
+            "--document=jsonl",
+            "--file",
+            "-",
+            "--language",
+            "pt",
+            "--model",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+            "--check",
+        ]);
         let mut events = Vec::new();
-        dispatch(cli, &Environment::default(),
+        dispatch(
+            cli,
+            &Environment::default(),
             &mut Cursor::new(b"{\"text\":\"Bonjour.\",\"language\":\"fr\"}\n{\"text\":\"Ola.\"}"),
-            &mut events, &mut Vec::new(), IoCapabilities::default()).unwrap();
-        let receipt = serde_json::Deserializer::from_slice(&events).into_iter::<Value>()
-            .map(Result::unwrap).find(|v| v["event"] == "check_complete").unwrap();
-        assert_eq!(receipt["admission"]["document"]["language_chunk_counts"],
-            json!({"french": 1, "portuguese": 1}));
-        let cli = Cli::parse_from(["ftts", "make-video", "--document=jsonl", "--file", "-", "-o", "out.y4m"]);
-        assert!(matches!(cli.command, Command::MakeVideo(MakeVideoArgs {
-            document: Some(document::DocumentFormat::Jsonl), .. })));
+            &mut events,
+            &mut Vec::new(),
+            IoCapabilities::default(),
+        )
+        .unwrap();
+        let receipt = serde_json::Deserializer::from_slice(&events)
+            .into_iter::<Value>()
+            .map(Result::unwrap)
+            .find(|v| v["event"] == "check_complete")
+            .unwrap();
+        assert_eq!(
+            receipt["admission"]["document"]["language_chunk_counts"],
+            json!({"french": 1, "portuguese": 1})
+        );
+        let cli = Cli::parse_from([
+            "ftts",
+            "make-video",
+            "--document=jsonl",
+            "--file",
+            "-",
+            "-o",
+            "out.y4m",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Command::MakeVideo(MakeVideoArgs {
+                document: Some(document::DocumentFormat::Jsonl),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -7310,6 +7401,7 @@ mod tests {
         let from_argument = read_text(
             &SayArgs {
                 document: None,
+                subtitles: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
@@ -7332,6 +7424,7 @@ mod tests {
         let from_file = read_text(
             &SayArgs {
                 document: None,
+                subtitles: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
@@ -7354,6 +7447,7 @@ mod tests {
         let from_stdin = read_text(
             &SayArgs {
                 document: None,
+                subtitles: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
@@ -8316,6 +8410,7 @@ mod tests {
         };
         let args = SayArgs {
             document: None,
+            subtitles: None,
             chunk_characters: None,
             language: SynthesisLanguage::English,
             pronounce: Vec::new(),
@@ -9193,17 +9288,38 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        fs::write(&recording, ftts_core::audio::encode_reference_wav(&pcm, rate as u32).unwrap()).unwrap();
-        fs::write(&captions, concat!(
-            "1\n00:00:00,125 --> 00:00:02,500\nThese are the opening words.\n\n",
-            "2\n00:00:02,500 --> 00:00:06,125\nThen comes the second sentence.\n\n",
-            "3\n00:00:07,500 --> 00:00:13,500\nA different speaker passage begins here.\n",
-        )).unwrap();
+        fs::write(
+            &recording,
+            ftts_core::audio::encode_reference_wav(&pcm, rate as u32).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &captions,
+            concat!(
+                "1\n00:00:00,125 --> 00:00:02,500\nThese are the opening words.\n\n",
+                "2\n00:00:02,500 --> 00:00:06,125\nThen comes the second sentence.\n\n",
+                "3\n00:00:07,500 --> 00:00:13,500\nA different speaker passage begins here.\n",
+            ),
+        )
+        .unwrap();
         let preview = Cli::parse_from([
-            "ftts", "voice", "segments", recording.to_str().unwrap(), "--reference-srt", captions.to_str().unwrap(),
+            "ftts",
+            "voice",
+            "segments",
+            recording.to_str().unwrap(),
+            "--reference-srt",
+            captions.to_str().unwrap(),
         ]);
         let mut stdout = Vec::new();
-        dispatch(preview, &Environment::default(), &mut io::empty(), &mut stdout, &mut Vec::new(), IoCapabilities::default()).unwrap();
+        dispatch(
+            preview,
+            &Environment::default(),
+            &mut io::empty(),
+            &mut stdout,
+            &mut Vec::new(),
+            IoCapabilities::default(),
+        )
+        .unwrap();
         let report: Value = serde_json::from_slice(&stdout).unwrap();
         let ranked = report["reference_segments"].as_array().unwrap();
         assert_eq!(report["selection"], "caption_aligned");
@@ -9228,19 +9344,50 @@ mod tests {
         )).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let cli = Cli::parse_from([
-            "ftts", "enroll", recording.to_str().unwrap(), "--reference-srt", captions.to_str().unwrap(),
-            "--segment-rank", "2", "--mode", "quality", "--model", model.to_str().unwrap(),
-            "--transcript-verifier", helper.to_str().unwrap(), "--consent-attest", "--overwrite", "-o", output.to_str().unwrap(),
+            "ftts",
+            "enroll",
+            recording.to_str().unwrap(),
+            "--reference-srt",
+            captions.to_str().unwrap(),
+            "--segment-rank",
+            "2",
+            "--mode",
+            "quality",
+            "--model",
+            model.to_str().unwrap(),
+            "--transcript-verifier",
+            helper.to_str().unwrap(),
+            "--consent-attest",
+            "--overwrite",
+            "-o",
+            output.to_str().unwrap(),
         ]);
-        let Command::Enroll(args) = cli.command else { unreachable!() };
-        let error = run_enroll_with_cancellation(&args, VoicePackProfile::Private, &Environment::default(), &mut io::empty(),
-            &mut Vec::new(), IoCapabilities::default(), &CancelState::new()).unwrap_err();
-        assert!(matches!(error, FttsError::EnrollmentQualityRefusal(_)), "{error}");
-        let req: VerifierRequest = serde_json::from_slice(&fs::read(dir.join("request.json")).unwrap()).unwrap();
+        let Command::Enroll(args) = cli.command else {
+            unreachable!()
+        };
+        let error = run_enroll_with_cancellation(
+            &args,
+            VoicePackProfile::Private,
+            &Environment::default(),
+            &mut io::empty(),
+            &mut Vec::new(),
+            IoCapabilities::default(),
+            &CancelState::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, FttsError::EnrollmentQualityRefusal(_)),
+            "{error}"
+        );
+        let req: VerifierRequest =
+            serde_json::from_slice(&fs::read(dir.join("request.json")).unwrap()).unwrap();
         assert_eq!(req.transcript, expected);
         assert_eq!(req.sample_count, (end - start) as u64);
         let decoded = synth::decode_reference_audio(&recording).unwrap();
-        assert_eq!(synth::decode_reference_audio(&dir.join("observed.wav")).unwrap(), &decoded[start..end]);
+        assert_eq!(
+            synth::decode_reference_audio(&dir.join("observed.wav")).unwrap(),
+            &decoded[start..end]
+        );
         assert!(!Path::new(&req.audio_path).exists());
         assert_eq!(fs::read(output).unwrap(), b"preserved voice");
     }
@@ -9325,7 +9472,10 @@ mod tests {
         let preview = segments::ranked(&pcm);
         assert!(preview.len() >= 2);
         let args = parse("2").unwrap();
-        assert_eq!(enrollment_segments(&args, &pcm, &|| Ok(())).unwrap(), [preview[1]]);
+        assert_eq!(
+            enrollment_segments(&args, &pcm, &|| Ok(())).unwrap(),
+            [preview[1]]
+        );
         assert!(matches!(
             enrollment_segments(&args, &pcm[..24_000], &|| Ok(())),
             Err(FttsError::Input(_))
@@ -10922,7 +11072,7 @@ mod tests {
             .expect("parse")
     }
 
-    fn voice_writer_test_dir(label: &str) -> PathBuf {
+    pub(super) fn voice_writer_test_dir(label: &str) -> PathBuf {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "enroll-writer-{label}-{}-{}-{}",

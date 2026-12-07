@@ -652,7 +652,7 @@ For example, save these lines as `greeting.jsonl`:
 ```
 
 ```bash
-ftts say --document=jsonl --file greeting.jsonl --voice aria -o greeting.wav
+ftts say --document=jsonl --file greeting.jsonl --voice aria -o greeting.wav --subtitles greeting.srt
 ftts make-video --document=jsonl --file greeting.jsonl --voice aria -o greeting.mp4
 ```
 
@@ -661,6 +661,8 @@ a new utterance. Long passages are split after pronunciation rules are applied, 
 every resulting chunk keeps that passage's target language. `--check` on `say` reports
 the number of chunks per language before synthesis. The whole script is validated
 before the output is opened.
+
+Pass `--subtitles FILE.srt` to `say --document` or `make-video --document` to save the spoken text of each chunk against its actual audio interval. The timestamps account for trimming at every WAV utterance boundary. Subtitles are published after successful audio output, and an existing subtitle file is preserved.
 
 The default chunk limit is 500 Unicode characters; `--chunk-chars` accepts 32–4,000.
 Splitting prefers paragraph and sentence boundaries, then whitespace, with a hard character

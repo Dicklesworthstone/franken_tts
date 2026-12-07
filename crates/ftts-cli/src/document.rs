@@ -2,7 +2,7 @@
 //!
 //! Splitting is explicit because independent utterances reset prosody and autoregressive state.
 //! Normalization runs before partitioning so a pronunciation rule can cross a chunk boundary
-//! without being lost or applied twice. Neither text nor waveform history is persisted.
+//! without being lost or applied twice. The optional SubRip sidecar records each spoken chunk.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +48,13 @@ impl Document {
         normalization: &NormalizationOptions,
         chunk_characters: usize,
     ) -> Result<Self, FttsError> {
-        Self::from_input(text, normalization, chunk_characters, DocumentFormat::Text, SynthesisLanguage::English)
+        Self::from_input(
+            text,
+            normalization,
+            chunk_characters,
+            DocumentFormat::Text,
+            SynthesisLanguage::English,
+        )
     }
 
     fn from_input(
@@ -73,7 +79,7 @@ impl Document {
             format,
             normalization: ftts_core::NormalizationTraceSummary {
                 mode: options.mode,
-                unicode_version: ftts_model_qwen::tokenizer::unicode_version().to_owned(),
+                unicode_version: ftts_model_qwen::tokenizer::unicode_version(),
                 rules: Vec::new(),
                 change_count: 0,
             },
@@ -86,15 +92,25 @@ impl Document {
                         continue;
                     }
                     let location = format!("document line {}", index + 1);
+                    if !line.trim_start().starts_with('{') {
+                        return Err(FttsError::Input(format!(
+                            "{location}: expected a JSON object"
+                        )));
+                    }
                     let row: Passage = serde_json::from_str(line)
                         .map_err(|error| FttsError::Input(format!("{location}: {error}")))?;
                     if row.text.contains('\0') {
                         return Err(FttsError::Input(format!("{location}: text contains NUL")));
                     }
-                    let language = row.language.as_deref().map(str::parse::<SynthesisLanguage>)
-                        .transpose().map_err(|error| FttsError::Input(format!("{location}: {error}")))?
+                    let language = row
+                        .language
+                        .as_deref()
+                        .map(str::parse::<SynthesisLanguage>)
+                        .transpose()
+                        .map_err(|error| FttsError::Input(format!("{location}: {error}")))?
                         .unwrap_or(default_language);
-                    document.add_passage(&row.text, language, options)
+                    document
+                        .add_passage(&row.text, language, options)
                         .map_err(|error| error.with_detail(&location))?;
                 }
                 if document.passages == 0 {
@@ -112,7 +128,9 @@ impl Document {
         options: &NormalizationOptions,
     ) -> Result<(), FttsError> {
         let normalized = ftts_model_qwen::tokenizer::normalize_text_bounded(
-            input, options, MAX_DOCUMENT_BYTES - self.text.len(),
+            input,
+            options,
+            MAX_DOCUMENT_BYTES - self.text.len(),
         )
         .map_err(|error| match error {
             ftts_model_qwen::tokenizer::TokenizerError::NormalizedTextTooLarge { .. } => {
@@ -122,18 +140,23 @@ impl Document {
         })?;
         let text = normalized.text;
         if text.trim().is_empty() {
-            return Err(FttsError::Input("document passage has no non-whitespace text after normalization".into()));
+            return Err(FttsError::Input(
+                "document passage has no non-whitespace text after normalization".into(),
+            ));
         }
         let remaining = MAX_DOCUMENT_CHUNKS - self.chunks.len();
-        let too_many_chunks = || FttsError::BudgetTimeout(format!(
-            "document exceeds the {MAX_DOCUMENT_CHUNKS}-chunk limit; increase --chunk-chars or split the input"
-        ));
+        let too_many_chunks = || {
+            FttsError::BudgetTimeout(format!(
+                "document exceeds the {MAX_DOCUMENT_CHUNKS}-chunk limit; increase --chunk-chars or split the input"
+            ))
+        };
         if text.chars().count() > remaining * self.chunk_characters {
             return Err(too_many_chunks());
         }
         let offset = self.text.len();
         for range in ftts_core::document::chunk_ranges(&text, self.chunk_characters)
-            .map_err(|error| FttsError::Usage(error.to_string()))? {
+            .map_err(|error| FttsError::Usage(error.to_string()))?
+        {
             if text[range.clone()].trim().is_empty() {
                 continue;
             }
@@ -251,6 +274,9 @@ pub(super) fn run(
     start.insert("voice".into(), json!(args.voice));
     emit(&Value::Object(start))?;
 
+    if let Some(path) = &args.subtitles {
+        validate_subtitle_path(path)?;
+    }
     let mut seq = 0;
     emit_stage(run, emit, "document_prepare", "begin", &mut seq)?;
     let text = read_text(args, stdin)?;
@@ -310,6 +336,11 @@ pub(super) fn run(
 
     // Every error after output creation passes through partial finalization. A failed middle
     // chunk never starts later chunks or produces a successful document completion receipt.
+    let mut cue_ends = args
+        .subtitles
+        .as_ref()
+        .map(|_| Vec::with_capacity(document.chunks.len()));
+    let mut source_samples = 0_u64;
     let rendered = (|| {
         checkpoint(output.cancel)?;
         emit_stage(run, emit, "load", "begin", &mut seq)?;
@@ -460,21 +491,28 @@ pub(super) fn run(
                         )
                     })
                 }
-                Message::Packet(pcm, frames) => audio.deliver_live(
-                    &pcm,
-                    u8::try_from(frames).unwrap_or(u8::MAX),
-                    AudioDelivery {
-                        raw: output.raw_audio,
-                        run,
-                        emit,
-                        seq: &mut seq,
-                        cancel: output.cancel,
-                    },
-                ),
+                Message::Packet(pcm, frames) => {
+                    audio.deliver_live(
+                        &pcm,
+                        u8::try_from(frames).unwrap_or(u8::MAX),
+                        AudioDelivery {
+                            raw: output.raw_audio,
+                            run,
+                            emit,
+                            seq: &mut seq,
+                            cancel: output.cancel,
+                        },
+                    )?;
+                    source_samples += pcm.len() as u64;
+                    Ok(())
+                }
                 Message::End(index, accepted) => {
                     // The existing utterance-tail rule must run at every independent EOS,
                     // otherwise the intermediate utterances retain their end-noise bursts.
-                    finish_chunk_output(&mut audio)?;
+                    let end = finish_chunk_output(&mut audio, source_samples)?;
+                    if let Some(ends) = &mut cue_ends {
+                        ends.push(end);
+                    }
                     emit_stage(
                         run,
                         emit,
@@ -541,6 +579,9 @@ pub(super) fn run(
         plan.finalize(output.cancel)?;
     }
     checkpoint(output.cancel)?;
+    if let (Some(path), Some(ends)) = (&args.subtitles, cue_ends) {
+        publish_subtitles(path, &document, &ends, &|| checkpoint(output.cancel))?;
+    }
     emit_stage(run, emit, "output", "end", &mut seq)?;
     if let Some(trace) = trace {
         if mulaw {
@@ -570,13 +611,101 @@ fn chunk_stage(index: usize, total: usize) -> String {
     format!("document_chunk_{}/{total}", index + 1)
 }
 
-fn finish_chunk_output(audio: &mut AudioOutput) -> Result<(), FttsError> {
+/// Physical PCM endpoint on the 24 kHz source clock. Raw streams preserve every
+/// source sample. A WAV (including an encoder's staging WAV) trims each tail.
+fn finish_chunk_output(audio: &mut AudioOutput, source_samples: u64) -> Result<u64, FttsError> {
     if let AudioSink::Wav(writer) = &mut audio.sink {
-        writer.finish_utterance().map_err(output_error)?;
+        return writer
+            .finish_utterance()
+            .map(|n| n as u64)
+            .map_err(output_error);
     }
-    // File packet offsets describe cumulative samples handed to the writer. Trimming
-    // must not rewind that sequence between chunks; run_complete reports physical size.
-    Ok(())
+    Ok(source_samples)
+}
+
+fn validate_subtitle_path(path: &Path) -> Result<(), FttsError> {
+    if !path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("srt"))
+    {
+        return Err(FttsError::Usage(
+            "--subtitles expects an .srt output path".into(),
+        ));
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        return Err(FttsError::Input(format!(
+            "subtitle output directory {} is unavailable",
+            parent.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(FttsError::Input(format!(
+            "subtitle output {} already exists",
+            path.display()
+        ))),
+        Err(error) => Err(FttsError::Input(format!(
+            "cannot inspect subtitle output {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn publish_subtitles(
+    path: &Path,
+    document: &Document,
+    ends: &[u64],
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<(), FttsError> {
+    let subtitles = render_subtitles(document, ends);
+    let staged = stage_output(path, subtitles.as_bytes(), "subtitles")?;
+    checkpoint()?;
+    std::fs::hard_link(&staged.path, path).map_err(|error| {
+        FttsError::Input(format!(
+            "cannot publish subtitles {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn render_subtitles(document: &Document, ends: &[u64]) -> String {
+    use std::fmt::Write;
+    fn timestamp(ms: u64) -> String {
+        format!(
+            "{:02}:{:02}:{:02},{:03}",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1_000 % 60,
+            ms % 1_000
+        )
+    }
+
+    let mut srt = String::new();
+    let mut start = 0;
+    let mut number = 0;
+    for (chunk, &end) in document.chunks.iter().zip(ends) {
+        let end = end * 1_000 / u64::from(ftts_core::audio::SAMPLE_RATE_HZ);
+        if start < end {
+            number += 1;
+            let text = &document.text[chunk.range.clone()];
+            let _ = writeln!(srt, "{number}\n{} --> {}", timestamp(start), timestamp(end));
+            // Preserve a single subtitle block even when the source has blank lines.
+            for (index, word) in text.split_whitespace().enumerate() {
+                if index != 0 {
+                    srt.push(' ');
+                }
+                srt.push_str(word);
+            }
+            srt.push_str("\n\n");
+        }
+        start = end;
+    }
+    srt
 }
 
 enum Message {
@@ -875,6 +1004,7 @@ mod tests {
         pcm.extend((0..2_400).map(|index| if index % 2 == 0 { 0.02 } else { -0.02 }));
         pcm.extend(std::iter::repeat_n(1.0e-6, 2_400));
         let mut logical_bytes = 0;
+        let mut ends = Vec::new();
         for _ in 0..2 {
             for packet in pcm.chunks(ftts_core::audio::SAMPLES_PER_FRAME) {
                 let event = audio
@@ -885,12 +1015,28 @@ mod tests {
                 assert!(robot::validate_event(&event).is_empty(), "{event}");
                 logical_bytes += (packet.len() * 2) as u64;
             }
-            finish_chunk_output(&mut audio).unwrap();
+            ends.push(finish_chunk_output(&mut audio, logical_bytes / 2).unwrap());
             assert_eq!(audio.byte_offset(), logical_bytes);
             assert_eq!(audio.samples_written, logical_bytes / 2);
         }
         let samples = audio.finish_recording(true).unwrap();
         assert_eq!(samples, 2 * (pcm.len() as u64 - 2_400));
+        assert_eq!(ends, [samples / 2, samples]);
+        let document = Document::from_input(
+            "{\"text\":\"Bonjour!\",\"language\":\"fr\"}\n{\"text\":\"Hello!\"}",
+            &NormalizationOptions::default(),
+            32,
+            DocumentFormat::Jsonl,
+            SynthesisLanguage::English,
+        )
+        .unwrap();
+        assert_eq!(
+            render_subtitles(&document, &ends),
+            concat!(
+                "1\n00:00:00,000 --> 00:00:01,100\nBonjour!\n\n",
+                "2\n00:00:01,100 --> 00:00:02,200\nHello!\n\n",
+            )
+        );
         assert!(
             samples * 2 < logical_bytes,
             "the fixture must actually trim both tails"
@@ -1156,10 +1302,18 @@ mod tests {
 
 {"text":"世界","language":"ja"}
 {"text":"hi"}"#;
-        let document = Document::from_input(script, &NormalizationOptions::default(), 3,
-            DocumentFormat::Jsonl, SynthesisLanguage::German).unwrap();
+        let document = Document::from_input(
+            script,
+            &NormalizationOptions::default(),
+            3,
+            DocumentFormat::Jsonl,
+            SynthesisLanguage::German,
+        )
+        .unwrap();
         let mut spoken = Vec::new();
-        let summary = stream_chunks(&document, &CancelState::new(),
+        let summary = stream_chunks(
+            &document,
+            &CancelState::new(),
             |(text, language), _, _, _| {
                 spoken.push((text.to_owned(), language));
                 Ok(fake_audio(1, 1, StopReason::EndOfSpeech))
@@ -1170,16 +1324,22 @@ mod tests {
                 }
                 Ok(())
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(summary.frames, 4);
-        assert_eq!(spoken, [
-            ("abc".into(), SynthesisLanguage::French),
-            ("def".into(), SynthesisLanguage::French),
-            ("世界".into(), SynthesisLanguage::Japanese),
-            ("hi".into(), SynthesisLanguage::German),
-        ]);
-        assert_eq!(document.description()["language_chunk_counts"],
-            json!({"french": 2, "japanese": 1, "german": 1}));
+        assert_eq!(
+            spoken,
+            [
+                ("abc".into(), SynthesisLanguage::French),
+                ("def".into(), SynthesisLanguage::French),
+                ("世界".into(), SynthesisLanguage::Japanese),
+                ("hi".into(), SynthesisLanguage::German),
+            ]
+        );
+        assert_eq!(
+            document.description()["language_chunk_counts"],
+            json!({"french": 2, "japanese": 1, "german": 1})
+        );
     }
 
     #[test]
@@ -1187,26 +1347,101 @@ mod tests {
         let options = pronunciation(&[("X Y", "spoken"), ("spoken", "WRONG")]);
         let document = Document::from_input(
             "{\"text\":\"X Y\"}\n{\"text\":\"X\"}\n{\"text\":\"Y\"}",
-            &options, 3, DocumentFormat::Jsonl, SynthesisLanguage::English).unwrap();
+            &options,
+            3,
+            DocumentFormat::Jsonl,
+            SynthesisLanguage::English,
+        )
+        .unwrap();
         assert_eq!(document.text, "spokenXY");
         assert_eq!(document.normalization.change_count, 1);
         let options = pronunciation(&[("X", &"a".repeat(MAX_DOCUMENT_BYTES / 2 + 1))]);
-        let error = Document::from_input("{\"text\":\"X\"}\n{\"text\":\"X\"}",
-            &options, 4_000, DocumentFormat::Jsonl, SynthesisLanguage::English).err().unwrap();
+        let error = Document::from_input(
+            "{\"text\":\"X\"}\n{\"text\":\"X\"}",
+            &options,
+            4_000,
+            DocumentFormat::Jsonl,
+            SynthesisLanguage::English,
+        )
+        .err()
+        .unwrap();
         assert!(matches!(error, FttsError::BudgetTimeout(_)));
         assert!(error.to_string().contains("line 2"));
     }
 
     #[test]
+    fn subtitles_publish_after_completion_and_preserve_a_concurrent_destination() {
+        let dir = super::super::tests::voice_writer_test_dir("document-subtitles");
+        let path = dir.join("chapter.srt");
+        let document = document();
+        let ends = [24_000, 48_000, 72_000];
+        validate_subtitle_path(&path).unwrap();
+        assert!(
+            publish_subtitles(&path, &document, &ends, &|| Err(FttsError::Cancelled(
+                "stop".into()
+            )))
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        publish_subtitles(&path, &document, &ends, &|| Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            render_subtitles(&document, &ends)
+        );
+        assert!(validate_subtitle_path(&path).is_err());
+        assert!(publish_subtitles(&path, &document, &[0, 0, 0], &|| Ok(())).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            render_subtitles(&document, &ends)
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn subtitle_clock_skips_empty_cues_and_collapses_paragraph_breaks() {
+        let document = Document::from_input(
+            r#"{"text":"silence"}
+{"text":"Hello.\n\nEncore!"}
+{"text":"終わり","language":"ja"}"#,
+            &NormalizationOptions::default(),
+            32,
+            DocumentFormat::Jsonl,
+            SynthesisLanguage::English,
+        )
+        .unwrap();
+        assert_eq!(
+            render_subtitles(&document, &[0, 24_001, 24_000 * 3600 + 48]),
+            concat!(
+                "1\n00:00:00,000 --> 00:00:01,000\nHello. Encore!\n\n",
+                "2\n00:00:01,000 --> 01:00:00,002\n終わり\n\n",
+            )
+        );
+    }
+
+    #[test]
     fn jsonl_rejects_invalid_rows_before_synthesis() {
         for invalid in [
-            r#"{"text":"hello","language":"xx"}"#, r#"{"text":" "}"#, r#"{"language":"fr"}"#,
-            r#"{"text":"ok","lang":"fr"}"#, r#"{"text":42}"#, r#"{"text":"a","text":"b"}"#,
-            r#"{"text":"\u0000"}"#, "[1]", "broken",
+            r#"{"text":"hello","language":"xx"}"#,
+            r#"{"text":" "}"#,
+            r#"{"language":"fr"}"#,
+            r#"{"text":"ok","lang":"fr"}"#,
+            r#"{"text":42}"#,
+            r#"{"text":"a","text":"b"}"#,
+            r#"{"text":"\u0000"}"#,
+            "[1]",
+            r#"["valid words","fr"]"#,
+            "broken",
         ] {
             let script = format!("{{\"text\":\"valid\"}}\n\n{invalid}");
-            let error = Document::from_input(&script, &NormalizationOptions::default(), 32,
-                DocumentFormat::Jsonl, SynthesisLanguage::Auto).err().unwrap();
+            let error = Document::from_input(
+                &script,
+                &NormalizationOptions::default(),
+                32,
+                DocumentFormat::Jsonl,
+                SynthesisLanguage::Auto,
+            )
+            .err()
+            .unwrap();
             assert!(matches!(error, FttsError::Input(_)), "{invalid}");
             assert!(error.to_string().contains("line 3"), "{invalid}: {error}");
         }
