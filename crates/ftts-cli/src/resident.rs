@@ -21,6 +21,7 @@
 //! caller. A broken stream after delivery reports an error to avoid replaying speech.
 
 mod batching;
+mod client_io;
 mod compute;
 mod control;
 mod peer;
@@ -242,8 +243,7 @@ struct DaemonState {
     token: String,
 }
 
-fn read_state(root: &Path) -> Option<DaemonState> {
-    let path = state_path(root)?;
+fn read_state(path: &Path) -> Option<DaemonState> {
     let raw = fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     Some(DaemonState {
@@ -273,22 +273,22 @@ fn write_state(root: &Path, port: u16, token: &str) -> std::io::Result<PathBuf> 
     // Write-then-rename so a client never reads a half-written file. The staging file is
     // born 0600 on unix — the token is inside, so there must be no umask-window in which
     // another user can read it before a later chmod.
-    let staging = path.with_extension("json.tmp");
+    // Simultaneous cold starts must never write into one another's staging file.
+    let staging = path.with_extension(format!("{}.tmp", fresh_token()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&staging)?;
-        file.write_all(body.as_bytes())?;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    fs::write(&staging, &body)?;
-    fs::rename(&staging, &path)?;
+    let mut file = options.open(&staging)?;
+    let written = file.write_all(body.as_bytes());
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&staging, &path)) {
+        let _ = fs::remove_file(staging);
+        return Err(error);
+    }
     Ok(path)
 }
 
@@ -372,38 +372,49 @@ pub(crate) fn try_synthesize_with_reference(
     if request.speaker.iter().any(|value| !value.is_finite()) {
         return Ok(None);
     }
-    let stream = match connect(bundle) {
-        Some(stream) => stream,
+    let connection = match connect_interruptible(bundle, tripped) {
+        Some(connection) => connection,
+        None if tripped() => {
+            return Err(FttsError::Cancelled(
+                "cancelled while connecting to the resident engine".into(),
+            ));
+        }
         None => return Ok(None),
     };
-    // Reply-phase poll slice: small enough that a strike lands well inside any sane
-    // exit-latency budget, large enough to never matter for a healthy daemon.
-    const REPLY_POLL: Duration = Duration::from_millis(100);
-    if stream.set_read_timeout(Some(REPLY_POLL)).is_err() {
+    if client_io::configure_socket(&connection.stream).is_err() {
         return Ok(None);
     }
-    roundtrip(stream, bundle, request, rules, reference, output, tripped)
+    roundtrip(
+        connection, bundle, request, rules, reference, output, tripped,
+    )
 }
 
-/// Why one connect attempt did not produce a stream — the removal decision needs the kind.
+/// The socket and its credential come from the same published endpoint. A new
+/// daemon may already own the state file by the time we send the first record.
+struct ResidentConnection {
+    stream: TcpStream,
+    token: String,
+}
+
+/// Why one connect attempt did not produce a stream.
 enum ConnectFailure {
-    /// No state file exists; there is nothing to retry against and nothing to clear.
+    /// No state file exists; there is nothing to retry against.
     NoState,
     /// The kernel actively refused: nothing is listening on the recorded port, so the state
-    /// file is provably stale and safe to clear.
+    /// record no longer leads to a live daemon.
     Refused,
     /// A timeout or any other error: the daemon may be alive but slow or mid-request, and
     /// deleting its state file would orphan a healthy multi-gigabyte process.
     Other,
 }
 
-fn connect(bundle: &ModelBundle) -> Option<TcpStream> {
-    connect_interruptible(bundle, &|| false)
-}
-
-/// A conversational caller must remain cancellable while a cold daemon starts.
+/// A synthesis caller must remain cancellable while a cold daemon starts.
 /// Once connected, the duplex client owns cancellation and delivery settlement.
-fn connect_interruptible(bundle: &ModelBundle, tripped: &dyn Fn() -> bool) -> Option<TcpStream> {
+fn connect_interruptible(
+    bundle: &ModelBundle,
+    tripped: &dyn Fn() -> bool,
+) -> Option<ResidentConnection> {
+    let path = state_path(&bundle.root)?;
     // A live daemon answers immediately; under heavy load one connect can miss its
     // timeout, and treating that as death would orphan a healthy daemon and briefly
     // double model memory with a duplicate. Three attempts before giving up on it.
@@ -420,7 +431,7 @@ fn connect_interruptible(bundle: &ModelBundle, tripped: &dyn Fn() -> bool) -> Op
                 }
             }
         }
-        match connect_once(bundle) {
+        match connect_once(&path) {
             Ok(stream) => return Some(stream),
             Err(ConnectFailure::NoState) => {
                 last = ConnectFailure::NoState;
@@ -433,15 +444,9 @@ fn connect_interruptible(bundle: &ModelBundle, tripped: &dyn Fn() -> bool) -> Op
         return None;
     }
     match last {
-        // Provably nothing listening: clear the stale state and spawn a fresh daemon.
-        ConnectFailure::Refused => {
-            if let Some(path) = state_path(&bundle.root)
-                && path.exists()
-            {
-                let _ = fs::remove_file(&path);
-            }
-        }
-        ConnectFailure::NoState => {}
+        // The next daemon publishes by rename. Unlinking here could erase a
+        // successor that arrived after the refused connection.
+        ConnectFailure::Refused | ConnectFailure::NoState => {}
         // Possibly a live-but-busy daemon. Removing its state here was the ownership hole:
         // the daemon would be orphaned (never again findable, idling ~2 GB until its timer)
         // while a duplicate spawned beside it. Fall back to the inline engine instead and
@@ -454,7 +459,7 @@ fn connect_interruptible(bundle: &ModelBundle, tripped: &dyn Fn() -> bool) -> Op
         if tripped() {
             return None;
         }
-        if let Ok(stream) = connect_once(bundle) {
+        if let Ok(stream) = connect_once(&path) {
             return Some(stream);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -462,8 +467,8 @@ fn connect_interruptible(bundle: &ModelBundle, tripped: &dyn Fn() -> bool) -> Op
     None
 }
 
-fn connect_once(bundle: &ModelBundle) -> Result<TcpStream, ConnectFailure> {
-    let state = read_state(&bundle.root).ok_or(ConnectFailure::NoState)?;
+fn connect_once(path: &Path) -> Result<ResidentConnection, ConnectFailure> {
+    let state = read_state(path).ok_or(ConnectFailure::NoState)?;
     let stream = TcpStream::connect_timeout(
         &(Ipv4Addr::LOCALHOST, state.port).into(),
         Duration::from_millis(1000),
@@ -479,7 +484,10 @@ fn connect_once(bundle: &ModelBundle) -> Result<TcpStream, ConnectFailure> {
         .set_read_timeout(Some(client_read_timeout()))
         .map_err(|_| ConnectFailure::Other)?;
     stream.set_nodelay(true).ok();
-    Ok(stream)
+    Ok(ResidentConnection {
+        stream,
+        token: state.token,
+    })
 }
 
 fn spawn_daemon(root: &Path) -> Option<()> {
@@ -597,7 +605,7 @@ fn request_line(
 }
 
 fn roundtrip(
-    mut stream: TcpStream,
+    ResidentConnection { mut stream, token }: ResidentConnection,
     bundle: &ModelBundle,
     request: &WireRequest<'_>,
     rules: &[PronunciationOverride],
@@ -618,10 +626,6 @@ fn roundtrip(
     if tripped() {
         return failed_read();
     }
-    let state = match read_state(&bundle.root) {
-        Some(state) => state,
-        None => return failed_read(),
-    };
     let start = Instant::now();
     let Some(line) = request_line(
         bundle,
@@ -629,15 +633,11 @@ fn roundtrip(
         rules,
         reference,
         output.as_ref().map(|o| o.packet_frames),
-        &state.token,
+        &token,
     ) else {
         return failed_read();
     };
-    if stream
-        .write_all(&line)
-        .and_then(|()| stream.flush())
-        .is_err()
-    {
+    if client_io::write_line(&mut stream, &line, tripped).is_err() {
         return failed_read();
     }
 
@@ -1560,6 +1560,46 @@ mod tests {
     fn pre_cancelled_resident_connect_never_spawns_a_helper() {
         let (bundle, _) = talk_request();
         assert!(connect_interruptible(&bundle, &|| true).is_none());
+    }
+
+    #[test]
+    fn in_flight_request_keeps_the_connected_daemons_credential_after_replacement() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let path = std::env::temp_dir().join(format!("ftts-resident-{}.json", fresh_token()));
+        let original = json!({"port": listener.local_addr().unwrap().port(), "token": "original"});
+        fs::write(&path, original.to_string()).unwrap();
+        let connection = connect_once(&path)
+            .ok()
+            .expect("connect to the published endpoint");
+        let (mut peer, _) = listener.accept().unwrap();
+        let successor = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let replacement =
+            json!({"port": successor.local_addr().unwrap().port(), "token": "successor"});
+        fs::write(&path, replacement.to_string()).unwrap();
+        // A refusal lets us exercise the real request writer without hydrating a model.
+        writeln!(
+            peer,
+            "{}",
+            json!({"kind":"synthesis","exit_code":4,"message":"fixture"})
+        )
+        .unwrap();
+        let (bundle, _) = talk_request();
+        let request = WireRequest {
+            text: "hello",
+            language: SynthesisLanguage::English,
+            normalize: "verbatim",
+            text_locale: None,
+            trace: false,
+            speaker: &[0.0; 1024],
+            seed: 0,
+        };
+        let result = roundtrip(connection, &bundle, &request, &[], None, None, &|| false);
+        assert!(matches!(result, Err(FttsError::Input(_))));
+        let sent: Value =
+            serde_json::from_slice(&reply::header(&mut BufReader::new(peer)).unwrap()).unwrap();
+        assert_eq!(sent["token"], "original");
+        assert_eq!(read_state(&path).unwrap().token, "successor");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

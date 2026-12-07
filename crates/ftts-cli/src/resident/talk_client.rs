@@ -4,7 +4,6 @@
 //! owner's acknowledgement commits that append to the caller's text ledger.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use ftts_core::{
@@ -13,9 +12,10 @@ use ftts_core::{
 };
 use serde_json::{Value, json};
 
+use super::client_io::{configure_socket, retryable, write_line};
 use super::{
-    MAX_REQUEST_BYTES, WireRequest, client_read_timeout, connect_interruptible, finite_cohorts,
-    read_state, reply, request_line, serving, streaming, synthesis_error, wire_error,
+    MAX_REQUEST_BYTES, ResidentConnection, WireRequest, client_read_timeout, connect_interruptible,
+    finite_cohorts, reply, request_line, serving, streaming, synthesis_error, wire_error,
 };
 use crate::error::{FttsError, FttsExitCode};
 use crate::pronunciation::PronunciationOverride;
@@ -23,7 +23,6 @@ use crate::synth::{
     AUDIBLE_FLOOR, ModelBundle, PcmPacketSink, SynthesizedAudio, VoiceConditioning,
 };
 
-const IO_POLL: Duration = Duration::from_millis(100);
 const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
 
 pub(crate) fn validate_configuration(bundle: &ModelBundle) -> Result<(), FttsError> {
@@ -102,7 +101,7 @@ pub(crate) fn synthesize(
             ..
         } => Some((transcript.as_str(), codec_codes.as_slice())),
     };
-    let mut stream = connect_interruptible(bundle, &|| cancellation.is_cancelled())
+    let ResidentConnection { mut stream, token } = connect_interruptible(bundle, &|| cancellation.is_cancelled())
         .ok_or_else(|| {
             if cancellation.is_cancelled() {
                 cancelled()
@@ -112,11 +111,8 @@ pub(crate) fn synthesize(
                 )
             }
         })?;
-    let state = read_state(&bundle.root).ok_or_else(|| {
-        FttsError::Generic("resident state disappeared before the utterance started".into())
-    })?;
     let line =
-        request_line(bundle, &wire, &rules, reference, Some(1), &state.token).ok_or_else(|| {
+        request_line(bundle, &wire, &rules, reference, Some(1), &token).ok_or_else(|| {
             FttsError::Input("resident talk request exceeds the 1 MiB wire limit".into())
         })?;
     let mut header: Value = serde_json::from_slice(&line).map_err(|error| {
@@ -134,19 +130,15 @@ pub(crate) fn synthesize(
         ));
     }
     line.push(b'\n');
-    configure_socket(&stream)?;
-    if cancellation.is_cancelled() {
-        return Err(cancelled());
-    }
-    write_bounded(&mut stream, &line).map_err(transport_error)?;
+    configure_socket(&stream).map_err(transport_error)?;
+    write_line(&mut stream, &line, &|| cancellation.is_cancelled()).map_err(|error| {
+        if cancellation.is_cancelled() {
+            cancelled()
+        } else {
+            transport_error(error)
+        }
+    })?;
     receive(stream, &wire, cancellation, observer, feed, sink)
-}
-
-fn configure_socket(stream: &TcpStream) -> Result<(), FttsError> {
-    stream
-        .set_read_timeout(Some(IO_POLL))
-        .and_then(|()| stream.set_write_timeout(Some(IO_POLL)))
-        .map_err(transport_error)
 }
 
 fn cancelled() -> FttsError {
@@ -157,35 +149,6 @@ fn transport_error(error: io::Error) -> FttsError {
     FttsError::SessionTransport(format!(
         "resident talk stream failed: {error}; the utterance was not replayed"
     ))
-}
-
-/// Retry partial writes at their actual offset, with one absolute bound. No
-/// model owner waits here, and a stalled peer cannot retain the talk worker.
-fn write_bounded(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    let started = Instant::now();
-    let mut remaining = bytes;
-    while !remaining.is_empty() {
-        if started.elapsed() >= CONTROL_DEADLINE {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "resident control write stalled",
-            ));
-        }
-        match writer.write(remaining) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(count) => remaining = &remaining[count..],
-            Err(error) if retryable(&error) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    writer.flush()
-}
-
-fn retryable(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -236,7 +199,9 @@ impl<'a, S: Read + Write> ControlInput<'a, S> {
             ));
         }
         bytes.push(b'\n');
-        write_bounded(&mut self.stream, &bytes)
+        // Finish an in-flight control line before sending the cancel record.
+        // Truncating an append here would corrupt the next NDJSON record.
+        write_line(&mut self.stream, &bytes, &|| false)
     }
 
     fn pump(&mut self) -> io::Result<()> {
@@ -536,7 +501,7 @@ fn receive(
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]

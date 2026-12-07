@@ -855,6 +855,63 @@ fn read_run_start(
 
 #[cfg(unix)]
 #[test]
+fn first_signal_cancels_cold_resident_startup_without_loading_inline() {
+    let Fixture {
+        root, model, voice, ..
+    } = register_fixture("cold-cancel", "fast");
+    let events = root.join("cold-events.ndjson");
+    // An existing file cannot hold the daemon's state file. The client will
+    // enter its startup wait even if the daemon process starts immediately.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args(["--math-mode", "fast", "say", "--stream", "raw", "--model"])
+        .arg(&model)
+        .arg("--voice")
+        .arg(&voice)
+        .arg(TEXT)
+        .env("FTTS_RESIDENT_DIR", &voice)
+        .env("FTTS_NO_RESIDENT", "0")
+        .env("FTTS_RESIDENT_SPAWN_WAIT_SECS", "20")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&events).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let started = fs::read_to_string(&events).unwrap().lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                event["event"] == "stage"
+                    && event["name"] == "synthesis"
+                    && event["state"] == "begin"
+            })
+        });
+        if started {
+            break;
+        }
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "client did not begin resident synthesis: {}",
+                fs::read_to_string(&events).unwrap()
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Let the client enter the twenty-second wait before testing its exit bound.
+    thread::sleep(Duration::from_millis(200));
+    cancel_and_reap(&mut child);
+    let events: Vec<Value> = fs::read_to_string(events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.last().unwrap()["kind"], "cancelled", "{events:?}");
+    assert!(events.iter().all(|event| event["event"] != "run_complete"));
+}
+
+#[cfg(unix)]
+#[test]
 fn first_signal_cancels_unfinished_raw_stdin_before_model_lookup() {
     for text_args in [vec!["-"], vec!["--file", "-"]] {
         let (reader, events) = std::io::pipe().unwrap();
