@@ -1513,6 +1513,35 @@ pub fn causal_transpose_conv1d_columns(
     stride: usize,
     output: &mut [f32],
 ) {
+    transpose_conv_columns_suffix(
+        input,
+        frames,
+        0,
+        input_channels,
+        column_weight,
+        bias,
+        output_channels,
+        kernel,
+        stride,
+        output,
+    );
+}
+
+/// Project all rows so platform GEMM sees the original shape. Collect samples beginning
+/// at `first_frame * stride`, preserving their ascending tap order.
+#[allow(clippy::too_many_arguments)]
+fn transpose_conv_columns_suffix(
+    input: &[f32],
+    frames: usize,
+    first_frame: usize,
+    input_channels: usize,
+    column_weight: &[f32],
+    bias: Option<&[f32]>,
+    output_channels: usize,
+    kernel: usize,
+    stride: usize,
+    output: &mut [f32],
+) {
     let column_width = output_channels * kernel;
     // The GEMM below writes every element of `columns`, so the reused scratch needs no clearing.
     scratch::with(&scratch::TCONV_COLUMNS, frames * column_width, |columns| {
@@ -1531,27 +1560,21 @@ pub fn causal_transpose_conv1d_columns(
             columns,
         );
 
-        // `col2im`: sum each input frame's column into the output samples its taps land on, ascending.
-        let kept_frames = frames * stride;
-        for output_frame in 0..kept_frames {
-            for output_channel in 0..output_channels {
-                let mut total = 0.0f32;
-                for tap in 0..kernel {
-                    // The input frame whose `tap` lands on this output sample, when one exists.
-                    let Some(shifted) = output_frame.checked_sub(tap) else {
-                        continue;
-                    };
-                    if !shifted.is_multiple_of(stride) {
-                        continue;
+        // Each input frame produces `stride` phases. For phase p only taps p, p+stride, ...
+        // contribute, from successively older frames. Visit exactly those taps in order.
+        for frame in first_frame..frames {
+            for phase in 0..stride {
+                let start = ((frame - first_frame) * stride + phase) * output_channels;
+                for (channel, sample) in output[start..start + output_channels]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let mut total = 0.0;
+                    for (source, tap) in (0..=frame).rev().zip((phase..kernel).step_by(stride)) {
+                        total += columns[source * column_width + channel * kernel + tap];
                     }
-                    let frame = shifted / stride;
-                    if frame >= frames {
-                        continue;
-                    }
-                    total += columns[frame * column_width + output_channel * kernel + tap];
+                    *sample = bias.map_or(total, |values| total + values[channel]);
                 }
-                output[output_frame * output_channels + output_channel] =
-                    bias.map_or(total, |values| total + values[output_channel]);
             }
         }
     });
@@ -1762,51 +1785,56 @@ impl CausalTransposeConvStream {
         }
 
         let history_frames = self.history.len() / self.input_channels;
-        let mut joined = Vec::with_capacity(self.history.len() + input.len());
-        joined.extend_from_slice(&self.history);
-        joined.extend_from_slice(input);
         let joined_frames = history_frames + frames;
-        if crate::taps::taps_active() {
-            // Packet-level input probe (frankentts-uuac): hash the history
-            // window, the new packet, and the joined GEMM operand separately,
-            // so a packet-1 divergence attributes to retained history versus
-            // the new packet versus the GEMM itself.
-            crate::taps::tap_emit(&format!(
-                "ftts-tapJ hf={history_frames} his={:016x} in={:016x} j={:016x}",
-                crate::taps::tap_hash_f32(&self.history),
-                crate::taps::tap_hash_f32(input),
-                crate::taps::tap_hash_f32(&joined),
-            ));
-        }
-        let mut all = vec![0.0f32; joined_frames * self.stride * self.output_channels];
-        // Sharing changes ownership only: the permutation and the GEMM operands are identical
-        // to the former private layout. OnceLock also prevents concurrent streams from packing
-        // the same checkpoint matrix more than once.
-        let columns = self.columns.get_or_init(|| {
-            column_layout(
-                weight,
-                self.input_channels,
-                self.output_channels,
-                self.kernel,
-            )
-        });
-        causal_transpose_conv1d_columns(
-            &joined,
-            joined_frames,
-            self.input_channels,
-            columns,
-            bias,
-            self.output_channels,
-            self.kernel,
-            self.stride,
-            &mut all,
+        let history_len = self.history.len();
+        scratch::with(
+            &scratch::STREAM_JOINED,
+            history_len + input.len(),
+            |joined| {
+                joined[..history_len].copy_from_slice(&self.history);
+                joined[history_len..].copy_from_slice(input);
+                if crate::taps::taps_active() {
+                    // Packet-level input probe (frankentts-uuac): hash the history
+                    // window, the new packet, and the joined GEMM operand separately,
+                    // so a packet-1 divergence attributes to retained history versus
+                    // the new packet versus the GEMM itself.
+                    crate::taps::tap_emit(&format!(
+                        "ftts-tapJ hf={history_frames} his={:016x} in={:016x} j={:016x}",
+                        crate::taps::tap_hash_f32(&self.history),
+                        crate::taps::tap_hash_f32(input),
+                        crate::taps::tap_hash_f32(joined),
+                    ));
+                }
+                // Sharing changes ownership only: the permutation and the GEMM operands are identical
+                // to the former private layout. OnceLock also prevents concurrent streams from packing
+                // the same checkpoint matrix more than once.
+                let columns = self.columns.get_or_init(|| {
+                    column_layout(
+                        weight,
+                        self.input_channels,
+                        self.output_channels,
+                        self.kernel,
+                    )
+                });
+                output.resize(frames * self.stride * self.output_channels, 0.0);
+                transpose_conv_columns_suffix(
+                    joined,
+                    joined_frames,
+                    history_frames,
+                    self.input_channels,
+                    columns,
+                    bias,
+                    self.output_channels,
+                    self.kernel,
+                    self.stride,
+                    output,
+                );
+                let retain = ((self.kernel - 1) / self.stride).min(joined_frames);
+                self.history.clear();
+                self.history
+                    .extend_from_slice(&joined[(joined_frames - retain) * self.input_channels..]);
+            },
         );
-        output.clear();
-        output.extend_from_slice(&all[history_frames * self.stride * self.output_channels..]);
-        let retain = ((self.kernel - 1) / self.stride).min(joined_frames);
-        self.history.clear();
-        self.history
-            .extend_from_slice(&joined[(joined_frames - retain) * self.input_channels..]);
     }
 }
 
@@ -3789,6 +3817,67 @@ mod tests {
         })
         .join()
         .expect("convolution scratch check");
+    }
+
+    #[test]
+    fn transposed_stream_matches_full_tap_scan_across_packet_boundaries() {
+        for (kernel, stride) in [(1, 1), (5, 1), (4, 2), (7, 3), (8, 8), (16, 8)] {
+            let (cin, cout) = (3, 5);
+            let weight: Vec<_> = (0..cin * cout * kernel)
+                .map(|i| ((i % 17) as f32 - 8.0) / 7.0)
+                .collect();
+            let columns = column_layout(&weight, cin, cout, kernel);
+            let bias = [0.07, 0.21, -0.5, 0.0, 0.6];
+            for offsets in [Some(bias.as_slice()), None] {
+                let mut stream = CausalTransposeConvStream::new(cin, cout, kernel, stride);
+                let mut output = vec![f32::NAN; 17];
+                let mut seen = 0;
+                for frames in [0, 1, 3, 0, 1, 7] {
+                    let input: Vec<_> = (seen * cin..(seen + frames) * cin)
+                        .map(|i| (i as f32 - 11.0) / 19.0)
+                        .collect();
+                    let mut joined = stream.history.clone();
+                    let first = joined.len() / cin;
+                    joined.extend_from_slice(&input);
+                    let width = cout * kernel;
+                    let mut projected = vec![0.0; (first + frames) * width];
+                    f32ref::linear_with_accumulation(
+                        &joined,
+                        &columns,
+                        None,
+                        first + frames,
+                        cin,
+                        width,
+                        if f32ref::canonical_norm_requested() {
+                            f32ref::F32LinearAccumulation::Scalar
+                        } else {
+                            f32ref::F32LinearAccumulation::AccelerateRowInvariant
+                        },
+                        &mut projected,
+                    );
+                    let mut expected = Vec::new();
+                    for sample in first * stride..(first + frames) * stride {
+                        for ch in 0..cout {
+                            let mut sum = 0.0;
+                            for tap in 0..kernel {
+                                if let Some(i) = sample.checked_sub(tap)
+                                    && i.is_multiple_of(stride)
+                                {
+                                    sum += projected[(i / stride) * width + ch * kernel + tap];
+                                }
+                            }
+                            expected.push(offsets.map_or(sum, |b| sum + b[ch]).to_bits());
+                        }
+                    }
+                    stream.push(&input, frames, &weight, offsets, &mut output);
+                    assert_eq!(
+                        output.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        expected
+                    );
+                    seen += frames;
+                }
+            }
+        }
     }
 
     #[test]
