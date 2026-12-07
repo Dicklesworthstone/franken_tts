@@ -104,7 +104,11 @@ pub(crate) fn tap_hash_u32(values: &[u32]) -> u64 {
 /// FNV-1a over the little-endian bit patterns of a slice — identical bits, identical hash, on
 /// every target.
 pub(crate) fn tap_hash_f32(values: &[f32]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    extend_f32_hash(0xcbf2_9ce4_8422_2325, values)
+}
+
+/// Continue an existing tap over the next contiguous group of rows.
+pub(crate) fn extend_f32_hash(mut hash: u64, values: &[f32]) -> u64 {
     for value in values {
         for byte in value.to_bits().to_le_bytes() {
             hash ^= u64::from(byte);

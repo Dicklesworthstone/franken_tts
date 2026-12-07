@@ -1209,61 +1209,63 @@ impl<'a> QwenGenerator<'a> {
     ) -> Result<Vec<HiddenState>, EngineError> {
         checkpoint()?;
         let embed_width = self.text.embed_width;
-        let mut embedded = Vec::with_capacity(ids.len() * embed_width);
-        for &id in ids {
-            checkpoint()?;
-            if let Ok(slot) = self.text.gathered.binary_search(&id) {
-                embedded.extend_from_slice(
-                    &self.text.table[slot * embed_width..(slot + 1) * embed_width],
-                );
-                continue;
-            }
-            // Rows gathered after construction (continuation appends) live in the overlay.
-            let Ok(slot) = self.overlay_ids.binary_search(&id) else {
-                return Err(EngineError::Generation(GenerationError::new(format!(
-                    "text token {id} was not gathered into the compact embedding table; the \
-                     utterance id set must cover every id the prompt can reach, or a cold-row \
-                     source must be attached for continuation appends"
-                ))));
-            };
-            embedded.extend_from_slice(
-                &self.overlay_rows[slot * embed_width..(slot + 1) * embed_width],
-            );
-        }
-        // Prefill sub-stage taps (frankentts-p16p): bisecting seam B above the layer loop.
-        // Emitted symmetrically because this crate is compiled into both engines; keys
-        // g= gathered rows, p= projected rows, h= hidden handed to run_prefill.
-        if taps_active() {
-            tap_emit(&format!(
-                "ftts-tapP rows={} g={:016x}",
-                ids.len(),
-                tap_hash_f32(&embedded),
-            ));
-        }
-
         let hidden = self.talker_config.hidden_size;
-        let intermediate = self.text.fc1_bias.len();
-        let mut projected = vec![0.0_f32; ids.len() * hidden];
-        if !ids.is_empty() {
+        let block_rows = ids.len().min(talker::TEXT_PROJECTION_BLOCK_ROWS);
+        let mut embedded = Vec::with_capacity(block_rows * embed_width);
+        let mut projected = vec![0.0; block_rows * hidden];
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut taps = talker::TextProjectionTaps::enabled();
+        let mut gathered_hash = tap_hash_f32(&[]);
+        for block in ids.chunks(talker::TEXT_PROJECTION_BLOCK_ROWS) {
+            embedded.clear();
+            for &id in block {
+                checkpoint()?;
+                let row = if let Ok(slot) = self.text.gathered.binary_search(&id) {
+                    &self.text.table[slot * embed_width..(slot + 1) * embed_width]
+                } else if let Ok(slot) = self.overlay_ids.binary_search(&id) {
+                    // Continuation appends can fetch additional cold rows.
+                    &self.overlay_rows[slot * embed_width..(slot + 1) * embed_width]
+                } else {
+                    return Err(EngineError::Generation(GenerationError::new(format!(
+                        "text token {id} was not gathered into the compact embedding table; the \
+                         utterance id set must cover every id the prompt can reach, or a cold-row \
+                         source must be attached for continuation appends"
+                    ))));
+                };
+                embedded.extend_from_slice(row);
+            }
+            if taps.is_some() {
+                gathered_hash = crate::taps::extend_f32_hash(gathered_hash, &embedded);
+            }
+            let out = &mut projected[..block.len() * hidden];
             talker::project_text_rows_with_checkpoint(
                 &embedded,
-                ids.len(),
+                block.len(),
                 embed_width,
-                intermediate,
+                self.text.fc1_bias.len(),
                 hidden,
                 self.text.fc1_weight,
                 self.text.fc1_bias,
                 self.text.fc2_weight,
                 self.text.fc2_bias,
-                &mut projected,
+                out,
+                taps.as_mut(),
                 checkpoint,
             )?;
+            rows.extend(out.chunks_exact(hidden).map(<[f32]>::to_vec));
         }
-        if taps_active() {
-            tap_emit(&format!("ftts-tapP p={:016x}", tap_hash_f32(&projected)));
+        if let Some(taps) = taps {
+            tap_emit(&format!(
+                "ftts-tapP rows={} g={gathered_hash:016x}",
+                ids.len()
+            ));
+            if !ids.is_empty() {
+                taps.emit();
+            }
+            tap_emit(&format!("ftts-tapP p={:016x}", taps.fc2));
         }
         checkpoint()?;
-        Ok(projected.chunks(hidden).map(<[f32]>::to_vec).collect())
+        Ok(rows)
     }
     /// Begins an utterance from an externally assembled prefill.
     ///
@@ -5317,6 +5319,53 @@ mod tests {
             sampling_mode: SamplingMode::CanonicalGreedy,
             seed: 7,
         })
+    }
+
+    #[test]
+    fn text_projection_preserves_mixed_gathered_and_appended_ids_across_blocks() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let mut generator = shared_batch_generator(
+            &weights,
+            &layers,
+            &residual,
+            &heads,
+            &route,
+            7,
+            SamplingMode::Production,
+        );
+        generator.overlay_ids = vec![4];
+        generator.overlay_rows = vec![0.44; generator.text.embed_width];
+        let ids: Vec<u32> = (0..talker::TEXT_PROJECTION_BLOCK_ROWS * 2 + 3)
+            .map(|i| (i % 5) as u32)
+            .collect();
+        let expected: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                generator
+                    .project_text_ids(std::slice::from_ref(id))
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(generator.project_text_ids(&ids).unwrap(), expected);
+        let mut invalid = ids;
+        invalid.push(5);
+        assert!(
+            generator
+                .project_text_ids(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("text token 5")
+        );
     }
 
     #[test]

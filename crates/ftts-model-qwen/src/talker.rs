@@ -1589,6 +1589,7 @@ pub fn project_text_rows(
     fc2_bias: &[f32],
     output: &mut [f32],
 ) {
+    let mut taps = TextProjectionTaps::enabled();
     project_text_rows_with_checkpoint(
         input,
         rows,
@@ -1600,9 +1601,41 @@ pub fn project_text_rows(
         fc2_weight,
         fc2_bias,
         output,
+        taps.as_mut(),
         &|| Ok::<(), std::convert::Infallible>(()),
     )
-    .unwrap_or_else(|never| match never {})
+    .unwrap_or_else(|never| match never {});
+    if let Some(taps) = taps {
+        taps.emit();
+    }
+}
+
+// 64 * 1024 retains team dispatch for the production second projection.
+pub(crate) const TEXT_PROJECTION_BLOCK_ROWS: usize = 64;
+
+pub(crate) struct TextProjectionTaps {
+    fc1: u64,
+    silu: u64,
+    pub(crate) fc2: u64,
+}
+
+impl TextProjectionTaps {
+    pub(crate) fn enabled() -> Option<Self> {
+        crate::taps::taps_active().then(|| {
+            let start = crate::taps::tap_hash_f32(&[]);
+            Self {
+                fc1: start,
+                silu: start,
+                fc2: start,
+            }
+        })
+    }
+
+    pub(crate) fn emit(&self) {
+        crate::taps::tap_emit(&format!("ftts-tapX fc1={:016x}", self.fc1));
+        crate::taps::tap_emit(&format!("ftts-tapX silu={:016x}", self.silu));
+        crate::taps::tap_emit(&format!("ftts-tapX fc2={:016x}", self.fc2));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1617,6 +1650,7 @@ pub(crate) fn project_text_rows_with_checkpoint<E>(
     fc2_weight: &[f32],
     fc2_bias: &[f32],
     output: &mut [f32],
+    mut taps: Option<&mut TextProjectionTaps>,
     checkpoint: &dyn Fn() -> Result<(), E>,
 ) -> Result<(), E> {
     checkpoint()?;
@@ -1643,13 +1677,11 @@ pub(crate) fn project_text_rows_with_checkpoint<E>(
         "text projection output shape"
     );
 
-    let mut activated = vec![0.0f32; rows * intermediate_width];
-    // Preserve existing team dispatch for the production 1024-wide second
-    // projection (64 * 1024 reaches its parallelism threshold).
-    const ROWS_PER_CHECKPOINT: usize = 64;
-    for start in (0..rows).step_by(ROWS_PER_CHECKPOINT) {
+    let mut scratch = vec![0.0f32; rows.min(TEXT_PROJECTION_BLOCK_ROWS) * intermediate_width];
+    for start in (0..rows).step_by(TEXT_PROJECTION_BLOCK_ROWS) {
         checkpoint()?;
-        let end = (start + ROWS_PER_CHECKPOINT).min(rows);
+        let end = (start + TEXT_PROJECTION_BLOCK_ROWS).min(rows);
+        let activated = &mut scratch[..(end - start) * intermediate_width];
         f32ref::linear(
             &input[start * input_width..end * input_width],
             fc1_weight,
@@ -1657,41 +1689,30 @@ pub(crate) fn project_text_rows_with_checkpoint<E>(
             end - start,
             input_width,
             intermediate_width,
-            &mut activated[start * intermediate_width..end * intermediate_width],
+            activated,
         );
-    }
-    if crate::taps::taps_active() {
-        crate::taps::tap_emit(&format!(
-            "ftts-tapX fc1={:016x}",
-            crate::taps::tap_hash_f32(&activated),
-        ));
-    }
-    checkpoint()?;
-    f32ref::silu_in_place(&mut activated);
-    if crate::taps::taps_active() {
-        crate::taps::tap_emit(&format!(
-            "ftts-tapX silu={:016x}",
-            crate::taps::tap_hash_f32(&activated),
-        ));
-    }
-    for start in (0..rows).step_by(ROWS_PER_CHECKPOINT) {
+        if let Some(taps) = taps.as_deref_mut() {
+            taps.fc1 = crate::taps::extend_f32_hash(taps.fc1, activated);
+        }
         checkpoint()?;
-        let end = (start + ROWS_PER_CHECKPOINT).min(rows);
+        f32ref::silu_in_place(activated);
+        if let Some(taps) = taps.as_deref_mut() {
+            taps.silu = crate::taps::extend_f32_hash(taps.silu, activated);
+        }
+        checkpoint()?;
+        let out = &mut output[start * output_width..end * output_width];
         f32ref::linear(
-            &activated[start * intermediate_width..end * intermediate_width],
+            activated,
             fc2_weight,
             Some(fc2_bias),
             end - start,
             intermediate_width,
             output_width,
-            &mut output[start * output_width..end * output_width],
+            out,
         );
-    }
-    if crate::taps::taps_active() {
-        crate::taps::tap_emit(&format!(
-            "ftts-tapX fc2={:016x}",
-            crate::taps::tap_hash_f32(output),
-        ));
+        if let Some(taps) = taps.as_deref_mut() {
+            taps.fc2 = crate::taps::extend_f32_hash(taps.fc2, out);
+        }
     }
     checkpoint()
 }
@@ -1757,6 +1778,7 @@ mod tests {
                 intermediate_width,
                 &mut activated,
             );
+            let fc1_hash = crate::taps::tap_hash_f32(&activated);
             f32ref::silu_in_place(&mut activated);
             let mut expected = vec![0.0; rows * output_width];
             f32ref::linear(
@@ -1769,6 +1791,12 @@ mod tests {
                 &mut expected,
             );
             let mut actual = vec![0.0; expected.len()];
+            let start = crate::taps::tap_hash_f32(&[]);
+            let mut taps = TextProjectionTaps {
+                fc1: start,
+                silu: start,
+                fc2: start,
+            };
             project_text_rows_with_checkpoint(
                 &input,
                 rows,
@@ -1780,9 +1808,13 @@ mod tests {
                 &fc2,
                 &bias2,
                 &mut actual,
+                Some(&mut taps),
                 &|| Ok::<(), ()>(()),
             )
             .unwrap();
+            assert_eq!(taps.fc1, fc1_hash);
+            assert_eq!(taps.silu, crate::taps::tap_hash_f32(&activated));
+            assert_eq!(taps.fc2, crate::taps::tap_hash_f32(&expected));
             assert_eq!(
                 actual
                     .iter()
@@ -1814,6 +1846,7 @@ mod tests {
             &[0.25; 63],
             &[0.2; 9],
             &mut output,
+            None,
             &|| {
                 let next = calls.get() + 1;
                 calls.set(next);
