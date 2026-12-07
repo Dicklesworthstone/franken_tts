@@ -12,7 +12,11 @@ fn positions(sample_rate: u32, fps: u32, frame: usize, width: usize) -> impl Fn(
 }
 
 pub(crate) fn sample_range(
-    sample_count: usize, sample_rate: u32, fps: u32, frame: usize, width: usize,
+    sample_count: usize,
+    sample_rate: u32,
+    fps: u32,
+    frame: usize,
+    width: usize,
 ) -> std::ops::Range<usize> {
     let position = positions(sample_rate, fps, frame, width);
     let first = position(0).floor() as usize;
@@ -37,13 +41,32 @@ pub fn draw(
     center_y: usize,
     half_height: f64,
 ) {
-    draw_window(rgb, width, height, samples, 0, sample_rate, fps, frame_index, center_y, half_height);
+    draw_window(
+        rgb,
+        width,
+        height,
+        samples,
+        0,
+        sample_rate,
+        fps,
+        frame_index,
+        center_y,
+        half_height,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_window(
-    rgb: &mut [u8], width: usize, height: usize, samples: &[f32], offset: usize,
-    sample_rate: u32, fps: u32, frame_index: usize, center_y: usize, half_height: f64,
+    rgb: &mut [u8],
+    width: usize,
+    height: usize,
+    samples: &[f32],
+    offset: usize,
+    sample_rate: u32,
+    fps: u32,
+    frame_index: usize,
+    center_y: usize,
+    half_height: f64,
 ) {
     let position_at = positions(sample_rate, fps, frame_index, width);
     let opacity = 0.6f32;
@@ -85,13 +108,28 @@ mod tests {
     fn windowed_waveforms_match_full_pcm_golden_pixels_at_fractional_frame_boundaries() {
         let pcm: Vec<f32> = (0..84).map(|i| ((i * 5 % 19) - 9) as f32 / 16.0).collect();
         // FNV-1a over RGB24 for the original full-source waveform on a grey canvas.
-        let expected = [0xd3f3_b14d_5879_ea65_u64, 0x02da_09f3_b53d_ed67, 0xa98e_07fe_2abd_b8b9];
+        let expected = [
+            0xd3f3_b14d_5879_ea65_u64,
+            0x02da_09f3_b53d_ed67,
+            0xa98e_07fe_2abd_b8b9,
+        ];
         for (frame, golden) in expected.into_iter().enumerate() {
             let range = sample_range(pcm.len(), 1001, 30, frame, 31);
             let mut full = vec![47; 31 * 29 * 3];
             let mut windowed = full.clone();
             draw(&mut full, 31, 29, &pcm, 1001, 30, frame, 14, 10.0);
-            draw_window(&mut windowed, 31, 29, &pcm[range.clone()], range.start, 1001, 30, frame, 14, 10.0);
+            draw_window(
+                &mut windowed,
+                31,
+                29,
+                &pcm[range.clone()],
+                range.start,
+                1001,
+                30,
+                frame,
+                14,
+                10.0,
+            );
             assert_eq!(windowed, full);
             let hash = full.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
                 (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)

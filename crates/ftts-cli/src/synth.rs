@@ -1168,7 +1168,9 @@ impl DecodeStaging {
         };
         for _ in 0..64 {
             let path = parent.join(format!(
-                "ftts-decode-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+                "ftts-decode-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match builder.create(&path) {
                 Ok(()) => return Ok(Self(path)),
@@ -1231,8 +1233,11 @@ pub(crate) fn decode_reference_audio_any_with_checkpoint(
         return decode_reference_audio_with_checkpoint(path, checkpoint);
     }
 
-    let owned_dir = DecodeStaging::create()
-        .map_err(|error| FttsError::Generic(format!("cannot create reference staging directory: {error}")))?;
+    let owned_dir = DecodeStaging::create().map_err(|error| {
+        FttsError::Generic(format!(
+            "cannot create reference staging directory: {error}"
+        ))
+    })?;
     let staging = owned_dir.0.join("reference.wav");
     let attempts: &[(&str, Vec<&std::ffi::OsStr>)] = &[
         // Both decoders are told to resample to the speaker encoder's pinned 24 kHz mono here
@@ -1283,7 +1288,8 @@ pub(crate) fn decode_reference_audio_any_with_checkpoint(
         let status = await_decoder(child, tool, checkpoint)?;
         if !status.success() {
             return Err(FttsError::Input(format!(
-                "{tool} failed decoding reference audio {} (exit {status})", path.display()
+                "{tool} failed decoding reference audio {} (exit {status})",
+                path.display()
             )));
         }
         return decode_reference_audio_with_checkpoint(&staging, checkpoint);
@@ -5422,7 +5428,10 @@ mod tests {
     #[test]
     fn stalled_reference_decoder_is_stopped_on_cancellation_and_deadline() {
         for expired in [false, true] {
-            let child = std::process::Command::new("sleep").arg("10").spawn().unwrap();
+            let child = std::process::Command::new("sleep")
+                .arg("10")
+                .spawn()
+                .unwrap();
             #[cfg(target_os = "linux")]
             let process = PathBuf::from(format!("/proc/{}", child.id()));
             let polls = std::cell::Cell::new(0);
@@ -5437,12 +5446,18 @@ mod tests {
                 } else {
                     Err(FttsError::Cancelled("cancelled enrollment".into()))
                 }
-            }).unwrap_err();
-            assert!(matches!((expired, error),
-                (true, FttsError::BudgetTimeout(_)) | (false, FttsError::Cancelled(_))));
+            })
+            .unwrap_err();
+            assert!(matches!(
+                (expired, error),
+                (true, FttsError::BudgetTimeout(_)) | (false, FttsError::Cancelled(_))
+            ));
             assert!(started.elapsed() < Duration::from_secs(5));
             #[cfg(target_os = "linux")]
-            assert!(!process.exists(), "direct child must be reaped before returning");
+            assert!(
+                !process.exists(),
+                "direct child must be reaped before returning"
+            );
         }
     }
 
@@ -5456,7 +5471,10 @@ mod tests {
         fs::write(other.0.join("reference.wav"), b"other request").unwrap();
         drop(first);
         assert!(!dir.exists());
-        assert_eq!(fs::read(other.0.join("reference.wav")).unwrap(), b"other request");
+        assert_eq!(
+            fs::read(other.0.join("reference.wav")).unwrap(),
+            b"other request"
+        );
     }
 
     #[test]
@@ -5464,7 +5482,11 @@ mod tests {
         let staging = DecodeStaging::create().unwrap();
         let path = staging.0.join("reference.wav");
         let pcm = vec![0.25; 96_000];
-        fs::write(&path, ftts_core::audio::encode_reference_wav(&pcm, 48_000).unwrap()).unwrap();
+        fs::write(
+            &path,
+            ftts_core::audio::encode_reference_wav(&pcm, 48_000).unwrap(),
+        )
+        .unwrap();
         let polls = std::cell::Cell::new(0);
         let decoded = decode_reference_audio_any_with_checkpoint(&path, &|| {
             polls.set(polls.get() + 1);
@@ -5500,7 +5522,8 @@ mod tests {
         let pcm: Vec<f32> = (0..4_096)
             .map(|n| (n as f32 * 0.017).sin() * 0.4 + (n as f32 * 0.31).sin() * 0.05)
             .collect();
-        let out = resample_to_speaker_rate(pcm.clone(), SPEAKER_SAMPLE_RATE_HZ, &|| Ok(())).unwrap();
+        let out =
+            resample_to_speaker_rate(pcm.clone(), SPEAKER_SAMPLE_RATE_HZ, &|| Ok(())).unwrap();
         assert_eq!(out.len(), pcm.len());
         for (index, (a, b)) in out.iter().zip(pcm.iter()).enumerate() {
             assert!(

@@ -10,7 +10,10 @@ pub(crate) struct ReferenceSource<'a> {
     checkpoint: &'a dyn Fn() -> Result<(), FttsError>,
 }
 
-fn digest_file(path: &Path, checkpoint: &dyn Fn() -> Result<(), FttsError>) -> Result<String, FttsError> {
+fn digest_file(
+    path: &Path,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<String, FttsError> {
     checkpoint()?;
     let metadata = std::fs::metadata(path).map_err(|error| {
         FttsError::Input(format!(
@@ -74,7 +77,8 @@ mod tests {
         use std::cell::Cell;
 
         let path = std::env::temp_dir().join(format!(
-            "ftts-reference-hash-checkpoints-{}", std::process::id()
+            "ftts-reference-hash-checkpoints-{}",
+            std::process::id()
         ));
         let bytes = vec![0x5a; (3 << 20) + 7];
         std::fs::write(&path, &bytes).unwrap();
@@ -106,13 +110,19 @@ mod tests {
         expired.set(true);
         stop.set(Some(4));
         polls.set(0);
-        assert!(matches!(captured.verify_unchanged(), Err(FttsError::BudgetTimeout(_))));
+        assert!(matches!(
+            captured.verify_unchanged(),
+            Err(FttsError::BudgetTimeout(_))
+        ));
         assert_eq!(polls.get(), 4);
         stop.set(None);
         captured.verify_unchanged().unwrap();
 
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(captured.verified_digest(), Err(FttsError::Input(_))));
+        assert!(matches!(
+            captured.verified_digest(),
+            Err(FttsError::Input(_))
+        ));
     }
 
     #[test]

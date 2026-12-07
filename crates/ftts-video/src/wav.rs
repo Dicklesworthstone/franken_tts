@@ -44,9 +44,8 @@ impl Format {
             }
             let extension_size = u16::from_le_bytes([fmt[16], fmt[17]]);
             let valid_bits = u16::from_le_bytes([fmt[18], fmt[19]]);
-            const SUBFORMAT_TAIL: [u8; 14] = [
-                0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
-            ];
+            const SUBFORMAT_TAIL: [u8; 14] =
+                [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
             if extension_size < 22
                 || size < 18 + u64::from(extension_size)
                 || valid_bits == 0
@@ -68,9 +67,11 @@ impl Format {
             (1, 24) => Encoding::S24,
             (1, 32) => Encoding::S32,
             (3, 32) => Encoding::Float,
-            _ => return Err(format!(
-                "unsupported WAV encoding (format tag {tag}, {bits}-bit); supply uncompressed PCM s16/s24/s32 or IEEE f32"
-            )),
+            _ => {
+                return Err(format!(
+                    "unsupported WAV encoding (format tag {tag}, {bits}-bit); supply uncompressed PCM s16/s24/s32 or IEEE f32"
+                ));
+            }
         };
         Ok(Self {
             encoding,
@@ -173,7 +174,13 @@ impl<R: Read + Seek> WavReader<R> {
         if sample_count == 0 {
             return Err("WAV contains no audio samples".into());
         }
-        Ok(Self { source, format, data_start, sample_count, encoded: Vec::new() })
+        Ok(Self {
+            source,
+            format,
+            data_start,
+            sample_count,
+            encoded: Vec::new(),
+        })
     }
 
     #[must_use]
@@ -200,11 +207,15 @@ impl<R: Read + Seek> WavReader<R> {
         }
         let frame_bytes = self.format.frame_bytes();
         let offset = self.data_start + range.start as u64 * frame_bytes as u64;
-        self.source.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        self.source
+            .seek(SeekFrom::Start(offset))
+            .map_err(io_error)?;
         let block_frames = (64 * 1024 / frame_bytes).max(1);
         for block in dest.chunks_mut(block_frames) {
             self.encoded.resize(block.len() * frame_bytes, 0);
-            self.source.read_exact(&mut self.encoded).map_err(io_error)?;
+            self.source
+                .read_exact(&mut self.encoded)
+                .map_err(io_error)?;
             for (out, frame) in block.iter_mut().zip(self.encoded.chunks_exact(frame_bytes)) {
                 if self.format.channels == 1 {
                     *out = self.format.decode_sample(frame)?;
@@ -246,7 +257,10 @@ pub fn decode(data: &[u8]) -> Result<MonoAudio, String> {
     let sample_rate = reader.sample_rate();
     let mut samples = vec![0.0; reader.sample_count()];
     reader.read_window(0..samples.len(), &mut samples)?;
-    Ok(MonoAudio { sample_rate, samples })
+    Ok(MonoAudio {
+        sample_rate,
+        samples,
+    })
 }
 
 #[cfg(test)]
@@ -439,13 +453,19 @@ mod tests {
         junk.extend_from_slice(&100_001u32.to_le_bytes());
         junk.resize(junk.len() + 100_002, 0); // odd payload plus RIFF padding
         bytes.splice(12..12, junk);
-        let counted = Counted { inner: Cursor::new(bytes), bytes_read: 0, largest_read: 0 };
+        let counted = Counted {
+            inner: Cursor::new(bytes),
+            bytes_read: 0,
+            largest_read: 0,
+        };
         let mut reader = WavReader::new(counted).expect("seekable WAV");
         assert_eq!(reader.sample_count(), frame_count);
         assert!(reader.source.bytes_read < 100);
         let header_bytes = reader.source.bytes_read;
         let mut pair = [0.0; 2];
-        reader.read_window(frame_count - 2..frame_count, &mut pair).unwrap();
+        reader
+            .read_window(frame_count - 2..frame_count, &mut pair)
+            .unwrap();
         assert_eq!(pair, [0.0, -0.25]);
         assert_eq!(reader.source.bytes_read, header_bytes + 12);
         let mut all = vec![0.0; frame_count];
@@ -453,8 +473,14 @@ mod tests {
         assert_eq!(&all[frame_count - 2..], &pair);
         assert!(reader.source.largest_read <= 64 * 1024);
         assert!(reader.read_window(0..3, &mut pair).is_err());
-        assert!(reader.read_window(frame_count - 1..frame_count + 1, &mut pair).is_err());
-        reader.read_window(frame_count..frame_count, &mut []).unwrap();
+        assert!(
+            reader
+                .read_window(frame_count - 1..frame_count + 1, &mut pair)
+                .is_err()
+        );
+        reader
+            .read_window(frame_count..frame_count, &mut [])
+            .unwrap();
     }
 
     #[test]
@@ -463,6 +489,11 @@ mod tests {
         pcm.extend_from_slice(&f32::NAN.to_le_bytes());
         let mut reader = WavReader::new(Cursor::new(wav(3, 1, 24_000, 32, &pcm))).unwrap();
         reader.read_window(0..1, &mut [0.0]).unwrap();
-        assert!(reader.validate_float_samples().unwrap_err().contains("non-finite"));
+        assert!(
+            reader
+                .validate_float_samples()
+                .unwrap_err()
+                .contains("non-finite")
+        );
     }
 }

@@ -4101,19 +4101,36 @@ mod tests {
         };
         let layers = [layer; 2];
         let weights = CodecPreTransformerWeights {
-            input_proj: &identity, input_proj_bias: &[0.0; 2], layers: &layers,
-            final_norm: &[1.0; 2], output_proj: &identity, output_proj_bias: &[0.0; 2],
+            input_proj: &identity,
+            input_proj_bias: &[0.0; 2],
+            layers: &layers,
+            final_norm: &[1.0; 2],
+            output_proj: &identity,
+            output_proj_bias: &[0.0; 2],
         };
         let mut caches = [CodecKvCache::new(config), CodecKvCache::new(config)];
         let mut checks = 0;
         let interrupted = forward_codec_pre_transformer_checked(
-            config, &weights, 0, &[1.0, -2.0], 1, &mut caches, &mut [0.0; 2],
+            config,
+            &weights,
+            0,
+            &[1.0, -2.0],
+            1,
+            &mut caches,
+            &mut [0.0; 2],
             &mut || {
                 checks += 1;
-                if checks == 2 { Err(ftts_core::EngineError::Cancelled) } else { Ok(()) }
+                if checks == 2 {
+                    Err(ftts_core::EngineError::Cancelled)
+                } else {
+                    Ok(())
+                }
             },
         );
-        assert!(matches!(interrupted, Err(ftts_core::EngineError::Cancelled)));
+        assert!(matches!(
+            interrupted,
+            Err(ftts_core::EngineError::Cancelled)
+        ));
         assert_eq!(caches[0].len(), 1);
         assert_eq!(caches[1].len(), 0);
     }

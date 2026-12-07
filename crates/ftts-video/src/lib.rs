@@ -13,6 +13,8 @@
 //! franken_manim's Scribe builds on), and the native-output-or-typed-refusal
 //! encoder boundary mirrors franken_manim's ffmpeg protocol.
 
+#![cfg_attr(windows, feature(windows_by_handle))]
+
 pub mod encode;
 pub mod kenburns;
 pub mod overlay;
@@ -24,7 +26,7 @@ pub mod yuv;
 
 use std::fs;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The illustration from the repository README, compiled in as QOI.
 const ILLUSTRATION_QOI: &[u8] = include_bytes!("../assets/illustration.qoi");
@@ -156,14 +158,25 @@ impl WindowedFrameRenderer {
         if frame >= self.total_frames {
             return Err("frame index past the end of the clip".into());
         }
-        Ok(waveform::sample_range(self.sample_count, self.sample_rate, FPS, frame, WIDTH))
+        Ok(waveform::sample_range(
+            self.sample_count,
+            self.sample_rate,
+            FPS,
+            frame,
+            WIDTH,
+        ))
     }
 
     /// Draw RGB24 from the samples at exactly [`Self::frame_window`].
     ///
     /// # Errors
     /// Rejects invalid frames, sample counts or buffer lengths before drawing.
-    pub fn render_window(&self, frame: usize, samples: &[f32], rgb: &mut [u8]) -> Result<(), String> {
+    pub fn render_window(
+        &self,
+        frame: usize,
+        samples: &[f32],
+        rgb: &mut [u8],
+    ) -> Result<(), String> {
         let range = self.frame_window(frame)?;
         if samples.len() != range.len() {
             return Err("incorrect PCM window length for video frame".into());
@@ -179,7 +192,13 @@ impl WindowedFrameRenderer {
     ///
     /// # Errors
     /// Rejects an invalid frame, sample count, stride, or output length.
-    pub fn render_window_bgra(&self, frame: usize, samples: &[f32], bgra: &mut [u8], stride: usize) -> Result<(), String> {
+    pub fn render_window_bgra(
+        &self,
+        frame: usize,
+        samples: &[f32],
+        bgra: &mut [u8],
+        stride: usize,
+    ) -> Result<(), String> {
         if stride < WIDTH * 4 || stride.checked_mul(HEIGHT).is_none_or(|n| n > bgra.len()) {
             return Err("incorrect BGRA output geometry for video frame".into());
         }
@@ -193,13 +212,34 @@ impl WindowedFrameRenderer {
         let camera = kenburns::Camera::new(&self.background);
         camera.render(frame, self.total_frames, WIDTH, HEIGHT, rgb);
         composite_overlay(rgb, &self.overlay);
-        waveform::draw_window(rgb, WIDTH, HEIGHT, samples, offset, self.sample_rate, FPS, frame, 885, 135.0);
+        waveform::draw_window(
+            rgb,
+            WIDTH,
+            HEIGHT,
+            samples,
+            offset,
+            self.sample_rate,
+            FPS,
+            frame,
+            885,
+            135.0,
+        );
     }
 }
 
 fn rgb_to_bgra(rgb: &[u8], bgra: &mut [u8], stride: usize) {
-    for (source_row, target_row) in rgb.as_chunks::<{ WIDTH * 3 }>().0.iter().zip(bgra.chunks_mut(stride)) {
-        for (source, target) in source_row.as_chunks::<3>().0.iter().zip(target_row.as_chunks_mut::<4>().0.iter_mut()) {
+    for (source_row, target_row) in rgb
+        .as_chunks::<{ WIDTH * 3 }>()
+        .0
+        .iter()
+        .zip(bgra.chunks_mut(stride))
+    {
+        for (source, target) in source_row
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(target_row.as_chunks_mut::<4>().0.iter_mut())
+        {
             *target = [source[2], source[1], source[0], 255];
         }
     }
@@ -231,6 +271,10 @@ pub fn render(
 
     if paths_share_file(request.audio, request.output) {
         return Err("video output would overwrite its source audio".into());
+    }
+    let wav_sibling = request.output.with_extension("wav");
+    if !is_mp4 {
+        check_separate_destinations(request.output, &wav_sibling)?;
     }
     let file = fs::File::open(request.audio)
         .map_err(|error| format!("cannot read audio {}: {error}", request.audio.display()))?;
@@ -297,7 +341,7 @@ pub fn render(
         Sink::Encoder(encoder) => encoder.finish()?,
         Sink::Y4m(file) => {
             drop(file);
-            let wav_sibling = request.output.with_extension("wav");
+            check_separate_destinations(request.output, &wav_sibling)?;
             if !paths_share_file(request.audio, &wav_sibling) {
                 fs::copy(request.audio, &wav_sibling).map_err(|error| {
                     format!("cannot place audio at {}: {error}", wav_sibling.display())
@@ -308,8 +352,19 @@ pub fn render(
     Ok(())
 }
 
-// A file-backed source must remain readable throughout rendering. Also recognize hard
-// links on Unix so copying the WAV beside a Y4M cannot truncate the input through an alias.
+fn check_separate_destinations(video: &Path, wav: &Path) -> Result<(), String> {
+    if paths_share_file(video, wav) {
+        return Err(format!(
+            "video output and WAV companion refer to the same file: {} and {}",
+            video.display(),
+            wav.display()
+        ));
+    }
+    Ok(())
+}
+
+// Existing destinations may be hard links. A dangling companion symlink can also
+// acquire the video's identity only after it is created.
 fn paths_share_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -318,7 +373,46 @@ fn paths_share_file(a: &Path, b: &Path) -> bool {
             return a.dev() == b.dev() && a.ino() == b.ino();
         }
     }
-    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let identity = |path: &Path| {
+            let metadata = fs::metadata(path).ok()?;
+            Some((metadata.volume_serial_number()?, metadata.file_index()?))
+        };
+        if let (Some(a), Some(b)) = (identity(a), identity(b))
+            && a.1 != 0
+            && b.1 != 0
+        {
+            return a == b;
+        }
+    }
+    matches!((destination_path(a), destination_path(b)), (Some(a), Some(b)) if a == b)
+}
+
+// Canonicalize the existing parent even when its final file does not exist.
+// Follow dangling final symlinks relative to their own directory. canonicalize
+// rejects symlink loops; only a missing target needs this additional traversal.
+fn destination_path(path: &Path) -> Option<PathBuf> {
+    let mut target = path.to_owned();
+    loop {
+        match fs::canonicalize(&target) {
+            Ok(resolved) => return Some(resolved),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        match fs::read_link(&target) {
+            Ok(next) => target = parent.join(next),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(fs::canonicalize(parent).ok()?.join(target.file_name()?));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Composite the premultiplied-free (straight alpha) overlay onto RGB24.

@@ -56,7 +56,11 @@ fn file_backed_y4m_and_sibling_match_the_whole_recording_renderer() {
     fs::write(&audio, &bytes).unwrap();
     let mut frames = Vec::new();
     render(
-        &VideoRequest { audio: &audio, output: &output, voice_label: "Narrator" },
+        &VideoRequest {
+            audio: &audio,
+            output: &output,
+            voice_label: "Narrator",
+        },
         &mut |p| frames.push((p.frame, p.total_frames)),
     )
     .unwrap();
@@ -81,7 +85,7 @@ fn file_backed_y4m_and_sibling_match_the_whole_recording_renderer() {
     assert!(actual == expected, "encoded frame bytes changed");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_video_destination_linked_to_the_source_cannot_truncate_it() {
     let dir = RecordingDir::new();
@@ -91,10 +95,93 @@ fn a_video_destination_linked_to_the_source_cannot_truncate_it() {
     fs::write(&audio, &bytes).unwrap();
     fs::hard_link(&audio, &output).unwrap();
     let error = render(
-        &VideoRequest { audio: &audio, output: &output, voice_label: "Narrator" },
+        &VideoRequest {
+            audio: &audio,
+            output: &output,
+            voice_label: "Narrator",
+        },
         &mut |_| panic!("source alias should be refused before rendering"),
     )
     .unwrap_err();
     assert!(error.contains("overwrite"));
     assert_eq!(fs::read(audio).unwrap(), bytes);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn video_and_wav_destinations_must_not_be_hardlinks_to_each_other() {
+    let dir = RecordingDir::new();
+    let input = dir.0.join("input.wav");
+    let video = dir.0.join("clip.y4m");
+    let sibling = video.with_extension("wav");
+    let wav = recording();
+    fs::write(&input, &wav).unwrap();
+    fs::write(&video, b"previous export").unwrap();
+    fs::hard_link(&video, &sibling).unwrap();
+
+    let mut frames = 0;
+    let result = render(
+        &VideoRequest {
+            audio: &input,
+            output: &video,
+            voice_label: "Narrator",
+        },
+        &mut |_| frames += 1,
+    );
+    assert!(
+        result.is_err(),
+        "overwrote a rendered video with its WAV sibling"
+    );
+    assert_eq!(frames, 0);
+    assert_eq!(fs::read(video).unwrap(), b"previous export");
+    assert_eq!(fs::read(sibling).unwrap(), b"previous export");
+    assert_eq!(fs::read(input).unwrap(), wav);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_wav_sibling_pointing_at_the_planned_video_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let dir = RecordingDir::new();
+    let input = dir.0.join("input.wav");
+    let video = dir.0.join("clip.y4m");
+    let sibling = video.with_extension("wav");
+    fs::write(&input, recording()).unwrap();
+    symlink("clip.y4m", &sibling).unwrap();
+    let result = render(
+        &VideoRequest {
+            audio: &input,
+            output: &video,
+            voice_label: "Narrator",
+        },
+        &mut |_| panic!("alias must be refused before rendering"),
+    );
+    assert!(result.is_err());
+    assert!(!video.exists());
+    assert!(sibling.is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wav_sibling_that_becomes_a_video_alias_during_render_is_not_copied() {
+    let dir = RecordingDir::new();
+    let input = dir.0.join("input.wav");
+    let video = dir.0.join("clip.y4m");
+    let sibling = video.with_extension("wav");
+    fs::write(&input, recording()).unwrap();
+    let result = render(
+        &VideoRequest {
+            audio: &input,
+            output: &video,
+            voice_label: "Narrator",
+        },
+        &mut |progress| {
+            if progress.frame == 1 {
+                fs::hard_link(&video, &sibling).unwrap();
+            }
+        },
+    );
+    assert!(result.is_err());
+    assert!(fs::read(video).unwrap().starts_with(b"YUV4MPEG2"));
 }

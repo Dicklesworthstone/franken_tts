@@ -2520,18 +2520,31 @@ pub unsafe extern "C" fn ftts_video_open(
             return std::ptr::null_mut();
         }
         // SAFETY: caller supplies a readable label and len valid floats.
-        let (label, samples) = unsafe { (CStr::from_ptr(voice_label), std::slice::from_raw_parts(pcm, len)) };
+        let (label, samples) = unsafe {
+            (
+                CStr::from_ptr(voice_label),
+                std::slice::from_raw_parts(pcm, len),
+            )
+        };
         open_video(len, sample_rate, label, Some(samples))
     })
 }
 
-fn open_video(len: usize, rate: u32, label: &CStr, samples: Option<&[f32]>) -> *mut FttsVideoRenderer {
+fn open_video(
+    len: usize,
+    rate: u32,
+    label: &CStr,
+    samples: Option<&[f32]>,
+) -> *mut FttsVideoRenderer {
     let Ok(label) = label.to_str() else {
         set_error("voice label is not UTF-8");
         return std::ptr::null_mut();
     };
     match ftts_video::WindowedFrameRenderer::new(len, rate, label) {
-        Ok(inner) => Box::into_raw(Box::new(FttsVideoRenderer { inner, samples: samples.map(<[f32]>::to_vec) })),
+        Ok(inner) => Box::into_raw(Box::new(FttsVideoRenderer {
+            inner,
+            samples: samples.map(<[f32]>::to_vec),
+        })),
         Err(error) => {
             set_error(error);
             std::ptr::null_mut()
@@ -2546,7 +2559,9 @@ fn open_video(len: usize, rate: u32, label: &CStr, samples: Option<&[f32]>) -> *
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftts_video_open_windowed(
-    sample_count: usize, sample_rate: u32, voice_label: *const c_char,
+    sample_count: usize,
+    sample_rate: u32,
+    voice_label: *const c_char,
 ) -> *mut FttsVideoRenderer {
     guarded(std::ptr::null_mut(), || {
         if voice_label.is_null() {
@@ -2554,7 +2569,12 @@ pub unsafe extern "C" fn ftts_video_open_windowed(
             return std::ptr::null_mut();
         }
         // SAFETY: caller supplies a NUL-terminated label, borrowed only here.
-        open_video(sample_count, sample_rate, unsafe { CStr::from_ptr(voice_label) }, None)
+        open_video(
+            sample_count,
+            sample_rate,
+            unsafe { CStr::from_ptr(voice_label) },
+            None,
+        )
     })
 }
 
@@ -2566,7 +2586,10 @@ pub unsafe extern "C" fn ftts_video_open_windowed(
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftts_video_frame_window(
-    renderer: *const FttsVideoRenderer, frame: usize, offset: *mut usize, count: *mut usize,
+    renderer: *const FttsVideoRenderer,
+    frame: usize,
+    offset: *mut usize,
+    count: *mut usize,
 ) -> i32 {
     guarded(1, || {
         if renderer.is_null() || offset.is_null() || count.is_null() || offset == count {
@@ -2576,10 +2599,16 @@ pub unsafe extern "C" fn ftts_video_frame_window(
         // SAFETY: live immutable renderer and caller-owned outputs, per the contract.
         match unsafe { &*renderer }.inner.frame_window(frame) {
             Ok(range) => {
-                unsafe { offset.write(range.start); count.write(range.len()); }
+                unsafe {
+                    offset.write(range.start);
+                    count.write(range.len());
+                }
                 0
             }
-            Err(error) => { set_error(error); 1 }
+            Err(error) => {
+                set_error(error);
+                1
+            }
         }
     })
 }
@@ -2624,7 +2653,10 @@ pub unsafe extern "C" fn ftts_video_render_frame(
         // SAFETY: per the contract above.
         #[allow(unsafe_code)]
         let (renderer, rgb) = unsafe { (&*renderer, std::slice::from_raw_parts_mut(out, bytes)) };
-        video_status(owned_video_window(renderer, frame).and_then(|samples| renderer.inner.render_window(frame, samples, rgb)))
+        video_status(
+            owned_video_window(renderer, frame)
+                .and_then(|samples| renderer.inner.render_window(frame, samples, rgb)),
+        )
     })
 }
 
@@ -2649,24 +2681,37 @@ pub unsafe extern "C" fn ftts_video_render_frame_bgra(
             set_error("null pointer to ftts_video_render_frame_bgra");
             return 1;
         }
-        let Some(buffer_len) = bgra_len(stride) else { return 1; };
+        let Some(buffer_len) = bgra_len(stride) else {
+            return 1;
+        };
         // SAFETY: per the contract above.
         #[allow(unsafe_code)]
         let (renderer, bgra) =
             unsafe { (&*renderer, std::slice::from_raw_parts_mut(out, buffer_len)) };
-        video_status(owned_video_window(renderer, frame).and_then(|samples| renderer.inner.render_window_bgra(frame, samples, bgra, stride)))
+        video_status(owned_video_window(renderer, frame).and_then(|samples| {
+            renderer
+                .inner
+                .render_window_bgra(frame, samples, bgra, stride)
+        }))
     })
 }
 
 fn owned_video_window(renderer: &FttsVideoRenderer, frame: usize) -> Result<&[f32], String> {
     let range = renderer.inner.frame_window(frame)?;
-    renderer.samples.as_ref().map(|samples| &samples[range]).ok_or_else(|| "video frame requires a caller-supplied PCM window".into())
+    renderer
+        .samples
+        .as_ref()
+        .map(|samples| &samples[range])
+        .ok_or_else(|| "video frame requires a caller-supplied PCM window".into())
 }
 
 fn video_status(result: Result<(), String>) -> i32 {
     match result {
         Ok(()) => 0,
-        Err(error) => { set_error(error); 1 }
+        Err(error) => {
+            set_error(error);
+            1
+        }
     }
 }
 
@@ -2675,8 +2720,12 @@ fn bgra_len(stride: usize) -> Option<usize> {
         set_error("stride narrower than a BGRA row");
         return None;
     }
-    let len = stride.checked_mul(ftts_video::HEIGHT).filter(|&len| len <= isize::MAX as usize);
-    if len.is_none() { set_error("BGRA buffer size overflow"); }
+    let len = stride
+        .checked_mul(ftts_video::HEIGHT)
+        .filter(|&len| len <= isize::MAX as usize);
+    if len.is_none() {
+        set_error("BGRA buffer size overflow");
+    }
     len
 }
 
@@ -2689,29 +2738,46 @@ fn bgra_len(stride: usize) -> Option<usize> {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftts_video_render_window_bgra(
-    renderer: *const FttsVideoRenderer, frame: usize, pcm: *const f32, len: usize,
-    out: *mut u8, stride: usize,
+    renderer: *const FttsVideoRenderer,
+    frame: usize,
+    pcm: *const f32,
+    len: usize,
+    out: *mut u8,
+    stride: usize,
 ) -> i32 {
     guarded(1, || {
         if renderer.is_null() || (len != 0 && pcm.is_null()) || out.is_null() {
             set_error("invalid pointers for windowed video rendering");
             return 1;
         }
-        let Some(buffer_len) = bgra_len(stride) else { return 1; };
+        let Some(buffer_len) = bgra_len(stride) else {
+            return 1;
+        };
         // SAFETY: live immutable renderer per the contract.
         let renderer = unsafe { &*renderer };
         let required = match renderer.inner.frame_window(frame) {
             Ok(range) => range.len(),
-            Err(error) => { set_error(error); return 1; }
+            Err(error) => {
+                set_error(error);
+                return 1;
+            }
         };
         if len != required || len > isize::MAX as usize / size_of::<f32>() {
             set_error("incorrect PCM window length for video frame");
             return 1;
         }
         // SAFETY: validated lengths; caller owns disjoint, correctly sized buffers.
-        let samples = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(pcm, len) } };
+        let samples = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(pcm, len) }
+        };
         let bgra = unsafe { std::slice::from_raw_parts_mut(out, buffer_len) };
-        video_status(renderer.inner.render_window_bgra(frame, samples, bgra, stride))
+        video_status(
+            renderer
+                .inner
+                .render_window_bgra(frame, samples, bgra, stride),
+        )
     })
 }
 
@@ -4270,7 +4336,9 @@ mod tests {
 
     #[test]
     fn windowed_video_abi_matches_owned_frames_and_refuses_short_windows() {
-        let pcm: Vec<f32> = (0..1601).map(|i| ((i * 5 % 19) - 9) as f32 / 16.0).collect();
+        let pcm: Vec<f32> = (0..1601)
+            .map(|i| ((i * 5 % 19) - 9) as f32 / 16.0)
+            .collect();
         let label = CString::new("window").unwrap();
         let stride = ftts_video::WIDTH * 4 + 8;
         let owned = ftts_video::FrameRenderer::new(pcm.clone(), 24_000, "window").unwrap();
@@ -4283,19 +4351,54 @@ mod tests {
             let mut actual = expected.clone();
             for frame in [1, 2] {
                 let (mut offset, mut count) = (0, 0);
-                assert_eq!(ftts_video_frame_window(handle, frame, &raw mut offset, &raw mut count), 0);
+                assert_eq!(
+                    ftts_video_frame_window(handle, frame, &raw mut offset, &raw mut count),
+                    0
+                );
                 let window = &pcm[offset..offset + count];
                 assert_eq!(count, if frame == 1 { 801 } else { 1 });
-                assert_eq!(ftts_video_render_window_bgra(handle, frame, window.as_ptr(), count - 1, actual.as_mut_ptr(), stride), 1);
-                assert!(actual == expected, "a short window must not touch the target");
+                assert_eq!(
+                    ftts_video_render_window_bgra(
+                        handle,
+                        frame,
+                        window.as_ptr(),
+                        count - 1,
+                        actual.as_mut_ptr(),
+                        stride
+                    ),
+                    1
+                );
+                assert!(
+                    actual == expected,
+                    "a short window must not touch the target"
+                );
                 owned.render_into_bgra(frame, &mut expected, stride);
-                assert_eq!(ftts_video_render_window_bgra(handle, frame, window.as_ptr(), count, actual.as_mut_ptr(), stride), 0);
-                assert!(actual == expected, "owned and windowed BGRA (including padding) must match");
+                assert_eq!(
+                    ftts_video_render_window_bgra(
+                        handle,
+                        frame,
+                        window.as_ptr(),
+                        count,
+                        actual.as_mut_ptr(),
+                        stride
+                    ),
+                    0
+                );
+                assert!(
+                    actual == expected,
+                    "owned and windowed BGRA (including padding) must match"
+                );
             }
             let (mut offset, mut count) = (7, 11);
-            assert_eq!(ftts_video_frame_window(handle, 3, &raw mut offset, &raw mut count), 1);
+            assert_eq!(
+                ftts_video_frame_window(handle, 3, &raw mut offset, &raw mut count),
+                1
+            );
             assert_eq!((offset, count), (7, 11));
-            assert_eq!(ftts_video_render_frame_bgra(handle, 1, actual.as_mut_ptr(), stride), 1);
+            assert_eq!(
+                ftts_video_render_frame_bgra(handle, 1, actual.as_mut_ptr(), stride),
+                1
+            );
             ftts_video_close(handle);
         }
     }

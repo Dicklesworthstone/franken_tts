@@ -162,7 +162,9 @@ mod tests {
         let result = ranked_with_checkpoint(&pcm, &|| {
             polls.set(polls.get() + 1);
             if polls.get() == 4 {
-                Err(crate::FttsError::BudgetTimeout("out of enrollment time".into()))
+                Err(crate::FttsError::BudgetTimeout(
+                    "out of enrollment time".into(),
+                ))
             } else {
                 Ok(())
             }

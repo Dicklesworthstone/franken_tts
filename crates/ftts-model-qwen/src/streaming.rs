@@ -490,16 +490,32 @@ mod tests {
             assert!(matches!(stopped, Err(EngineError::Cancelled)));
             assert_eq!(checks.get(), 3);
             assert!(pcm.is_empty());
-            assert!(decoder.decode_packet(&codes, frames, &mut pcm, &|| Ok(())).is_err());
+            assert!(
+                decoder
+                    .decode_packet(&codes, frames, &mut pcm, &|| Ok(()))
+                    .is_err()
+            );
 
             let mut expected = Vec::new();
-            codec.stream_push(&mut codec.stream_state(), &vec![0; codes.len()], frames, &mut expected).unwrap();
+            codec
+                .stream_push(
+                    &mut codec.stream_state(),
+                    &vec![0; codes.len()],
+                    frames,
+                    &mut expected,
+                )
+                .unwrap();
             decoder.begin_utterance(&|| Ok(())).unwrap();
-            decoder.decode_packet(&codes, frames, &mut pcm, &|| Ok(())).unwrap();
+            decoder
+                .decode_packet(&codes, frames, &mut pcm, &|| Ok(()))
+                .unwrap();
             assert_eq!(pcm.len(), expected.len());
-            assert!(pcm.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(
+                pcm.iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
             decoder.end_utterance();
         }
     }
-
 }

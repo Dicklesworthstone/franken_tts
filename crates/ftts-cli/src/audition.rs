@@ -270,7 +270,10 @@ struct HeldOutRecording {
 }
 
 impl HeldOutRecording {
-    fn read(path: &Path, checkpoint: &dyn Fn() -> Result<(), FttsError>) -> Result<Self, FttsError> {
+    fn read(
+        path: &Path,
+        checkpoint: &dyn Fn() -> Result<(), FttsError>,
+    ) -> Result<Self, FttsError> {
         let (digest, pcm) = read_verified_audio(path, checkpoint)?;
         let request = ftts_core::EnrollmentRequest {
             pcm,
@@ -1193,13 +1196,21 @@ fn check_cancelled(state: &CancelState) -> Result<(), FttsError> {
     }
 }
 
-fn read_verified_audio(path: &Path, checkpoint: &dyn Fn() -> Result<(), FttsError>) -> Result<(String, Vec<f32>), FttsError> {
-    let source = crate::reference_source::ReferenceSource::capture_with_checkpoint(path, checkpoint)?;
+fn read_verified_audio(
+    path: &Path,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<(String, Vec<f32>), FttsError> {
+    let source =
+        crate::reference_source::ReferenceSource::capture_with_checkpoint(path, checkpoint)?;
     let pcm = synth::decode_reference_audio_with_checkpoint(path, checkpoint)?;
     Ok((source.verified_digest()?, pcm))
 }
 
-fn read_source(path: &Path, source_id: usize, checkpoint: &dyn Fn() -> Result<(), FttsError>) -> Result<(AuditionSource, Vec<f32>), FttsError> {
+fn read_source(
+    path: &Path,
+    source_id: usize,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<(AuditionSource, Vec<f32>), FttsError> {
     let (source_hash, pcm) = read_verified_audio(path, checkpoint)?;
     Ok((
         AuditionSource {
@@ -1231,7 +1242,8 @@ fn preflight_quality_sources(
         let budget = EnrollmentBudget::new(limit, cancellation);
         budget.checkpoint()?;
         let checkpoint = || budget.checkpoint();
-        let captured = crate::reference_source::ReferenceSource::capture_with_checkpoint(path, &checkpoint);
+        let captured =
+            crate::reference_source::ReferenceSource::capture_with_checkpoint(path, &checkpoint);
         budget.checkpoint()?;
         let captured = captured?;
         let decoded = synth::decode_reference_audio_with_checkpoint(path, &checkpoint);
@@ -2969,11 +2981,14 @@ mod tests {
         let error = read_verified_audio(&path, &|| {
             polls.set(polls.get() + 1);
             if polls.get() > hash_polls {
-                Err(FttsError::BudgetTimeout("cancel before format probe".into()))
+                Err(FttsError::BudgetTimeout(
+                    "cancel before format probe".into(),
+                ))
             } else {
                 Ok(())
             }
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert!(matches!(error, FttsError::BudgetTimeout(_)));
         fs::remove_file(path).unwrap();
         fs::remove_dir(directory).unwrap();
