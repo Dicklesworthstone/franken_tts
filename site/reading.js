@@ -41,27 +41,44 @@ export function readingSections(text) {
 
 export async function readSections({
   text, signal, synthesize, onProgress, split = true, playWhileGenerating = false, onAudio = () => {},
-  streamPackets = playWhileGenerating, onInterrupted = () => {},
+  streamPackets = playWhileGenerating, onInterrupted = () => {}, resumeFrom = null,
   createContext = () => new AudioContext(),
 }) {
   const sections = split ? readingSections(text) : [text];
   signal.throwIfAborted();
+  // Only whole sections can be reused. A failed section may already have sent
+  // playable packets, but its model state cannot be continued after a restart.
+  if (resumeFrom && (!split || resumeFrom.text !== text ||
+      !Number.isInteger(resumeFrom.sections) || resumeFrom.sections < 1 ||
+      resumeFrom.sections >= sections.length || !(resumeFrom.prefix instanceof Float32Array) ||
+      !resumeFrom.prefix.length || resumeFrom.prefix.length > SPEECH_SAMPLE_LIMIT)) {
+    throw new Error("This saved reading does not match the requested sections.");
+  }
+  const firstSection = resumeFrom?.sections ?? 0;
+  const prefixLength = resumeFrom?.prefix.length ?? 0;
   let context;
   let live = true;
   let scheduled = false;
-  let playedSamples = 0;
+  let playedSamples = prefixLength;
   const sources = [];
   let nextStart = 0;
-  const chunks = [];
-  let total = 0;
-  let elapsedMs = 0;
-  let completedSections = 0;
+  const chunks = resumeFrom ? [resumeFrom.prefix] : [];
+  let total = prefixLength;
+  let elapsedMs = resumeFrom?.elapsedMs ?? 0;
+  let completedSections = firstSection;
+  let completedSamples = prefixLength;
   let accepting = true;
   function recording(interrupted) {
+    const pcm = joinSpeech(chunks, total);
     return {
-      pcm: joinSpeech(chunks, total), sampleRate: SAMPLE_RATE, elapsedMs,
+      pcm, sampleRate: SAMPLE_RATE, elapsedMs,
+      // The download includes the partial section. The retry view shares its
+      // buffer and ends exactly at the last confirmed section boundary.
+      resumeFrom: interrupted && split && completedSections > 0 && completedSections < sections.length
+        ? { text, sections: completedSections, prefix: new Float32Array(pcm, 0, completedSamples), elapsedMs }
+        : null,
       played: playedSamples === total,
-      resumeSample: scheduled && playedSamples < total ? playedSamples : null,
+      resumeSample: (scheduled || prefixLength > 0) && playedSamples < total ? playedSamples : null,
       interrupted, completedSections, totalSections: sections.length,
     };
   }
@@ -86,7 +103,10 @@ export async function readSections({
     total += pcm.length;
     // A finished section counts when its validated PCM arrives, even if Stop
     // interrupts playback or scheduling of the buffer we have already received.
-    if (completesSection) completedSections++;
+    if (completesSection) {
+      completedSections++;
+      completedSamples = total;
+    }
     onAudio(total / SAMPLE_RATE);
     signal.throwIfAborted();
     // Collection stays live even when playback is deferred. A failed current
@@ -156,7 +176,8 @@ export async function readSections({
       live = false;
     }
     signal.addEventListener("abort", releasePlayback, { once: true });
-    for (const [index, section] of sections.entries()) {
+    for (let index = firstSection; index < sections.length; index++) {
+      const section = sections[index];
       signal.throwIfAborted();
       onProgress(index, sections.length);
       const firstPacket = chunks.length;
@@ -180,6 +201,7 @@ export async function readSections({
       } else {
         if (total === firstSample) throw new Error("The speech stream ended without a complete recording.");
         completedSections++;
+        completedSamples = total;
         if (split && !playWhileGenerating) {
           if (context?.state !== "running") live = false;
           if (live) {
@@ -202,7 +224,7 @@ export async function readSections({
     // Keep complete, validated packets already received, including a partial
     // current section. Recovery is a separate notification: cancellation and
     // synthesis failure still reject with the original error, never success.
-    if (total) {
+    if (total > prefixLength) {
       try { await onInterrupted(recording(true), error); } catch { /* Preserve the original failure if recovery also fails. */ }
     }
     throw error;

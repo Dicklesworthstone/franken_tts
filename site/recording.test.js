@@ -453,7 +453,7 @@ function element() {
 
 function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
-    "speak", "playWhileGenerating", "record", "cloneRecording", "importVoice", "loadModel", "cancelModelLoad", "clearCache", "consentYes",
+    "speak", "resumeReading", "playWhileGenerating", "record", "cloneRecording", "importVoice", "loadModel", "cancelModelLoad", "clearCache", "consentYes",
     "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent", "consentNo",
     "voice", "saveVoice", "savedVoices", "renameSavedVoice", "deleteSavedVoice",
   ].map((key) => [key, element()]));

@@ -188,8 +188,10 @@ stay available to replay or download as WAV or MP3, including the unfinished sec
 Recovery also works with normal playback: you do not need to enable live playback,
 and complete speech still plays only when it is ready. The status shows the
 retained duration and completed section count, and marks the recording as interrupted;
-playback resumes only when you press Play. This recovers audio in the current tab, not
-synthesis progress after a reload.
+playback resumes only when you press Play. After at least one section finishes,
+**Resume previous reading** picks up at the first unfinished section using the original
+text, voice, language and seed. It keeps the completed audio and replaces the partial
+section when the retry succeeds. Closing or reloading the tab clears this progress.
 
 The playground also imports portable **`.ftvoice` packs**, including transcript-backed
 QUALITY voices created with native enrollment:

@@ -63,6 +63,7 @@ const ui = Object.fromEntries(
     "seed",
     "speak",
     "stop-synthesis",
+    "resume-reading",
     "synth-status",
     "synth-bar",
     "player",
@@ -90,6 +91,7 @@ let modelLoading = false;
 let modelLoadCancelled = false;
 let resumeModelLoad = null;
 let cacheClearing = false;
+let unfinishedReading = null;
 let recordingState = "idle";
 const voiceLibrary = createVoiceLibrary();
 let voiceLibraryReady = false;
@@ -104,6 +106,9 @@ function engineOccupied() {
 function updateEngineControls() {
   const occupied = engineOccupied();
   ui.speak.disabled = !engineReady || occupied;
+  ui.resumeReading.classList.toggle("hidden", !unfinishedReading || engineBusy);
+  ui.resumeReading.disabled = !engineReady || occupied;
+  if (unfinishedReading) ui.resumeReading.textContent = `Resume previous reading at section ${unfinishedReading.from.sections + 1}`;
   ui.playWhileGenerating.disabled = !engineReady || !engineStreaming || occupied;
   ui.record.disabled = recordingState === "recording" ? false : !engineReady || occupied;
   ui.cloneRecording.disabled = !engineReady || occupied;
@@ -1405,15 +1410,21 @@ async function downloadAndLoadModel() {
   }
 }
 
-ui.speak.addEventListener("click", async () => {
+ui.speak.addEventListener("click", () => synthesizeReading());
+ui.resumeReading.addEventListener("click", () => {
+  if (unfinishedReading) return synthesizeReading(unfinishedReading);
+});
+
+async function synthesizeReading(retry = null) {
   if (!engineReady || engineOccupied()) return;
   clearError();
+  if (!retry) unfinishedReading = null;
   engineBusy = true;
   updateEngineControls();
   ui.stopSynthesis.classList.remove("hidden");
   ui.synthBar.style.width = "10%";
   const startedAt = performance.now();
-  const reading = ui.readSections.checked;
+  const reading = Boolean(retry) || ui.readSections.checked;
   const streaming = engineStreaming;
   const livePlayback = streaming && ui.playWhileGenerating.checked;
   let generatedSeconds = 0;
@@ -1473,44 +1484,43 @@ ui.speak.addEventListener("click", async () => {
       ui.player.load();
       const resumeAt = result.resumeSample / sampleRate;
       ui.player.currentTime = resumeAt;
-      ui.synthStatus.textContent += ` · Playback interrupted. Press Play to continue at ${resumeAt.toFixed(1)}s.`;
+      ui.synthStatus.textContent += ` · ${retry ? "Reading resumed." : "Playback interrupted."} Press Play to continue at ${resumeAt.toFixed(1)}s.`;
     } else if (!result.played) ui.player.play().catch(() => {});
   }
   try {
-    const payload = {
+    const payload = retry?.payload ?? {
       text: ui.text.value,
       seed: Number.parseInt(ui.seed.value, 10) || 0,
       language: requireSynthesisLanguage(ui.language.value, supportedLanguages),
     };
-    if (ui.voice.value === "__cloned__" && clonedVector) {
-      payload.voiceVector = clonedVector;
-      payload.voicePack = clonedPack;
-    } else {
-      payload.voiceName = ui.voice.value;
+    if (!retry) {
+      if (ui.voice.value === "__cloned__" && clonedVector) {
+        payload.voiceVector = clonedVector;
+        payload.voicePack = clonedPack;
+      } else {
+        payload.voiceName = ui.voice.value;
+      }
+      if (Number.isFinite(globalThis.__fttsPacketFrames)) payload.packetFrames = globalThis.__fttsPacketFrames;
+      if (globalThis.__fttsDebugTaps) payload.debugTaps = true;
+      if (globalThis.__fttsCanonicalNorm) payload.canonicalNorm = true;
+      if (payload.text.length > ui.text.maxLength) throw new Error(`This mode accepts up to ${ui.text.maxLength} characters.`);
     }
-    // Sweepable without a rebuild, for the harness. Unset means the engine's own default.
-    if (Number.isFinite(globalThis.__fttsPacketFrames)) {
-      payload.packetFrames = globalThis.__fttsPacketFrames;
-    }
-    // DISC-006 seam taps (frankentts-p16p): the harness flips this on for cross-target diffs.
-    if (globalThis.__fttsDebugTaps) {
-      payload.debugTaps = true;
-    }
-    // Canonical RMSNorm (frankentts-p16p): the harness flips this on for cross-target diffs.
-    if (globalThis.__fttsCanonicalNorm) {
-      payload.canonicalNorm = true;
-    }
-    if (payload.text.length > ui.text.maxLength) throw new Error(`This mode accepts up to ${ui.text.maxLength} characters.`);
     const result = reading || streaming
       ? await readSections({
           text: payload.text,
           split: reading,
+          resumeFrom: retry?.from,
           playWhileGenerating: livePlayback,
           streamPackets: streaming,
           signal: readingController.signal,
           synthesize: (text, onPacket) => call("synthesize", { ...payload, text }, [], onPacket),
           onAudio: (seconds) => { generatedSeconds = seconds; },
-          onInterrupted: (recording, error) => publishRecording(recording, payload.language, error),
+          onInterrupted: (recording, error) => {
+            if (retry && recording.completedSections === retry.from.sections &&
+                recording.pcm.byteLength <= retry.from.prefix.buffer.byteLength) return;
+            unfinishedReading = recording.resumeFrom ? { payload, from: recording.resumeFrom, totalSections: recording.totalSections } : null;
+            publishRecording(recording, payload.language, error);
+          },
           onProgress: (done, total) => {
             if (done === total) clearInterval(ticker);
             ui.synthStatus.textContent = done === total ? "Finishing playback…" : reading
@@ -1520,8 +1530,13 @@ ui.speak.addEventListener("click", async () => {
           },
         })
       : await call("synthesize", payload);
+    unfinishedReading = null;
     publishRecording(result, payload.language);
   } catch (error) {
+    if (retry && unfinishedReading === retry) {
+      ui.synthStatus.textContent = `The previous recording is still available. Section ${retry.from.sections + 1} is ready to retry.`;
+      ui.synthBar.style.width = `${100 * retry.from.sections / retry.totalSections}%`;
+    }
     if (error.name !== "AbortError") showError(error);
   } finally {
     ui.stopSynthesis.classList.add("hidden");
@@ -1530,7 +1545,7 @@ ui.speak.addEventListener("click", async () => {
     engineBusy = false;
     updateEngineControls();
   }
-});
+}
 
 // The enrollment script, verbatim from the README: the "Please call Stella" elicitation
 // paragraph (the phonetically densest part) plus the Rainbow Passage's opening for flowing

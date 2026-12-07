@@ -276,7 +276,7 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
   const end = app.indexOf("// The enrollment script", start);
   assert.ok(start >= 0 && end > start);
   const ui = {};
-  for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
+  for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = {
       style: {}, classList: { add: noop, remove: noop },
@@ -303,7 +303,7 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["french"], wavObjectUrl = () => "blob:final",
       pcmToWavBlob = (s) => [...s];
-    let readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` + app.slice(start, end));
+    let unfinishedReading = null, readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` + app.slice(start, end));
   run(ui, (args) => readSections({ ...args, createContext: () => audio.context }), async (type, payload) => {
     requests.push({ type, ...payload });
     ui.voice.value = "aria";
@@ -337,7 +337,7 @@ test("default single-utterance playback waits for complete audio even when the e
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
   const ui = {};
-  for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
+  for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = {
       style: {}, classList: { add: noop, remove: noop }, checked: false,
@@ -360,7 +360,7 @@ test("default single-utterance playback waits for complete audio even when the e
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["english"], wavObjectUrl = () => "blob:final",
       pcmToWavBlob = (s) => [...s];
-    let readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob, clonedVector;` + app.slice(start, end));
+    let unfinishedReading = null, readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob, clonedVector;` + app.slice(start, end));
   run(ui, async (type, payload, transfer, emit) => {
     assert.equal(type, "synthesize");
     assert.equal(payload.text, "One whole utterance.");
@@ -412,7 +412,7 @@ test("the page cues a partly played reading at the unheard tail and waits for an
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
   const ui = {};
-  for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
+  for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener: (type, fn) => { ui[id][type] = fn; } };
   }
@@ -426,7 +426,7 @@ test("the page cues a partly played reading at the unheard tail and waits for an
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
       requireSynthesisLanguage = () => "english", supportedLanguages = ["english"], wavObjectUrl = () => "blob:final",
       setWavBlob = noop, pcmToWavBlob = noop;
-    let readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` + app.slice(start, end));
+    let unfinishedReading = null, readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` + app.slice(start, end));
   const result = { pcm: new Float32Array(48000).buffer, sampleRate: 24000, elapsedMs: 4,
     played: false, resumeSample: 30000 };
   run(ui, async () => result, noop, assert.fail, {});
@@ -603,7 +603,7 @@ for (const outcome of ["stop", "error", "no-audio", "default-stop", "default-err
     const start = app.indexOf('ui.speak.addEventListener("click"');
     const end = app.indexOf("// The enrollment script", start);
     const ui = {};
-    for (const id of ["speak", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
+    for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
       "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
       const hidden = new Set(["hidden"]);
       ui[id] = {
@@ -628,7 +628,7 @@ for (const outcome of ["stop", "error", "no-audio", "default-stop", "default-err
         clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
         requireSynthesisLanguage = (v) => v, supportedLanguages = ["french"], wavObjectUrl = () => "blob:recovered",
         pcmToWavBlob = (s) => [...s];
-      let readingController, engineBusy, lastSamples = Float32Array.of(-1), lastSampleRate = 48000, lastMp3Blob = "previous";`
+      let unfinishedReading = null, readingController, engineBusy, lastSamples = Float32Array.of(-1), lastSampleRate = 48000, lastMp3Blob = "previous";`
       + app.slice(start, end)
       + "\nreturn { stop: () => { readingController.abort(); return readingController.signal.reason; }, state: () => ({ lastSamples, lastSampleRate, lastMp3Blob, engineBusy }) };");
     const failure = new Error("neural inference failed");
@@ -805,4 +805,88 @@ test("an asynchronous recovery failure is handled before the original error is r
   assert.equal(settledBeforeRecovery, false, "reading must await the held recovery callback");
   assert.equal(result.error, original);
   assert.equal(recoveryFinished, true);
+});
+
+test("resuming joins completed sections to regenerated speech and replaces a partial tail exactly once", async () => {
+  const text = "One. Two. Three.";
+  const options = { text, streamPackets: true, signal: new AbortController().signal, createContext: silentPlayback, onProgress: noop };
+  let partial;
+  await assert.rejects(readSections({
+    ...options,
+    synthesize: async (section, emit) => {
+      await emit(packet(section === "One." ? 0.25 : -1));
+      if (section === "Two.") throw new Error("interrupted");
+      return { elapsedMs: 2 };
+    },
+    onInterrupted: (recording) => { partial = recording; },
+  }), /interrupted/);
+  assert.deepEqual([...new Float32Array(partial.pcm)], [0.25, -1]);
+  assert.equal(partial.resumeFrom.prefix.buffer, partial.pcm);
+  const requests = [];
+  const result = await readSections({
+    ...options, resumeFrom: partial.resumeFrom,
+    synthesize: async (section, emit) => {
+      requests.push(section);
+      await emit(packet(section === "Two." ? 0.5 : 0.75));
+      return { elapsedMs: 3 };
+    },
+  });
+  assert.deepEqual(requests, ["Two.", "Three."]);
+  assert.deepEqual([...new Float32Array(result.pcm)], [0.25, 0.5, 0.75]);
+  assert.equal(result.elapsedMs, 8);
+  assert.equal(result.completedSections, 3);
+  assert.equal(result.resumeSample, 1);
+  assert.equal(result.resumeFrom, null);
+  await assert.rejects(readSections({ ...options, text: "Other. Text.", resumeFrom: partial.resumeFrom }), /does not match/);
+});
+
+test("resume reuses the original synthesis settings, survives a failed retry and releases the checkpoint on success", async () => {
+  const ui = {};
+  for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating",
+    "player", "text", "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
+    ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener(type, fn) { this[type] = fn; } };
+  }
+  Object.assign(ui.player, { pause: noop, load: noop, play: assert.fail });
+  Object.assign(ui.text, { value: "One. Two.", maxLength: 6000 });
+  ui.language.value = "japanese";
+  ui.voice.value = "matt";
+  ui.seed.value = "23";
+  ui.readSections.checked = true;
+  const requests = [];
+  const published = [];
+  let attempt = 0;
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf('ui.speak.addEventListener("click"');
+  const end = app.indexOf("// The enrollment script", start);
+  const run = new Function("ui", "readSections", "call", "noop", "setWavBlob", "globalThis",
+    `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
+      clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop, showError = noop,
+      requireSynthesisLanguage = (v) => v, supportedLanguages = ["japanese"], wavObjectUrl = () => "blob:reading",
+      pcmToWavBlob = (s) => [...s];
+    let unfinishedReading = null, readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` +
+    app.slice(start, end) + "\nreturn () => unfinishedReading;");
+  const checkpoint = run(ui, (opts) => readSections({ ...opts, createContext: silentPlayback }), async (_type, p, _transfer, emit) => {
+    requests.push([p.text, p.language, p.seed, p.voiceName]);
+    if (p.text === "Two." && ++attempt < 3) {
+      if (attempt === 1) await emit(packet(-1, -1));
+      else await emit(packet(-1));
+      throw new Error("interrupted");
+    }
+    return packet(p.text === "One." ? 0.25 : 0.5);
+  }, noop, (samples) => published.push(samples), {});
+  await ui.speak.click();
+  const saved = checkpoint();
+  assert.equal(saved.from.sections, 1);
+  ui.text.value = "Edited.";
+  ui.voice.value = "aria";
+  ui.seed.value = "42";
+  ui.language.value = "english";
+  ui.readSections.checked = false;
+  await ui.resumeReading.click();
+  assert.equal(checkpoint(), saved);
+  assert.deepEqual(published, [[0.25, -1, -1]]);
+  await ui.resumeReading.click();
+  assert.equal(checkpoint(), null);
+  assert.deepEqual(published[1], [0.25, 0.5]);
+  assert.deepEqual(requests, ["One.", "Two.", "Two.", "Two."].map(s => [s, "japanese", 23, "matt"]));
 });
