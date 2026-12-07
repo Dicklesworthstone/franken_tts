@@ -34,6 +34,10 @@ use ftts_kernels::int8::{QuantLinearMode, QuantizedMatrix};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+// Bound projection and attention intermediates for long offline and ICL prompts.
+// One 128-row Q8 gate/up buffer at the pinned 3072-wide MLP is 3 MiB.
+const PREFILL_BLOCK_ROWS: usize = 128;
+
 /// Monotonic stage timer on native targets; zero-cost no-op on `wasm32`,
 /// where `std::time::Instant::now` traps (`time not implemented on this platform`)
 /// and browser bindings keep timing on JavaScript clocks.
@@ -1275,7 +1279,7 @@ impl<'a> QwenGenerator<'a> {
         trailing_text_hidden: Vec<HiddenState>,
     ) -> Result<(), GenerationError> {
         let hidden_size = self.talker_config.hidden_size;
-        if seq == 0 || prefill.len() != seq * hidden_size {
+        if seq == 0 || seq.checked_mul(hidden_size) != Some(prefill.len()) {
             return Err(GenerationError::new(format!(
                 "prefill must be a non-empty [seq, {hidden_size}] buffer; got {} values for seq {seq}",
                 prefill.len()
@@ -1305,14 +1309,31 @@ impl<'a> QwenGenerator<'a> {
         debug_assert!(seq > 0, "a prefill segment cannot be empty");
         let hidden_size = self.talker_config.hidden_size;
         debug_assert_eq!(hidden.len(), seq * hidden_size, "prefill segment shape");
+        let mut logits = vec![0.0_f32; PRIMARY_CODE_VOCAB_SIZE];
+        let block_width = PREFILL_BLOCK_ROWS * hidden_size;
+        let mut blocks = hidden.chunks_mut(block_width).peekable();
+        while let Some(block) = blocks.next() {
+            // Earlier blocks contribute only KV. The next block consumes its own
+            // prompt rows, so normalizing/projecting the previous output is wasted.
+            let head = blocks.peek().is_none().then_some(logits.as_mut_slice());
+            self.run_prefill_block(block, head, checkpoint)?;
+        }
+        Ok((hidden, logits))
+    }
+
+    fn run_prefill_block(
+        &mut self,
+        hidden: &mut [f32],
+        logits: Option<&mut [f32]>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        checkpoint()?;
+        let seq = hidden.len() / self.talker_config.hidden_size;
         let past = self.kv.len();
         let positions: Vec<i64> = (past as i64..(past + seq) as i64).collect();
         let (cos, sin) = talker::mrope_rows(&positions, self.talker_config.head_dim, MROPE_THETA);
         let storage = AttentionMask::causal_storage(past, seq);
         let mask = AttentionMask::Causal(&storage);
-        // A [3072] buffer selects the last-row-only head: prefill consumes only the newest
-        // position's logits, and the projected row is byte-identical to the full-head form.
-        let mut logits = vec![0.0_f32; PRIMARY_CODE_VOCAB_SIZE];
         let rotary = RotaryRows {
             cos: &cos,
             sin: &sin,
@@ -1324,26 +1345,25 @@ impl<'a> QwenGenerator<'a> {
                 &route.talker,
                 rotary,
                 mask,
-                &mut hidden,
+                hidden,
                 seq,
                 &mut self.kv,
-                &mut logits,
+                logits,
                 route.mode,
                 checkpoint,
-            )?,
+            ),
             None => talker::forward_talker_masked_with_checkpoint(
                 &self.talker_config,
                 &self.talker_weights,
                 rotary,
                 mask,
-                &mut hidden,
+                hidden,
                 seq,
                 &mut self.kv,
-                &mut logits,
+                logits,
                 checkpoint,
-            )?,
+            ),
         }
-        Ok((hidden, logits))
     }
 
     fn park_prefill(
@@ -2400,7 +2420,7 @@ impl QwenGenerator<'_> {
                 next_input,
                 1,
                 &mut self.kv,
-                &mut logits,
+                Some(&mut logits),
                 route.mode,
                 checkpoint,
             )?,
@@ -2412,7 +2432,7 @@ impl QwenGenerator<'_> {
                 next_input,
                 1,
                 &mut self.kv,
-                &mut logits,
+                Some(&mut logits),
                 checkpoint,
             )?,
         }
@@ -2985,6 +3005,60 @@ mod tests {
                 assert_eq!(actual.icl_append_budget, expected.icl_append_budget);
             }
             _ => panic!("{label}: utterance presence differs"),
+        }
+    }
+
+    #[test]
+    fn long_prefill_matches_single_pass_kv_logits_and_seeded_continuation() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let mut route = shared_batch_route(&weights);
+        for mode in [None, Some(route.mode), Some(QuantLinearMode::W8A16)] {
+            if let Some(mode) = mode {
+                std::sync::Arc::get_mut(&mut route).unwrap().mode = mode;
+            }
+            let make = || {
+                let mut generator = shared_batch_generator(
+                    &weights,
+                    &layers,
+                    &residual,
+                    &heads,
+                    &route,
+                    42,
+                    SamplingMode::Production,
+                );
+                if mode.is_none() {
+                    generator.int8 = None;
+                }
+                generator
+            };
+            let mut blocked = make();
+            let mut whole = make();
+            // An uneven final block exercises the batch-to-singleton GEMM switch.
+            let rows = PREFILL_BLOCK_ROWS * 2 + 1;
+            let prompt: Vec<f32> = (0..rows * HIDDEN)
+                .map(|i| ((i * 13 + i / 7) % 41) as f32 / 20.0 - 1.0)
+                .collect();
+            let mut reference = prompt.clone();
+            let mut logits = vec![0.0; PRIMARY_CODE_VOCAB_SIZE];
+            whole
+                .run_prefill_block(&mut reference, Some(&mut logits), &|| Ok(()))
+                .unwrap();
+            whole.park_prefill(&reference, logits, Vec::new(), rows);
+            blocked
+                .begin_with_prefill(&prompt, rows, Vec::new())
+                .unwrap();
+            assert_shared_batch_state(&blocked, &whole, "blocked prefill");
+            for _ in 0..3 {
+                assert_eq!(blocked.next_frame().unwrap(), whole.next_frame().unwrap());
+                assert_shared_batch_state(&blocked, &whole, "after blocked prefill");
+            }
         }
     }
 

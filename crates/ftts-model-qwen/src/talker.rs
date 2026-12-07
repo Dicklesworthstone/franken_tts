@@ -690,7 +690,7 @@ pub(crate) fn forward_talker_masked(
         hidden,
         seq,
         cache,
-        logits,
+        Some(logits),
         &|| Ok::<(), std::convert::Infallible>(()),
     )
     .unwrap_or_else(|never| match never {})
@@ -705,7 +705,7 @@ pub(crate) fn forward_talker_masked_with_checkpoint<E>(
     hidden: &mut [f32],
     seq: usize,
     cache: &mut TalkerKvCache,
-    logits: &mut [f32],
+    logits: Option<&mut [f32]>,
     checkpoint: &dyn Fn() -> Result<(), E>,
 ) -> Result<(), E> {
     checkpoint()?;
@@ -731,7 +731,10 @@ pub(crate) fn forward_talker_masked_with_checkpoint<E>(
         "codec head shape"
     );
     assert!(
-        logits.len() == seq * PRIMARY_CODE_VOCAB_SIZE || logits.len() == PRIMARY_CODE_VOCAB_SIZE,
+        logits
+            .as_ref()
+            .is_none_or(|out| out.len() == seq * PRIMARY_CODE_VOCAB_SIZE
+                || out.len() == PRIMARY_CODE_VOCAB_SIZE),
         "logits are [seq, 3072] for the teacher-forced full head or [3072] for last-row-only"
     );
 
@@ -754,7 +757,9 @@ pub(crate) fn forward_talker_masked_with_checkpoint<E>(
     }
 
     checkpoint()?;
-    talker_norm_and_head(config, weights, hidden, seq, logits);
+    if let Some(logits) = logits {
+        talker_norm_and_head(config, weights, hidden, seq, logits);
+    }
     checkpoint()
 }
 
@@ -1096,7 +1101,7 @@ pub(crate) fn forward_talker_q8_masked(
         hidden,
         seq,
         cache,
-        logits,
+        Some(logits),
         mode,
         &|| Ok::<(), std::convert::Infallible>(()),
     )
@@ -1113,7 +1118,7 @@ pub(crate) fn forward_talker_q8_masked_with_checkpoint<E>(
     hidden: &mut [f32],
     seq: usize,
     cache: &mut TalkerKvCache,
-    logits: &mut [f32],
+    logits: Option<&mut [f32]>,
     mode: QuantLinearMode,
     checkpoint: &dyn Fn() -> Result<(), E>,
 ) -> Result<(), E> {
@@ -1145,7 +1150,10 @@ pub(crate) fn forward_talker_q8_masked_with_checkpoint<E>(
         "codec head shape"
     );
     assert!(
-        logits.len() == seq * PRIMARY_CODE_VOCAB_SIZE || logits.len() == PRIMARY_CODE_VOCAB_SIZE,
+        logits
+            .as_ref()
+            .is_none_or(|out| out.len() == seq * PRIMARY_CODE_VOCAB_SIZE
+                || out.len() == PRIMARY_CODE_VOCAB_SIZE),
         "logits are [seq, 3072] for the teacher-forced full head or [3072] for last-row-only",
     );
     for (index, ((layer, layer_quant), layer_cache)) in weights
@@ -1171,7 +1179,9 @@ pub(crate) fn forward_talker_q8_masked_with_checkpoint<E>(
     }
 
     checkpoint()?;
-    talker_norm_and_head(config, weights, hidden, seq, logits);
+    if let Some(logits) = logits {
+        talker_norm_and_head(config, weights, hidden, seq, logits);
+    }
     checkpoint()
 }
 
