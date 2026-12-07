@@ -111,6 +111,7 @@ let activeLocalModel = null;
 let lastModelSource = null;
 let localVerification = null;
 let loadingLocal = false;
+let sharedLocalSource = false;
 let cacheClearing = false;
 let unfinishedReading = null;
 let recordingState = "idle";
@@ -842,6 +843,12 @@ async function boot() {
   const crash = reportPreviousCrash();
   clearStage();
 
+  // The sender's model is session-local. Opening the link must not substitute
+  // the standard cached artifact or allocate its worker before the user chooses.
+  if (sharedLocalSource) {
+    ui.dlStatus.textContent = "Choose the matching local model folder for this shared utterance.";
+    return;
+  }
   await initializeWorker();
   const bootWorker = worker;
 
@@ -1009,6 +1016,7 @@ async function hydrateModel(files, local = null) {
     clonedPreview = null;
   }
   lastModelSource = activeLocalModel = local;
+  sharedLocalSource = Boolean(local);
   engineThreads = loaded?.threads ?? 1;
   ui.dlBar.style.width = "100%";
   ui.dlStatus.textContent = (engineThreads > 1 ? `Model loaded - ${engineThreads} kernel threads.` : "Model loaded (single thread).") +
@@ -1949,7 +1957,7 @@ function buildShareUrl() {
   }
   const params = new URLSearchParams();
   params.set("v", "1");
-  if (activeLocalModel) params.set("model", "local");
+  if (activeLocalModel || sharedLocalSource) params.set("model", "local");
   const scriptMode = ui.readSections.checked && ui.readingFormat.value === "jsonl";
   const { matches } = scriptMode
     ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value)
@@ -2012,7 +2020,8 @@ function applySharedFragment() {
       ui.voice.value = params.get("voice");
     }
     updateVoiceCharacter();
-    ui.synthStatus.textContent = params.get("model") === "local"
+    sharedLocalSource = params.get("model") === "local";
+    ui.synthStatus.textContent = sharedLocalSource
       ? "Shared utterance loaded. Choose the same local model folder to reproduce this reading."
       : "loaded a shared utterance. Load the model, then Synthesize.";
   } catch (error) {

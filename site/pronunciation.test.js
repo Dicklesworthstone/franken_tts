@@ -40,19 +40,21 @@ test("malformed dictionaries and oversized utterances fail before model work", (
   assert.equal(preparePronunciation("zxz", "x=three", 7).text, "zthreez");
 });
 
-test("shared pronunciations reproduce speech, omit unused names, and reject malformed settings atomically", () => {
+test("shared pronunciations reproduce speech, omit unused names, and reject malformed settings atomically", async () => {
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const boot = app.slice(app.indexOf("async function boot()"), app.indexOf("/// True on devices"));
   const handlers = app.slice(app.indexOf("function base64UrlEncode("), app.indexOf('ui.clearCache.addEventListener("click"'));
   const ui = {
     voice: { value: "matt" }, text: { value: "GPU is fast.", maxLength: 600 }, language: { value: "english" },
-    seed: { value: "17" }, readSections: { checked: false }, readingFormat: { value: "text" }, pronunciationEditor: {}, synthStatus: {},
+    seed: { value: "17" }, readSections: { checked: false }, readingFormat: { value: "text" }, pronunciationEditor: {}, synthStatus: {}, dlStatus: {},
     share: { addEventListener() {} }, pronunciations: { value: "GPU=gee pee you\nprivate name=unused secret" },
   };
   const location = { origin: "https://example.test", pathname: "/playground", hash: "" };
   const errors = [];
   const api = new Function("ui", "location", "preparePronunciation", "preparePassageScript", "showError",
-    "let activeLocalModel = null; const READING_TEXT_LIMIT = 6000, normalizeSynthesisLanguage = l => l ?? 'english', updateReadingLimit = () => {}, updateVoiceCharacter = () => {};\n" +
-    handlers + "\nreturn { buildShareUrl, applySharedFragment };")(ui, location, preparePronunciation, preparePassageScript, e => errors.push(e));
+    "let activeLocalModel = null, sharedLocalSource = false; const READING_TEXT_LIMIT = 6000, normalizeSynthesisLanguage = l => l ?? 'english', updateReadingLimit = () => {}, updateVoiceCharacter = () => {};\n" +
+    handlers + boot + "\nconst reportPreviousCrash = () => null, clearStage = () => {}, initializeWorker = () => { throw Error('unexpected standard model initialization'); };" +
+    "\nreturn { buildShareUrl, applySharedFragment, boot, setLocal: model => { activeLocalModel = model; } };")(ui, location, preparePronunciation, preparePassageScript, e => errors.push(e));
   const url = new URL(api.buildShareUrl());
   assert.ok(url.hash.startsWith("#v=1&"));
   assert.equal(new URLSearchParams(url.hash.slice(1)).get("pron"), "GPU=gee pee you");
@@ -98,4 +100,17 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   api.applySharedFragment();
   assert.match(errors.at(-1), /Unsupported shared reading format/);
   assert.equal(ui.text.value, script);
+
+  api.setLocal({ name: "private-work-project.fttsq" });
+  const localLink = new URL(api.buildShareUrl());
+  assert.equal(new URLSearchParams(localLink.hash.slice(1)).get("model"), "local");
+  assert.doesNotMatch(localLink.href, /private-work-project/);
+  api.setLocal(null);
+  location.hash = localLink.hash;
+  api.applySharedFragment();
+  await api.boot();
+  assert.match(ui.dlStatus.textContent, /matching local model folder/);
+  assert.match(ui.synthStatus.textContent, /same local model/);
+  assert.equal(new URLSearchParams(new URL(api.buildShareUrl()).hash.slice(1)).get("model"), "local",
+    "forwarding before choosing files retains the local-source hint");
 });
