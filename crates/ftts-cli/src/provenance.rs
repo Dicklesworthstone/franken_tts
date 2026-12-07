@@ -54,6 +54,25 @@ impl GenerationTrace {
         self
     }
 
+    /// A mixed recording needs one source fingerprint per cast entry and the ordered
+    /// chunk assignments. Preset names and "default" are the only public labels.
+    pub(crate) fn record_cast<'a>(
+        &mut self,
+        sources: impl Iterator<Item = (&'a str, &'a Path, &'a VoiceConditioning)>,
+        assignments: impl Iterator<Item = &'a str>,
+    ) -> Result<(), FttsError> {
+        let mut voices = serde_json::Map::new();
+        for (name, path, conditioning) in sources {
+            let mut identity = voice_identity(conditioning);
+            identity["source_sha256"] = json!(hash_file(path)?);
+            voices.insert(name.into(), identity);
+        }
+        self.receipt["assets"]["voice_source_sha256"] = Value::Null;
+        self.receipt["voice"] = json!({"route": "document_cast", "voices": voices});
+        self.receipt["document"]["chunk_voices"] = json!(assignments.collect::<Vec<_>>());
+        Ok(())
+    }
+
     pub(crate) fn prepare(
         directory: &Path,
         run_id: &str,

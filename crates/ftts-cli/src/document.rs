@@ -4,6 +4,7 @@
 //! Normalization runs before partitioning so a pronunciation rule can cross a chunk boundary
 //! without being lost or applied twice. The optional SubRip sidecar records each spoken chunk.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -25,10 +26,14 @@ pub(super) enum DocumentFormat {
 struct Passage {
     text: String,
     language: Option<String>,
+    voice: Option<String>,
 }
+
+type Preset = Option<&'static str>;
 
 struct DocumentChunk {
     range: Range<usize>,
+    preset: Preset,
     language: SynthesisLanguage,
 }
 
@@ -85,7 +90,7 @@ impl Document {
             },
         };
         match format {
-            DocumentFormat::Text => document.add_passage(input, default_language, options)?,
+            DocumentFormat::Text => document.add_passage(input, default_language, None, options)?,
             DocumentFormat::Jsonl => {
                 for (index, line) in input.lines().enumerate() {
                     if line.trim().is_empty() {
@@ -109,8 +114,13 @@ impl Document {
                         .transpose()
                         .map_err(|error| FttsError::Input(format!("{location}: {error}")))?
                         .unwrap_or(default_language);
+                    let preset = row.voice.as_deref().map(|name| {
+                        PRESET_VOICES.iter().find(|(key, _, _)| *key == name)
+                            .map(|(key, _, _)| *key)
+                            .ok_or_else(|| FttsError::Input(format!("{location}: unknown passage voice {name:?}; choose a built-in preset from {}", preset_names())))
+                    }).transpose()?;
                     document
-                        .add_passage(&row.text, language, options)
+                        .add_passage(&row.text, language, preset, options)
                         .map_err(|error| error.with_detail(&location))?;
                 }
                 if document.passages == 0 {
@@ -125,6 +135,7 @@ impl Document {
         &mut self,
         input: &str,
         language: SynthesisLanguage,
+        preset: Preset,
         options: &NormalizationOptions,
     ) -> Result<(), FttsError> {
         let normalized = ftts_model_qwen::tokenizer::normalize_text_bounded(
@@ -166,6 +177,7 @@ impl Document {
             self.chunks.push(DocumentChunk {
                 range: offset + range.start..offset + range.end,
                 language,
+                preset,
             });
         }
         if self.passages == 0 {
@@ -196,21 +208,64 @@ impl Document {
         Ok(true)
     }
 
+    fn voice_counts(&self) -> BTreeMap<Preset, usize> {
+        let mut counts = BTreeMap::new();
+        for chunk in &self.chunks {
+            *counts.entry(chunk.preset).or_default() += 1;
+        }
+        counts
+    }
+
+    fn load_voices(
+        &self,
+        bundle: &synth::ModelBundle,
+        default: Option<&str>,
+    ) -> Result<BTreeMap<Preset, (PathBuf, synth::VoiceConditioning)>, FttsError> {
+        self.voice_counts()
+            .into_keys()
+            .map(|preset| {
+                let path = match preset {
+                    Some(name) => preset_voice_path(name)?,
+                    None => match default.map(PathBuf::from).or_else(|| {
+                        ["default.ftvoice", "default.spk"]
+                            .iter()
+                            .map(|name| bundle.root.join(name))
+                            .find(|path| path.is_file())
+                    }) {
+                        Some(path) => path,
+                        None => preset_voice_path(DEFAULT_PRESET_VOICE)?,
+                    },
+                };
+                let mut report = None;
+                let denoise = bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file();
+                let conditioning =
+                    synth::say_voice_conditioning(bundle, &path, denoise.then_some(&mut report))?;
+                Ok((preset, (path, conditioning)))
+            })
+            .collect()
+    }
+
     fn description(&self) -> Value {
-        let mut languages = std::collections::BTreeMap::new();
+        let mut languages = BTreeMap::new();
+        let voices: BTreeMap<_, _> = self
+            .voice_counts()
+            .into_iter()
+            .map(|(preset, count)| (preset.unwrap_or("default"), count))
+            .collect();
         for chunk in &self.chunks {
             *languages.entry(chunk.language.as_str()).or_insert(0usize) += 1;
         }
         json!({
             "format": match self.format { DocumentFormat::Text => "text", DocumentFormat::Jsonl => "jsonl" },
             "passages": self.passages,
+            "voice_chunk_counts": voices,
             "language_chunk_counts": languages,
             "chunks": self.chunks.len(),
             "chunk_characters": self.chunk_characters,
             "text_bytes": self.text.len(),
             "text_characters": self.text.chars().count(),
             "normalization": "once before segmentation",
-            "conditioning": "independent utterances; shared model and voice",
+            "conditioning": "independent utterances; shared model, voice selected per passage",
             "seed_policy": "same requested seed for each chunk",
         })
     }
@@ -293,7 +348,11 @@ pub(super) fn run(
     drop(text);
     let admission = document.preflight(&settings)?;
     let model = resolve_model(args.model.as_deref(), environment)?;
-    let voice = resolve_requested_voice(args.voice.as_deref(), environment)?;
+    let voice = if document.chunks.iter().any(|chunk| chunk.preset.is_none()) {
+        resolve_requested_voice(args.voice.as_deref(), environment)?
+    } else {
+        None
+    };
     emit_stage(run, emit, "document_prepare", "end", &mut seq)?;
 
     let mut prepared = run.event(robot::EventType::TextPrepared);
@@ -345,38 +404,33 @@ pub(super) fn run(
         checkpoint(output.cancel)?;
         emit_stage(run, emit, "load", "begin", &mut seq)?;
         let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
-        let voice_path = match voice.as_ref().map(PathBuf::from).or_else(|| {
-            ["default.ftvoice", "default.spk"]
-                .iter()
-                .map(|name| bundle.root.join(name))
-                .find(|path| path.is_file())
-        }) {
-            Some(path) => path,
-            None => materialize_preset_voice(DEFAULT_PRESET_VOICE)
-                .expect("the default voice is a built-in preset")?,
-        };
-        let mut denoise_report = None;
-        let denoise = bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file();
-        let conditioning = synth::say_voice_conditioning(
-            &bundle,
-            &voice_path,
-            denoise.then_some(&mut denoise_report),
-        )?;
+        let voices = document.load_voices(&bundle, voice.as_deref())?;
         let trace = cli
             .trace
             .as_deref()
             .map(|directory| {
-                provenance::GenerationTrace::prepare(
+                let (path, conditioning) = &voices[&document.chunks[0].preset];
+                let mut trace = provenance::GenerationTrace::prepare(
                     directory,
                     run.run_id(),
                     cli.seed,
                     &bundle,
-                    &voice_path,
-                    &conditioning,
-                )
-                .map(|trace| {
-                    trace.with_document(document.description(), settings.normalize.as_str())
-                })
+                    path,
+                    conditioning,
+                )?
+                .with_document(document.description(), settings.normalize.as_str());
+                if voices.len() > 1 {
+                    trace.record_cast(
+                        voices.iter().map(|(name, (path, voice))| {
+                            (name.unwrap_or("default"), path.as_path(), voice)
+                        }),
+                        document
+                            .chunks
+                            .iter()
+                            .map(|chunk| chunk.preset.unwrap_or("default")),
+                    )?;
+                }
+                Ok::<_, FttsError>(trace)
             })
             .transpose()?;
         checkpoint(output.cancel)?;
@@ -409,7 +463,8 @@ pub(super) fn run(
         let summary = stream_chunks(
             &document,
             output.cancel,
-            |(text, language), sink, observer, interrupted| {
+            |(text, language, preset), sink, observer, interrupted| {
+                let (_, conditioning) = &voices[&preset];
                 // Lexicon expansion already ran on the complete document. Literal spoken
                 // replacements must bypass even NFC at this already-normalized boundary.
                 let request = SynthesisRequest::new(text)
@@ -434,7 +489,7 @@ pub(super) fn run(
                             seed: cli.seed.unwrap_or(0),
                         },
                         &[],
-                        match &conditioning {
+                        match conditioning {
                             synth::VoiceConditioning::Icl {
                                 transcript,
                                 codec_codes,
@@ -468,7 +523,7 @@ pub(super) fn run(
                     loaded,
                     engine,
                     &request,
-                    &conditioning,
+                    conditioning,
                     cli.seed.unwrap_or(0),
                     &output.cancel.token,
                     observer,
@@ -744,7 +799,7 @@ fn stream_chunks(
     document: &Document,
     cancel: &CancelState,
     mut synthesize: impl FnMut(
-        (&str, SynthesisLanguage),
+        (&str, SynthesisLanguage, Preset),
         &mut dyn synth::PcmPacketSink,
         &dyn ftts_core::SynthesisObserver,
         &dyn Fn() -> bool,
@@ -779,7 +834,7 @@ fn stream_chunks(
                     }
                 };
                 let mut sink = ChannelSink(tx.clone());
-                let audio = synthesize((&document.text[chunk.range.clone()], chunk.language), &mut sink, &observer, &interrupted)
+                let audio = synthesize((&document.text[chunk.range.clone()], chunk.language, chunk.preset), &mut sink, &observer, &interrupted)
                     .map_err(|error| error.with_detail(&format!("document chunk {} of {}", index + 1, document.chunks.len())))?;
                 checkpoint(cancel)?;
                 if !audio.stop_reason.is_clean_completion() {
@@ -922,7 +977,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |(text, _), sink, observer, _| {
+                |(text, _, _), sink, observer, _| {
                     assert!(
                         !sink.retain_pcm(),
                         "the complete document must never be retained"
@@ -1066,7 +1121,7 @@ mod tests {
                 let result = stream_chunks(
                     &document,
                     &cancel,
-                    |(text, _), sink, _, _| {
+                    |(text, _, _), sink, _, _| {
                         inputs.push(text.to_owned());
                         sink.deliver(&[0.25; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                         if inputs.len() == 2 && !truncated {
@@ -1176,7 +1231,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |(text, _), sink, _, _| {
+                |(text, _, _), sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
@@ -1221,7 +1276,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |(text, _), sink, _, _| {
+                |(text, _, _), sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
@@ -1263,7 +1318,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |(text, _), sink, _, _| {
+                |(text, _, _), sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
@@ -1305,9 +1360,9 @@ mod tests {
 
     #[test]
     fn jsonl_speaks_chunked_passages_in_order_with_their_target_languages() {
-        let script = r#"{"text":"abcdef","language":"FR"}
+        let script = r#"{"text":"abcdef","language":"FR","voice":"aria"}
 
-{"text":"世界","language":"ja"}
+{"text":"世界","language":"ja","voice":"leo"}
 {"text":"hi"}"#;
         let document = Document::from_input(
             script,
@@ -1321,8 +1376,8 @@ mod tests {
         let summary = stream_chunks(
             &document,
             &CancelState::new(),
-            |(text, language), _, _, _| {
-                spoken.push((text.to_owned(), language));
+            |(text, language, preset), _, _, _| {
+                spoken.push((text.to_owned(), language, preset));
                 Ok(fake_audio(1, 1, StopReason::EndOfSpeech))
             },
             |message| {
@@ -1337,16 +1392,87 @@ mod tests {
         assert_eq!(
             spoken,
             [
-                ("abc".into(), SynthesisLanguage::French),
-                ("def".into(), SynthesisLanguage::French),
-                ("世界".into(), SynthesisLanguage::Japanese),
-                ("hi".into(), SynthesisLanguage::German),
+                ("abc".into(), SynthesisLanguage::French, Some("aria")),
+                ("def".into(), SynthesisLanguage::French, Some("aria")),
+                ("世界".into(), SynthesisLanguage::Japanese, Some("leo")),
+                ("hi".into(), SynthesisLanguage::German, None),
             ]
+        );
+        assert_eq!(
+            document.description()["voice_chunk_counts"],
+            json!({"aria": 2, "leo": 1, "default": 1})
         );
         assert_eq!(
             document.description()["language_chunk_counts"],
             json!({"french": 2, "japanese": 1, "german": 1})
         );
+    }
+
+    #[test]
+    fn cast_loads_each_used_speaker_once_and_fingerprints_the_actual_sources() {
+        let root = super::super::tests::voice_writer_test_dir("document-cast");
+        for name in [
+            "model",
+            "codec",
+            "vocab.json",
+            "merges.txt",
+            "tokenizer_config.json",
+        ] {
+            fs::write(root.join(name), name.as_bytes()).unwrap();
+        }
+        let bundle = synth::ModelBundle {
+            root: root.clone(),
+            main: root.join("model"),
+            canonical_main: None,
+            codec: root.join("codec"),
+        };
+        let private_voice = root.join("private-speaker.spk");
+        let matt = PRESET_VOICES.iter().find(|v| v.0 == "matt").unwrap().2;
+        fs::write(&private_voice, matt).unwrap();
+        let document = Document::from_input(
+            "{\"text\":\"one\",\"voice\":\"aria\"}\n{\"text\":\"two\"}\n{\"text\":\"three\",\"voice\":\"aria\"}",
+            &NormalizationOptions::default(), 32, DocumentFormat::Jsonl, SynthesisLanguage::English,
+        ).unwrap();
+        let voices = document
+            .load_voices(&bundle, private_voice.to_str())
+            .unwrap();
+        assert_eq!(voices.len(), 2);
+        assert_ne!(
+            voices[&None].1.embedding(),
+            voices[&Some("aria")].1.embedding()
+        );
+        let (path, voice) = &voices[&None];
+        let mut trace =
+            provenance::GenerationTrace::prepare(&root, "cast", None, &bundle, path, voice)
+                .unwrap()
+                .with_document(document.description(), "verbatim");
+        trace
+            .record_cast(
+                voices.iter().map(|(name, (path, voice))| {
+                    (name.unwrap_or("default"), path.as_path(), voice)
+                }),
+                document
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.preset.unwrap_or("default")),
+            )
+            .unwrap();
+        trace
+            .finish(&fake_audio(3, 3, StopReason::EndOfSpeech), 5760)
+            .unwrap();
+        let serialized = fs::read_to_string(root.join("cast.generation.json")).unwrap();
+        assert!(!serialized.contains("private-speaker"));
+        let receipt: Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            receipt["document"]["chunk_voices"],
+            json!(["aria", "default", "aria"])
+        );
+        assert_eq!(
+            receipt["voice"]["voices"]["default"]["source_sha256"],
+            json!(ftts_artifacts::sha256::hex_digest(matt))
+        );
+        assert_eq!(receipt["voice"]["voices"]["aria"]["route"], "xvector");
+        assert!(receipt["assets"]["voice_source_sha256"].is_null());
     }
 
     #[test]
@@ -1465,6 +1591,9 @@ mod tests {
             r#"{"text":" "}"#,
             r#"{"language":"fr"}"#,
             r#"{"text":"ok","lang":"fr"}"#,
+            r#"{"text":"ok","voice":"../other.spk"}"#,
+            r#"{"text":"ok","voice":"aria","voice":"leo"}"#,
+            r#"{"text":"ok","voice":42}"#,
             r#"{"text":42}"#,
             r#"{"text":"a","text":"b"}"#,
             r#"{"text":"\u0000"}"#,

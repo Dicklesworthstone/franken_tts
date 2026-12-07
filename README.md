@@ -190,11 +190,11 @@ and leaves its download cache available for other sessions. If an older threaded
 cannot load a Q8 embedding, the playground retries on the serial engine. Add `?serial=1`
 to the playground URL to select that engine explicitly, including for v2 mean QUICK voice packs.
 
-For a bilingual or multilingual reading, choose **Read aloud by section → Reading format →
-Passages with languages (JSONL)**. The same `text` and `language` rows work with
+For a multilingual or multi-speaker reading, choose **Read aloud by section → Reading format →
+Passages with languages and voices (JSONL)**. The same `text`, `language`, and `voice` rows work with
 `ftts say --document=jsonl`. Pronunciation entries such as `GPU=gee pee you` apply to each
-passage before it is split into sections. The resume button keeps the original language
-and pronunciation choices for each section.
+passage before it is split into sections. Omit `voice` to use the selected preset or enrolled
+voice. Resuming keeps the original voice, language, and pronunciation for each section.
 
 **Read aloud by section** handles up to 6,000 characters as separate utterances, with a
 five-minute recording limit. **Play while generating** starts playback as PCM packets
@@ -654,14 +654,16 @@ ftts say --document --file chapter.txt --chunk-chars 400 --check
 cat chapter.txt | ftts say --document - --stream raw > chapter.pcm 2> chapter-events.ndjson
 ```
 
-For a multilingual recording, use `--document=jsonl`. Each nonblank line is one passage
-with a required `text` string and an optional `language`. Language names and ISO aliases
-are the same as `--language`. An omitted language inherits the command's target language.
+For a multilingual recording or a dialogue, use `--document=jsonl`. Each nonblank line
+has a required `text` string and optional `language` and `voice` fields. Use a language
+name or ISO alias and any built-in voice from `ftts voices`. An omitted field inherits
+the command's setting. For example, use `--voice me.ftvoice` for the narrator and
+`"voice":"leo"` for another speaker's lines.
 For example, save these lines as `greeting.jsonl`:
 
 ```jsonl
 {"text":"Welcome aboard.","language":"en"}
-{"text":"Bienvenue à bord.","language":"fr"}
+{"text":"Bienvenue à bord.","language":"fr","voice":"leo"}
 {"text":"ご乗車ありがとうございます。","language":"ja"}
 ```
 
@@ -672,8 +674,8 @@ ftts make-video --document=jsonl --file greeting.jsonl --voice aria -o greeting.
 
 The commands narrate the passages in order into one recording. Each passage starts
 a new utterance. Long passages are split after pronunciation rules are applied, and
-every resulting chunk keeps that passage's target language. `--check` on `say` reports
-the number of chunks per language before synthesis. The whole script is validated
+every resulting chunk keeps that passage's voice and target language. `--check` on `say`
+reports the number of chunks per voice and language. The whole script is validated
 before the output is opened.
 
 Pass `--subtitles FILE.srt` to `say --document` or `make-video --document` to save the spoken text of each chunk against its actual audio interval. The timestamps account for trimming at every WAV utterance boundary. Subtitles are published after successful audio output, and an existing subtitle file is preserved.
