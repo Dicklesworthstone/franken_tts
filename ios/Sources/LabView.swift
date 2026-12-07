@@ -479,6 +479,7 @@ final class LabModel {
     var isImportingText = false
     var isClearingModel = false
     var lastAudio: [Float]?
+    var recoveredPassages: String?
     /// The voice that produced `lastAudio`, snapshotted when the run starts.
     ///
     /// `selectedVoice` remains freely browsable after synthesis. Export metadata must
@@ -653,6 +654,8 @@ final class LabModel {
         // The screen must not sleep mid-run: suspension kills a minutes-long synthesis.
         UIApplication.shared.isIdleTimerDisabled = true
         synthesisTask = Task {
+            var narration: NarrationWAV?
+            var recovery: String?
             defer {
                 livePlayback?.cancel()
                 livePlayback = nil
@@ -688,7 +691,8 @@ final class LabModel {
                 livePlayback = live
                 isLivePlaybackActive = live != nil
                 let denoiseAvailable = await engine.denoiseAvailable
-                var pcm: [Float] = []
+                if chunks.count > 1 { narration = try NarrationWAV() }
+                var singlePassage: [Float] = []
                 var aggregateProfile: SynthesisProfile?
                 var everyProfileAvailable = true
                 var synthesisElapsed = 0.0
@@ -764,19 +768,23 @@ final class LabModel {
                             SpeechMastering.process(chunkPCM)
                         }.value
                     }
-                    pcm.append(contentsOf: chunkPCM)
-                    if index < chunks.count - 1 {
+                    if let narration {
+                        let precedingSilence = index == 0 ? 0 : Int(
+                            chunks[index - 1].trailingPauseSeconds * Double(WavWriter.sampleRate))
+                        try await narration.append(chunkPCM, precedingSilence: precedingSilence)
+                    } else {
+                        singlePassage = chunkPCM
+                    }
+                    if let live, index < chunks.count - 1 {
                         let pauseSamples = Int(
                             chunk.trailingPauseSeconds * Double(WavWriter.sampleRate)
                         )
                         let pause = [Float](repeating: 0, count: pauseSamples)
-                        if let live {
-                            // Backpressure may wait for the sound device. Never park the UI.
-                            try await Task.detached(priority: .userInitiated) {
-                                try live.enqueue(pause)
-                            }.value
-                        }
-                        pcm.append(contentsOf: pause)
+                        // Queue the playback pause now. The file gets it only when
+                        // the following passage commits, so recovery has no trailing gap.
+                        try await Task.detached(priority: .userInitiated) {
+                            try live.enqueue(pause)
+                        }.value
                     }
 
                     completedCharacters += chunk.text.count
@@ -806,7 +814,20 @@ final class LabModel {
                     try await live.finish()
                 }
                 guard !cancellationRequested else { throw EngineError.cancelled }
-                try await startPlayback(of: pcm, voiceLabel: voiceLabel, autoplay: !listenLive)
+                if let narration {
+                    let clip = try await narration.finish()
+                    // Stop may have arrived during finalization. Preserve the fully
+                    // written file but do not start playback for a cancelled task.
+                    try publishPlayback(
+                        url: clip.url, sampleCount: clip.sampleCount, pcm: nil,
+                        voiceLabel: voiceLabel, autoplay: !listenLive && !cancellationRequested,
+                        recovery: cancellationRequested ? "Recovered all \(clip.passages) passages." : nil)
+                    lastAudioWasLive = listenLive
+                    recovery = recoveredPassages
+                    guard !cancellationRequested else { throw EngineError.cancelled }
+                } else {
+                    try await startPlayback(of: singlePassage, voiceLabel: voiceLabel, autoplay: !listenLive)
+                }
                 lastAudioWasLive = listenLive
                 lastProfile = completedProfile
                 lastRealTimeFactor = factor
@@ -820,27 +841,42 @@ final class LabModel {
                     headline: "Voice alive",
                     detail: "Your private on-device audio is ready"
                 )
-            } catch EngineError.cancelled, is CancellationError {
-                progressGeneration &+= 1
-                isEngineWarm = await engine.isLoaded
-                forge.phase = .cancelled
-                activity.finish(
-                    status: .cancelled,
-                    headline: "Forge stopped",
-                    detail: listenLive
-                        ? "Live playback stopped; no incomplete recording was saved"
-                        : "No partial audio was published"
-                )
             } catch {
+                let cancelled: Bool
+                switch error {
+                case EngineError.cancelled, is CancellationError: cancelled = true
+                default: cancelled = cancellationRequested || Task.isCancelled
+                }
                 progressGeneration &+= 1
+                livePlayback?.cancel()
                 isEngineWarm = await engine.isLoaded
-                forge.phase = .failed
-                lastError = error.localizedDescription
-                activity.finish(
-                    status: .failed,
-                    headline: "Voice Forge needs attention",
-                    detail: "Open FrankenTTS to retry"
-                )
+                var recoveryError: String?
+                if let narration, await narration.hasPassages {
+                    do {
+                        let clip = try await narration.finish()
+                        let receipt = "Recovered \(clip.passages) of \(chunks.count) passages."
+                        try publishPlayback(
+                            url: clip.url, sampleCount: clip.sampleCount, pcm: nil,
+                            voiceLabel: voiceLabel, autoplay: false, recovery: receipt)
+                        lastAudioWasLive = listenLive
+                        recovery = receipt
+                    } catch {
+                        recoveryError = "Could not recover the recording. \(error.localizedDescription)"
+                    }
+                }
+                if cancelled {
+                    forge.phase = .cancelled
+                    if let recoveryError { lastError = recoveryError }
+                    activity.finish(
+                        status: .cancelled, headline: "Forge stopped",
+                        detail: recovery ?? recoveryError ?? "Stopped before a passage was saved")
+                } else {
+                    forge.phase = .failed
+                    lastError = [error.localizedDescription, recoveryError].compactMap { $0 }.joined(separator: " ")
+                    activity.finish(
+                        status: .failed, headline: "Voice Forge needs attention",
+                        detail: recovery ?? "Open FrankenTTS to retry")
+                }
             }
             isLoadingModel = false
             isSynthesizing = false
@@ -1154,19 +1190,38 @@ final class LabModel {
         } catch is CancellationError {
             throw EngineError.cancelled
         }
+        guard !cancellationRequested else {
+            try? FileManager.default.removeItem(at: url)
+            throw EngineError.cancelled
+        }
+        try publishPlayback(
+            url: url, sampleCount: pcm.count, pcm: pcm, voiceLabel: voiceLabel,
+            autoplay: autoplay, recovery: nil)
+    }
+
+    private func publishPlayback(
+        url: URL, sampleCount: Int, pcm: [Float]?, voiceLabel: String, autoplay: Bool,
+        recovery: String?
+    ) throws {
         var committed = false
         defer {
             if !committed { try? FileManager.default.removeItem(at: url) }
         }
-        guard !cancellationRequested else { throw EngineError.cancelled }
-        try AVAudioSession.sharedInstance().setCategory(.playback)
-        let preparedPlayer = try AVAudioPlayer(contentsOf: url)
+        let preparedPlayer: AVAudioPlayer?
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback)
+            preparedPlayer = try AVAudioPlayer(contentsOf: url)
+        } catch {
+            // A device or session error must not discard an already finalized narration.
+            guard pcm == nil else { throw error }
+            preparedPlayer = nil
+            lastError = "Audio is available to share. Playback failed: \(error.localizedDescription)"
+        }
 
         // Everything that can fail is complete. Publish the PCM, player, URLs, and
         // producing voice as one coherent result so the UI can never pair new samples
         // with the previous run's player or share artifacts.
-        // A completed synthesis supersedes the previous clip. Stop only now—not when
-        // synthesis begins—so a failed/cancelled forge leaves its prior export usable.
+        // With no recoverable passages a failed run leaves the preceding result intact.
         videoExportTask?.cancel()
         videoExportTask = nil
         isExportingVideo = false
@@ -1177,6 +1232,9 @@ final class LabModel {
         synthesisGeneration += 1
         let generation = synthesisGeneration
         lastAudio = pcm
+        recoveredPassages = recovery
+        lastRealTimeFactor = nil
+        lastProfile = nil
         player = preparedPlayer
         lastAudioVoiceLabel = voiceLabel
         if autoplay { player?.play() }
@@ -1184,11 +1242,11 @@ final class LabModel {
         // History is deliberately best-effort: a storage failure must never turn a
         // completed, playable synthesis into a failed run. Its manifest contains no
         // utterance text, seed, or speaker vector.
-        _ = try? history.record(
-            wavFile: url,
-            voiceLabel: voiceLabel,
-            durationSeconds: Double(pcm.count) / Double(WavWriter.sampleRate)
-        )
+        if recovery == nil {
+            _ = try? history.record(
+                wavFile: url, voiceLabel: voiceLabel,
+                durationSeconds: Double(sampleCount) / Double(WavWriter.sampleRate))
+        }
         // The share default is the small file; convert as soon as audio exists.
         Task {
             let converted = try? await MediaExporter.exportM4A(fromWav: url)
@@ -1228,7 +1286,8 @@ final class LabModel {
     }
 
     func exportVideo() {
-        guard let wavUrl, let audio = lastAudio, !isExportingVideo else { return }
+        guard let wavUrl, !isExportingVideo else { return }
+        let audio = lastAudio
         isExportingVideo = true
         videoProgress = 0
         let label = lastAudioExportVoiceLabel
@@ -2110,7 +2169,7 @@ struct LabView: View {
             if isPresented { presetPreviewPlayer.stop() }
         }
         .sensoryFeedback(.selection, trigger: model.selectedVoice)
-        .sensoryFeedback(.success, trigger: model.lastAudio?.count)
+        .sensoryFeedback(.success, trigger: model.wavUrl) { _, url in url != nil && model.recoveredPassages == nil }
         .sensoryFeedback(.success, trigger: model.enrollmentSaved) { _, saved in saved }
         .sensoryFeedback(.success, trigger: importCount) { _, count in count > 0 }
         .onAppear(perform: debugCardHook)
@@ -2237,7 +2296,7 @@ struct LabView: View {
         if model.lastError != nil { return .error }
         if model.isSynthesizing { return .working }
         if model.isLoadingModel { return .waking }
-        if model.lastAudio != nil { return .success }
+        if model.wavUrl != nil && model.recoveredPassages == nil { return .success }
         return .idle
     }
 
@@ -3095,16 +3154,17 @@ struct LabView: View {
                     )
                     .transition(.opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
                 }
-                if let audio = model.lastAudio {
-                    PlaybackSignalView(
-                        samples: audio,
-                        player: model.player,
-                        analysisID: model.wavUrl?.lastPathComponent ?? "\(audio.count)",
-                        refreshToken: playbackTick
-                    ) { progress in
-                        model.seekPlayback(to: progress)
+                if let url = model.wavUrl {
+                    if let receipt = model.recoveredPassages {
+                        Label(receipt, systemImage: "waveform")
+                            .font(.subheadline)
                     }
-                        .frame(height: compact ? 112 : 148)
+                    PlaybackSignalView(
+                        samples: model.lastAudio ?? [], player: model.player,
+                        analysisID: url.lastPathComponent, refreshToken: playbackTick,
+                        narrationWAV: model.lastAudio == nil ? url : nil
+                    ) { model.seekPlayback(to: $0) }
+                    .frame(height: compact ? 112 : 148)
                     playbackControlBar
                     if let profile = model.lastProfile {
                         DisclosureGroup(isExpanded: $showMachineProfile) {
@@ -3164,7 +3224,7 @@ struct LabView: View {
             }
             .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
             .accessibilityLabel(model.player?.isPlaying == true ? "Pause" : "Play")
-            .disabled(model.isLivePlaybackActive)
+            .disabled(model.isLivePlaybackActive || model.player == nil)
             .onReceive(
                 Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
             ) { _ in

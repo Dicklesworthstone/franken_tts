@@ -83,9 +83,42 @@ enum MediaExporter {
         return output
     }
 
+    /// The native renderer takes contiguous floats during construction. Convert a
+    /// document WAV a block at a time and map that temporary input only for the call.
+    private static func documentVideoRenderer(wav: URL, voice: String) throws -> OpaquePointer? {
+        let source = try AVAudioFile(forReading: wav, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let format = source.processingFormat
+        guard format.channelCount == 1, format.sampleRate == Double(WavWriter.sampleRate),
+              source.length > 0,
+              let block = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32_768) else {
+            throw EngineError.native("cannot read the narration for video export")
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: url, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let destination = try FileHandle(forWritingTo: url)
+        defer { try? destination.close() }
+        while source.framePosition < source.length {
+            try Task.checkCancellation()
+            try source.read(into: block)
+            guard block.frameLength > 0, let samples = block.floatChannelData?[0] else {
+                throw EngineError.native("the narration ended before its declared length")
+            }
+            try destination.write(contentsOf: Data(
+                bytes: samples, count: Int(block.frameLength) * MemoryLayout<Float>.stride))
+        }
+        try destination.synchronize()
+        try Task.checkCancellation()
+        let mapped = try Data(contentsOf: url, options: .alwaysMapped)
+        return mapped.withUnsafeBytes { bytes in
+            let floats = bytes.bindMemory(to: Float.self)
+            return ftts_video_open(floats.baseAddress, floats.count, 24_000, voice)
+        }
+    }
+
     /// Render and encode the branded share video. `progress` is 0...1 on any thread.
     static func exportVideo(
-        pcm: [Float], voiceLabel: String, wavUrl: URL,
+        pcm: [Float]?, voiceLabel: String, wavUrl: URL,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
         let output = FileManager.default.temporaryDirectory
@@ -96,8 +129,13 @@ enum MediaExporter {
         let height = Int(ftts_video_height())
         let fps = Int32(ftts_video_fps())
 
-        let renderer: OpaquePointer? = pcm.withUnsafeBufferPointer { buffer in
-            ftts_video_open(buffer.baseAddress, buffer.count, 24_000, voiceLabel)
+        let renderer: OpaquePointer?
+        if let pcm {
+            renderer = pcm.withUnsafeBufferPointer {
+                ftts_video_open($0.baseAddress, $0.count, 24_000, voiceLabel)
+            }
+        } else {
+            renderer = try documentVideoRenderer(wav: wavUrl, voice: voiceLabel)
         }
         guard let renderer else { throw EngineError.lastFromNative() }
         defer { ftts_video_close(renderer) }

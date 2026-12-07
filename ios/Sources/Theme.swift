@@ -405,6 +405,7 @@ struct PlaybackSignalView: View {
     let player: AVAudioPlayer?
     let analysisID: String
     let refreshToken: Int
+    let narrationWAV: URL?
     let durationOverride: TimeInterval?
     /// Voice Lab computes this once while it writes each WAV, then discards the
     /// full PCM. The main forge leaves it nil and analysis is derived from `samples`.
@@ -425,6 +426,7 @@ struct PlaybackSignalView: View {
         player: AVAudioPlayer?,
         analysisID: String,
         refreshToken: Int,
+        narrationWAV: URL? = nil,
         durationOverride: TimeInterval? = nil,
         preparedAnalysis: SignalAnalysis? = nil,
         resumesPlaybackAfterSeek: Bool = false,
@@ -435,6 +437,7 @@ struct PlaybackSignalView: View {
         self.player = player
         self.analysisID = analysisID
         self.refreshToken = refreshToken
+        self.narrationWAV = narrationWAV
         self.durationOverride = durationOverride
         self.preparedAnalysis = preparedAnalysis
         self.resumesPlaybackAfterSeek = resumesPlaybackAfterSeek
@@ -501,9 +504,12 @@ struct PlaybackSignalView: View {
                 return
             }
             let captured = samples
-            analysis = await Task.detached(priority: .userInitiated) {
-                SignalAnalysis(samples: captured)
+            let wav = narrationWAV
+            let rendered = await Task.detached(priority: .userInitiated) {
+                if let wav { return SignalAnalysis(narrationWAV: wav) }
+                return SignalAnalysis(samples: captured)
             }.value
+            if !Task.isCancelled { analysis = rendered }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Generated audio waveform and frequency spectrum")
@@ -691,10 +697,33 @@ struct SignalAnalysis: Sendable {
     }
 
     init(samples: [Float]) {
-        guard !samples.isEmpty else {
+        self.init(sampleCount: samples.count) { samples[$0] }
+    }
+
+    /// Only the app's finalized mono PCM16 layout reaches this reader. Validate
+    /// the exact header before indexing the mapping and keep the analysis bounded.
+    init(narrationWAV url: URL) {
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped),
+              data.count >= 46, (data.count - 44).isMultiple(of: 2),
+              data.count - 8 <= Int(UInt32.max) else {
             self = .empty
             return
         }
+        let count = (data.count - 44) / 2
+        guard data.starts(with: WavWriter.header(sampleCount: count)) else {
+            self = .empty
+            return
+        }
+        self = data.withUnsafeBytes { bytes in
+            let samples = bytes.bindMemory(to: Int16.self)
+            return SignalAnalysis(sampleCount: count) {
+                Float(Int16(littleEndian: samples[22 + $0])) / 32767
+            }
+        }
+    }
+
+    private init(sampleCount: Int, valueAt: (Int) -> Float) {
+        guard sampleCount > 0 else { self = .empty; return }
 
         let timeBins = 84
         let bandCount = 16
@@ -704,8 +733,8 @@ struct SignalAnalysis: Sendable {
         var peak: Float = 0
 
         for time in 0..<timeBins {
-            let center = Int(Double(time) / Double(max(1, timeBins - 1)) * Double(samples.count - 1))
-            let start = max(0, min(samples.count - windowSize, center - windowSize / 2))
+            let center = Int(Double(time) / Double(max(1, timeBins - 1)) * Double(sampleCount - 1))
+            let start = max(0, min(sampleCount - windowSize, center - windowSize / 2))
             for band in 0..<bandCount {
                 let fraction = Double(band) / Double(max(1, bandCount - 1))
                 let frequency = 90.0 * pow(7_200.0 / 90.0, fraction)
@@ -713,11 +742,11 @@ struct SignalAnalysis: Sendable {
                 var real = 0.0
                 var imaginary = 0.0
                 for sampleIndex in 0..<windowSize {
-                    let source = min(samples.count - 1, start + sampleIndex)
+                    let source = min(sampleCount - 1, start + sampleIndex)
                     let hann = 0.5 - 0.5 * cos(
                         2.0 * Double.pi * Double(sampleIndex) / Double(windowSize - 1)
                     )
-                    let value = Double(samples[source]) * hann
+                    let value = Double(valueAt(source)) * hann
                     let angle = angularStep * Double(sampleIndex)
                     real += value * cos(angle)
                     imaginary -= value * sin(angle)
@@ -733,15 +762,16 @@ struct SignalAnalysis: Sendable {
             }
         }
 
-        let waveColumns = min(180, samples.count)
+        let waveColumns = min(180, sampleCount)
         var lows = Array(repeating: Float.zero, count: waveColumns)
         var highs = Array(repeating: Float.zero, count: waveColumns)
         for column in 0..<waveColumns {
-            let start = column * samples.count / waveColumns
-            let end = (column + 1) * samples.count / waveColumns
+            let start = column * sampleCount / waveColumns
+            let end = (column + 1) * sampleCount / waveColumns
             for index in start..<end {
-                lows[column] = min(lows[column], samples[index])
-                highs[column] = max(highs[column], samples[index])
+                let value = valueAt(index)
+                lows[column] = min(lows[column], value)
+                highs[column] = max(highs[column], value)
             }
         }
 
