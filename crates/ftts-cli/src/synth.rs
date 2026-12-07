@@ -917,7 +917,10 @@ pub fn say_voice_conditioning(
             .into_embedding(
                 bundle,
                 path,
-                ReferenceCleanup { denoise: denoise_report, dereverb: None },
+                ReferenceCleanup {
+                    denoise: denoise_report,
+                    dereverb: None,
+                },
             )
             .map(VoiceConditioning::XVector),
     }
@@ -4498,18 +4501,31 @@ mod tests {
         }
 
         let path = Path::new("recording");
-        for header in [b"RIFF1234WAVE", b"fLaC12345678", b"OggS12345678", b"1234ftypM4A "] {
+        for header in [
+            b"RIFF1234WAVE",
+            b"fLaC12345678",
+            b"OggS12345678",
+            b"1234ftypM4A ",
+        ] {
             let source = Cursor::new(header).chain(UnexpectedRead);
-            assert!(matches!(VoiceSource::read(path, source), Ok(VoiceSource::Audio)));
+            assert!(matches!(
+                VoiceSource::read(path, source),
+                Ok(VoiceSource::Audio)
+            ));
         }
         let unknown = vec![0u8; SPEAKER_VECTOR_BYTES + 1];
         let source = Cursor::new(unknown).chain(UnexpectedRead);
-        assert!(matches!(VoiceSource::read(path, source), Ok(VoiceSource::Audio)));
+        assert!(matches!(
+            VoiceSource::read(path, source),
+            Ok(VoiceSource::Audio)
+        ));
         let raw = vec![0u8; SPEAKER_VECTOR_BYTES];
         assert!(matches!(VoiceSource::read(path, raw.as_slice()),
             Ok(VoiceSource::Embedding(vector)) if vector.len() == TALKER_HIDDEN));
-        assert!(matches!(VoiceSource::read(path, ftts_artifacts::voice::VOICE_MAGIC.as_slice()),
-            Err(FttsError::Input(message)) if message.contains("voice pack")));
+        assert!(
+            matches!(VoiceSource::read(path, ftts_artifacts::voice::VOICE_MAGIC.as_slice()),
+            Err(FttsError::Input(message)) if message.contains("voice pack"))
+        );
     }
 
     // These fixtures exercise preflight geometry and refusal without model weights.

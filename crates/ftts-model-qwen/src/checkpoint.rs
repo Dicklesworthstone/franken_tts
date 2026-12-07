@@ -1020,7 +1020,11 @@ impl TextEmbeddingTable {
         let path = Path::new("provided text rows");
         let gathered = gather_ids(ids)?;
         if groups_per_row == 0 || !TEXT_EMBED_WIDTH.is_multiple_of(groups_per_row) {
-            return Err(artifact_tensor_error(path, name, "invalid Q8 groups per row"));
+            return Err(artifact_tensor_error(
+                path,
+                name,
+                "invalid Q8 groups per row",
+            ));
         }
         let value_bytes = gathered.len() * TEXT_EMBED_WIDTH;
         let expected = value_bytes + gathered.len() * groups_per_row * 4;
@@ -3639,9 +3643,7 @@ mod tests {
     fn supplied_q8_rows_preserve_signed_values_and_distinct_group_scales() {
         for groups in [1, TEXT_EMBED_WIDTH / 64] {
             let ids = [11, 3, 11];
-            let values: Vec<u8> = (0..2 * TEXT_EMBED_WIDTH)
-                .map(|i| (i % 256) as u8)
-                .collect();
+            let values: Vec<u8> = (0..2 * TEXT_EMBED_WIDTH).map(|i| (i % 256) as u8).collect();
             let scales: Vec<_> = (0..2 * groups).map(|i| (i + 1) as f32 / 16.0).collect();
             let mut packed = values.clone();
             packed.extend(scales.iter().flat_map(|scale| scale.to_le_bytes()));

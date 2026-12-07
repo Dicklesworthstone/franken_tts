@@ -699,7 +699,14 @@ fn render_subtitles(document: &Document, ends: &[u64]) -> String {
                 if index != 0 {
                     srt.push(' ');
                 }
-                srt.push_str(word);
+                for ch in word.chars() {
+                    match ch {
+                        '&' => srt.push_str("&amp;"),
+                        '<' => srt.push_str("&lt;"),
+                        '>' => srt.push_str("&gt;"),
+                        other => srt.push(other),
+                    }
+                }
             }
             srt.push_str("\n\n");
         }
@@ -1395,6 +1402,39 @@ mod tests {
             render_subtitles(&document, &ends)
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn exported_spoken_text_round_trips_through_captioned_voice_enrollment() {
+        let spoken = "R&D says that 3 < 5, 7 > 2, and &lt; is written literally.";
+        let doc = Document::from_input(
+            spoken,
+            &NormalizationOptions::default(),
+            128,
+            DocumentFormat::Text,
+            SynthesisLanguage::English,
+        )
+        .unwrap();
+        let dir = super::super::tests::voice_writer_test_dir("subtitle-enrollment-roundtrip");
+        let path = dir.join("reference.srt");
+        let rate = ftts_core::audio::SAMPLE_RATE_HZ as usize;
+        let pcm: Vec<_> = (0..6 * rate)
+            .map(|i| {
+                if i % rate < rate * 4 / 5 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        publish_subtitles(&path, &doc, &[pcm.len() as u64], &|| Ok(())).unwrap();
+        let srt = fs::read_to_string(&path).unwrap();
+        assert!(srt.contains("R&amp;D") && srt.contains("3 &lt; 5") && srt.contains("&amp;lt;"));
+        let excerpts = crate::captioned_reference::ranked(&path, &pcm, &|| Ok(())).unwrap();
+        assert_eq!(excerpts.len(), 1);
+        assert_eq!(excerpts[0].transcript, spoken);
+        assert_eq!(excerpts[0].segment.start_sample, 0);
+        assert_eq!(excerpts[0].segment.end_sample, pcm.len() as u64);
     }
 
     #[test]

@@ -1317,7 +1317,6 @@ impl HydratedArtifact {
                     ));
                 }
             }
-
         }
         // Whole-buffer callers keep the original supplied-BF16 API, including
         // when they obtained their rows by a separate conversion.
@@ -1389,31 +1388,42 @@ impl HydratedArtifact {
         use ftts_model_qwen::checkpoint::{TEXT_EMBED_WIDTH, TEXT_VOCAB};
 
         let invalid = |detail| js_error("invalid staged cold embedding", detail);
-        let cold = reader.tensor("talker.model.text_embedding.weight")
+        let cold = reader
+            .tensor("talker.model.text_embedding.weight")
             .ok_or_else(|| invalid("missing text weight"))?;
         let shape = [TEXT_VOCAB as u64, TEXT_EMBED_WIDTH as u64];
-        if cold.shape != shape || !reader.section(&cold.section)
-            .is_some_and(|s| s.access_class == AccessClass::ColdTextEmbedding)
+        if cold.shape != shape
+            || !reader
+                .section(&cold.section)
+                .is_some_and(|s| s.access_class == AccessClass::ColdTextEmbedding)
         {
             return Err(invalid("invalid shape or section"));
         }
         match cold.dtype {
             StoredDtype::Bf16 => Ok(None),
             StoredDtype::Q8 => {
-                let scales = cold.scales.as_deref().and_then(|name| reader.tensor(name))
+                let scales = cold
+                    .scales
+                    .as_deref()
+                    .and_then(|name| reader.tensor(name))
                     .ok_or_else(|| invalid("missing Q8 scale table"))?;
                 if scales.dtype != StoredDtype::F32 || scales.section != cold.section {
                     return Err(invalid("Q8 scales must be f32 and share the cold section"));
                 }
                 let groups = match scales.shape.as_slice() {
                     [rows] if *rows == shape[0] => 1,
-                    [rows, groups] if *rows == shape[0] && *groups > 0
-                        && shape[1].is_multiple_of(*groups) => *groups as usize,
+                    [rows, groups]
+                        if *rows == shape[0] && *groups > 0 && shape[1].is_multiple_of(*groups) =>
+                    {
+                        *groups as usize
+                    }
                     _ => return Err(invalid("invalid Q8 scale table shape")),
                 };
                 Ok(Some(groups))
             }
-            _ => Err(invalid("only BF16 and Q8 cold embeddings can be supplied row-wise")),
+            _ => Err(invalid(
+                "only BF16 and Q8 cold embeddings can be supplied row-wise",
+            )),
         }
     }
 }
@@ -1779,7 +1789,8 @@ impl WasmEngine {
             Some(rows) => match self.provided_q8_groups {
                 Some(groups) => TextEmbeddingTable::from_provided_q8_rows(&row_ids, rows, groups),
                 None => TextEmbeddingTable::from_provided_rows(&row_ids, rows),
-            }.map_err(|error| js_error("provided text rows rejected", error))?,
+            }
+            .map_err(|error| js_error("provided text rows rejected", error))?,
             None => self
                 .talker
                 .gather_text_rows(&row_ids)

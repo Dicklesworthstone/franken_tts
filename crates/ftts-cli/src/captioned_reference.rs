@@ -39,6 +39,46 @@ fn timestamp_samples(value: &str) -> Option<usize> {
     usize::try_from(millis * RATE as u64 / 1000).ok()
 }
 
+/// Decode character references once, after stripping supported formatting.
+/// This keeps an escaped literal "<i>" in the transcript as spoken text.
+fn caption_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{a0}'),
+        _ => {
+            let number = entity.strip_prefix('#')?;
+            let value = if let Some(hex) = number.strip_prefix(['x', 'X']) {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                number.parse::<u32>().ok()?
+            };
+            char::from_u32(value).filter(|ch| !ch.is_control())
+        }
+    }
+}
+
+fn unescape_caption(line: &str) -> String {
+    let mut pieces = line.split('&');
+    let mut out = String::with_capacity(line.len());
+    out.push_str(pieces.next().unwrap_or_default());
+    for piece in pieces {
+        if let Some((name, rest)) = piece.split_once(';')
+            && let Some(ch) = caption_entity(name)
+        {
+            out.push(ch);
+            out.push_str(rest);
+        } else {
+            out.push('&');
+            out.push_str(piece);
+        }
+    }
+    out
+}
+
 fn parse(
     data: &str,
     samples: usize,
@@ -48,16 +88,23 @@ fn parse(
     let mut lines = data.trim_start_matches('\u{feff}').lines().map(str::trim);
     while let Some(index) = lines.find(|line| !line.is_empty()) {
         checkpoint()?;
-        let invalid = |reason: &str| FttsError::Input(format!("invalid SRT cue {}: {reason}", cues.len() + 1));
+        let invalid = |reason: &str| {
+            FttsError::Input(format!("invalid SRT cue {}: {reason}", cues.len() + 1))
+        };
         if !index.bytes().all(|b| b.is_ascii_digit()) {
             return Err(invalid("expected a numeric cue index"));
         }
-        let (start, end) = lines.next().and_then(|line| line.split_once("-->"))
+        let (start, end) = lines
+            .next()
+            .and_then(|line| line.split_once("-->"))
             .ok_or_else(|| invalid("expected a timestamp range"))?;
-        let start = timestamp_samples(start.trim()).ok_or_else(|| invalid("invalid start timestamp"))?;
+        let start =
+            timestamp_samples(start.trim()).ok_or_else(|| invalid("invalid start timestamp"))?;
         let end = timestamp_samples(end.trim()).ok_or_else(|| invalid("invalid end timestamp"))?;
         if start >= end || end > samples || cues.last().is_some_and(|prev| start < prev.end) {
-            return Err(invalid("range overlaps, is out of order, or falls outside the recording"));
+            return Err(invalid(
+                "range overlaps, is out of order, or falls outside the recording",
+            ));
         }
         let mut text = String::new();
         for line in lines.by_ref().take_while(|line| !line.is_empty()) {
@@ -67,6 +114,9 @@ fn parse(
             }
             if plain.contains(['<', '>']) {
                 return Err(invalid("use plain spoken text or basic i/b/u formatting"));
+            }
+            if plain.contains('&') {
+                plain = unescape_caption(&plain);
             }
             let plain = plain.trim();
             if plain.is_empty() {
@@ -86,7 +136,9 @@ fn parse(
         cues.push(Cue { start, end, text });
     }
     if cues.is_empty() {
-        return Err(FttsError::Input("reference SRT contains no caption cues".into()));
+        return Err(FttsError::Input(
+            "reference SRT contains no caption cues".into(),
+        ));
     }
     Ok(cues)
 }
@@ -102,7 +154,9 @@ fn consider(cues: &[Cue], pcm: &[f32], best: &mut Vec<Excerpt>) -> bool {
     };
     let mut transcript = String::new();
     for cue in cues {
-        if transcript.len() + cue.text.len() + usize::from(!transcript.is_empty()) > MAX_TRANSCRIPT_BYTES {
+        if transcript.len() + cue.text.len() + usize::from(!transcript.is_empty())
+            > MAX_TRANSCRIPT_BYTES
+        {
             return false;
         }
         if !transcript.is_empty() {
@@ -120,7 +174,13 @@ fn consider(cues: &[Cue], pcm: &[f32], best: &mut Vec<Excerpt>) -> bool {
     };
     let index = best.partition_point(|other| other.segment.score_bps >= score_bps);
     if index < ReferenceSegment::MAX_CANDIDATES {
-        best.insert(index, Excerpt { segment, transcript });
+        best.insert(
+            index,
+            Excerpt {
+                segment,
+                transcript,
+            },
+        );
         best.truncate(ReferenceSegment::MAX_CANDIDATES);
     }
     true
@@ -136,9 +196,11 @@ fn rank(
     while first < cues.len() {
         checkpoint()?;
         let mut last = first;
-        while last + 1 < cues.len() && cues[last].end - cues[first].start < 6 * RATE
+        while last + 1 < cues.len()
+            && cues[last].end - cues[first].start < 6 * RATE
             && cues[last + 1].start - cues[last].end <= RATE
-            && cues[last + 1].end - cues[first].start <= 12 * RATE {
+            && cues[last + 1].end - cues[first].start <= 12 * RATE
+        {
             last += 1;
         }
         if !consider(&cues[first..=last], pcm, &mut best) && first != last {
@@ -161,14 +223,24 @@ pub(super) fn ranked(
     checkpoint: &dyn Fn() -> Result<(), FttsError>,
 ) -> Result<Vec<Excerpt>, FttsError> {
     checkpoint()?;
-    let io_error = |err| FttsError::Input(format!("cannot read reference SRT {}: {err}", path.display()));
+    let io_error = |err| {
+        FttsError::Input(format!(
+            "cannot read reference SRT {}: {err}",
+            path.display()
+        ))
+    };
     let meta = std::fs::metadata(path).map_err(io_error)?;
     if !meta.is_file() || meta.len() > MAX_SRT_BYTES {
-        return Err(FttsError::Input("reference SRT must be a regular UTF-8 file of at most 2 MiB".into()));
+        return Err(FttsError::Input(
+            "reference SRT must be a regular UTF-8 file of at most 2 MiB".into(),
+        ));
     }
     let mut data = String::new();
-    std::fs::File::open(path).map_err(io_error)?.take(MAX_SRT_BYTES + 1)
-        .read_to_string(&mut data).map_err(io_error)?;
+    std::fs::File::open(path)
+        .map_err(io_error)?
+        .take(MAX_SRT_BYTES + 1)
+        .read_to_string(&mut data)
+        .map_err(io_error)?;
     if data.len() as u64 > MAX_SRT_BYTES {
         return Err(FttsError::Input("reference SRT exceeds 2 MiB".into()));
     }
@@ -193,6 +265,13 @@ mod tests {
     }
 
     #[test]
+    fn caption_entities_decode_once_and_keep_escaped_markup_literal() {
+        let input = "1\n00:00:00,000 --> 00:00:04,000\n<i>R&amp;D</i> &lt;i&gt; &amp;lt; &#233; &#x1F642; &#39; &unknown;\n";
+        let cues = parse(input, 4 * RATE, &|| Ok(())).unwrap();
+        assert_eq!(cues[0].text, "R&D <i> &lt; é 🙂 ' &unknown;");
+    }
+
+    #[test]
     fn rejects_misaligned_timelines_and_unspoken_markup() {
         let base = "1\n00:00:00,000 --> 00:00:02,500\nA valid first cue.\n\n";
         for second in [
@@ -208,19 +287,39 @@ mod tests {
 
     #[test]
     fn a_bad_neighbor_does_not_hide_a_clean_complete_cue() {
-        let pcm = (0..6 * RATE).map(|i| {
-            if i < 2 * RATE { 1.0 } else if i % RATE < RATE * 4 / 5 {
-                (i as f32 * 0.04).sin() * 0.3
-            } else { 0.0 }
-        }).collect::<Vec<_>>();
+        let pcm = (0..6 * RATE)
+            .map(|i| {
+                if i < 2 * RATE {
+                    1.0
+                } else if i % RATE < RATE * 4 / 5 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
         let data = "1\n00:00:00,000 --> 00:00:02,000\nThese clipped words must stay behind.\n\n2\n00:00:02,000 --> 00:00:06,000\nKeep only the clear complete passage.\n";
         let cues = parse(data, pcm.len(), &|| Ok(())).unwrap();
         let selected = rank(&cues, &pcm, &|| Ok(())).unwrap();
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].transcript, "Keep only the clear complete passage.");
-        assert_eq!((selected[0].segment.start_sample, selected[0].segment.end_sample), (48_000, 144_000));
+        assert_eq!(
+            selected[0].transcript,
+            "Keep only the clear complete passage."
+        );
+        assert_eq!(
+            (
+                selected[0].segment.start_sample,
+                selected[0].segment.end_sample
+            ),
+            (48_000, 144_000)
+        );
         let silent = vec![0.0; pcm.len()];
         assert!(rank(&cues, &silent, &|| Ok(())).unwrap().is_empty());
-        assert!(rank(&cues, &pcm, &|| Err(FttsError::BudgetTimeout("expired".into()))).is_err());
+        assert!(
+            rank(&cues, &pcm, &|| Err(FttsError::BudgetTimeout(
+                "expired".into()
+            )))
+            .is_err()
+        );
     }
 }
