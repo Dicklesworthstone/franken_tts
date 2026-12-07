@@ -144,6 +144,12 @@
           "required": true,
           "summary": "the op's context, or null for context-less ops (shutdown)",
           "type": "string|null"
+        },
+        {
+          "name": "cancel_state",
+          "required": false,
+          "summary": "reported on request for cancel: active awaits a terminal receipt, buffered discarded unstarted text, idle had no pending speech",
+          "type": "string"
         }
       ],
       "kind": "stream",
@@ -952,6 +958,12 @@
           "required": true,
           "summary": "names one conversation context within the session",
           "type": "string"
+        },
+        {
+          "name": "report_state",
+          "required": false,
+          "summary": "when true, require an id and report the cancellation state in its ack, including an idle open context",
+          "type": "bool"
         },
         {
           "name": "id",

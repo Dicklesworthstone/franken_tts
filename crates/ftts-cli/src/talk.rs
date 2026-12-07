@@ -1801,43 +1801,39 @@ fn route(
                         emit(events, object, false)?;
                     }
                     "cancel" => {
-                        match &active {
-                            Some(utterance) if utterance.context == context_name => {
+                        let report_state =
+                            value.get("report_state").and_then(Value::as_bool) == Some(true);
+                        let state = contexts.get_mut(&context_name);
+                        let disposition = match (active.as_ref(), state) {
+                            (Some(utterance), Some(state)) if utterance.context == context_name => {
                                 utterance.cancellation.cancel();
-                                // The withheld tail belonged to the utterance being
-                                // killed; leaking it into the NEXT say would prepend a
-                                // fragment of the interrupted turn to the new reply.
-                                if let Some(state) = contexts.get_mut(&context_name) {
-                                    state.discard_pending();
-                                }
-                                if let Some(ack) = maybe_ack(&next_seq) {
-                                    emit(events, ack, false)?;
-                                }
-                                // The receipt follows via Done{Cancelled}.
+                                state.discard_pending();
+                                "active"
                             }
-                            _ if contexts
-                                .get(&context_name)
-                                .is_some_and(|state| !state.tail.is_empty()) =>
-                            {
-                                // A wholly withheld first chunk is accepted session text
-                                // even though no synthesis job exists yet.
-                                if let Some(state) = contexts.get_mut(&context_name) {
-                                    state.discard_pending();
-                                }
-                                if let Some(ack) = maybe_ack(&next_seq) {
-                                    emit(events, ack, false)?;
-                                }
+                            (_, Some(state)) if !state.tail.is_empty() => {
+                                state.discard_pending();
+                                "buffered"
                             }
-                            _ => emit(
-                                events,
-                                error_event(
-                                    "idle",
-                                    format!("context {context_name} has no active utterance"),
-                                    "cancel targets the currently speaking context",
-                                    next_seq(),
-                                ),
-                                false,
-                            )?,
+                            (_, Some(_)) if report_state => "idle",
+                            _ => {
+                                emit(
+                                    events,
+                                    error_event(
+                                        "idle",
+                                        format!("context {context_name} has no active utterance"),
+                                        "cancel targets the currently speaking context",
+                                        next_seq(),
+                                    ),
+                                    false,
+                                )?;
+                                continue;
+                            }
+                        };
+                        if let Some(mut ack) = maybe_ack(&next_seq) {
+                            if report_state {
+                                ack.insert("cancel_state".to_owned(), json!(disposition));
+                            }
+                            emit(events, ack, false)?;
                         }
                     }
                     "flush" => {
@@ -3420,6 +3416,53 @@ mod tests {
             .expect("rejected input must leave cancel and shutdown responsive");
         worker.join().unwrap();
         result
+    }
+
+    #[test]
+    fn cancellation_reports_whether_a_terminal_receipt_is_owed_without_reopening() {
+        let (events, jobs, voice_calls) = run_router_script(vec![
+            json!({"op":"open","context":"a"}),
+            json!({"op":"open","context":"b"}),
+            json!({"op":"say","context":"b","text":"a","continue":true}),
+            json!({"op":"say","context":"a","text":"a"}),
+            // The status of b is independent of the speech running in a.
+            json!({"op":"cancel","context":"b","report_state":true}),
+            json!({"op":"cancel","context":"b","id":"discard","report_state":true}),
+            json!({"op":"cancel","context":"b","id":"empty","report_state":true}),
+            json!({"op":"cancel","context":"b","id":"legacy"}),
+            json!({"op":"cancel","context":"missing","id":"missing","report_state":true}),
+            json!({"op":"cancel","context":"a","id":"stop","report_state":true}),
+            json!({"op":"shutdown"}),
+        ]);
+        let states: Vec<_> = events
+            .iter()
+            .filter(|e| e.get("cancel_state").is_some())
+            .map(|e| {
+                (
+                    e["id"].as_str().unwrap(),
+                    e["cancel_state"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("discard", "buffered"),
+                ("empty", "idle"),
+                ("stop", "active")
+            ]
+        );
+        assert_eq!(events.iter().filter(|e| e["kind"] == "idle").count(), 2);
+        assert!(events.iter().any(|e| e["kind"] == "invalid-op"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["event"] == "speak_cancelled")
+                .count(),
+            1
+        );
+        assert_eq!(voice_calls, 2);
+        assert_eq!(jobs.len(), 1);
     }
 
     #[test]

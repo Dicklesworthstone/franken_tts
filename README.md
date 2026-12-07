@@ -429,6 +429,19 @@ token and memory admission limits, including already queued appends. A refused
 operation preserves the previously accepted text so it can be flushed, cancelled,
 or retried with a shorter chunk.
 
+For barge-in, send `{"op":"cancel","context":"guide","id":"interrupt-1","report_state":true}`.
+The matching `ack.cancel_state` tells the client which receipt to wait for:
+
+| State | What the client can do |
+| --- | --- |
+| `active` | Keep draining PCM and events through the utterance’s terminal receipt. Audio already in flight can still arrive after the acknowledgement. |
+| `buffered` | Start the next turn. The router discarded the unstarted text and its pending seed. No synthesis or audio was issued for it. |
+| `idle` | Start the next turn. The open context had no speech pending when the router handled the operation. Earlier terminal receipts still describe their own turns. |
+
+The state applies only to the named context. Its voice, language, seed and utterance
+counter stay available for the next turn. The optional report requires a correlation
+`id`. The reference orchestrator uses this report to settle interrupted turns.
+
 Cancellation receipts include only text that the generator accepted; queueing an
 append alone does not add it to the spoken-prefix estimate. An unexpected engine
 refusal fails the utterance explicitly, and a cancelled or failed turn cannot

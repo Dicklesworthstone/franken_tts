@@ -453,6 +453,12 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 required: true,
                 summary: "the op's context, or null for context-less ops (shutdown)",
             },
+            FieldSpec {
+                name: "cancel_state",
+                ty: "string",
+                required: false,
+                summary: "reported on request for cancel: active awaits a terminal receipt, buffered discarded unstarted text, idle had no pending speech",
+            },
         ],
     },
     EventSpec {
@@ -882,7 +888,16 @@ pub const SESSION_OPS: &[EventSpec] = &[
         kind: Kind::Stream,
         stream: Stream::Events,
         summary: "discard buffered text or stop the speaking utterance at the next frame boundary",
-        fields: &[CONTEXT, OP_ID],
+        fields: &[
+            CONTEXT,
+            FieldSpec {
+                name: "report_state",
+                ty: "bool",
+                required: false,
+                summary: "when true, require an id and report the cancellation state in its ack, including an idle open context",
+            },
+            OP_ID,
+        ],
     },
     EventSpec {
         name: "close",
@@ -928,6 +943,11 @@ pub fn validate_session_event(value: &Value) -> Vec<String> {
 /// Check one client op against the v2 catalogue. An empty result means it conforms.
 pub fn validate_session_op(value: &Value) -> Vec<String> {
     let mut errors = validate_object(value, &session_op_contract());
+    if value.get("report_state").and_then(Value::as_bool) == Some(true)
+        && value.get("id").and_then(Value::as_str).is_none()
+    {
+        errors.push("report_state requires a client id for its acknowledgement".to_owned());
+    }
     for field in ["id", "context"] {
         if value
             .get(field)

@@ -184,9 +184,10 @@ class Talk:
                 # Authorize only fully committed event ranges, never the file's
                 # current size: it may already contain a later utterance's audio.
                 self._pcm_available = offset + count
-            elif kind == "context_open":
-                # Reopening a context proves no native utterance remains. The
-                # orchestrator uses this only to settle a buffered-only cancel.
+            elif (kind == "ack" and event.get("op") == "cancel"
+                  and event.get("cancel_state") in ("buffered", "idle")):
+                # An unstarted turn produced no packets. Snapshot the last
+                # authorized offset before the next turn can produce any.
                 event["_pcm_end"] = self._pcm_available
             elif kind in ("speak_complete", "speak_cancelled", "session_end"):
                 # Private orchestration metadata, not a change to ftts's schema.
@@ -335,9 +336,11 @@ class Talk:
     def settle_playback(self, receipt):
         self._settle_playback_fence(receipt, ("speak_complete", "speak_cancelled"))
 
-    def settle_buffered_cancel(self, opened):
-        """Resume only after native context reopening proves no speech remains."""
-        self._settle_playback_fence(opened, ("context_open",))
+    def settle_buffered_cancel(self, ack):
+        """Resume after a correlated cancel confirms this turn has no native audio."""
+        if ack.get("op") != "cancel" or ack.get("cancel_state") not in ("buffered", "idle"):
+            raise RuntimeError("playback cancellation lacks an authoritative terminal fence")
+        self._settle_playback_fence(ack, ("ack",))
 
     def _settle_playback_fence(self, receipt, allowed_events):
         with self._playback:
@@ -711,13 +714,9 @@ class ReplyTurn:
         self.progress_at = time.monotonic()
         self.terminal = None
         self.cancel_requested = False
-        self.cancel_acked = False
         self.cancel_pending = False
-        self.probe_pending = False
-        self.probe_acked = False
         self.cancel_at = None
         self.cancel_id = f"cancel-{number}"
-        self.probe_id = f"cancel-fence-{number}"
         self.barge_logged = False
 
 
@@ -825,7 +824,7 @@ class Conversation:
         elif turn.say_time is not None:
             self.talk.cancel_playback()
             turn.cancel_pending = True
-            self.talk.send({"op": "cancel", "context": "demo", "id": turn.cancel_id})
+            self.talk.send({"op": "cancel", "context": "demo", "id": turn.cancel_id, "report_state": True})
         else:
             # No say has crossed the protocol; no model or PCM receipt is owed.
             turn.terminal = {"event": "not_started_cancel", "spoken_text": "", "frames_delivered": 0}
@@ -851,16 +850,6 @@ class Conversation:
             raise RuntimeError("ftts closed its event stream before shutdown")
         kind, turn = event.get("event"), self.active
         if kind == "session_error":
-            # The frozen session_error has no correlation ID. Refusals are
-            # matched only while this exact control is the outstanding owner;
-            # no next turn or helper can start before it settles.
-            if (turn and event.get("kind") == "idle" and turn.cancel_pending
-                    and turn.terminal and turn.terminal["event"] == "speak_complete"):
-                turn.cancel_pending = False
-                return
-            if turn and event.get("kind") == "busy" and turn.probe_pending:
-                turn.probe_pending = False
-                return
             if turn and event.get("kind") == "backpressure" and turn.pending:
                 if not turn.cancel_requested:
                     turn.retry_at = time.monotonic() + 0.05
@@ -869,19 +858,19 @@ class Conversation:
         if turn is None:
             return
         if kind == "ack":
-            if event.get("id") == turn.cancel_id:
-                turn.cancel_acked = True
+            if turn.cancel_pending and event.get("id") == turn.cancel_id:
+                state = event.get("cancel_state")
+                if (event.get("op") != "cancel" or event.get("context") != "demo"
+                        or state not in ("active", "buffered", "idle")):
+                    raise RuntimeError("ftts returned an invalid cancel acknowledgement")
                 turn.cancel_pending = False
                 turn.pending = turn.pending_since = turn.retry_at = None
-                if turn.utterance is None and turn.terminal is None:
-                    # A cancel ACK can precede a real queued speak_start. Reopen
-                    # only succeeds once the router has no active utterance, so
-                    # its result distinguishes discarded buffered text safely.
-                    turn.probe_pending = True
-                    self.talk.send({"op": "open", "context": "demo", "voice": self.args.voice,
-                                    "seed": 7, "id": turn.probe_id})
-            elif event.get("id") == turn.probe_id and turn.probe_pending:
-                turn.probe_acked = True
+                if state != "active" and turn.terminal is None:
+                    if turn.utterance is not None:
+                        raise RuntimeError("ftts reported an idle context before its terminal receipt")
+                    self.talk.settle_buffered_cancel(event)
+                    turn.terminal = {"event": "buffered_cancel", "spoken_text": "", "frames_delivered": 0}
+                    self._interrupted(turn, turn.terminal)
             elif turn.pending and event.get("id") == turn.pending["id"]:
                 if turn.pending["op"] == "say":
                     turn.submitted += turn.pending["text"]
@@ -890,15 +879,6 @@ class Conversation:
                 turn.pending = turn.pending_since = turn.retry_at = None
             return
         if event.get("context") != "demo":
-            return
-        if kind == "context_open" and turn.probe_pending:
-            if not turn.probe_acked:
-                raise RuntimeError("context reopen arrived without its correlated acknowledgement")
-            turn.probe_pending = False
-            self.talk.settle_buffered_cancel(event)
-            if turn.terminal is None:
-                turn.terminal = {"event": "buffered_cancel", "spoken_text": "", "frames_delivered": 0}
-                self._interrupted(turn, turn.terminal)
             return
         if kind == "speak_start":
             if turn.utterance is not None and turn.utterance != event["utterance"]:
@@ -920,7 +900,7 @@ class Conversation:
                 raise RuntimeError("ftts completed before all agent text was accepted; refusing an inaccurate conversation history")
 
     def _retire(self, turn):
-        if (turn.terminal is None or turn.cancel_pending or turn.probe_pending
+        if (turn.terminal is None or turn.cancel_pending
                 or self.talk.playback_pending()):
             return
         if turn.helper and not turn.helper.done.is_set():
@@ -955,7 +935,7 @@ class Conversation:
         turn = self.active
         if turn is not None:
             if turn.cancel_requested:
-                if ((turn.terminal is None or turn.cancel_pending or turn.probe_pending)
+                if ((turn.terminal is None or turn.cancel_pending)
                         and time.monotonic() - turn.cancel_at >= 10):
                     raise TimeoutError("ftts did not settle the interrupted utterance")
             elif turn.say_time is not None and turn.terminal is None and time.monotonic() - turn.progress_at >= 180:

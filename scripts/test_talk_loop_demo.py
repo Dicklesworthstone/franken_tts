@@ -52,10 +52,10 @@ for line in sys.stdin:
     elif op == "cancel":
         if mode == "race":
             event("speak_complete")
-            event("session_error", kind="idle")
+            event("ack", op=op, id=request["id"], cancel_state="idle")
         else:
             if "id" in request:
-                event("ack", op=op, id=request["id"])
+                event("ack", op=op, id=request["id"], cancel_state="active")
             event("speak_cancelled", spoken_text="heard", frames_delivered=1)
     elif op == "shutdown":
         event("session_end")
@@ -143,6 +143,9 @@ for line in sys.stdin:
         if not request.get("continue", False):
             event("speak_complete", frames=frames, audio_ms=frames * 80)
     elif op == "cancel":
+        if request.get("report_state") and utterance < 0:
+            event("ack", op=op, id=request["id"], cancel_state="buffered")
+            continue
         # One in-flight native packet can finish after the caller cancels.
         packet(b"C")
         with open(pcm_path, "r+b") as pcm:
@@ -345,15 +348,15 @@ class PlaybackOwnership(unittest.TestCase):
                 talk._write_pcm(talk.player, 0, b"C" * talk.PCM_READ_BYTES)
         self.assertEqual(b"".join(writes), b"A" * talk.PCM_LEAD_BYTES + b"B" * talk.PCM_LEAD_BYTES)
 
-    def test_buffered_cancel_resumes_only_after_native_context_reopen(self):
+    def test_buffered_cancel_resumes_only_after_the_reported_cancel_state(self):
         talk = self.start()
         talk.cancel_playback()
         with self.assertRaisesRegex(RuntimeError, "authoritative terminal fence"):
             talk.settle_buffered_cancel({"event": "ack", "_pcm_end": 0})
-        talk.send({"op": "open"})
-        opened = talk.wait(lambda event: event["event"] == "context_open", timeout=4)
-        self.assertEqual(opened["_pcm_end"], 0)
-        talk.settle_buffered_cancel(opened)
+        talk.send({"op": "cancel", "id": "stop", "report_state": True})
+        ack = talk.wait(lambda event: event.get("id") == "stop", timeout=4)
+        self.assertEqual(ack["_pcm_end"], 0)
+        talk.settle_buffered_cancel(ack)
         talk.send({"op": "say", "text": "B"})
         talk.wait(lambda event: event["event"] == "speak_complete", timeout=4)
         self.shutdown(talk)
@@ -430,9 +433,9 @@ for line in sys.stdin:
         complete()
     elif op["op"] == "cancel":
         if current is None:
-            event("session_error", kind="idle", message="already complete")
+            event("ack", id=op["id"], op="cancel", cancel_state="idle")
         else:
-            ack(op)
+            event("ack", id=op["id"], op="cancel", cancel_state="active")
             event("speak_cancelled", spoken_text="heard", frames_delivered=frames)
             current = None
     elif op["op"] == "shutdown":
@@ -592,7 +595,7 @@ class StreamingAgentConversation(unittest.TestCase):
                 self.settled.append(event)
                 self.paused = False
             def settle_buffered_cancel(self, event):
-                assert event["event"] == "context_open" and "_pcm_end" in event
+                assert event["cancel_state"] in ("buffered", "idle") and "_pcm_end" in event
                 self.settled.append(event)
                 self.paused = False
 
@@ -607,15 +610,12 @@ class StreamingAgentConversation(unittest.TestCase):
         conversation.active = turn
         return conversation, turn, talk
 
-    def test_buffered_cancel_requires_authoritative_reopen_and_never_claims_spoken_text(self):
+    def test_buffered_cancel_keeps_the_open_context_and_never_claims_spoken_text(self):
         conversation, turn, talk = self.conversation_with_pending_turn()
         conversation.interrupt()
-        conversation._talk_event({"event":"ack", "id":turn.cancel_id})
-        self.assertTrue(turn.probe_pending)
-        self.assertIsNone(turn.terminal, "cancel ACK alone must not imply no queued synthesis")
-        self.assertEqual(talk.sent[-1], {"op":"open", "context":"demo", "voice":"matt", "seed":7, "id":turn.probe_id})
-        conversation._talk_event({"event":"ack", "id":turn.probe_id})
-        fence = {"event":"context_open", "context":"demo", "_pcm_end":0}
+        self.assertEqual(talk.sent, [{"op":"cancel", "context":"demo", "id":turn.cancel_id, "report_state":True}])
+        fence = {"event":"ack", "op":"cancel", "id":turn.cancel_id,
+                 "context":"demo", "cancel_state":"buffered", "_pcm_end":0}
         conversation._talk_event(fence)
         conversation.tick()
         self.assertIsNone(conversation.active)
@@ -625,9 +625,9 @@ class StreamingAgentConversation(unittest.TestCase):
     def test_cancel_ack_before_real_start_waits_for_actual_cancelled_receipt(self):
         conversation, turn, talk = self.conversation_with_pending_turn()
         conversation.interrupt()
-        conversation._talk_event({"event":"ack", "id":turn.cancel_id})
+        conversation._talk_event({"event":"ack", "op":"cancel", "id":turn.cancel_id,
+                                  "context":"demo", "cancel_state":"active"})
         conversation._talk_event({"event":"speak_start", "context":"demo", "utterance":7})
-        conversation._talk_event({"event":"session_error", "kind":"busy", "message":"context demo is speaking"})
         self.assertIsNone(turn.terminal)
         receipt = {"event":"speak_cancelled", "context":"demo", "utterance":7,
                    "spoken_text":"heard", "frames_delivered":1, "_pcm_end":3840}
