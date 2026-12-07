@@ -18,10 +18,12 @@ use std::ffi::{CString, c_void};
 use std::path::PathBuf;
 
 use ftts_ffi::{
-    FTTS_SYNTH_CANCELLED, FttsCancellation, FttsEngine, SPEAKER_WIDTH, ftts_cancellation_free,
-    ftts_cancellation_new, ftts_cancellation_request, ftts_engine_close, ftts_engine_open,
-    ftts_pcm_free, ftts_preset_vector, ftts_synthesize, ftts_synthesize_streaming,
-    ftts_synthesize_streaming_with_cancellation,
+    FTTS_SYNTH_CANCELLED, FttsCancellation, FttsEngine, FttsTextFeed, SPEAKER_WIDTH,
+    ftts_cancellation_free, ftts_cancellation_new, ftts_cancellation_request, ftts_engine_close,
+    ftts_engine_open, ftts_last_synthesis_profile_json, ftts_pcm_free, ftts_preset_vector,
+    ftts_synthesize, ftts_synthesize_streaming, ftts_synthesize_streaming_with_cancellation,
+    ftts_synthesize_text_stream, ftts_text_feed_append, ftts_text_feed_finish, ftts_text_feed_free,
+    ftts_text_feed_new,
 };
 
 fn model_dir() -> Option<PathBuf> {
@@ -48,6 +50,121 @@ fn model_dir() -> Option<PathBuf> {
 
 const TEXT: &str = "The streaming ABI must deliver the same bytes as the whole buffer.";
 const SEED: u64 = 4711;
+
+/// The producer runs inside the first PCM callback to prove that native synthesis
+/// starts before Finish and permits feed calls without holding an input lock.
+struct LiveTextCollector {
+    audio: Collector,
+    feed: *const FttsTextFeed,
+    suffix: &'static str,
+    supplied_suffix: bool,
+    input_status: i32,
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn collect_and_continue_text(
+    ctx: *mut c_void,
+    samples: *const f32,
+    len: usize,
+    frame_index: u64,
+) -> i32 {
+    // SAFETY: the test owns this collector and its live feed for the whole native call.
+    let collector = unsafe { &mut *ctx.cast::<LiveTextCollector>() };
+    if !collector.supplied_suffix {
+        collector.supplied_suffix = true;
+        // SAFETY: suffix is immutable static UTF-8 and feed remains live.
+        collector.input_status = unsafe {
+            ftts_text_feed_append(
+                collector.feed,
+                collector.suffix.as_ptr(),
+                collector.suffix.len(),
+            )
+        };
+        if collector.input_status == 0 {
+            // SAFETY: the same live feed; every suffix byte was accepted.
+            collector.input_status = unsafe { ftts_text_feed_finish(collector.feed) };
+        }
+        if collector.input_status != 0 {
+            return 1;
+        }
+    }
+    // SAFETY: forwards the original borrowed PCM and the inner collector's live address.
+    unsafe { collect((&raw mut collector.audio).cast(), samples, len, frame_index) }
+}
+
+#[test]
+fn live_text_accepts_continuation_after_first_audio_and_finishes_the_same_utterance() {
+    let Some(root) = model_dir() else {
+        eprintln!(
+            "receipt: {{\"test\":\"ffi_live_text\",\"outcome\":\"skipped\",\"reason\":\"model directory unavailable\"}}"
+        );
+        return;
+    };
+    let engine = open_engine(&root);
+    let speaker = preset();
+    let feed = ftts_text_feed_new(65536, 32);
+    assert!(!feed.is_null());
+    let prefix = "The streaming ABI ";
+    // SAFETY: feed and UTF-8 prefix are live; Finish intentionally waits for first PCM.
+    #[allow(unsafe_code)]
+    let accepted = unsafe { ftts_text_feed_append(feed, prefix.as_ptr(), prefix.len()) };
+    assert_eq!(accepted, 0);
+    let mut collector = LiveTextCollector {
+        audio: Collector {
+            samples: Vec::new(),
+            packets: 0,
+            frame_indices: Vec::new(),
+            cancel_after_packets: None,
+        },
+        feed,
+        suffix: "can receive more text after its first audio packet.",
+        supplied_suffix: false,
+        input_status: 0,
+    };
+    // SAFETY: engine ownership is exclusive; all arguments and callback context
+    // remain alive until the blocking native call and every callback have returned.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        ftts_synthesize_text_stream(
+            engine,
+            feed,
+            speaker.as_ptr(),
+            speaker.len(),
+            SEED,
+            1,
+            Some(collect_and_continue_text),
+            (&raw mut collector).cast(),
+        )
+    };
+    assert_eq!(collector.input_status, 0);
+    assert!(collector.supplied_suffix, "audio must precede input Finish");
+    assert_eq!(status, 0, "live text synthesis reaches EOS after Finish");
+    assert!(!collector.audio.samples.is_empty());
+    assert!(
+        collector
+            .audio
+            .samples
+            .iter()
+            .all(|sample| sample.is_finite())
+    );
+    assert_eq!(
+        collector.audio.frame_indices,
+        (0..collector.audio.packets as u64).collect::<Vec<_>>(),
+    );
+    // SAFETY: profile is borrowed from the live serialized engine and read immediately.
+    #[allow(unsafe_code)]
+    let profile = unsafe { std::ffi::CStr::from_ptr(ftts_last_synthesis_profile_json(engine)) };
+    let profile: serde_json::Value = serde_json::from_slice(profile.to_bytes()).unwrap();
+    assert_eq!(profile["mode"], "live_text");
+    assert_eq!(profile["samples"], collector.audio.samples.len());
+    // SAFETY: synthesis and all callback feed uses have returned; allocations freed once.
+    #[allow(unsafe_code)]
+    unsafe {
+        assert_ne!(ftts_text_feed_append(feed, b"late".as_ptr(), 4), 0);
+        ftts_text_feed_free(feed);
+        ftts_engine_close(engine);
+    }
+}
 
 struct Collector {
     samples: Vec<f32>,

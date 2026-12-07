@@ -334,6 +334,38 @@ impl QwenTokenizer {
         })
     }
 
+    /// Split incremental text into a stable prefix and a still-provisional suffix.
+    ///
+    /// With the default NFC normalization policy, separately preparing successive
+    /// prefixes preserves the token IDs of the complete text. Keep the suffix and
+    /// concatenate the next fragment verbatim; prepare the entire suffix on finish.
+    /// A final word, whitespace run, punctuation run, or possible added token must
+    /// remain intact. This may withhold all input until a safe boundary arrives.
+    /// Locale and pronunciation substitutions require their own wider lookahead.
+    #[must_use]
+    pub fn split_stable_prefix<'a>(&self, text: &'a str) -> (&'a str, &'a str) {
+        let clause_mark =
+            |character| matches!(character, '。' | '、' | '，' | '！' | '？' | '；' | '：');
+        let word_end = |character: char| {
+            character.is_ascii_alphanumeric()
+                || matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+                    | '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{ac00}'..='\u{d7a3}')
+        };
+        let cut = text.char_indices().rev().find_map(|(at, character)| {
+            if !(character.is_whitespace() || clause_mark(character)) {
+                return None;
+            }
+            let previous = text[..at].chars().next_back()?;
+            let safe = if clause_mark(character) || matches!(character, '\r' | '\n') {
+                word_end(previous)
+            } else {
+                !previous.is_whitespace()
+            };
+            (safe && !self.added_token_spans_separator(character)).then_some(at)
+        });
+        text.split_at(cut.unwrap_or(0))
+    }
+
     /// Normalizes with the upstream NFC baseline and applies explicit opt-in additions.
     pub fn normalize(
         &self,

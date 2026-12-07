@@ -40,6 +40,13 @@ use ftts_cli::synth::{
 };
 use ftts_core::{CancellationToken, SynthesisLanguage, SynthesisRequest, TtsEngine};
 
+mod live_text;
+pub use live_text::{
+    FTTS_TEXT_FEED_FULL, FTTS_TEXT_FEED_MAX_BYTES, FTTS_TEXT_FEED_MAX_PARTS, FttsTextFeed,
+    ftts_synthesize_text_stream, ftts_synthesize_voice_text_stream, ftts_text_feed_append,
+    ftts_text_feed_cancel, ftts_text_feed_finish, ftts_text_feed_free, ftts_text_feed_new,
+};
+
 /// Floats in a speaker x-vector; the fixed width of every `.spk` file and enroll output.
 pub const SPEAKER_WIDTH: usize = 1024;
 

@@ -842,21 +842,7 @@ fn clause_word_end(character: char) -> bool {
 }
 
 fn split_tail<'a>(text: &'a str, tokenizer: &QwenTokenizer) -> (&'a str, &'a str) {
-    let cut = text.char_indices().rev().find_map(|(at, character)| {
-        if !(character.is_whitespace() || cjk_clause_mark(character)) {
-            return None;
-        }
-        let previous = text[..at].chars().next_back()?;
-        let safe = if cjk_clause_mark(character) || matches!(character, '\r' | '\n') {
-            clause_word_end(previous)
-        } else {
-            !previous.is_whitespace()
-        };
-        // Keep an entire whitespace run with the following text. Splitting a
-        // multi-space BPE token also changes IDs at the next append.
-        (safe && !tokenizer.added_token_spans_separator(character)).then_some(at)
-    });
-    text.split_at(cut.unwrap_or(0))
+    tokenizer.split_stable_prefix(text)
 }
 
 /// Keep literal pronunciation matches and locale tokens intact across incremental

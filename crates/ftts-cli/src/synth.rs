@@ -2307,9 +2307,10 @@ impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
 }
 
 impl LoadedModel {
-    /// The tokenizer, for callers that prepare continuation chunks outside `synthesize`
-    /// (the talk session) with byte-for-byte the same preparation this module uses.
-    pub(crate) fn shared_tokenizer(&self) -> &ftts_model_qwen::tokenizer::QwenTokenizer {
+    /// The model-owned tokenizer, for hosts that buffer and prepare continuation
+    /// chunks with exactly the loaded model's vocabulary, added tokens and regex mode.
+    /// Reusing this instance avoids loading a second, potentially different tokenizer.
+    pub fn shared_tokenizer(&self) -> &ftts_model_qwen::tokenizer::QwenTokenizer {
         &self.tokenizer
     }
 }

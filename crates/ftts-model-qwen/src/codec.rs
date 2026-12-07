@@ -1358,7 +1358,7 @@ fn causal_mono7(
         let source = &input[start.saturating_sub(6) * channels..(start + target.len()) * channels];
         let mut sums = [0.0; MONO_TILE];
         let mut window = [0.0; MONO_TILE + 6];
-        for (channel, taps) in weight.chunks_exact(7).enumerate() {
+        for (channel, taps) in weight.as_chunks::<7>().0.iter().enumerate() {
             // Gather a channel once per tile. Each sample feeds up to seven neighboring outputs.
             for (slot, frame) in window[padding..]
                 .iter_mut()

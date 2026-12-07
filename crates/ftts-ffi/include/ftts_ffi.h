@@ -5,7 +5,7 @@
  *     ftts_last_error_message() describes the problem (thread-local, valid until the
  *     next failing call on the same thread; never NULL, empty before any failure).
  *   - FttsEngine is NOT thread-safe: the caller serializes all access to one handle.
- *   - Strings are NUL-terminated UTF-8.
+ *   - Strings are NUL-terminated UTF-8 unless a byte length is explicitly supplied.
  *   - PCM from ftts_synthesize is mono f32 at 24 kHz, owned by the caller, released
  *     with ftts_pcm_free using the exact returned length.
  */
@@ -25,6 +25,7 @@ extern "C" {
 typedef struct FttsEngine FttsEngine;
 typedef struct FttsVoice FttsVoice;
 typedef struct FttsCancellation FttsCancellation;
+typedef struct FttsTextFeed FttsTextFeed;
 
 /* Versioned, privacy-safe lifecycle telemetry. No event contains text, voice data,
  * token ids, audio samples, or other user content. `current` is always measured;
@@ -254,6 +255,63 @@ int32_t ftts_synthesize_voice_streaming(
     FttsEngine *engine, const char *text, const FttsVoice *voice, uint64_t seed,
     size_t packet_frames, FttsPacketFn on_packet, void *ctx,
     const FttsCancellation *handle);
+
+/* Incremental UTF-8 input for exactly ONE utterance. This handle is independent of
+ * the engine: producer threads may append/finish/cancel while the engine owner is
+ * inside either blocking text-stream synthesis function below. Those operations
+ * are thread-safe and ordered by acceptance. The feed owns no model or voice.
+ *
+ * max_bytes is 1..65536 and max_parts is 1..256. append copies the whole fragment
+ * or accepts nothing; it NEVER waits for space or a busy inbox lock. Return 0 means
+ * accepted, FTTS_TEXT_FEED_FULL means retry the exact fragment, 6 means cancelled,
+ * and other nonzero means invalid input/closed (see the thread-local last error).
+ * bytes need not be NUL-terminated, but must be valid complete UTF-8 with no NUL.
+ * NULL bytes is allowed only with len == 0. Empty appends consume no queue slot.
+ * finish succeeds exactly once and needs no free inbox slot; all earlier accepted
+ * fragments precede it. Later appends/finishes fail. Cancel is sticky and may be
+ * requested before synthesis. A feed cannot be reused, even after failure.
+ *
+ * The consumer withholds incomplete words, whitespace runs and Unicode sequences
+ * using the loaded tokenizer's default NFC policy; append boundaries add no spaces.
+ * Its uncommitted suffix is separately bounded to 65536 bytes. Oversized accumulated
+ * input or model admission refusal fails synthesis explicitly. Complete clauses
+ * keep latency and retained text small. Before admission, 60 s without new input
+ * fails; active continuation stalls use the engine's existing timeout. An unfinished or
+ * prematurely terminated text stream is an error, never a successful truncation.
+ *
+ * Free only after ALL calls borrowing the feed have returned. Free does not finish
+ * or cancel an active call. A rejected second consumer does not disturb the first. */
+#define FTTS_TEXT_FEED_FULL 2
+#define FTTS_TEXT_FEED_MAX_BYTES 65536
+#define FTTS_TEXT_FEED_MAX_PARTS 256
+FttsTextFeed *ftts_text_feed_new(size_t max_bytes, size_t max_parts);
+int32_t ftts_text_feed_append(const FttsTextFeed *feed,
+                             const uint8_t *bytes, size_t len);
+int32_t ftts_text_feed_finish(const FttsTextFeed *feed);
+void ftts_text_feed_cancel(const FttsTextFeed *feed);
+void ftts_text_feed_free(FttsTextFeed *feed);
+
+/* Blocking live text-to-PCM. Keep the engine, feed, speaker/voice, callback and ctx
+ * alive throughout the call; serialize engine access. packet_frames is 1..1024.
+ * on_packet uses the same sample ownership and cumulative frame_index contract as
+ * above, but runs ON THIS CALLING THREAD. It may append/finish/cancel its feed, but
+ * must not reenter the engine or throw/unwind. A blocking playback sink must provide
+ * its own cancellation wakeup. Cancellation is cooperative between live-session
+ * work quanta and codec checkpoints; it cannot forcibly interrupt a callback.
+ * Return 0 requires end of speech, all accepted input submitted to the model, and
+ * input finished. Natural model EOS does not certify that every word was spoken.
+ * Return 6 means feed/callback cancellation; other nonzero means failure with possible
+ * partial PCM already delivered. Full voices retain ICL conditioning; a short
+ * reference-aligned prefix waits for more text or finish. Successful calls publish
+ * last-profile JSON {mode:"live_text",total_ms,frames,samples}; phase timings are
+ * unavailable on this route. */
+int32_t ftts_synthesize_text_stream(
+    FttsEngine *engine, const FttsTextFeed *feed,
+    const float *speaker, size_t speaker_len, uint64_t seed, size_t packet_frames,
+    FttsPacketFn on_packet, void *ctx);
+int32_t ftts_synthesize_voice_text_stream(
+    FttsEngine *engine, const FttsTextFeed *feed, const FttsVoice *voice,
+    uint64_t seed, size_t packet_frames, FttsPacketFn on_packet, void *ctx);
 
 /* Selects a reference for transcript-free enrollment using the same signal ranking
  * as ftts enroll --select-segment. Pass raw mono 24 kHz PCM before any cleanup.

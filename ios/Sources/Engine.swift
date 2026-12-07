@@ -190,6 +190,106 @@ final class PackedVoice: @unchecked Sendable {
     deinit { ftts_voice_close(handle) }
 }
 
+/// A bounded, single-use text source that remains callable while Engine is speaking.
+/// Append fragments verbatim; false means retry that entire fragment after yielding.
+/// Finish exactly once, or cancel if the producer fails. A new utterance needs a new feed.
+final class NativeTextFeed: @unchecked Sendable {
+    fileprivate let handle: OpaquePointer
+    private let byteCapacity: Int
+    private let lock = NSLock()
+    private var cancelled = false
+    private var hasConsumer = false
+    private var cancellationHandler: (@Sendable () -> Void)?
+
+    init(
+        maximumBytes: Int = Int(FTTS_TEXT_FEED_MAX_BYTES),
+        maximumParts: Int = 32
+    ) throws {
+        guard (1...Int(FTTS_TEXT_FEED_MAX_BYTES)).contains(maximumBytes),
+              (1...Int(FTTS_TEXT_FEED_MAX_PARTS)).contains(maximumParts) else {
+            throw EngineError.native("text feed capacity is outside the supported bounds")
+        }
+        guard let opened = ftts_text_feed_new(maximumBytes, maximumParts) else {
+            throw EngineError.lastFromNative()
+        }
+        handle = opened
+        byteCapacity = maximumBytes
+    }
+
+    deinit { ftts_text_feed_free(handle) }
+
+    /// Admission does not wait for input capacity or an inbox lock.
+    @discardableResult
+    func append(_ fragment: String) throws -> Bool {
+        guard fragment.utf8.count <= byteCapacity else {
+            throw EngineError.native("text fragment exceeds the feed's byte capacity")
+        }
+        let bytes = Array(fragment.utf8)
+        let code = bytes.withUnsafeBufferPointer {
+            ftts_text_feed_append(handle, $0.baseAddress, $0.count)
+        }
+        if code == FTTS_TEXT_FEED_FULL { return false }
+        if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
+        guard code == 0 else { throw EngineError.lastFromNative() }
+        return true
+    }
+
+    /// Finish does not require an unused inbox slot. Repeated finish is an error.
+    func finish() throws {
+        let code = ftts_text_feed_finish(handle)
+        if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }
+        guard code == 0 else { throw EngineError.lastFromNative() }
+    }
+
+    /// Also wakes the active playback sink through its registered cancellation hook.
+    /// The hook runs outside this lock; repeated and recursive cancellation is safe.
+    func cancel() {
+        lock.lock()
+        let first = !cancelled
+        cancelled = true
+        let callback = cancellationHandler
+        lock.unlock()
+        ftts_text_feed_cancel(handle)
+        if first { callback?() }
+    }
+
+    // Engine installs this before its blocking native call. Kept internal so the
+    // cancellation-to-playback contract can be tested without loading a model.
+    func beginConsuming(onCancel: @escaping @Sendable () -> Void) throws {
+        lock.lock()
+        guard !hasConsumer else {
+            lock.unlock()
+            throw EngineError.native("a text feed can be consumed only once")
+        }
+        hasConsumer = true
+        cancellationHandler = onCancel
+        let wasCancelled = cancelled
+        lock.unlock()
+        if wasCancelled { onCancel() }
+    }
+
+    func endConsuming() {
+        lock.lock()
+        cancellationHandler = nil
+        lock.unlock()
+    }
+
+    /// Early engine validation can fail before a callback box exists. Retire an
+    /// otherwise unused feed so its producer cannot wait forever for capacity,
+    /// while leaving any already active consumer entirely untouched.
+    func cancelIfUnconsumed() {
+        lock.lock()
+        guard !hasConsumer else {
+            lock.unlock()
+            return
+        }
+        hasConsumer = true
+        cancelled = true
+        lock.unlock()
+        ftts_text_feed_cancel(handle)
+    }
+}
+
 struct EngineProgress: Sendable, Equatable {
     enum Kind: UInt32, Sendable {
         case stageStarted = 1
@@ -923,6 +1023,91 @@ actor Engine {
             pcm: receipt.pcm,
             firstAudioNanos: receipt.firstPacketUptimeNanos - startUptime
         )
+    }
+
+    /// Speak while a separate task appends text to the feed. Input stays bounded
+    /// and preserves ordinary tokenization across fragment boundaries. The sink
+    /// runs on this engine owner thread and must wake promptly when onCancel runs.
+    /// Producers must retry append == false, finish after their last accepted
+    /// fragment, and cancel on upstream failure; they must not call the engine actor.
+    func synthesizeTextStream(
+        feed: NativeTextFeed,
+        speaker: [Float],
+        seed: UInt64,
+        packetFrames: Int = 1,
+        language: SynthesisLanguage = .english,
+        voicePack: PackedVoice? = nil,
+        onPacket: @escaping @Sendable ([Float]) throws -> Void = { _ in },
+        onCancel: @escaping @Sendable () -> Void = {},
+        onProgress: @escaping @Sendable (EngineProgress) -> Void = { _ in }
+    ) throws -> (pcm: [Float], firstAudioNanos: UInt64) {
+        var ownsFeed = false
+        do {
+            guard !Task.isCancelled else { throw EngineError.cancelled }
+            guard let handle else { throw EngineError.native("engine not loaded") }
+            guard speaker.count == Self.speakerWidth else {
+                throw EngineError.native("speaker vector has wrong width")
+            }
+            guard (1...1024).contains(packetFrames) else {
+                throw EngineError.native("packet size must be between 1 and 1024 frames")
+            }
+            guard ftts_engine_set_language(handle, language.rawValue) == 0 else {
+                throw EngineError.lastFromNative()
+            }
+            let box = try StreamingPacketBox(
+                onPacket: onPacket,
+                onCancel: { feed.cancel(); onCancel() },
+                onProgress: onProgress
+            )
+            try feed.beginConsuming { [weak box] in box?.requestCancellation() }
+            ownsFeed = true
+            defer { feed.endConsuming() }
+            // Only expose the cancellation box after this call owns the feed.
+            // A rejected consumer on another engine must never cancel its owner.
+            try cancellationController.begin(box)
+            defer { cancellationController.end(box) }
+            let startUptime = DispatchTime.now().uptimeNanoseconds
+            let context = Unmanaged.passUnretained(box).toOpaque()
+            let code: Int32 = withExtendedLifetime(feed) {
+                if let voicePack {
+                    return withExtendedLifetime(voicePack) {
+                        ftts_synthesize_voice_text_stream(
+                            handle, feed.handle, voicePack.handle, seed, packetFrames,
+                            nativeStreamingPacketCallback, context
+                        )
+                    }
+                }
+                return speaker.withUnsafeBufferPointer { buffer in
+                    ftts_synthesize_text_stream(
+                        handle, feed.handle, buffer.baseAddress, buffer.count, seed, packetFrames,
+                        nativeStreamingPacketCallback, context
+                    )
+                }
+            }
+            if let failure = box.callbackFailure() { throw failure }
+            if code == FTTS_SYNTH_CANCELLED || box.wasCancelled() || Task.isCancelled {
+                box.requestCancellation()
+                throw EngineError.cancelled
+            }
+            guard code == 0 else {
+                let error = EngineError.lastFromNative()
+                box.requestCancellation()
+                throw error
+            }
+            let receipt = box.receipt()
+            guard receipt.firstPacketUptimeNanos > 0 else {
+                throw EngineError.native("text-stream synthesis delivered no packets")
+            }
+            return (
+                pcm: receipt.pcm,
+                firstAudioNanos: receipt.firstPacketUptimeNanos - startUptime
+            )
+        } catch {
+            // A rejected second consumer must not cancel the first consumer's feed.
+            if ownsFeed { feed.cancel() } else { feed.cancelIfUnconsumed() }
+            onCancel()
+            throw error
+        }
     }
 
     /// Live playback uses one-frame packets and preserves the chosen target language
