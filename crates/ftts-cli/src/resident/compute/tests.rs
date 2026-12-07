@@ -48,7 +48,7 @@ fn job_with_packet(text: &str, age: Duration, packet_frames: u8) -> (Job, ReplyR
 
 fn activate(mut job: Job) -> ActiveJob {
     let language = job.request.synthesis.language;
-    begin_reply(&mut job).unwrap();
+    begin_reply(&mut job.reply, &job.request).unwrap();
     ActiveJob {
         reply: job.reply,
         cancellation: job.cancellation,
@@ -120,22 +120,13 @@ fn expired_and_cancelled_queued_jobs_release_their_writers_without_displacing_he
     begun.reply.begin(begun.request.synthesis.language).unwrap();
     let mut jobs = LiveJobs {
         pending: VecDeque::from([
+            QueuedJob::new(cancelled, false),
             QueuedJob {
-                job: cancelled,
-                begun: false,
+                retry_below: Some(1),
+                ..QueuedJob::new(expired, false)
             },
-            QueuedJob {
-                job: expired,
-                begun: false,
-            },
-            QueuedJob {
-                job: healthy,
-                begun: false,
-            },
-            QueuedJob {
-                job: begun,
-                begun: true,
-            },
+            QueuedJob::new(healthy, false),
+            QueuedJob::new(begun, true),
         ]),
         ..Default::default()
     };
@@ -209,14 +200,8 @@ fn retirement_refuses_pending_requests_but_preserves_admitted_rows_until_complet
     let (pending, pending_reply) = job("pending", Duration::ZERO);
     let (admitting, admitting_reply) = job("admitting", Duration::ZERO);
     let mut jobs = LiveJobs {
-        pending: VecDeque::from([QueuedJob {
-            job: pending,
-            begun: false,
-        }]),
-        admitting: Some(QueuedJob {
-            job: admitting,
-            begun: false,
-        }),
+        pending: VecDeque::from([QueuedJob::new(pending, false)]),
+        admitting: Some(QueuedJob::new(admitting, false)),
         active: BTreeMap::from([(StreamId(7), activate(running))]),
     };
 
@@ -548,7 +533,8 @@ struct ToySession<'a> {
     admission_steps: Vec<usize>,
     admitted: Vec<(StreamId, u32, usize)>,
     completion_order: Vec<StreamId>,
-    admitting_continuation: bool,
+    // Models transient aggregate memory pressure in the native preflight.
+    memory_slots: usize,
     control_injection: Option<(usize, control::Sender, Vec<control::Command>)>,
     cancel_on_append: Option<CancellationToken>,
 }
@@ -573,7 +559,7 @@ impl<'a> ToySession<'a> {
             admission_steps: Vec::new(),
             admitted: Vec::new(),
             completion_order: Vec::new(),
-            admitting_continuation: false,
+            memory_slots: streams,
             control_injection: None,
             cancel_on_append: None,
         }
@@ -581,9 +567,18 @@ impl<'a> ToySession<'a> {
 }
 
 impl LiveSession for ToySession<'_> {
-    fn admit(&mut self, request: &synth::BatchSynthesisRequest<'_>) -> Result<StreamId, FttsError> {
+    fn try_admit(
+        &mut self,
+        request: &synth::BatchSynthesisRequest<'_>,
+        start_mode: UtteranceStart,
+        before_prefill: impl FnOnce() -> Result<(), FttsError>,
+    ) -> Result<Option<StreamId>, FttsError> {
         self.trace.check_owner();
         self.admission_steps.push(self.steps);
+        if self.inner.stream_count() >= self.memory_slots {
+            return Ok(None);
+        }
+        before_prefill()?;
         let base = u32::try_from(request.seed).unwrap();
         let previous_rows = self.inner.stream_count();
         let id = self
@@ -611,25 +606,11 @@ impl LiveSession for ToySession<'_> {
                 },
                 cancellation: request.cancellation.clone(),
                 packet_frames: request.packet_frames,
-                start_mode: if self.admitting_continuation {
-                    UtteranceStart::Continuation
-                } else {
-                    UtteranceStart::Fresh
-                },
+                start_mode,
             })
             .map_err(synth::engine_error)?;
         self.admitted.push((id, base, previous_rows));
-        Ok(id)
-    }
-
-    fn admit_continuation(
-        &mut self,
-        request: &synth::BatchSynthesisRequest<'_>,
-    ) -> Result<StreamId, FttsError> {
-        self.admitting_continuation = true;
-        let result = self.admit(request);
-        self.admitting_continuation = false;
-        result
+        Ok(Some(id))
     }
 
     fn append_prepared(
@@ -775,10 +756,7 @@ fn real_live_scheduler_admits_late_arrivals_and_drains_after_the_input_channel_c
     let (inbox, receiver) = mpsc::sync_channel(4);
     session.injection = Some((inbox, vec![later]));
     let mut jobs = LiveJobs {
-        pending: VecDeque::from([QueuedJob {
-            job: first,
-            begun: false,
-        }]),
+        pending: VecDeque::from([QueuedJob::new(first, false)]),
         ..Default::default()
     };
     drive_live(
@@ -833,7 +811,7 @@ fn real_live_scheduler_isolates_cancelled_and_saturated_rows_while_a_peer_finish
     let mut jobs = LiveJobs {
         pending: [slow, healthy, cancelled]
             .into_iter()
-            .map(|job| QueuedJob { job, begun: false })
+            .map(|job| QueuedJob::new(job, false))
             .collect(),
         ..Default::default()
     };
@@ -894,10 +872,7 @@ fn active_audio_advances_between_prefills_from_a_full_arrival_burst() {
     let (inbox, receiver) = mpsc::sync_channel(32);
     session.injection = Some((inbox, arrivals));
     let mut jobs = LiveJobs {
-        pending: VecDeque::from([QueuedJob {
-            job: first,
-            begun: false,
-        }]),
+        pending: VecDeque::from([QueuedJob::new(first, false)]),
         ..Default::default()
     };
     drive_live(
@@ -960,10 +935,7 @@ fn refused_arrivals_spend_the_active_quantum_admission_budget() {
     let (inbox, receiver) = mpsc::sync_channel(8);
     session.injection = Some((inbox, arrivals));
     let mut jobs = LiveJobs {
-        pending: VecDeque::from([QueuedJob {
-            job: first,
-            begun: false,
-        }]),
+        pending: VecDeque::from([QueuedJob::new(first, false)]),
         ..Default::default()
     };
     drive_live(
@@ -1009,6 +981,91 @@ fn talk_job(text: &str, live_text: bool) -> (Job, ReplyReceiver, control::Sender
 }
 
 #[test]
+fn memory_deferred_finite_and_ongoing_requests_resume_in_fifo_order_after_retirement() {
+    let engine = toy_engine();
+    let mut session = ToySession::new(&engine, 3);
+    session.memory_slots = 1;
+    let (mut first, first_reply) = job("6", Duration::ZERO);
+    first.request.seed = 10;
+    let (mut ongoing, ongoing_reply, controls) = talk_job("2", true);
+    ongoing.request.seed = 50;
+    controls
+        .command(control::Command::Finish { sequence: 1 })
+        .unwrap();
+    let (mut last, last_reply) = job("3", Duration::ZERO);
+    last.request.seed = 90;
+    let (inbox, receiver) = mpsc::sync_channel(3);
+    for job in [first, ongoing, last] {
+        inbox.send(job).unwrap();
+    }
+    drop(inbox);
+
+    drive_live(
+        &mut session,
+        &mut LiveJobs::default(),
+        &receiver,
+        Duration::ZERO,
+        toy_serving_config(3),
+        &Shared::default(),
+        &[0; 32],
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(*session.trace.begun.borrow(), [10, 50, 90]);
+    // Each waiting head is tried once under pressure and once after retirement.
+    assert_eq!(session.admission_steps.len(), 5);
+    assert_eq!(&session.admission_steps[..2], &[0, 0]);
+    assert!(session.admission_steps[2] >= 6);
+    assert_eq!(session.admission_steps[2], session.admission_steps[3]);
+    assert!(session.admission_steps[4] > session.admission_steps[3]);
+    assert_eq!(terminal(&first_reply)["ok"], true);
+    assert_eq!(accepted_pcm(&first_reply), expected_pcm(10, 6));
+    assert_eq!(terminal(&ongoing_reply)["utterance_start"], "continuation");
+    assert_eq!(accepted_pcm(&ongoing_reply), expected_pcm(50, 2));
+    assert_eq!(terminal(&last_reply)["ok"], true);
+    assert_eq!(accepted_pcm(&last_reply), expected_pcm(90, 3));
+    assert_eq!(session.inner.reserved_memory_bytes(), 0);
+}
+
+#[test]
+fn cancellation_of_a_deferred_request_sends_no_begin_and_unblocks_its_successor() {
+    let engine = toy_engine();
+    let mut session = ToySession::new(&engine, 3);
+    session.memory_slots = 1;
+    let (first, first_reply) = job("6", Duration::ZERO);
+    let (waiting, waiting_reply) = job("3", Duration::ZERO);
+    session.cancel_after_step = Some((1, waiting.cancellation.clone()));
+    let (later, later_reply) = job("2", Duration::ZERO);
+    let (inbox, receiver) = mpsc::sync_channel(3);
+    for job in [first, waiting, later] {
+        inbox.send(job).unwrap();
+    }
+    drop(inbox);
+
+    drive_live(
+        &mut session,
+        &mut LiveJobs::default(),
+        &receiver,
+        Duration::ZERO,
+        toy_serving_config(3),
+        &Shared::default(),
+        &[0; 32],
+        || false,
+    )
+    .unwrap();
+
+    assert_eq!(terminal(&waiting_reply)["exit_code"], 6);
+    assert!(drained_packets(&waiting_reply).is_empty());
+    assert_eq!(&session.admission_steps[..3], &[0, 0, 1]);
+    assert_eq!(session.admission_steps.len(), 4);
+    assert_eq!(terminal(&first_reply)["ok"], true);
+    assert_eq!(accepted_pcm(&first_reply), expected_pcm(27, 6));
+    assert_eq!(terminal(&later_reply)["ok"], true);
+    assert_eq!(accepted_pcm(&later_reply), expected_pcm(27, 2));
+}
+
+#[test]
 fn ongoing_text_resumes_the_same_native_row_and_receipts_precede_its_audio() {
     for streams in [1, 2] {
         let engine = toy_engine();
@@ -1034,10 +1091,7 @@ fn ongoing_text_resumes_the_same_native_row_and_receipts_precede_its_audio() {
         }
         drop(inbox);
         let mut jobs = LiveJobs {
-            pending: VecDeque::from([QueuedJob {
-                job: ongoing,
-                begun: false,
-            }]),
+            pending: VecDeque::from([QueuedJob::new(ongoing, false)]),
             ..Default::default()
         };
         drive_live(
@@ -1123,10 +1177,7 @@ fn text_rejection_is_acknowledged_without_losing_prior_audio_or_another_row() {
     inbox.send(peer).unwrap();
     drop(inbox);
     let mut jobs = LiveJobs {
-        pending: VecDeque::from([QueuedJob {
-            job: ongoing,
-            begun: false,
-        }]),
+        pending: VecDeque::from([QueuedJob::new(ongoing, false)]),
         ..Default::default()
     };
     drive_live(
@@ -1171,10 +1222,7 @@ fn late_native_cancellation_preserves_the_accepted_text_ack_before_terminal() {
     inbox.send(peer).unwrap();
     drop(inbox);
     let mut jobs = LiveJobs {
-        pending: VecDeque::from([QueuedJob {
-            job: ongoing,
-            begun: false,
-        }]),
+        pending: VecDeque::from([QueuedJob::new(ongoing, false)]),
         ..Default::default()
     };
     drive_live(
@@ -1220,7 +1268,7 @@ fn tokenizer_mismatch_and_control_failure_are_refused_before_native_admission() 
     let mut jobs = LiveJobs {
         pending: [mismatched, broken, healthy]
             .into_iter()
-            .map(|job| QueuedJob { job, begun: false })
+            .map(|job| QueuedJob::new(job, false))
             .collect(),
         ..Default::default()
     };
@@ -1250,13 +1298,18 @@ fn saturated_audio_waits_for_a_receipt_slot_before_accepting_more_text() {
     let mut session = ToySession::new(&engine, 1);
     let (job, reply, controls) = talk_job("1", true);
     let id = session
-        .admit_continuation(&synth::BatchSynthesisRequest {
-            request: &job.request.synthesis,
-            voice: &job.request.voice,
-            seed: job.request.seed,
-            cancellation: job.cancellation.clone(),
-            packet_frames: 1,
-        })
+        .try_admit(
+            &synth::BatchSynthesisRequest {
+                request: &job.request.synthesis,
+                voice: &job.request.voice,
+                seed: job.request.seed,
+                cancellation: job.cancellation.clone(),
+                packet_frames: 1,
+            },
+            UtteranceStart::Continuation,
+            || Ok(()),
+        )
+        .unwrap()
         .unwrap();
     let mut active = activate(job);
     while active.reply.control_ready() {

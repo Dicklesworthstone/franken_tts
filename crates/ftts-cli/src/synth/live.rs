@@ -154,6 +154,18 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         &mut self,
         row: &BatchSynthesisRequest<'_>,
     ) -> Result<Option<StreamId>, FttsError> {
+        self.try_admit_with_start(row, UtteranceStart::Fresh, || Ok(()))
+    }
+
+    /// Check standalone and aggregate capacity before signaling the transport to
+    /// begin. The callback runs once, immediately before expensive model setup,
+    /// and never runs for a deferred request or a failed preflight.
+    pub(crate) fn try_admit_with_start(
+        &mut self,
+        row: &BatchSynthesisRequest<'_>,
+        start_mode: UtteranceStart,
+        before_prefill: impl FnOnce() -> Result<(), FttsError>,
+    ) -> Result<Option<StreamId>, FttsError> {
         let model = self.context.model;
         let current = LiveReservation {
             streams: self.inner.stream_count(),
@@ -162,6 +174,7 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         let Some(plan) = prepare_live_text_when_available(
             &model.tokenizer,
             row,
+            start_mode,
             self.policy,
             self.max_streams,
             current,
@@ -170,8 +183,8 @@ impl<'context, 'model> QwenLiveSession<'context, 'model> {
         else {
             return Ok(None);
         };
-        self.admit_prepared(row, UtteranceStart::Fresh, plan)
-            .map(Some)
+        before_prefill()?;
+        self.admit_prepared(row, start_mode, plan).map(Some)
     }
 
     /// Admit the first stable text chunk of an open x-vector or ICL utterance.
@@ -614,6 +627,7 @@ fn require_live_memory(
 fn prepare_live_text_when_available(
     tokenizer: &QwenTokenizer,
     row: &BatchSynthesisRequest<'_>,
+    start_mode: UtteranceStart,
     policy: AdmissionPolicy,
     max_streams: usize,
     current: LiveReservation,
@@ -624,7 +638,7 @@ fn prepare_live_text_when_available(
     let plan = prepare_live_text(
         tokenizer,
         row,
-        UtteranceStart::Fresh,
+        start_mode,
         policy,
         max_streams,
         LiveReservation::default(),
@@ -781,59 +795,72 @@ mod tests {
             cancellation: CancellationToken::new(),
             packet_frames: 2,
         };
-        let first = prepare_live_text_when_available(
-            &tokenizer,
-            &row,
-            policy(),
-            2,
-            LiveReservation::default(),
-            |_| 4096,
-        )
-        .unwrap()
-        .unwrap()
-        .admission;
-        let current = LiveReservation {
-            streams: 1,
-            bytes: first.predicted_peak_bytes,
-        };
-        let exact = first.predicted_peak_bytes * 2 - first.weights_resident_bytes;
-        for (budget_bytes, expected_ready) in [(exact - 1, false), (exact, true)] {
-            let ready = prepare_live_text_when_available(
+        for start_mode in [UtteranceStart::Fresh, UtteranceStart::Continuation] {
+            let first = prepare_live_text_when_available(
                 &tokenizer,
                 &row,
-                AdmissionPolicy {
-                    budget_bytes,
-                    ..policy()
-                },
-                2,
-                current,
-                |_| 4096,
-            )
-            .unwrap();
-            assert_eq!(ready.is_some(), expected_ready);
-        }
-        // Retiring the peer admits the same request even with a one-stream budget.
-        assert!(
-            prepare_live_text_when_available(
-                &tokenizer,
-                &row,
-                AdmissionPolicy {
-                    budget_bytes: first.predicted_peak_bytes,
-                    ..policy()
-                },
+                start_mode,
+                policy(),
                 2,
                 LiveReservation::default(),
                 |_| 4096,
             )
             .unwrap()
-            .is_some()
-        );
-        // Stream count is an independent temporary bound even with ample memory.
-        assert!(
-            prepare_live_text_when_available(&tokenizer, &row, policy(), 1, current, |_| 4096,)
+            .unwrap()
+            .admission;
+            let current = LiveReservation {
+                streams: 1,
+                bytes: first.predicted_peak_bytes,
+            };
+            let exact = first.predicted_peak_bytes * 2 - first.weights_resident_bytes;
+            for (budget_bytes, expected_ready) in [(exact - 1, false), (exact, true)] {
+                let ready = prepare_live_text_when_available(
+                    &tokenizer,
+                    &row,
+                    start_mode,
+                    AdmissionPolicy {
+                        budget_bytes,
+                        ..policy()
+                    },
+                    2,
+                    current,
+                    |_| 4096,
+                )
+                .unwrap();
+                assert_eq!(ready.is_some(), expected_ready);
+            }
+            // Retiring the peer admits the same request even with a one-stream budget.
+            assert!(
+                prepare_live_text_when_available(
+                    &tokenizer,
+                    &row,
+                    start_mode,
+                    AdmissionPolicy {
+                        budget_bytes: first.predicted_peak_bytes,
+                        ..policy()
+                    },
+                    2,
+                    LiveReservation::default(),
+                    |_| 4096,
+                )
+                .unwrap()
+                .is_some()
+            );
+            // Stream count is an independent temporary bound even with ample memory.
+            assert!(
+                prepare_live_text_when_available(
+                    &tokenizer,
+                    &row,
+                    start_mode,
+                    policy(),
+                    1,
+                    current,
+                    |_| 4096,
+                )
                 .unwrap()
                 .is_none()
-        );
+            );
+        }
     }
 
     #[test]
@@ -856,6 +883,7 @@ mod tests {
             prepare_live_text_when_available(
                 &tokenizer,
                 &row,
+                UtteranceStart::Fresh,
                 AdmissionPolicy {
                     budget_bytes: 1,
                     ..policy()
@@ -870,6 +898,7 @@ mod tests {
             prepare_live_text_when_available(
                 &tokenizer,
                 &row,
+                UtteranceStart::Fresh,
                 policy(),
                 2,
                 LiveReservation {
@@ -882,16 +911,28 @@ mod tests {
         ));
         row.packet_frames = 0;
         assert!(
-            prepare_live_text_when_available(&tokenizer, &row, policy(), 1, full, |_| panic!(
-                "invalid cadence must not reach codec geometry"
-            ),)
+            prepare_live_text_when_available(
+                &tokenizer,
+                &row,
+                UtteranceStart::Fresh,
+                policy(),
+                1,
+                full,
+                |_| panic!("invalid cadence must not reach codec geometry"),
+            )
             .is_err()
         );
         row.cancellation.cancel();
         assert!(matches!(
-            prepare_live_text_when_available(&tokenizer, &row, policy(), 1, full, |_| panic!(
-                "cancelled input must not reach codec geometry"
-            ),),
+            prepare_live_text_when_available(
+                &tokenizer,
+                &row,
+                UtteranceStart::Fresh,
+                policy(),
+                1,
+                full,
+                |_| panic!("cancelled input must not reach codec geometry"),
+            ),
             Err(FttsError::Cancelled(_))
         ));
     }

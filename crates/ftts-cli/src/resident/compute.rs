@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use ftts_core::batching::{BatchSchedulerConfig, BatchingPolicy, StreamId, StreamStatus};
 use ftts_core::{
     CancellationToken, GenerationError, LivePcmCompletion, NormalizationMode, NormalizationTrace,
-    PreparedText, SynthesisLanguage, TtsEngine,
+    PreparedText, SynthesisLanguage, TtsEngine, UtteranceStart,
 };
 use serde_json::{Value, json};
 
@@ -65,7 +65,7 @@ pub(super) fn run(
             first.reply.fail(error);
             continue;
         }
-        if let Err(error) = begin_reply(&mut first) {
+        if let Err(error) = begin_reply(&mut first.reply, &first.request) {
             first.reply.fail(error);
             continue;
         }
@@ -114,20 +114,21 @@ fn queued_error(job: &Job, begun: bool, timeout: Duration) -> Option<FttsError> 
             "resident request cancelled while queued".into(),
         ))
     } else if !begun && job.received.elapsed() >= timeout {
-        Some(FttsError::BudgetTimeout(
-            "resident request expired while waiting for model capacity".into(),
-        ))
+        Some(queue_timeout_error())
     } else {
         None
     }
 }
 
-fn begin_reply(job: &mut Job) -> Result<(), FttsError> {
-    if job.request.talk {
-        job.reply
-            .begin_talk(job.request.synthesis.language, job.request.live_text)
+fn queue_timeout_error() -> FttsError {
+    FttsError::BudgetTimeout("resident request expired while waiting for model capacity".into())
+}
+
+fn begin_reply(reply: &mut ReplySink, request: &LiveRequest) -> Result<(), FttsError> {
+    if request.talk {
+        reply.begin_talk(request.synthesis.language, request.live_text)
     } else {
-        job.reply.begin(job.request.synthesis.language)
+        reply.begin(request.synthesis.language)
     }
 }
 
@@ -314,7 +315,7 @@ fn run_serial(
             job.reply.fail(error);
             continue;
         }
-        if let Err(error) = begin_reply(&mut job) {
+        if let Err(error) = begin_reply(&mut job.reply, &job.request) {
             job.reply.fail(error);
             continue;
         }
@@ -356,6 +357,18 @@ fn run_serial(
 struct QueuedJob {
     job: Job,
     begun: bool,
+    // A standalone-valid row can fit only after at least one active peer retires.
+    retry_below: Option<usize>,
+}
+
+impl QueuedJob {
+    fn new(job: Job, begun: bool) -> Self {
+        Self {
+            job,
+            begun,
+            retry_below: None,
+        }
+    }
 }
 
 struct ActiveJob {
@@ -382,7 +395,7 @@ impl LiveJobs {
     fn collect(&mut self, receiver: &Receiver<Job>, limit: usize) {
         let room = limit.saturating_sub(self.pending.len() + self.active.len());
         for job in receiver.try_iter().take(room) {
-            self.pending.push_back(QueuedJob { job, begun: false });
+            self.pending.push_back(QueuedJob::new(job, false));
         }
     }
 
@@ -425,11 +438,12 @@ type LivePacketCallback<'a> =
 /// Only the owner-loop operations, so the same arrival/output glue can be driven
 /// by the real core scheduler with small deterministic model fixtures in tests.
 trait LiveSession {
-    fn admit(&mut self, request: &synth::BatchSynthesisRequest<'_>) -> Result<StreamId, FttsError>;
-    fn admit_continuation(
+    fn try_admit(
         &mut self,
         request: &synth::BatchSynthesisRequest<'_>,
-    ) -> Result<StreamId, FttsError>;
+        start_mode: UtteranceStart,
+        before_prefill: impl FnOnce() -> Result<(), FttsError>,
+    ) -> Result<Option<StreamId>, FttsError>;
     fn append_prepared(
         &mut self,
         id: StreamId,
@@ -448,15 +462,13 @@ trait LiveSession {
 }
 
 impl LiveSession for synth::QwenLiveSession<'_, '_> {
-    fn admit(&mut self, request: &synth::BatchSynthesisRequest<'_>) -> Result<StreamId, FttsError> {
-        synth::QwenLiveSession::admit(self, request)
-    }
-
-    fn admit_continuation(
+    fn try_admit(
         &mut self,
         request: &synth::BatchSynthesisRequest<'_>,
-    ) -> Result<StreamId, FttsError> {
-        synth::QwenLiveSession::admit_continuation(self, request)
+        start_mode: UtteranceStart,
+        before_prefill: impl FnOnce() -> Result<(), FttsError>,
+    ) -> Result<Option<StreamId>, FttsError> {
+        self.try_admit_with_start(request, start_mode, before_prefill)
     }
 
     fn append_prepared(
@@ -511,10 +523,7 @@ fn run_live(
     first: Job,
 ) -> Result<(), FttsError> {
     let mut jobs = LiveJobs::default();
-    jobs.pending.push_back(QueuedJob {
-        job: first,
-        begun: true,
-    });
+    jobs.pending.push_back(QueuedJob::new(first, true));
     loop {
         let mut session_started = false;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -584,7 +593,7 @@ fn coalesce_initial(
     {
         let wait = OWNER_POLL.min(config.queue_delay.saturating_sub(start.elapsed()));
         match receiver.recv_timeout(wait) {
-            Ok(job) => jobs.pending.push_back(QueuedJob { job, begun: false }),
+            Ok(job) => jobs.pending.push_back(QueuedJob::new(job, false)),
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -646,7 +655,7 @@ fn drive_live(
                 let Some(job) = wait_job(receiver, idle, &mut last_activity, config, shared) else {
                     return Ok(());
                 };
-                jobs.pending.push_back(QueuedJob { job, begun: false });
+                jobs.pending.push_back(QueuedJob::new(job, false));
                 continue;
             }
             if session.is_empty() {
@@ -669,6 +678,15 @@ fn drive_live(
                 if shared.stopping.load(Ordering::Acquire) || is_retiring() {
                     break;
                 }
+                if jobs
+                    .pending
+                    .front()
+                    .and_then(|row| row.retry_below)
+                    .is_some_and(|count| session.stream_count() >= count)
+                {
+                    // Keep FIFO order and spend this quantum on the active rows.
+                    break;
+                }
                 admission_attempts -= 1;
                 jobs.admitting = jobs.pending.pop_front();
                 let queued = jobs.admitting.as_mut().expect("pending live request");
@@ -683,12 +701,6 @@ fn drive_live(
                     continue;
                 }
                 let language = queued.job.request.synthesis.language;
-                if let Err(error) = begin_reply(&mut queued.job) {
-                    queued.job.reply.fail(error);
-                    jobs.admitting = None;
-                    continue;
-                }
-                queued.begun = true;
                 let started = Instant::now();
                 let request = synth::BatchSynthesisRequest {
                     request: &queued.job.request.synthesis,
@@ -697,14 +709,25 @@ fn drive_live(
                     cancellation: queued.job.cancellation.clone(),
                     packet_frames: usize::from(queued.job.request.packet_frames),
                 };
-                let admitted = if queued.job.request.live_text {
-                    session.admit_continuation(&request)
+                let start_mode = if queued.job.request.live_text {
+                    UtteranceStart::Continuation
                 } else {
-                    session.admit(&request)
+                    UtteranceStart::Fresh
                 };
+                let admitted = session.try_admit(&request, start_mode, || {
+                    if !queued.begun && queued.job.received.elapsed() >= config.queue_timeout {
+                        return Err(queue_timeout_error());
+                    }
+                    begin_reply(&mut queued.job.reply, &queued.job.request)
+                });
                 let mut queued = jobs.admitting.take().expect("admitted live request");
                 match admitted {
-                    Ok(id) => {
+                    Ok(None) => {
+                        queued.retry_below = Some(session.stream_count());
+                        jobs.pending.push_front(queued);
+                        break;
+                    }
+                    Ok(Some(id)) => {
                         jobs.active.insert(
                             id,
                             ActiveJob {
