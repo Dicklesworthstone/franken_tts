@@ -5,166 +5,248 @@
 //! (s16/s24/s32) and IEEE f32 are accepted; anything else is a refusal that
 //! names the supported forms — the same posture as the rest of the CLI.
 
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::ops::Range;
+
 /// Decoded audio, downmixed to mono f32 in [-1, 1].
 pub struct MonoAudio {
     pub sample_rate: u32,
     pub samples: Vec<f32>,
 }
 
-fn le_u32(data: &[u8], at: usize) -> Option<u32> {
-    data.get(at..at + 4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+#[derive(Clone, Copy)]
+enum Encoding {
+    S16,
+    S24,
+    S32,
+    Float,
 }
 
-fn le_u16(data: &[u8], at: usize) -> Option<u16> {
-    data.get(at..at + 2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+struct Format {
+    encoding: Encoding,
+    channels: usize,
+    rate: u32,
+    sample_bytes: usize,
+}
+
+impl Format {
+    fn parse(fmt: &[u8], size: u64) -> Result<Self, String> {
+        if fmt.len() < 16 {
+            return Err("fmt chunk truncated".into());
+        }
+        let mut tag = u16::from_le_bytes([fmt[0], fmt[1]]);
+        let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+        let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+        let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+        if tag == 0xFFFE {
+            if fmt.len() < 40 {
+                return Err("extensible fmt chunk truncated".into());
+            }
+            let extension_size = u16::from_le_bytes([fmt[16], fmt[17]]);
+            let valid_bits = u16::from_le_bytes([fmt[18], fmt[19]]);
+            const SUBFORMAT_TAIL: [u8; 14] = [
+                0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+            ];
+            if extension_size < 22
+                || size < 18 + u64::from(extension_size)
+                || valid_bits == 0
+                || valid_bits > bits
+                || fmt[26..40] != SUBFORMAT_TAIL
+            {
+                return Err("unsupported WAVE_FORMAT_EXTENSIBLE descriptor".into());
+            }
+            tag = u16::from_le_bytes([fmt[24], fmt[25]]);
+        }
+        if channels == 0 {
+            return Err("WAV reports zero channels".into());
+        }
+        if rate == 0 || rate > 768_000 {
+            return Err(format!("implausible WAV sample rate {rate}"));
+        }
+        let encoding = match (tag, bits) {
+            (1, 16) => Encoding::S16,
+            (1, 24) => Encoding::S24,
+            (1, 32) => Encoding::S32,
+            (3, 32) => Encoding::Float,
+            _ => return Err(format!(
+                "unsupported WAV encoding (format tag {tag}, {bits}-bit); supply uncompressed PCM s16/s24/s32 or IEEE f32"
+            )),
+        };
+        Ok(Self {
+            encoding,
+            channels: usize::from(channels),
+            rate,
+            sample_bytes: usize::from(bits / 8),
+        })
+    }
+
+    fn frame_bytes(&self) -> usize {
+        self.sample_bytes * self.channels
+    }
+
+    fn decode_sample(&self, b: &[u8]) -> Result<f32, String> {
+        Ok(match self.encoding {
+            Encoding::S16 => f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0,
+            Encoding::S24 => (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0,
+            Encoding::S32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0,
+            Encoding::Float => {
+                let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if !v.is_finite() {
+                    return Err("IEEE-float WAV contains a non-finite sample".into());
+                }
+                v.clamp(-1.0, 1.0)
+            }
+        })
+    }
+}
+
+/// Seekable PCM reader. Opening the stream reads chunk headers and the format
+/// descriptor. Audio payloads and ancillary chunks are skipped by seeking.
+pub struct WavReader<R> {
+    source: R,
+    format: Format,
+    data_start: u64,
+    sample_count: usize,
+    encoded: Vec<u8>,
+}
+
+fn io_error(error: std::io::Error) -> String {
+    format!("reading WAV: {error}")
+}
+
+impl<R: Read + Seek> WavReader<R> {
+    /// Open a seekable WAV and check its format and channel-frame geometry.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported formats, invalid chunks, or I/O failure.
+    pub fn new(mut source: R) -> Result<Self, String> {
+        let length = source.seek(SeekFrom::End(0)).map_err(io_error)?;
+        source.rewind().map_err(io_error)?;
+        let mut header = [0u8; 12];
+        if length < 12 {
+            return Err("not a RIFF/WAVE stream".into());
+        }
+        source.read_exact(&mut header).map_err(io_error)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return Err("not a RIFF/WAVE stream".into());
+        }
+        let mut pos = 12;
+        let mut format = None;
+        let mut payload = None;
+        while length.saturating_sub(pos) >= 8 {
+            let mut chunk = [0u8; 8];
+            source.seek(SeekFrom::Start(pos)).map_err(io_error)?;
+            source.read_exact(&mut chunk).map_err(io_error)?;
+            let declared = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            let start = pos + 8;
+            let remaining = length - start;
+            if declared > remaining && &chunk[..4] != b"data" {
+                return Err("chunk body truncated".into());
+            }
+            let size = declared.min(remaining);
+            match &chunk[..4] {
+                b"fmt " => {
+                    let mut fmt = [0; 40];
+                    let count = size.min(40) as usize;
+                    source.read_exact(&mut fmt[..count]).map_err(io_error)?;
+                    format = Some(Format::parse(&fmt[..count], size)?);
+                }
+                b"data" => payload = Some((start, size)),
+                _ => {}
+            }
+            // Streaming writers may leave the final data size at 0xFFFFFFFF.
+            if size == remaining {
+                break;
+            }
+            pos = start + size + (size & 1);
+        }
+        let format = format.ok_or("missing fmt chunk")?;
+        let (data_start, size) = payload.ok_or("missing data chunk")?;
+        if !size.is_multiple_of(format.sample_bytes as u64) {
+            return Err("WAV data ends with a partial sample".into());
+        }
+        if !size.is_multiple_of(format.frame_bytes() as u64) {
+            return Err("WAV data ends with a partial channel frame".into());
+        }
+        let sample_count = usize::try_from(size / format.frame_bytes() as u64)
+            .map_err(|_| "WAV sample count exceeds addressable range")?;
+        if sample_count == 0 {
+            return Err("WAV contains no audio samples".into());
+        }
+        Ok(Self { source, format, data_start, sample_count, encoded: Vec::new() })
+    }
+
+    #[must_use]
+    pub fn sample_rate(&self) -> u32 {
+        self.format.rate
+    }
+
+    #[must_use]
+    pub fn sample_count(&self) -> usize {
+        self.sample_count
+    }
+
+    /// Decode the specified mono sample range into an exactly sized destination.
+    /// The encoded scratch space holds at most 64 KiB or one multichannel frame.
+    ///
+    /// # Errors
+    /// Returns an error for out-of-range requests, invalid float PCM, or I/O failure.
+    pub fn read_window(&mut self, range: Range<usize>, dest: &mut [f32]) -> Result<(), String> {
+        if range.start > range.end || range.end > self.sample_count || range.len() != dest.len() {
+            return Err("invalid WAV sample window".into());
+        }
+        if dest.is_empty() {
+            return Ok(());
+        }
+        let frame_bytes = self.format.frame_bytes();
+        let offset = self.data_start + range.start as u64 * frame_bytes as u64;
+        self.source.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        let block_frames = (64 * 1024 / frame_bytes).max(1);
+        for block in dest.chunks_mut(block_frames) {
+            self.encoded.resize(block.len() * frame_bytes, 0);
+            self.source.read_exact(&mut self.encoded).map_err(io_error)?;
+            for (out, frame) in block.iter_mut().zip(self.encoded.chunks_exact(frame_bytes)) {
+                if self.format.channels == 1 {
+                    *out = self.format.decode_sample(frame)?;
+                } else {
+                    let mut sum = 0.0;
+                    for sample in frame.chunks_exact(self.format.sample_bytes) {
+                        sum += self.format.decode_sample(sample)?;
+                    }
+                    *out = sum / self.format.channels as f32;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check all float samples before opening an output sink. Integer encodings
+    /// have no invalid bit patterns and need no preflight scan.
+    ///
+    /// # Errors
+    /// Returns an error for non-finite float PCM or I/O failure.
+    pub fn validate_float_samples(&mut self) -> Result<(), String> {
+        if matches!(self.format.encoding, Encoding::Float) {
+            let mut samples = vec![0.0; self.sample_count.min(8192)];
+            for start in (0..self.sample_count).step_by(samples.len()) {
+                let count = (self.sample_count - start).min(samples.len());
+                self.read_window(start..start + count, &mut samples[..count])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parse a WAV byte stream and downmix to mono f32.
+///
+/// # Errors
+/// Returns an error for invalid or unsupported audio.
 pub fn decode(data: &[u8]) -> Result<MonoAudio, String> {
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-        return Err("not a RIFF/WAVE stream".to_owned());
-    }
-    let mut at = 12usize;
-    let mut format: Option<(u16, u16, u32, u16)> = None; // (tag, channels, rate, bits)
-    let mut payload: Option<&[u8]> = None;
-    while at + 8 <= data.len() {
-        let id = &data[at..at + 4];
-        let size = le_u32(data, at + 4).ok_or("chunk header truncated")? as usize;
-        let body_start = at.checked_add(8).ok_or("chunk offset overflow")?;
-        let body_end = body_start.checked_add(size);
-        // Streaming writers leave a placeholder size in the final data chunk;
-        // clamp it to what is actually present instead of refusing the file.
-        let clamped_final_data = body_end.is_none_or(|end| end > data.len()) && id == b"data";
-        let body = match body_end.and_then(|end| data.get(body_start..end)) {
-            Some(body) => body,
-            None if clamped_final_data => &data[body_start..],
-            None => return Err("chunk body truncated".to_owned()),
-        };
-        match id {
-            b"fmt " => {
-                let mut tag = le_u16(body, 0).ok_or("fmt chunk truncated")?;
-                let channels = le_u16(body, 2).ok_or("fmt chunk truncated")?;
-                let rate = le_u32(body, 4).ok_or("fmt chunk truncated")?;
-                let bits = le_u16(body, 14).ok_or("fmt chunk truncated")?;
-                // WAVE_FORMAT_EXTENSIBLE: the real format code is the first
-                // two bytes of the SubFormat GUID at offset 24. The remaining GUID
-                // bytes are fixed; checking only the prefix would misclassify an
-                // unrelated or truncated extensible format as PCM.
-                if tag == 0xFFFE {
-                    let extension_size =
-                        le_u16(body, 16).ok_or("extensible fmt chunk truncated")?;
-                    let valid_bits = le_u16(body, 18).ok_or("extensible fmt chunk truncated")?;
-                    let subformat = body.get(24..40).ok_or("extensible fmt chunk truncated")?;
-                    let declared_end = 18usize + usize::from(extension_size);
-                    const WAVE_SUBFORMAT_TAIL: [u8; 14] = [
-                        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
-                        0x9B, 0x71,
-                    ];
-                    if extension_size < 22
-                        || body.len() < declared_end
-                        || valid_bits == 0
-                        || valid_bits > bits
-                        || subformat[2..] != WAVE_SUBFORMAT_TAIL
-                    {
-                        return Err("unsupported WAVE_FORMAT_EXTENSIBLE descriptor".to_owned());
-                    }
-                    tag = u16::from_le_bytes([subformat[0], subformat[1]]);
-                }
-                format = Some((tag, channels, rate, bits));
-            }
-            b"data" => payload = Some(body),
-            _ => {}
-        }
-        if clamped_final_data {
-            break;
-        }
-        // Chunks are word-aligned; odd sizes carry a pad byte.
-        at = body_start
-            .checked_add(size)
-            .and_then(|next| next.checked_add(size & 1))
-            .ok_or("chunk offset overflow")?;
-    }
-    let (tag, channels, sample_rate, bits) = format.ok_or("missing fmt chunk")?;
-    let payload = payload.ok_or("missing data chunk")?;
-    if channels == 0 {
-        return Err("WAV reports zero channels".to_owned());
-    }
-    if sample_rate == 0 || sample_rate > 768_000 {
-        return Err(format!("implausible WAV sample rate {sample_rate}"));
-    }
-    let channels = usize::from(channels);
-    let bytes_per_sample = match (tag, bits) {
-        (1, 16) => 2,
-        (1, 24) => 3,
-        (1, 32) | (3, 32) => 4,
-        _ => {
-            return Err(format!(
-                "unsupported WAV encoding (format tag {tag}, {bits}-bit); \
-                 supply uncompressed PCM s16/s24/s32 or IEEE f32"
-            ));
-        }
-    };
-    if !payload.len().is_multiple_of(bytes_per_sample) {
-        return Err("WAV data ends with a partial sample".to_owned());
-    }
-
-    let frames: Vec<f32> = match (tag, bits) {
-        (1, 16) => payload
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
-            .collect(),
-        (1, 24) => payload
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|b| {
-                let v = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
-                v as f32 / 8_388_608.0
-            })
-            .collect(),
-        (1, 32) => payload
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| i32::from_le_bytes(*b) as f32 / 2_147_483_648.0)
-            .collect(),
-        (3, 32) => {
-            let mut decoded = Vec::with_capacity(payload.len() / 4);
-            for bytes in payload.as_chunks::<4>().0 {
-                let sample = f32::from_le_bytes(*bytes);
-                if !sample.is_finite() {
-                    return Err("IEEE-float WAV contains a non-finite sample".to_owned());
-                }
-                decoded.push(sample.clamp(-1.0, 1.0));
-            }
-            decoded
-        }
-        _ => return Err("internal WAV encoding validation drift".to_owned()),
-    };
-
-    if !frames.len().is_multiple_of(channels) {
-        return Err("WAV data ends with a partial channel frame".to_owned());
-    }
-
-    let samples = if channels == 1 {
-        frames
-    } else {
-        frames
-            .chunks_exact(channels)
-            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-            .collect()
-    };
-    if samples.is_empty() {
-        return Err("WAV contains no audio samples".to_owned());
-    }
-    Ok(MonoAudio {
-        sample_rate,
-        samples,
-    })
+    let mut reader = WavReader::new(Cursor::new(data))?;
+    let sample_rate = reader.sample_rate();
+    let mut samples = vec![0.0; reader.sample_count()];
+    reader.read_window(0..samples.len(), &mut samples)?;
+    Ok(MonoAudio { sample_rate, samples })
 }
 
 #[cfg(test)]
@@ -325,5 +407,62 @@ mod tests {
             decode(&wav(1, 2, 24000, 16, &[0, 0])).is_err(),
             "partial channel frames must not be silently discarded"
         );
+    }
+
+    #[test]
+    fn seeks_over_metadata_and_reads_only_requested_channel_frames() {
+        struct Counted {
+            inner: Cursor<Vec<u8>>,
+            bytes_read: usize,
+            largest_read: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.largest_read = self.largest_read.max(bytes.len());
+                let n = self.inner.read(bytes)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let frame_count = 70_000;
+        let mut pcm = vec![0; frame_count * 6];
+        // Last stereo s24 frame contains -1.0 and +0.5.
+        pcm[frame_count * 6 - 6..].copy_from_slice(&[0, 0, 128, 0, 0, 64]);
+        let mut bytes = wav(1, 2, 44_100, 24, &pcm);
+        let mut junk = b"JUNK".to_vec();
+        junk.extend_from_slice(&100_001u32.to_le_bytes());
+        junk.resize(junk.len() + 100_002, 0); // odd payload plus RIFF padding
+        bytes.splice(12..12, junk);
+        let counted = Counted { inner: Cursor::new(bytes), bytes_read: 0, largest_read: 0 };
+        let mut reader = WavReader::new(counted).expect("seekable WAV");
+        assert_eq!(reader.sample_count(), frame_count);
+        assert!(reader.source.bytes_read < 100);
+        let header_bytes = reader.source.bytes_read;
+        let mut pair = [0.0; 2];
+        reader.read_window(frame_count - 2..frame_count, &mut pair).unwrap();
+        assert_eq!(pair, [0.0, -0.25]);
+        assert_eq!(reader.source.bytes_read, header_bytes + 12);
+        let mut all = vec![0.0; frame_count];
+        reader.read_window(0..frame_count, &mut all).unwrap();
+        assert_eq!(&all[frame_count - 2..], &pair);
+        assert!(reader.source.largest_read <= 64 * 1024);
+        assert!(reader.read_window(0..3, &mut pair).is_err());
+        assert!(reader.read_window(frame_count - 1..frame_count + 1, &mut pair).is_err());
+        reader.read_window(frame_count..frame_count, &mut []).unwrap();
+    }
+
+    #[test]
+    fn float_validation_checks_the_tail_before_output_can_start() {
+        let mut pcm = vec![0; 9000 * 4];
+        pcm.extend_from_slice(&f32::NAN.to_le_bytes());
+        let mut reader = WavReader::new(Cursor::new(wav(3, 1, 24_000, 32, &pcm))).unwrap();
+        reader.read_window(0..1, &mut [0.0]).unwrap();
+        assert!(reader.validate_float_samples().unwrap_err().contains("non-finite"));
     }
 }
