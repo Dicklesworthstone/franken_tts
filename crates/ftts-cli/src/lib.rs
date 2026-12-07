@@ -4,6 +4,7 @@
 
 mod audition;
 mod batch;
+mod captioned_reference;
 pub(crate) mod card;
 mod codec_conversion;
 pub mod diagnostics;
@@ -1007,6 +1008,12 @@ struct EnrollArgs {
           value_parser = clap::value_parser!(u8).range(1..=3))]
     segment_rank: Option<u8>,
 
+    /// Select a complete passage from a timed SubRip transcript for this recording.
+    /// Preview the ordered passages with `ftts voice segments AUDIO --reference-srt FILE`;
+    /// --segment-rank selects one, defaulting to the first. Supplies the passage's exact words.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["select_segment", "transcribe", "transcript_text", "transcript_file"])]
+    reference_srt: Option<PathBuf>,
+
     /// Reference transcript text, verbatim (quality path / AUTO input). The ICL prompt
     /// conditions on exactly these words, so they must match the recording word for word.
     #[arg(long, conflicts_with = "transcript_file", value_name = "TEXT")]
@@ -1070,7 +1077,12 @@ enum VoiceCommand {
         output: PathBuf,
     },
     /// Rank reference excerpts by signal quality without loading a model. Prints JSON.
-    Segments { path: PathBuf },
+    Segments {
+        path: PathBuf,
+        /// Show the complete passages and spoken text available from a matching SubRip file.
+        #[arg(long, value_name = "FILE")]
+        reference_srt: Option<PathBuf>,
+    },
     /// Enroll candidate excerpts and compare them with the same fixed English speech probe.
     /// Writes independent QUICK or QUALITY packs and generated WAVs; listen to choose a voice.
     Audition(audition::AuditionArgs),
@@ -1641,9 +1653,24 @@ fn dispatch(
                 },
         }) => run_voice_extract_member(path, *member, output, stdout),
         Command::Voice(VoiceArgs {
-            command: VoiceCommand::Segments { path },
+            command: VoiceCommand::Segments { path, reference_srt },
         }) => {
             let pcm = synth::decode_reference_audio_any(path)?;
+            if let Some(path) = reference_srt {
+                let excerpts = captioned_reference::ranked(path, &pcm, &|| Ok(()))?;
+                let segments = excerpts.iter().map(|excerpt| {
+                    let mut segment = excerpt.segment.to_json();
+                    segment["transcript"] = json!(excerpt.transcript);
+                    segment
+                }).collect::<Vec<_>>();
+                return write_json_line(stdout, &json!({
+                    "schema_version": 2,
+                    "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
+                    "source_samples": pcm.len(),
+                    "selection": "caption_aligned",
+                    "reference_segments": segments,
+                }));
+            }
             let candidates = segments::ranked(&pcm);
             write_json_line(
                 stdout,
@@ -4440,6 +4467,9 @@ fn run_enroll_with_cancellation(
     );
     let checkpoint = || budget.checkpoint();
     checkpoint()?;
+    if args.reference_srt.is_some() && (args.mode == EnrollMode::Quick || privacy == VoicePackProfile::Minimal) {
+        return Err(FttsError::Usage("--reference-srt requires auto or quality mode and a private or portable voice pack".into()));
+    }
     if args.transcribe && (args.mode == EnrollMode::Quick || privacy == VoicePackProfile::Minimal) {
         return Err(FttsError::Usage(
             "--transcribe requires auto or quality mode and a private or portable voice pack"
@@ -4496,9 +4526,19 @@ fn run_enroll_with_cancellation(
     })();
     checkpoint()?;
     let (source, raw_pcm) = decoded?;
-    let selected = enrollment_segments(args, &raw_pcm, &checkpoint);
+    let (mut candidates, transcript) = if let Some(path) = &args.reference_srt {
+        let excerpts = captioned_reference::ranked(path, &raw_pcm, &checkpoint)?;
+        let rank = args.segment_rank.unwrap_or(1);
+        let chosen = excerpts.into_iter().nth(usize::from(rank - 1)).ok_or_else(|| {
+            FttsError::EnrollmentQualityRefusal(format!(
+                "no usable caption-aligned reference at rank {rank}; preview passages with ftts voice segments --reference-srt"
+            ))
+        })?;
+        (vec![chosen.segment], Some(chosen.transcript))
+    } else {
+        (enrollment_segments(args, &raw_pcm, &checkpoint)?, transcript)
+    };
     checkpoint()?;
-    let mut candidates = selected?;
     let selected_transcription = if args.select_segment && args.transcribe && !candidates.is_empty()
     {
         let selection = enrollment_selection::select(args, &raw_pcm, &candidates, &source, &budget);
@@ -9131,6 +9171,78 @@ mod tests {
         };
         assert_eq!(args.preview.as_deref(), Some("aria"));
         assert_eq!(args.output.as_deref(), Some(Path::new("a.mp3")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captioned_reference_preview_and_enrollment_bind_the_same_audio_and_words() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = voice_writer_test_dir("captioned-preview-enroll");
+        let recording = dir.join("source.wav");
+        let captions = dir.join("source.srt");
+        let model = dir.join("model.safetensors");
+        let output = dir.join("existing.ftvoice");
+        let helper = dir.join("verify");
+        let rate = 16_000;
+        let pcm = (0..rate * 14)
+            .map(|i| {
+                if i % rate < rate * 4 / 5 {
+                    (i as f32 * (0.04 + (i / (7 * rate)) as f32 * 0.008)).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        fs::write(&recording, ftts_core::audio::encode_reference_wav(&pcm, rate as u32).unwrap()).unwrap();
+        fs::write(&captions, concat!(
+            "1\n00:00:00,125 --> 00:00:02,500\nThese are the opening words.\n\n",
+            "2\n00:00:02,500 --> 00:00:06,125\nThen comes the second sentence.\n\n",
+            "3\n00:00:07,500 --> 00:00:13,500\nA different speaker passage begins here.\n",
+        )).unwrap();
+        let preview = Cli::parse_from([
+            "ftts", "voice", "segments", recording.to_str().unwrap(), "--reference-srt", captions.to_str().unwrap(),
+        ]);
+        let mut stdout = Vec::new();
+        dispatch(preview, &Environment::default(), &mut io::empty(), &mut stdout, &mut Vec::new(), IoCapabilities::default()).unwrap();
+        let report: Value = serde_json::from_slice(&stdout).unwrap();
+        let ranked = report["reference_segments"].as_array().unwrap();
+        assert_eq!(report["selection"], "caption_aligned");
+        assert_eq!(ranked.len(), 2);
+        let passage = &ranked[1];
+        let start = passage["start_sample"].as_u64().unwrap() as usize;
+        let end = passage["end_sample"].as_u64().unwrap() as usize;
+        let expected = match (start, end) {
+            (3_000, 147_000) => "These are the opening words. Then comes the second sentence.",
+            (180_000, 324_000) => "A different speaker passage begins here.",
+            _ => panic!("unexpected caption boundaries {start}..{end}"),
+        };
+        assert_eq!(passage["transcript"], expected);
+        fs::write(&model, b"no model should load before transcript checks").unwrap();
+        fs::write(&output, b"preserved voice").unwrap();
+        fs::write(&helper, concat!(
+            "#!/bin/sh\nset -eu\ncd -- \"$(dirname -- \"$0\")\"\n",
+            "request=$(cat)\nprintf '%s' \"$request\" > request.json\n",
+            "path=$(printf '%s' \"$request\" | sed -n 's/.*\"audio_path\":\"\\([^\"]*\\)\".*/\\1/p')\n",
+            "cp -- \"$path\" observed.wav\n",
+            "printf '%s\\n' '{\"schema_version\":1,\"recognized_transcript\":\"Unrelated words disagree completely.\",\"confidence\":0.99}'\n",
+        )).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli::parse_from([
+            "ftts", "enroll", recording.to_str().unwrap(), "--reference-srt", captions.to_str().unwrap(),
+            "--segment-rank", "2", "--mode", "quality", "--model", model.to_str().unwrap(),
+            "--transcript-verifier", helper.to_str().unwrap(), "--consent-attest", "--overwrite", "-o", output.to_str().unwrap(),
+        ]);
+        let Command::Enroll(args) = cli.command else { unreachable!() };
+        let error = run_enroll_with_cancellation(&args, VoicePackProfile::Private, &Environment::default(), &mut io::empty(),
+            &mut Vec::new(), IoCapabilities::default(), &CancelState::new()).unwrap_err();
+        assert!(matches!(error, FttsError::EnrollmentQualityRefusal(_)), "{error}");
+        let req: VerifierRequest = serde_json::from_slice(&fs::read(dir.join("request.json")).unwrap()).unwrap();
+        assert_eq!(req.transcript, expected);
+        assert_eq!(req.sample_count, (end - start) as u64);
+        let decoded = synth::decode_reference_audio(&recording).unwrap();
+        assert_eq!(synth::decode_reference_audio(&dir.join("observed.wav")).unwrap(), &decoded[start..end]);
+        assert!(!Path::new(&req.audio_path).exists());
+        assert_eq!(fs::read(output).unwrap(), b"preserved voice");
     }
 
     #[test]

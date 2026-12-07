@@ -74,6 +74,38 @@ fn short_starts(pcm: &[f32]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// Evaluate the same signal criteria for fixed windows and time-aligned excerpts.
+pub(super) fn score_clip(clip: &[f32]) -> Option<(u16, usize)> {
+    if clip.iter().any(|sample| !sample.is_finite()) {
+        return None;
+    }
+    let rails = clip.iter().filter(|s| at_rail(**s)).count();
+    // 2% full-scale samples is a severely distorted excerpt. Even a
+    // mildly clipped window should lose to otherwise equivalent clean speech.
+    let rail_penalty = (rails as f64 / clip.len() as f64 / MAX_RAIL_FRACTION).min(1.0);
+    if rail_penalty >= 1.0 {
+        return None;
+    }
+    let regions = diagnostics::voice_activity_regions(clip);
+    let active: usize = regions.iter().map(|(begin, end)| end - begin).sum();
+    if active < 2 * RATE {
+        return None;
+    }
+    let coverage = (active as f64 / (4 * RATE) as f64).min(1.0);
+    let (snr, floor) = diagnostics::snr_estimate_db(clip);
+    // Digital pauses have zero noise power and hence no finite dB ratio.
+    let clarity = snr.map_or(if floor == 0.0 { 1.0 } else { 0.0 }, |db| {
+        (db / 30.0).clamp(0.0, 1.0)
+    });
+    let music = diagnostics::music_bed_likelihood(clip);
+    let reverb = f64::from(synth::reverb_time_s(clip).unwrap_or(0.0));
+    let dryness = 1.0 - (reverb - 0.3).clamp(0.0, 1.0);
+    let score = coverage
+        * (1.0 - rail_penalty)
+        * (0.5 + 0.25 * clarity + 0.15 * (1.0 - music) + 0.10 * dryness);
+    Some(((score * 10_000.0).round() as u16, active))
+}
+
 fn rank_windows(
     pcm: &[f32],
     window: usize,
@@ -90,37 +122,13 @@ fn rank_windows(
     for start in starts {
         checkpoint()?;
         let clip = &pcm[start..start + window];
-        if clip.iter().any(|sample| !sample.is_finite()) {
+        let Some((score_bps, _)) = score_clip(clip) else {
             continue;
-        }
-        let rails = clip.iter().filter(|s| at_rail(**s)).count();
-        // 2% full-scale samples is a severely distorted excerpt. Even a
-        // mildly clipped window should lose to otherwise equivalent clean speech.
-        let rail_penalty = (rails as f64 / window as f64 / MAX_RAIL_FRACTION).min(1.0);
-        if rail_penalty >= 1.0 {
-            continue;
-        }
-        let regions = diagnostics::voice_activity_regions(clip);
-        let active: usize = regions.iter().map(|(begin, end)| end - begin).sum();
-        if active < 2 * RATE {
-            continue;
-        }
-        let coverage = (active as f64 / (4 * RATE) as f64).min(1.0);
-        let (snr, floor) = diagnostics::snr_estimate_db(clip);
-        // Digital pauses have zero noise power and hence no finite dB ratio.
-        let clarity = snr.map_or(if floor == 0.0 { 1.0 } else { 0.0 }, |db| {
-            (db / 30.0).clamp(0.0, 1.0)
-        });
-        let music = diagnostics::music_bed_likelihood(clip);
-        let reverb = f64::from(synth::reverb_time_s(clip).unwrap_or(0.0));
-        let dryness = 1.0 - (reverb - 0.3).clamp(0.0, 1.0);
-        let score = coverage
-            * (1.0 - rail_penalty)
-            * (0.5 + 0.25 * clarity + 0.15 * (1.0 - music) + 0.10 * dryness);
+        };
         let candidate = ReferenceSegment {
             start_sample: start as u64,
             end_sample: (start + window) as u64,
-            score_bps: (score * 10_000.0).round() as u16,
+            score_bps,
         };
         let key = (
             std::cmp::Reverse(candidate.score_bps),

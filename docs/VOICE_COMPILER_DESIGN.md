@@ -301,6 +301,26 @@ Explicit rank selection never retries a different excerpt.
 An unavailable rank fails before encoder work. Omit the selection flags to enroll a
 whole-file reference with its matching transcript.
 
+A matching SubRip transcript can supply both the excerpt boundaries and the spoken words:
+
+```bash
+ftts voice segments recording.wav --reference-srt recording.srt
+ftts enroll recording.wav --reference-srt recording.srt --segment-rank 2 \
+  --mode quality --consent-attest -o speaker.ftvoice
+```
+
+Use a UTF-8 SRT file (up to 2 MiB) whose timestamps refer to the same recording.
+Give each cue a numeric index, a `HH:MM:SS,mmm --> HH:MM:SS,mmm` interval, and its
+spoken text. Cues must be ordered, disjoint, and inside the audio. Basic bold,
+italic, and underline formatting is stripped. Include only the speaker's words.
+Adjacent cues separated by at most one second are grouped toward six seconds.
+Eligible passages span 3–12 seconds and keep whole cues. The selector ranks up to
+three disjoint passages using the usual signal criteria and checks their text against
+detected speech duration. The preview includes the words and sample interval for each.
+If no passage qualifies, enrollment stops. Omitting `--segment-rank` chooses the first.
+The selected words and audio enter the same QUALITY transcript checks as a manual
+transcript. To use AUTO with ICL conditioning, also supply a local `--transcript-verifier`.
+
 The selector scans six-second windows on a three-second hop and includes the final
 window at the end of the file. If none qualifies in a recording longer than six seconds,
 it tries three-second windows. A rolling count chooses the least-clipped start within
