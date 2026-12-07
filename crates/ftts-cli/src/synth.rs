@@ -1228,7 +1228,7 @@ pub(crate) fn decode_reference_audio_any_with_checkpoint(
         .as_deref()
         .is_some_and(|extension| SYSTEM_DECODED_EXTENSIONS.contains(&extension));
     if !needs_system_decoder {
-        return decode_reference_audio_with_limit(path, None, checkpoint);
+        return decode_reference_audio_with_checkpoint(path, checkpoint);
     }
 
     let owned_dir = DecodeStaging::create()
@@ -1286,7 +1286,7 @@ pub(crate) fn decode_reference_audio_any_with_checkpoint(
                 "{tool} failed decoding reference audio {} (exit {status})", path.display()
             )));
         }
-        return decode_reference_audio_with_limit(&staging, None, checkpoint);
+        return decode_reference_audio_with_checkpoint(&staging, checkpoint);
     }
     Err(FttsError::Input(format!(
         "reference audio {} is a compressed container and no system decoder was found; \
@@ -1296,7 +1296,15 @@ pub(crate) fn decode_reference_audio_any_with_checkpoint(
 }
 
 pub(crate) fn decode_reference_audio(path: &Path) -> Result<Vec<f32>, FttsError> {
-    decode_reference_audio_with_limit(path, None, &|| Ok(()))
+    decode_reference_audio_with_checkpoint(path, &|| Ok(()))
+}
+
+/// Decode only the embedded WAV/FLAC formats under the caller's active budget.
+pub(crate) fn decode_reference_audio_with_checkpoint(
+    path: &Path,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<Vec<f32>, FttsError> {
+    decode_reference_audio_with_limit(path, None, checkpoint)
 }
 
 /// Decode a file for an explicit audio conversion, bounding decoded allocation before

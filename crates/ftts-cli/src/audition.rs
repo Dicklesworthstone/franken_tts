@@ -270,8 +270,8 @@ struct HeldOutRecording {
 }
 
 impl HeldOutRecording {
-    fn read(path: &Path) -> Result<Self, FttsError> {
-        let (digest, pcm) = read_verified_audio(path)?;
+    fn read(path: &Path, checkpoint: &dyn Fn() -> Result<(), FttsError>) -> Result<Self, FttsError> {
+        let (digest, pcm) = read_verified_audio(path, checkpoint)?;
         let request = ftts_core::EnrollmentRequest {
             pcm,
             sample_rate: RATE,
@@ -402,7 +402,7 @@ pub(crate) fn run(
         .map(|path| {
             let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
             budget.checkpoint()?;
-            let recording = HeldOutRecording::read(path);
+            let recording = HeldOutRecording::read(path, &|| budget.checkpoint());
             budget.checkpoint()?;
             recording
         })
@@ -452,7 +452,7 @@ pub(crate) fn run(
         } else {
             let source_budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
             source_budget.checkpoint()?;
-            let decoded = read_source(path, index + 1);
+            let decoded = read_source(path, index + 1, &|| source_budget.checkpoint());
             source_budget.checkpoint()?;
             let (source, pcm) = decoded?;
             if args.compare_mean
@@ -1193,14 +1193,14 @@ fn check_cancelled(state: &CancelState) -> Result<(), FttsError> {
     }
 }
 
-fn read_verified_audio(path: &Path) -> Result<(String, Vec<f32>), FttsError> {
-    let source = crate::reference_source::ReferenceSource::capture(path)?;
-    let pcm = synth::decode_reference_audio(path)?;
+fn read_verified_audio(path: &Path, checkpoint: &dyn Fn() -> Result<(), FttsError>) -> Result<(String, Vec<f32>), FttsError> {
+    let source = crate::reference_source::ReferenceSource::capture_with_checkpoint(path, checkpoint)?;
+    let pcm = synth::decode_reference_audio_with_checkpoint(path, checkpoint)?;
     Ok((source.verified_digest()?, pcm))
 }
 
-fn read_source(path: &Path, source_id: usize) -> Result<(AuditionSource, Vec<f32>), FttsError> {
-    let (source_hash, pcm) = read_verified_audio(path)?;
+fn read_source(path: &Path, source_id: usize, checkpoint: &dyn Fn() -> Result<(), FttsError>) -> Result<(AuditionSource, Vec<f32>), FttsError> {
+    let (source_hash, pcm) = read_verified_audio(path, checkpoint)?;
     Ok((
         AuditionSource {
             source_id,
@@ -1230,10 +1230,11 @@ fn preflight_quality_sources(
         let source_id = index + 1;
         let budget = EnrollmentBudget::new(limit, cancellation);
         budget.checkpoint()?;
-        let captured = crate::reference_source::ReferenceSource::capture(path);
+        let checkpoint = || budget.checkpoint();
+        let captured = crate::reference_source::ReferenceSource::capture_with_checkpoint(path, &checkpoint);
         budget.checkpoint()?;
         let captured = captured?;
-        let decoded = synth::decode_reference_audio(path);
+        let decoded = synth::decode_reference_audio_with_checkpoint(path, &checkpoint);
         budget.checkpoint()?;
         let pcm = decoded?;
         if let Some(target) = held_out {
@@ -2954,6 +2955,31 @@ mod tests {
     }
 
     #[test]
+    fn original_audition_decode_uses_the_same_checkpoint_as_capture() {
+        let directory = scratch_directory("source-checkpoint");
+        let path = directory.join("invalid.wav");
+        fs::write(&path, b"invalid audio must never reach the decoder").unwrap();
+        let polls = std::cell::Cell::new(0);
+        let count = || {
+            polls.set(polls.get() + 1);
+            Ok(())
+        };
+        crate::reference_source::ReferenceSource::capture_with_checkpoint(&path, &count).unwrap();
+        let hash_polls = polls.replace(0);
+        let error = read_verified_audio(&path, &|| {
+            polls.set(polls.get() + 1);
+            if polls.get() > hash_polls {
+                Err(FttsError::BudgetTimeout("cancel before format probe".into()))
+            } else {
+                Ok(())
+            }
+        }).unwrap_err();
+        assert!(matches!(error, FttsError::BudgetTimeout(_)));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn several_recordings_keep_one_independent_candidate_and_provenance_per_source() {
         let directory = scratch_directory("multi-source");
         let rate = RATE as usize;
@@ -2971,7 +2997,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let path = directory.join(format!("private-source-{id}.wav"));
             let hash = write_new(&path, &encode_reference(&pcm).unwrap()).unwrap();
-            let (source, decoded) = read_source(&path, id).unwrap();
+            let (source, decoded) = read_source(&path, id, &|| Ok(())).unwrap();
             assert_eq!(source.source_audio_sha256, hash);
             let candidates = candidates_for_source(&decoded, id, true).unwrap();
             assert_eq!(candidates.len(), 1);
@@ -3095,7 +3121,7 @@ mod tests {
             })
             .collect();
         let digest = write_new(&path, &encode_reference(&pcm).unwrap()).unwrap();
-        let recording = HeldOutRecording::read(&path).unwrap();
+        let recording = HeldOutRecording::read(&path, &|| Ok(())).unwrap();
         assert_eq!(recording.digest, digest);
         assert!(recording.require_distinct(&digest, &[0.1]).is_err());
         assert!(recording.require_distinct("other", &recording.pcm).is_err());
@@ -3103,7 +3129,7 @@ mod tests {
         let path = directory.join("silence.wav");
         write_new(&path, &encode_reference(&vec![0.0; pcm.len()]).unwrap()).unwrap();
         assert!(matches!(
-            HeldOutRecording::read(&path),
+            HeldOutRecording::read(&path, &|| Ok(())),
             Err(FttsError::EnrollmentQualityRefusal(_))
         ));
     }

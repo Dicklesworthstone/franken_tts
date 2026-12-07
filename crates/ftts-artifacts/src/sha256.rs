@@ -257,22 +257,41 @@ impl Sha256 {
 ///
 /// Propagates the underlying [`std::io::Error`] from opening or reading the file.
 pub fn hex_digest_file(path: &std::path::Path) -> std::io::Result<String> {
+    hex_digest_file_with_checkpoint(path, || Ok(()), std::convert::identity)
+}
+
+/// Stream a file through the same SHA-256 implementation, checking the owner's
+/// cancellation or deadline before opening, between reads of at most 1 MiB, and
+/// before returning the complete digest.
+///
+/// # Errors
+///
+/// Checkpoint errors retain their type. The caller maps filesystem errors into
+/// that same type so that unavailable input stays distinguishable from expiry.
+pub fn hex_digest_file_with_checkpoint<E>(
+    path: &std::path::Path,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+    io_error: impl Fn(std::io::Error) -> E,
+) -> Result<String, E> {
     use sha2::Digest as _;
     use std::io::Read as _;
 
-    let mut file = std::fs::File::open(path)?;
+    checkpoint()?;
+    let mut file = std::fs::File::open(path).map_err(&io_error)?;
     // Match digest()'s hardware-backed path without allocating the whole model file.
     let mut hasher = sha2::Sha256::new();
     // 1 MiB: large enough that syscall overhead is negligible, small enough to stay cache-polite.
     let mut buffer = vec![0_u8; 1 << 20];
     loop {
+        checkpoint()?;
         match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => hasher.update(&buffer[..read]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(io_error(error)),
         }
     }
+    checkpoint()?;
     Ok(to_hex(&hasher.finalize().into()))
 }
 

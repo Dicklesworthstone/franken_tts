@@ -4479,7 +4479,10 @@ fn run_enroll_with_cancellation(
     // their clone; the usability gate refuses structurally unusable input (no speech at all)
     // with exit 8 unless --force says otherwise.
     let decoded = (|| {
-        let source = reference_source::ReferenceSource::capture(&args.reference_audio)?;
+        let source = reference_source::ReferenceSource::capture_with_checkpoint(
+            &args.reference_audio,
+            &checkpoint,
+        )?;
         let pcm = synth::decode_reference_audio_any_with_checkpoint(&args.reference_audio, &checkpoint)?;
         Ok::<_, FttsError>((source, pcm))
     })();

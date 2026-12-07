@@ -7,9 +7,11 @@ use crate::FttsError;
 pub(crate) struct ReferenceSource<'a> {
     path: &'a Path,
     digest: String,
+    checkpoint: &'a dyn Fn() -> Result<(), FttsError>,
 }
 
-fn digest_file(path: &Path) -> Result<String, FttsError> {
+fn digest_file(path: &Path, checkpoint: &dyn Fn() -> Result<(), FttsError>) -> Result<String, FttsError> {
+    checkpoint()?;
     let metadata = std::fs::metadata(path).map_err(|error| {
         FttsError::Input(format!(
             "cannot inspect reference {}: {error}",
@@ -22,7 +24,7 @@ fn digest_file(path: &Path) -> Result<String, FttsError> {
             path.display()
         )));
     }
-    ftts_artifacts::sha256::hex_digest_file(path).map_err(|error| {
+    ftts_artifacts::sha256::hex_digest_file_with_checkpoint(path, checkpoint, |error| {
         FttsError::Input(format!("cannot hash reference {}: {error}", path.display()))
     })
 }
@@ -30,17 +32,24 @@ fn digest_file(path: &Path) -> Result<String, FttsError> {
 impl<'a> ReferenceSource<'a> {
     /// Capture the source before decoding, without retaining the container in memory.
     pub(crate) fn capture(path: &'a Path) -> Result<Self, FttsError> {
+        Self::capture_with_checkpoint(path, &|| Ok(()))
+    }
+
+    pub(crate) fn capture_with_checkpoint(
+        path: &'a Path,
+        checkpoint: &'a dyn Fn() -> Result<(), FttsError>,
+    ) -> Result<Self, FttsError> {
         Ok(Self {
             path,
-            digest: digest_file(path)?,
+            digest: digest_file(path, checkpoint)?,
+            checkpoint,
         })
     }
 
     /// Recheck the same captured fingerprint between bounded recognition attempts.
-    /// Hashing streams the original container; callers charge this I/O to their
-    /// existing work budget and check cancellation before and after it.
+    /// Every recheck uses the original owner's checkpoint throughout the read.
     pub(crate) fn verify_unchanged(&self) -> Result<(), FttsError> {
-        if digest_file(self.path)? != self.digest {
+        if digest_file(self.path, self.checkpoint)? != self.digest {
             return Err(FttsError::Input(
                 "reference recording changed during enrollment; retry with an unchanged recording"
                     .to_owned(),
@@ -59,6 +68,52 @@ impl<'a> ReferenceSource<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_recording_hash_preserves_capture_and_recheck_interruptions() {
+        use std::cell::Cell;
+
+        let path = std::env::temp_dir().join(format!(
+            "ftts-reference-hash-checkpoints-{}", std::process::id()
+        ));
+        let bytes = vec![0x5a; (3 << 20) + 7];
+        std::fs::write(&path, &bytes).unwrap();
+        let polls = Cell::new(0);
+        let stop = Cell::new(Some(4usize));
+        let expired = Cell::new(false);
+        let checkpoint = || {
+            polls.set(polls.get() + 1);
+            if Some(polls.get()) != stop.get() {
+                return Ok(());
+            }
+            if expired.get() {
+                Err(FttsError::BudgetTimeout("hash deadline".into()))
+            } else {
+                Err(FttsError::Cancelled("hash cancelled".into()))
+            }
+        };
+
+        assert!(matches!(
+            ReferenceSource::capture_with_checkpoint(&path, &checkpoint),
+            Err(FttsError::Cancelled(_))
+        ));
+        assert_eq!(polls.get(), 4);
+        stop.set(None);
+        polls.set(0);
+        let captured = ReferenceSource::capture_with_checkpoint(&path, &checkpoint).unwrap();
+        assert!(polls.get() > 4, "capture must checkpoint between reads");
+        assert_eq!(captured.digest, ftts_artifacts::sha256::hex_digest(&bytes));
+        expired.set(true);
+        stop.set(Some(4));
+        polls.set(0);
+        assert!(matches!(captured.verify_unchanged(), Err(FttsError::BudgetTimeout(_))));
+        assert_eq!(polls.get(), 4);
+        stop.set(None);
+        captured.verify_unchanged().unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(captured.verified_digest(), Err(FttsError::Input(_))));
+    }
 
     #[test]
     fn changed_reference_is_refused_before_recording_its_provenance() {
