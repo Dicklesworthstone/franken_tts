@@ -5,6 +5,7 @@
 //! without being lost or applied twice. Neither text nor waveform history is persisted.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 
 use super::*;
@@ -287,7 +288,7 @@ pub(super) fn run(
         let summary = stream_chunks(
             &document,
             output.cancel,
-            |text, sink, observer| {
+            |text, sink, observer, interrupted| {
                 // Lexicon expansion already ran on the complete document. Literal spoken
                 // replacements must bypass even NFC at this already-normalized boundary.
                 let request = SynthesisRequest::new(text)
@@ -331,7 +332,7 @@ pub(super) fn run(
                                 Ok(())
                             },
                         }),
-                        &|| output.cancel.was_tripped(),
+                        interrupted,
                     )?;
                     checkpoint(output.cancel)?;
                     if let Some(audio) = result {
@@ -520,13 +521,17 @@ fn stream_chunks(
         &str,
         &mut dyn synth::PcmPacketSink,
         &dyn ftts_core::SynthesisObserver,
+        &dyn Fn() -> bool,
     ) -> Result<synth::SynthesizedAudio, FttsError>
     + Send,
     consume: impl FnMut(Message) -> Result<(), FttsError>,
 ) -> Result<synth::SynthesizedAudio, FttsError> {
     let (tx, rx) = mpsc::sync_channel(QUEUED_PACKETS);
+    let output_stopped = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let stopped = &output_stopped;
         let producer = scope.spawn(move || {
+            let interrupted = || cancel.was_tripped() || stopped.load(Ordering::Acquire);
             let mut summary: Option<synth::SynthesizedAudio> = None;
             for (index, range) in document.chunks.iter().enumerate() {
                 checkpoint(cancel)?;
@@ -548,7 +553,7 @@ fn stream_chunks(
                     }
                 };
                 let mut sink = ChannelSink(tx.clone());
-                let audio = synthesize(&document.text[range.clone()], &mut sink, &observer)
+                let audio = synthesize(&document.text[range.clone()], &mut sink, &observer, &interrupted)
                     .map_err(|error| error.with_detail(&format!("document chunk {} of {}", index + 1, document.chunks.len())))?;
                 checkpoint(cancel)?;
                 if !audio.stop_reason.is_clean_completion() {
@@ -578,6 +583,12 @@ fn stream_chunks(
         });
         // Dropping the receiver on any output error wakes every blocked send before join.
         let delivered = consume_live_output(rx, || cancel.was_tripped(), consume);
+        // The resident may already be waiting for its next packet rather than sending
+        // into the closed channel. Wake that socket poll too, without turning the
+        // original output failure into a user-cancellation exit.
+        if delivered.is_err() {
+            output_stopped.store(true, Ordering::Release);
+        }
         let produced = producer.join().unwrap_or_else(|_| {
             Err(FttsError::Generic(
                 "document synthesis thread panicked".into(),
@@ -685,7 +696,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |text, sink, observer| {
+                |text, sink, observer, _| {
                     assert!(
                         !sink.retain_pcm(),
                         "the complete document must never be retained"
@@ -812,7 +823,7 @@ mod tests {
                 let result = stream_chunks(
                     &document,
                     &cancel,
-                    |text, sink, _| {
+                    |text, sink, _, _| {
                         inputs.push(text.to_owned());
                         sink.deliver(&[0.25; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                         if inputs.len() == 2 && !truncated {
@@ -875,7 +886,7 @@ mod tests {
                 let result = stream_chunks(
                     &document,
                     &cancel,
-                    |_text, _sink, _| {
+                    |_text, _sink, _, _| {
                         calls += 1;
                         Ok(fake_audio(1, 2, StopReason::EndOfSpeech))
                     },
@@ -922,7 +933,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |text, sink, _| {
+                |text, sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
@@ -967,7 +978,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |text, sink, _| {
+                |text, sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
@@ -1009,7 +1020,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |text, sink, _| {
+                |text, sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))

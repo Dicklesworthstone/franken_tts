@@ -266,6 +266,123 @@ fn interrupted_resident_document_keeps_earlier_and_current_chunk_audio_without_r
 
 #[cfg(unix)]
 #[test]
+fn failed_document_consumer_interrupts_a_waiting_resident_without_replay() {
+    let Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    } = register_fixture("document-consumer-failure", "fast");
+    let errors = root.join("events.ndjson");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args([
+            "--math-mode",
+            "fast",
+            "say",
+            "--document",
+            "--robot",
+            "--stream",
+            "raw",
+            "--packet-frames",
+            "1",
+            "--chunk-chars",
+            "32",
+            "--model",
+        ])
+        .arg(model)
+        .arg("--voice")
+        .arg(voice)
+        .arg("First waiting sentence. Second untouched sentence.")
+        .env("FTTS_RESIDENT_DIR", state)
+        .env("FTTS_NO_RESIDENT", "0")
+        .env("FTTS_RESIDENT_BATCH_MAX", "1")
+        .env("FTTS_RESIDENT_MAX_STREAMS", "1")
+        .env("FTTS_RESIDENT_CLIENT_TIMEOUT_SECS", "30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    let (mut stream, _) = receive_request(listener.try_clone().unwrap());
+    write_line(
+        &mut stream,
+        json!({"ok":true, "stream":true, "language":"english", "math_mode":"fast"}),
+    );
+    write_line(&mut stream, json!({"packet_frames":1}));
+    stream
+        .write_all(&0.5_f32.to_le_bytes().repeat(SAMPLES_PER_FRAME))
+        .unwrap();
+
+    // Close the real PCM consumer only after one complete packet was delivered.
+    // The next packet must fail at output, while the resident stays connected and
+    // deliberately sends neither another packet nor a terminal record.
+    let mut reader = child.stdout.take().unwrap();
+    let (received, prefix) = mpsc::channel();
+    let consumer = thread::spawn(move || {
+        let mut pcm = vec![0; SAMPLES_PER_FRAME * 2];
+        let result = reader.read_exact(&mut pcm).map(|()| pcm);
+        drop(reader);
+        received.send(result).unwrap();
+    });
+    let prefix = match prefix.recv_timeout(DEADLINE) {
+        Ok(Ok(pcm)) => pcm,
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "document did not deliver its first packet: {}",
+                fs::read_to_string(&errors).unwrap()
+            );
+        }
+    };
+    consumer.join().unwrap();
+    assert_eq!(prefix, 16384_i16.to_le_bytes().repeat(SAMPLES_PER_FRAME));
+    write_line(&mut stream, json!({"packet_frames":1}));
+    stream
+        .write_all(&0.75_f32.to_le_bytes().repeat(SAMPLES_PER_FRAME))
+        .unwrap();
+
+    reap_by(&mut child, 1, Duration::from_secs(2));
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "output failure must not replay the chunk or start another request"
+    );
+    let events: Vec<Value> = fs::read_to_string(errors)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event"] == "audio_chunk")
+            .count(),
+        1
+    );
+    assert!(events.iter().all(|e| e["event"] != "run_complete"));
+    assert!(events.iter().all(|e| {
+        !(e["event"] == "stage"
+            && e["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("document_chunk_2/")))
+    }));
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["event"], "run_error");
+    assert_eq!(terminal["exit_code"], 1);
+    assert_ne!(terminal["kind"], "cancelled");
+    assert!(
+        terminal["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot write raw PCM"),
+        "producer cancellation must retain the original output error: {terminal}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn first_signal_cancels_resident_document_between_chunks_and_preserves_completed_audio() {
     let Fixture {
         root,
