@@ -53,6 +53,76 @@ final class NarrationWAVTests: XCTestCase {
         XCTAssertEqual(fromDisk.magnitudes, expected.magnitudes)
     }
 
+    func testRetryCopiesPrefixWithoutRewritingOrReplayingIt() async throws {
+        let directory = try scratch()
+        let original = try NarrationWAV(directory: directory)
+        try await original.append([0.2, -1], precedingSilence: 0)
+        let prefix = try await original.finish()
+        let originalBytes = try Data(contentsOf: prefix.url)
+
+        let second = try NarrationWAV(directory: directory)
+        try await second.restorePrefix(prefix)
+        let advanced = await second.hasNewPassages(after: prefix.passages)
+        XCTAssertFalse(advanced)
+        try await second.append([0.7], precedingSilence: 2)
+        let extended = try await second.finish()
+        XCTAssertNotEqual(extended.url, prefix.url)
+        XCTAssertEqual(extended.passages, 2)
+
+        // A second interruption may resume from the replacement prefix.
+        let third = try NarrationWAV(directory: directory)
+        try await third.restorePrefix(extended)
+        try await third.append([0.1], precedingSilence: 1)
+        let complete = try await third.finish()
+        XCTAssertEqual(complete.passages, 3)
+        XCTAssertEqual(try Data(contentsOf: complete.url), WavWriter.data(from: [0.2, -1, 0, 0, 0.7, 0, 0.1]))
+        XCTAssertEqual(try Data(contentsOf: prefix.url), originalBytes)
+        XCTAssertEqual(try Data(contentsOf: extended.url), WavWriter.data(from: [0.2, -1, 0, 0, 0.7]))
+    }
+
+    func testInterruptedCopyAndStalePrefixNeverCommitAnyPassages() async throws {
+        let directory = try scratch()
+        let original = try NarrationWAV(directory: directory)
+        let samples = [Float](repeating: 0.3, count: WavWriter.blockSamples * 2)
+        try await original.append(samples, precedingSilence: 0)
+        let prefix = try await original.finish()
+        let retry = try NarrationWAV(directory: directory)
+        do {
+            try await retry.restorePrefix(prefix, checkCancellation: CancellationProbe(cancelOn: 3).check)
+            XCTFail("partially copied prefix was accepted")
+        } catch is CancellationError {}
+        let advanced = await retry.hasNewPassages(after: 0)
+        XCTAssertFalse(advanced)
+        XCTAssertEqual(try Data(contentsOf: prefix.url), WavWriter.data(from: samples))
+
+        let mismatched = NarrationClip(url: prefix.url, sampleCount: prefix.sampleCount - 1, passages: 1)
+        do {
+            try await retry.restorePrefix(mismatched)
+            XCTFail("mis-sized prefix was accepted")
+        } catch NarrationFileError.invalidPrefix {}
+        try await retry.restorePrefix(prefix)
+        let recovered = try await retry.finish()
+        XCTAssertEqual(try Data(contentsOf: recovered.url), try Data(contentsOf: prefix.url))
+    }
+
+    func testRetryKeepsOriginalVoiceAcrossRenameAndRefusesReplacementOrRemoval() {
+        var saved = EnrolledVoice(
+            id: UUID(), name: "Original", vector: [0.25],
+            pack: SavedVoicePack(usesReference: true, generation: UUID()))
+        let request = NarrationRequest(
+            text: "First. Second.", language: .english, seed: 7, listenLive: false,
+            speaker: saved.vector, voicePack: nil, voiceLabel: saved.name, enrolled: saved)
+        saved.name = "Renamed"
+        XCTAssertTrue(request.canReuseVoice(saved))
+        XCTAssertEqual(request.voiceLabel, "Original")
+        XCTAssertFalse(request.canReuseVoice(nil))
+        saved.pack = SavedVoicePack(usesReference: true, generation: UUID())
+        XCTAssertFalse(request.canReuseVoice(saved))
+        saved.pack = request.enrolled?.pack
+        saved.vector = [-0.1]
+        XCTAssertFalse(request.canReuseVoice(saved))
+    }
+
     func testCancelledTaskCanRecoverFinalizedAudio() async throws {
         let writer = try NarrationWAV(directory: scratch())
         try await writer.append([1], precedingSilence: 0)

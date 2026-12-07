@@ -431,6 +431,31 @@ private struct TTSAdaptiveETA {
     }
 }
 
+/// The resume button refers to the recording beside it. Settings in the editor
+/// are allowed to change while that recording remains available.
+struct NarrationRequest {
+    let text: String
+    let language: SynthesisLanguage
+    let seed: UInt64
+    let listenLive: Bool
+    let speaker: [Float]
+    let voicePack: PackedVoice?
+    let voiceLabel: String
+    let enrolled: EnrolledVoice?
+
+    func canReuseVoice(_ current: EnrolledVoice?) -> Bool {
+        guard let enrolled else { return true }
+        return current.map { $0.id == enrolled.id && $0.vector == enrolled.vector && $0.pack == enrolled.pack } ?? false
+    }
+}
+
+private struct NarrationRetry {
+    let request: NarrationRequest
+    let prefix: NarrationClip
+    let totalPassages: Int
+    let usesDenoiser: Bool
+}
+
 @MainActor
 @Observable
 final class LabModel {
@@ -480,6 +505,8 @@ final class LabModel {
     var isClearingModel = false
     var lastAudio: [Float]?
     var recoveredPassages: String?
+    private var unfinishedNarration: NarrationRetry?
+    var nextNarrationPassage: Int? { unfinishedNarration.map { $0.prefix.passages + 1 } }
     /// The voice that produced `lastAudio`, snapshotted when the run starts.
     ///
     /// `selectedVoice` remains freely browsable after synthesis. Export metadata must
@@ -543,6 +570,12 @@ final class LabModel {
     }
 
     var canSynthesizeFromCommand: Bool {
+        canStartSynthesis && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var canResumeNarration: Bool { canStartSynthesis && unfinishedNarration != nil }
+
+    private var canStartSynthesis: Bool {
         !isSynthesizing
             && !isComparingVoices
             && !isClearingModel
@@ -551,7 +584,6 @@ final class LabModel {
             && !recorder.isRecording
             && (!isLoadingModel || engineWarmTask != nil)
             && store.phase == .ready
-            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var canCompareVoices: Bool {
@@ -597,23 +629,44 @@ final class LabModel {
     // the right refinement if background work ever grows.
     func synthesize() {
         guard canSynthesizeFromCommand else { return }
-        let text = self.text
-        let language = synthesisLanguage
-        let listenLive = listenWhileGenerating
-        let chunks = UtteranceChunker.split(text)
-        guard !chunks.isEmpty else { return }
-        let speaker: [Float]
-        let voicePack: PackedVoice?
-        let voiceLabel = currentVoiceLabel
         do {
-            // Snapshot the exact conditioning at button press. Resolving it after the
-            // asynchronous task starts lets a fast voice-tile tap silently change the run.
-            speaker = try speakerVector()
-            voicePack = try enrolledSelection().flatMap { try library.packedVoice(id: $0) }
+            let enrolled = enrolledSelection().flatMap { library.voice(id: $0) }
+            let request = NarrationRequest(
+                text: text, language: synthesisLanguage, seed: seed, listenLive: listenWhileGenerating,
+                speaker: try speakerVector(), voicePack: try enrolledSelection().flatMap { try library.packedVoice(id: $0) },
+                voiceLabel: currentVoiceLabel, enrolled: enrolled)
+            beginSynthesis(request, retry: nil)
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    func resumeNarration() {
+        guard canResumeNarration, let retry = unfinishedNarration else { return }
+        let voice = retry.request.enrolled.flatMap { library.voice(id: $0.id) }
+        guard retry.request.canReuseVoice(voice) else {
+            unfinishedNarration = nil
+            lastError = "The original voice was removed or replaced. The recovered recording is still available."
             return
         }
+        beginSynthesis(retry.request, retry: retry)
+    }
+
+    private func beginSynthesis(_ request: NarrationRequest, retry: NarrationRetry?) {
+        let text = request.text
+        let chunks = UtteranceChunker.split(text)
+        let first = retry?.prefix.passages ?? 0
+        guard chunks.indices.contains(first) else { return }
+        if let retry, retry.totalPassages != chunks.count || retry.prefix.url != wavUrl {
+            lastError = "The saved passages no longer match this narration."
+            return
+        }
+        let speaker = request.speaker
+        let voicePack = request.voicePack
+        let language = request.language
+        let voiceLabel = request.voiceLabel
+        let listenLive = request.listenLive
+        let seed = request.seed
         player?.pause()
         // Take ownership of any foreground warm-up, including its progress callbacks.
         // A tap during hydration must use that load's result, even when it fails.
@@ -626,7 +679,7 @@ final class LabModel {
         livePlaybackStarted = false
         livePlaybackDraining = false
         completedSynthesisFrames = 0
-        synthesisChunkIndex = 1
+        synthesisChunkIndex = first + 1
         synthesisChunkCount = chunks.count
         lastError = nil
         lastProfile = nil
@@ -637,9 +690,9 @@ final class LabModel {
             nativeProgressEvents.removeAll(keepingCapacity: true)
             forge.reset(for: beganWarm ? .checkingMemory : .readingBundle)
         }
-        eta.reset(text: text, warm: beganWarm)
+        let remainingText = first == 0 ? text : chunks.dropFirst(first).map(\.text).joined(separator: " ")
+        eta.reset(text: remainingText, warm: beganWarm)
         activity.begin()
-        let seed = self.seed
         let lifecycleToken = warmTask == nil ? nextEngineLifecycleToken() : engineLifecycleToken
         let runStartedAt = ProcessInfo.processInfo.systemUptime
         let ticker = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -655,7 +708,8 @@ final class LabModel {
         UIApplication.shared.isIdleTimerDisabled = true
         synthesisTask = Task {
             var narration: NarrationWAV?
-            var recovery: String?
+            var recovery = retry == nil ? nil : recoveredPassages
+            var usesDenoiser = false
             defer {
                 livePlayback?.cancel()
                 livePlayback = nil
@@ -666,6 +720,11 @@ final class LabModel {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
             do {
+                if chunks.count > 1 {
+                    let file = try NarrationWAV()
+                    narration = file
+                    if let retry { try await file.restorePrefix(retry.prefix) }
+                }
                 if let warmTask {
                     try await warmTask.value
                 } else {
@@ -690,8 +749,10 @@ final class LabModel {
                 }
                 livePlayback = live
                 isLivePlaybackActive = live != nil
-                let denoiseAvailable = await engine.denoiseAvailable
-                if chunks.count > 1 { narration = try NarrationWAV() }
+                usesDenoiser = await engine.denoiseAvailable && !listenLive
+                if let retry, retry.usesDenoiser != usesDenoiser {
+                    throw EngineError.native("The original audio cleanup settings are unavailable. The recovered recording is still available.")
+                }
                 var singlePassage: [Float] = []
                 var aggregateProfile: SynthesisProfile?
                 var everyProfileAvailable = true
@@ -699,7 +760,7 @@ final class LabModel {
                 var generatedSampleCount = 0
                 var completedCharacters = 0
 
-                for (index, chunk) in chunks.enumerated() {
+                for (index, chunk) in chunks.enumerated().dropFirst(first) {
                     guard !cancellationRequested else { throw EngineError.cancelled }
                     synthesisChunkIndex = index + 1
                     let frameOffset = completedSynthesisFrames
@@ -752,7 +813,7 @@ final class LabModel {
                     generatedSampleCount += output.pcm.count
 
                     var chunkPCM = output.pcm
-                    if denoiseAvailable && !listenLive {
+                    if usesDenoiser {
                         forge.phase = .denoising
                         if index == chunks.count - 1 {
                             eta.beginDenoise(
@@ -789,7 +850,7 @@ final class LabModel {
 
                     completedCharacters += chunk.text.count
                     eta.observeCompletedFraction(
-                        Double(completedCharacters) / Double(max(1, text.count)),
+                        Double(completedCharacters) / Double(max(1, remainingText.count)),
                         elapsed: max(0, ProcessInfo.processInfo.systemUptime - runStartedAt)
                     )
                 }
@@ -821,6 +882,7 @@ final class LabModel {
                     try publishPlayback(
                         url: clip.url, sampleCount: clip.sampleCount, pcm: nil,
                         voiceLabel: voiceLabel, autoplay: !listenLive && !cancellationRequested,
+                        startSample: listenLive || cancellationRequested ? 0 : (retry?.prefix.sampleCount ?? 0),
                         recovery: cancellationRequested ? "Recovered all \(clip.passages) passages." : nil)
                     lastAudioWasLive = listenLive
                     recovery = recoveredPassages
@@ -829,8 +891,9 @@ final class LabModel {
                     try await startPlayback(of: singlePassage, voiceLabel: voiceLabel, autoplay: !listenLive)
                 }
                 lastAudioWasLive = listenLive
-                lastProfile = completedProfile
-                lastRealTimeFactor = factor
+                // A retry measures only the newly synthesized passages.
+                lastProfile = first == 0 ? completedProfile : nil
+                lastRealTimeFactor = first == 0 ? factor : nil
                 if !listenLive {
                     UserDefaults.standard.set(factor, forKey: "measuredRealTimeFactor")
                 }
@@ -851,13 +914,17 @@ final class LabModel {
                 livePlayback?.cancel()
                 isEngineWarm = await engine.isLoaded
                 var recoveryError: String?
-                if let narration, await narration.hasPassages {
+                if let narration, await narration.hasNewPassages(after: first) {
                     do {
                         let clip = try await narration.finish()
                         let receipt = "Recovered \(clip.passages) of \(chunks.count) passages."
                         try publishPlayback(
                             url: clip.url, sampleCount: clip.sampleCount, pcm: nil,
                             voiceLabel: voiceLabel, autoplay: false, recovery: receipt)
+                        if clip.passages < chunks.count {
+                            unfinishedNarration = NarrationRetry(
+                                request: request, prefix: clip, totalPassages: chunks.count, usesDenoiser: usesDenoiser)
+                        }
                         lastAudioWasLive = listenLive
                         recovery = receipt
                     } catch {
@@ -1201,7 +1268,7 @@ final class LabModel {
 
     private func publishPlayback(
         url: URL, sampleCount: Int, pcm: [Float]?, voiceLabel: String, autoplay: Bool,
-        recovery: String?
+        startSample: Int = 0, recovery: String?
     ) throws {
         var committed = false
         defer {
@@ -1233,11 +1300,15 @@ final class LabModel {
         let generation = synthesisGeneration
         lastAudio = pcm
         recoveredPassages = recovery
+        unfinishedNarration = nil
         lastRealTimeFactor = nil
         lastProfile = nil
         player = preparedPlayer
         lastAudioVoiceLabel = voiceLabel
-        if autoplay { player?.play() }
+        if autoplay {
+            player?.currentTime = Double(startSample) / Double(WavWriter.sampleRate)
+            player?.play()
+        }
         committed = true
         // History is deliberately best-effort: a storage failure must never turn a
         // completed, playable synthesis into a failed run. Its manifest contains no
@@ -1576,6 +1647,7 @@ final class LabModel {
         warmRetentionFence.invalidateEvictionToken()
         cancelBackgroundEvictionTask()
         isClearingModel = true
+        unfinishedNarration = nil
         progressGeneration &+= 1
         engineWarmTask?.cancel()
         engine.cancelCurrentWork()
@@ -3158,6 +3230,12 @@ struct LabView: View {
                     if let receipt = model.recoveredPassages {
                         Label(receipt, systemImage: "waveform")
                             .font(.subheadline)
+                        if let next = model.nextNarrationPassage {
+                            Button("Resume previous narration at passage \(next)") { model.resumeNarration() }
+                                .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
+                                .disabled(!model.canResumeNarration)
+                                .accessibilityHint("Uses the original text, voice, language and audio settings")
+                        }
                     }
                     PlaybackSignalView(
                         samples: model.lastAudio ?? [], player: model.player,

@@ -72,13 +72,14 @@ enum WavWriter {
 }
 
 enum NarrationFileError: LocalizedError {
-    case tooLarge, noAudio, finished
+    case tooLarge, noAudio, finished, invalidPrefix
 
     var errorDescription: String? {
         switch self {
         case .tooLarge: "Audio exceeds the WAV format's size limit."
         case .noAudio: "The passage did not produce audio."
         case .finished: "The narration recording is already finalized."
+        case .invalidPrefix: "The saved narration prefix is missing or damaged."
         }
     }
 }
@@ -114,6 +115,42 @@ actor NarrationWAV {
     deinit {
         try? handle?.close()
         if !published { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// Start a new recording from a finalized prefix. The original remains
+    /// immutable for playback, sharing, and another retry if this copy fails.
+    func restorePrefix(
+        _ clip: NarrationClip,
+        checkCancellation: @Sendable () throws -> Void = { try Task.checkCancellation() }
+    ) throws {
+        guard let handle, samples == 0, passages == 0, clip.url != url,
+              clip.passages > 0, clip.sampleCount > 0,
+              clip.sampleCount <= (Int(UInt32.max) - 36) / 2 else {
+            throw NarrationFileError.invalidPrefix
+        }
+        try checkCancellation()
+        let source = try FileHandle(forReadingFrom: clip.url)
+        defer { try? source.close() }
+        let payloadBytes = clip.sampleCount * 2
+        guard try source.seekToEnd() == UInt64(44 + payloadBytes) else {
+            throw NarrationFileError.invalidPrefix
+        }
+        try source.seek(toOffset: 0)
+        guard try source.read(upToCount: 44) == WavWriter.header(sampleCount: clip.sampleCount) else {
+            throw NarrationFileError.invalidPrefix
+        }
+        try handle.seek(toOffset: 44)
+        var remaining = payloadBytes
+        while remaining > 0 {
+            try checkCancellation()
+            guard let block = try source.read(upToCount: min(remaining, WavWriter.blockSamples * 2)),
+                  !block.isEmpty else { throw NarrationFileError.invalidPrefix }
+            try handle.write(contentsOf: block)
+            remaining -= block.count
+        }
+        try checkCancellation()
+        samples = clip.sampleCount
+        passages = clip.passages
     }
 
     func append(
@@ -156,5 +193,5 @@ actor NarrationWAV {
         return NarrationClip(url: url, sampleCount: samples, passages: passages)
     }
 
-    var hasPassages: Bool { passages > 0 && !published }
+    func hasNewPassages(after count: Int) -> Bool { passages > count && !published }
 }
