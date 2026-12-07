@@ -34,7 +34,8 @@ function threadsAreSafeHere() {
   return !isApple && !isSafari && !isWebKitEngine;
 }
 
-const THREADED = threadsAreSafeHere();
+// A local artifact rejected by an older threaded loader can retry on the serial engine.
+const THREADED = threadsAreSafeHere() && new URL(import.meta.url).searchParams.get("serial") !== "1";
 
 /// The package directory for this engine, used for BOTH the glue and the binary.
 ///
@@ -757,6 +758,7 @@ async function handleMessage({ data }) {
   stage(`msg:${data.type}`);
   let importedVoice = null;
   let replacingEngine = false;
+  let retrySerialQ8 = false;
   const modelController = modelRequestTypes.has(data.type)
     ? (modelRequests.get(data.requestId) ?? new AbortController()) : null;
   if (modelController) modelRequests.set(data.requestId, modelController);
@@ -1059,7 +1061,15 @@ async function handleMessage({ data }) {
           // the codec's source and checkpoint land inside that hole. The other way round, they land
           // on top and the peak was 2.10 GB.
           stage("hydrate-talker", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
-          staging.finish_artifact();
+          try {
+            staging.finish_artifact();
+          } catch (error) {
+            // Only the legacy compiled loader's exact dtype refusal can switch engines.
+            const message = error instanceof Error ? error.message : String(error);
+            retrySerialQ8 = Boolean(THREADED && selected && coldLayout.scaleRowBytes &&
+              message === "cold text embedding must be bf16 to be supplied row-wise: Q8");
+            throw error;
+          }
 
           stage(
             "stream-codec",
@@ -1245,6 +1255,7 @@ async function handleMessage({ data }) {
     }
     if (data.type === "synthesize") activeSynthesis = null;
     reply(data.type, { ok: false, error: String(error), cancelled, requestId: data.requestId,
+      ...(retrySerialQ8 && !cancelled ? { retrySerialQ8: true } : {}),
       ...(data.type === "load" && engine ? { previousEngineReady: true } : {}),
     });
   } finally {

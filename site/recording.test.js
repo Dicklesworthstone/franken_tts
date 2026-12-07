@@ -595,7 +595,7 @@ test("a worker watchdog invalidates readiness and late replies cannot revive rec
   const api = new Function("ui", "Worker", "setTimeout", "clearTimeout",
     "recordStage", "clearStage", "updateLanguageChoices", "showError", "createVoiceLibrary",
     [
-      "let clonedVector = null; const SPEECH_SAMPLE_LIMIT = 24_000 * 60 * 5;",
+      "let clonedVector = null; const SPEECH_SAMPLE_LIMIT = 24_000 * 60 * 5, location = {search: ''};",
       controlsSource,
       appSection("let worker = null;", "// ── crash breadcrumbs"),
       appSection("function handleWorkerMessage(", "// A worker that dies"),
@@ -649,22 +649,22 @@ test("a worker watchdog invalidates readiness and late replies cannot revive rec
   assert.equal(f.ui.speak.disabled, false);
 });
 
-function modelLoadingFixture({ selectLocalModelFiles, readLocalModel, clearCache = async () => {} } = {}) {
+function modelLoadingFixture({ selectLocalModelFiles, readLocalModel, clearCache = async () => {}, search = "" } = {}) {
   const f = appFixture(clearCache);
   const timers = new Map(), workers = [];
   let nextTimer = 0;
   class TestWorker {
     messages = [];
     terminated = false;
-    constructor() { workers.push(this); }
+    constructor(url) { this.url = url; workers.push(this); }
     postMessage(message) { this.messages.push(message); }
     terminate() { this.terminated = true; }
     reply(message, payload = {}) { this.onmessage({ data: { ...message, ok: true, ...payload } }); }
   }
-  const api = new Function("ui", "Worker", "setTimeout", "clearTimeout", "showError", "createVoiceLibrary", "selectLocalModelFiles", "readLocalModel", "clearCache",
+  const api = new Function("ui", "Worker", "setTimeout", "clearTimeout", "showError", "createVoiceLibrary", "selectLocalModelFiles", "readLocalModel", "clearCache", "pageSearch",
     [
       "let clonedVector = null, clonedPreview = null, engineRoute = '', engineThreads = 1, hydrateTotalBytes = 0;",
-      "const location = {search: ''};",
+      "const location = {search: pageSearch};",
       "const recordStage = () => {}, clearStage = () => {}, updateLanguageChoices = () => {};",
       "const clearError = () => {}, releasePageMemoryForEngine = () => {}, gigabytes = (n) => String(n);",
       controlsSource,
@@ -678,7 +678,7 @@ function modelLoadingFixture({ selectLocalModelFiles, readLocalModel, clearCache
       "return { autoLoad: loadFromStore, pending, ready: () => engineReady, active: () => activeLocalModel, checkpoint: () => unfinishedReading, saveCheckpoint: value => { unfinishedReading = value; } };",
     ].join("\n"),
   )(f.ui, TestWorker, (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
-    (id) => timers.delete(id), (error) => f.errors.push(error), createVoiceLibrary, selectLocalModelFiles, readLocalModel, clearCache);
+    (id) => timers.delete(id), (error) => f.errors.push(error), createVoiceLibrary, selectLocalModelFiles, readLocalModel, clearCache, search);
   return { ...f, ...api, workers, timers };
 }
 
@@ -956,4 +956,101 @@ test("an invalid, stopped or worker-refused local switch preserves the current e
   assert.equal(f.active(), null);
   assert.equal(f.ready(), false);
   assert.equal(w.terminated, true);
+});
+
+test("only a typed threaded Q8 rejection retries serial once, reuses verified files and restores normal standard loading", async () => {
+  const selection = { name: "q8.fttsq" };
+  const files = { ...modelFiles,
+    fttsq: { asset: "local-model.fttsq", bytes: 4, file: new File(["q8!!"], "q8.fttsq") },
+    codec: { asset: "local-codec.safetensors", bytes: 4, file: new File(["abcd"], "codec") } };
+  let reads = 0;
+  const f = modelLoadingFixture({ selectLocalModelFiles: () => selection, readLocalModel: async () => { reads++; return files; } });
+  f.ui.modelFolder.files = [files.fttsq.file];
+  const loading = f.ui.modelFolder.change(); await messageTurn();
+  const normal = f.workers[0];
+  assert.doesNotMatch(normal.url, /serial=1/);
+  normal.reply(normal.messages[0]); await messageTurn();
+  normal.reply(normal.messages[1], { ok: false, retrySerialQ8: true, error: "Q8 cold embeddings require a compatible package" });
+  await messageTurn();
+  const serial = f.workers[1];
+  assert.ok(normal.terminated); assert.match(serial.url, /[?&]serial=1(?:&|$)/);
+  serial.reply(serial.messages[0]); await messageTurn();
+  for (const key of ["fttsq", "codec", "vocab", "merges", "tokenizerConfig"]) {
+    assert.equal(serial.messages[1][key], normal.messages[1][key]);
+  }
+  serial.reply(serial.messages[1], { threads: 1 }); await loading;
+  assert.equal(reads, 1); assert.equal(f.ready(), true);
+  assert.match(f.ui.dlStatus.textContent, /Serial Q8 compatibility/);
+  assert.equal(f.errors.length, 0);
+
+  const standard = f.ui.consentYes.click();
+  assert.equal(serial.terminated, true);
+  const restored = f.workers[2]; assert.doesNotMatch(restored.url, /serial=1/);
+  restored.reply(restored.messages[0]); await messageTurn();
+  assert.equal(restored.messages[1].type, "download");
+  restored.reply(restored.messages[1], { files: modelFiles }); await messageTurn();
+  restored.reply(restored.messages[2], { threads: 4 }); await standard;
+  assert.equal(f.active(), null);
+  assert.match(f.ui.dlStatus.textContent, /4 kernel threads/);
+  assert.doesNotMatch(f.ui.dlStatus.textContent, /Serial Q8/);
+});
+
+test("a local Q8 compatibility retry respects Stop and cannot recurse or trigger from error text", async () => {
+  for (const outcome of ["untagged", "cancel-original", "cancel-init", "cancel-serial-load", "serial-failed", "threaded-success"]) {
+    let reads = 0;
+    const f = modelLoadingFixture({ selectLocalModelFiles: () => ({ name: "q8.fttsq" }),
+      readLocalModel: async () => { reads++; return modelFiles; } });
+    f.ui.modelFolder.files = [{}];
+    const loading = f.ui.modelFolder.change(); await messageTurn();
+    const normal = f.workers[0]; normal.reply(normal.messages[0]); await messageTurn();
+    const initial = normal.messages[1];
+    if (outcome === "threaded-success") {
+      normal.reply(initial, { threads: 4 }); await loading;
+      assert.equal(f.workers.length, 1); assert.equal(f.ready(), true); continue;
+    }
+    if (outcome === "cancel-original") f.ui.cancelModelLoad.click();
+    normal.reply(initial, { ok: false, error: "cold text embedding must be bf16 to be supplied row-wise: Q8",
+      retrySerialQ8: outcome !== "untagged" });
+    await messageTurn();
+    if (outcome === "untagged" || outcome === "cancel-original") {
+      assert.equal(f.workers.length, 1);
+    } else {
+      assert.equal(f.workers.length, 2);
+      const serial = f.workers[1];
+      if (outcome === "cancel-init") {
+        f.ui.cancelModelLoad.click();
+      } else {
+        serial.reply(serial.messages[0]); await messageTurn();
+        const request = serial.messages[1];
+        if (outcome === "cancel-serial-load") {
+          f.ui.cancelModelLoad.click();
+          serial.reply(request); // A success racing Stop cannot publish readiness.
+        } else serial.reply(request, { ok: false, retrySerialQ8: true, error: "serial failed" });
+      }
+    }
+    await loading;
+    assert.equal(f.ready(), false); assert.equal(reads, 1);
+    assert.ok(f.workers.every(w => w.terminated));
+    assert.ok(f.workers.length <= 2);
+  }
+});
+
+test("explicit serial page selection applies to ordinary BF16 cache loads and worker restarts", async () => {
+  for (const [search, expected] of [["?fullverify&serial=1", true], ["?serial=0", false], ["?serial=10", false], ["", false]]) {
+    const f = modelLoadingFixture({ search });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const loading = f.autoLoad();
+      assert.equal(f.workers.length, attempt + 1);
+      const worker = f.workers.at(-1);
+      assert.equal(new URL(worker.url, "https://example.test/").searchParams.get("serial"), expected ? "1" : null);
+      worker.reply(worker.messages[0]); await messageTurn();
+      assert.equal(worker.messages[1].type, "cachedModel");
+      worker.reply(worker.messages[1], { files: modelFiles }); await messageTurn();
+      worker.reply(worker.messages[2], { threads: expected ? 1 : 4 }); await loading;
+      assert.equal(f.ready(), true);
+      assert.equal(f.ui.dlStatus.textContent.includes("Serial engine requested"), expected);
+      await f.ui.clearCache.click();
+      assert.ok(worker.terminated);
+    }
+  }
 });

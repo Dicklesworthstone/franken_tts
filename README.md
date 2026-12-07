@@ -182,6 +182,20 @@ entry points remain available.
 
 **[frankentts.com](https://frankentts.com)** (also [frankentts.pages.dev](https://frankentts.pages.dev)) runs the whole pipeline as WebAssembly — type, pick a voice, clone your own by reading a half-minute script into the mic, listen, download. Nothing you type or record leaves the tab: the model downloads once (~1.77 GB — the artifact plus only the decoder half of the codec checkpoint; the encoder side is enrollment weight the browser never reads), resumable and SHA-256-verified into browser storage, and inference is local. Honest speed note: the single-threaded wasm build ran ~0.2–0.3× real time; with codec decode fanned across a worker team the spike receipt measured ~0.4× (`frankentts-kkuq`), and this repo's own Chromium gate currently measures ≈0.5× on the threaded build — a five-second line takes about ten seconds with a progress bar. Browser threads everywhere + relaxed-SIMD int8 dot are the tracked path to real time. Desktop browsers only (~3.5 GB peak memory). The site lives in `site/`; the bindings in `cra…
 
+**Open local model folder** lets you use an existing CLI installation or a locally converted
+`.fttsq` for this session. Select a folder containing one top-level `.fttsq`, the pinned
+`vocab.json`, `merges.txt` and `tokenizer_config.json`, and `speech_tokenizer/model.safetensors`
+or the release codec file. The browser checks the files, reads the selected model in slices,
+and leaves its download cache available for other sessions. If an older threaded engine
+cannot load a Q8 embedding, the playground retries on the serial engine. Add `?serial=1`
+to the playground URL to select that engine explicitly, including for v2 mean QUICK voice packs.
+
+For a bilingual or multilingual reading, choose **Read aloud by section → Reading format →
+Passages with languages (JSONL)**. The same `text` and `language` rows work with
+`ftts say --document=jsonl`. Pronunciation entries such as `GPU=gee pee you` apply to each
+passage before it is split into sections. The resume button keeps the original language
+and pronunciation choices for each section.
+
 **Read aloud by section** handles up to 6,000 characters as separate utterances, with a
 five-minute recording limit. **Play while generating** starts playback as PCM packets
 arrive. If you stop or synthesis fails, validated audio packets already received

@@ -161,3 +161,20 @@ for (const [variant, sharedMemory] of [["pkg", true], ["pkg-serial", false]]) {
     assert.match(declarations, /synthesize_voice_stream\([^;]+voice: WasmVoice[^;]+on_frame: Function\): Promise<void>/);
   });
 }
+
+test("pkg-serial imports the native two-member QUICK voice", async () => {
+  const directory = new URL("./pkg-serial/", import.meta.url);
+  const bindings = await import(new URL("ftts_wasm.js", directory));
+  const bytes = await readFile(new URL("ftts_wasm_bg.wasm", directory));
+  bindings.initSync({ module: new WebAssembly.Module(bytes) });
+  // Produced by the native writer from MINIMAL members filled with 0.125 and 0.375.
+  const meanBytes = await readFile(new URL("./harness/fixtures/mean-quick-v2.ftvoice", import.meta.url));
+  assert.equal(meanBytes.readUInt32LE(8), 2);
+  const meanVoice = new bindings.WasmVoice(meanBytes);
+  try {
+    assert.equal(meanVoice.uses_reference(), false);
+    const mean = meanVoice.speaker_vector();
+    assert.equal(mean.length, 1024);
+    assert.ok(mean.every((sample) => sample === 0.25), "every component matches the native mean");
+  } finally { meanVoice.free(); }
+});

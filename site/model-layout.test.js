@@ -122,14 +122,14 @@ async function exerciseModelLayoutContract(workerSource) {
     .replace("} = await import(PKG);", "} = dependencies;")
     .replace(loaderImport, "const { ensureModel } = loader;")
     .replace('await import("./sha256.js?v=@SITEV@")', "hashing")
-    .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
+    .replaceAll("import.meta.url", "workerUrl");
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const evaluate = new AsyncFunction("dependencies", "self", "navigator", "console", "TextDecoder",
-    "requireSynthesisLanguage", "performance", "loader", "hashing",
+    "requireSynthesisLanguage", "performance", "loader", "hashing", "workerUrl",
     executable + "\nreturn { planCodecDecoderOnly, readColdLayout, readColdRows, handleMessage, " +
     "verifySelectedCold, send(data) { self.onmessage({ data }); return queue; } };");
   function makeWorker(root, { locks, onHydration = () => {}, onSynthesis = () => {},
-    ensureModel, digestBlob = realDigestBlob } = {}) {
+    ensureModel, digestBlob = realDigestBlob, desktop = false, forceSerial = false } = {}) {
     const replies = [];
     const staging = { created: 0, freed: 0, engineFreed: 0, pushed: [] };
     const model = {
@@ -157,10 +157,11 @@ async function exerciseModelLayoutContract(workerSource) {
       from_staging: () => { onHydration("assemble"); return model; },
     } };
     return evaluate(
-      dependencies, { crossOriginIsolated: false, postMessage: (data) => replies.push(data) },
+      dependencies, { crossOriginIsolated: desktop, postMessage: (data) => replies.push(data) },
       { userAgent: "model-layout-test", storage: { getDirectory: async () => root }, locks },
       { error() {} }, TextDecoder, (language = "english") => language,
       { now: () => 0 }, { ensureModel }, { digestBlob },
+      "https://worker.test/engine-worker.js" + (forceSerial ? "?serial=1" : ""),
     ).then((api) => ({ api, replies, staging }));
   }
   const { api } = await makeWorker({});
@@ -281,7 +282,7 @@ async function exerciseModelLayoutContract(workerSource) {
 
   // Converter layout: section-relative signed Q8 values followed by f32 scales.
   // Assemble only selected rows, keeping scale lookups at their original token IDs.
-  for (const groups of [1, 32]) {
+  function quantizedDirectory(groups) {
     const d = baseDirectory();
     const weight = d.tensors[0];
     weight.dtype = "q8";
@@ -294,6 +295,11 @@ async function exerciseModelLayoutContract(workerSource) {
     };
     d.tensors.push(scale);
     d.sections[1].length = weight.length + scale.length;
+    return d;
+  }
+  for (const groups of [1, 32]) {
+    const d = quantizedDirectory(groups);
+    const scale = d.tensors[1];
     for (const sync of [true, false]) {
       const st = makeRoot({ model: artifact(d, 8192 + d.sections[1].length) }, sync);
       const layout = await api.readColdLayout(st.root, "model");
@@ -511,6 +517,28 @@ async function exerciseModelLayoutContract(workerSource) {
     check(response(local, 93)?.previousEngineReady === true, "a refused local selection preserves the running engine");
     await local.api.send(synthesisMessage(94).data);
     check(response(local, 94)?.ok === true, "the previous model remains usable after a bad selection");
+
+    const q8 = quantizedDirectory(32);
+    q8.sections[1].sha256 = checksum;
+    const q8Files = { model: artifact(q8, 8192 + q8.sections[1].length), codec: files.codec };
+    const q8Snapshot = await (await makeRoot(q8Files, false).root.getFileHandle("model")).getFile();
+    const q8Request = { ...data, fttsq: { asset: "model", bytes: q8Snapshot.size, file: q8Snapshot } };
+    const legacyMessage = "cold text embedding must be bf16 to be supplied row-wise: Q8";
+    for (const [req, reason, forceSerial, retry] of [
+      [q8Request, legacyMessage, false, true],
+      [q8Request, legacyMessage, true, false],
+      [data, legacyMessage, false, false],
+      [q8Request, "invalid staged cold embedding", false, false],
+    ]) {
+      const worker = await makeWorker({}, { desktop: true, forceSerial,
+        digestBlob: async () => checksum,
+        onHydration(phase) { if (phase === "hydrate-artifact") throw new Error(reason); },
+      });
+      await worker.api.send({ ...req, requestId: 95 });
+      const failure = response(worker, 95);
+      check(failure?.ok === false && Boolean(failure.retrySerialQ8) === retry,
+        "only a legacy threaded loader refusing a selected Q8 artifact requests a serial retry");
+    }
 
     const checksumWorker = await makeWorker({});
     const bytes = new Blob(["XabcdefghijY"]);

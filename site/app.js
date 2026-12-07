@@ -156,6 +156,7 @@ updateEngineControls();
 
 let worker = null;
 let workerInitialization = null;
+let workerSerialMode = null;
 const pending = new Map();
 let requestCounter = 0;
 let readingController = null;
@@ -394,11 +395,12 @@ function handleWorkerMessage({ data }) {
   if (!entry) return;
   pending.delete(matched);
   const modelFailure = /^(download|cachedModel|load)$/.test(data.type) && !data.ok && !data.cancelled;
-  if (data.type === "load" && !data.ok && data.previousEngineReady === true) {
+  if (data.type === "load" && !data.ok && (data.previousEngineReady === true || data.retrySerialQ8 === true)) {
     const error = data.cancelled
       ? entry.abortReason ?? new DOMException("Model loading stopped.", "AbortError")
       : new Error(data.error);
-    error.previousEngineReady = true;
+    error.previousEngineReady = data.previousEngineReady === true;
+    error.retrySerialQ8 = data.retrySerialQ8 === true && !data.cancelled && !entry.abortReason;
     entry.reject(error);
   } else if (modelFailure) {
     // A transactional writer can fail while closing after Stop. Report that
@@ -434,6 +436,7 @@ function retireWorker(reason) {
   const previous = worker;
   worker = null;
   workerInitialization = null;
+  workerSerialMode = null;
   engineStreaming = false;
   previous?.terminate();
   activeLocalModel = null;
@@ -448,10 +451,14 @@ function retireWorker(reason) {
 
 // Retiring an unresponsive engine also retires its nested kernel workers. A
 // retry initializes fresh serial/threaded Wasm memory before hydration.
-function initializeWorker() {
+function initializeWorker(forceSerial = false) {
   if (workerInitialization) return workerInitialization;
-  const current = new Worker("./engine-worker.js?v=@SITEV@", { type: "module" });
+  const requested = new URLSearchParams(location.search).get("serial") === "1";
+  const serialMode = requested ? "requested" : forceSerial ? "q8-compatibility" : null;
+  const url = "./engine-worker.js?v=@SITEV@" + (serialMode ? "&serial=1" : "");
+  const current = new Worker(url, { type: "module" });
   worker = current;
+  workerSerialMode = serialMode;
   current.onmessage = (event) => {
     if (worker === current) handleWorkerMessage(event);
   };
@@ -994,6 +1001,7 @@ async function getModelFiles(requestType, onProgress) {
   // The worker owns the OPFS sync handle. It can flush each completed range
   // without copying the whole file into a replacement writable on every chunk.
   const fullVerify = new URLSearchParams(location.search).has("fullverify");
+  if (workerSerialMode === "q8-compatibility") retireWorker(new DOMException("Restoring standard engine selection.", "AbortError"));
   await initializeWorker();
   checkModelLoading();
   const { files } = await call(requestType, { fullVerify }, [], onProgress);
@@ -1020,7 +1028,9 @@ async function hydrateModel(files, local = null) {
   engineThreads = loaded?.threads ?? 1;
   ui.dlBar.style.width = "100%";
   ui.dlStatus.textContent = (engineThreads > 1 ? `Model loaded - ${engineThreads} kernel threads.` : "Model loaded (single thread).") +
-    (engineRoute ? ` int8 route: ${engineRoute}.` : "") + " Ready to speak.";
+    (engineRoute ? ` int8 route: ${engineRoute}.` : "") +
+    (workerSerialMode === "q8-compatibility" ? " Serial Q8 compatibility." : workerSerialMode === "requested" ? " Serial engine requested." : "") +
+    " Ready to speak.";
   engineReady = true;
   if (local) {
     ui.loadModel.textContent = "Use standard model…";
@@ -1058,7 +1068,18 @@ async function loadLocalModel(selection) {
     await initializeWorker();
     checkModelLoading();
     loadingEngine = true;
-    await hydrateModel(files, selection);
+    try {
+      await hydrateModel(files, selection);
+    } catch (error) {
+      if (error.retrySerialQ8 !== true || workerSerialMode || modelLoadCancelled) throw error;
+      // Only a known rejection from a genuinely threaded package authorizes this
+      // retry. Keep the exact verified snapshots and the tokenizer strings.
+      retireWorker(error);
+      ui.dlStatus.textContent = "Starting the serial engine for this model's Q8 text embeddings…";
+      await initializeWorker(true);
+      checkModelLoading();
+      await hydrateModel(files, selection);
+    }
   } catch (error) {
     const keptPrevious = error.previousEngineReady && previousReady && worker === previousWorker;
     if (loadingEngine && !keptPrevious) {
