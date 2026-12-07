@@ -136,8 +136,8 @@ for (const [variant, sharedMemory] of [["pkg", true], ["pkg-serial", false]]) {
       rejectsVoice(bindings, corrupt, /corrupt/);
     }
     const newer = portableVoice();
-    newer.writeUInt32LE(2, 8);
-    rejectsVoice(bindings, newer, /format version 2/);
+    newer.writeUInt32LE(3, 8);
+    rejectsVoice(bindings, newer, /format version 3/);
     raw.writeFloatLE(NaN, 28);
     rejectsVoice(bindings, raw, /non-finite.*index 7/);
     rejectsVoice(bindings, raw.subarray(0, raw.length - 1), /exactly 4096 bytes/);

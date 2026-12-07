@@ -275,7 +275,8 @@ export class WasmEngine {
      *
      * # Errors
      *
-     * Throws when the PCM is too short for the mel front end or hydration fails.
+     * Throws before cleanup if PCM is too short, exceeds sixty seconds at 24 kHz,
+     * or contains a non-finite sample; also propagates hydration failures.
      * @param {Float32Array | number[]} pcm
      * @returns {Float32Array}
      */
@@ -295,7 +296,8 @@ export class WasmEngine {
      *
      * # Errors
      *
-     * Throws when the PCM is too short for the mel front end or hydration fails.
+     * Throws before encoder work if PCM is too short, exceeds sixty seconds at
+     * 24 kHz, or contains a non-finite sample; also propagates hydration failures.
      * @param {Float32Array | number[]} pcm
      * @returns {Float32Array}
      */
@@ -485,13 +487,13 @@ export class WasmEngine {
      * @param {Float32Array | number[]} speaker
      * @param {bigint} seed
      * @param {number} max_frames
-     * @param {Uint8Array | number[]} rows_bf16
+     * @param {Uint8Array | number[]} text_rows
      * @param {number} packet_frames
      * @param {string | null | undefined} language
      * @param {Function} on_frame
      * @returns {Promise<void>}
      */
-    synthesize_stream(text, speaker, seed, max_frames, rows_bf16, packet_frames, language, on_frame) {
+    synthesize_stream(text, speaker, seed, max_frames, text_rows, packet_frames, language, on_frame) {
         const val5 = BigInt.asIntN(64, seed);
         const val6 = +max_frames;
         const val7 = +packet_frames;
@@ -501,7 +503,7 @@ export class WasmEngine {
             len0 = WASM_VECTOR_LEN;
             ptr1 = passArrayF32ToWasm0(speaker, wasm.__wbindgen_malloc);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = passArray8ToWasm0(rows_bf16, wasm.__wbindgen_malloc);
+            ptr2 = passArray8ToWasm0(text_rows, wasm.__wbindgen_malloc);
             len2 = WASM_VECTOR_LEN;
             ptr3 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len3 = WASM_VECTOR_LEN;
@@ -530,13 +532,13 @@ export class WasmEngine {
      * @param {WasmVoice} voice
      * @param {bigint} seed
      * @param {number} max_frames
-     * @param {Uint8Array | number[]} rows_bf16
+     * @param {Uint8Array | number[]} text_rows
      * @param {number} packet_frames
      * @param {string | null | undefined} language
      * @param {Function} on_frame
      * @returns {Promise<void>}
      */
-    synthesize_voice_stream(text, voice, seed, max_frames, rows_bf16, packet_frames, language, on_frame) {
+    synthesize_voice_stream(text, voice, seed, max_frames, text_rows, packet_frames, language, on_frame) {
         _assertClass(voice, WasmVoice);
         const val4 = BigInt.asIntN(64, seed);
         const val5 = +max_frames;
@@ -545,7 +547,7 @@ export class WasmEngine {
         try {
             ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passArray8ToWasm0(rows_bf16, wasm.__wbindgen_malloc);
+            ptr1 = passArray8ToWasm0(text_rows, wasm.__wbindgen_malloc);
             len1 = WASM_VECTOR_LEN;
             ptr2 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
@@ -563,7 +565,7 @@ export class WasmEngine {
      *
      * A transcript-backed voice uses the native streaming ICL prompt and primes the codec
      * with its reference codes. Reference audio is discarded, never included in the result.
-     * `rows_bf16` must match [`Self::text_row_ids_for_voice`] for this text and voice.
+     * `text_rows` must match [`Self::text_row_ids_for_voice`] for this text and voice.
      *
      * # Errors
      *
@@ -572,12 +574,12 @@ export class WasmEngine {
      * @param {WasmVoice} voice
      * @param {bigint} seed
      * @param {number} max_frames
-     * @param {Uint8Array | number[]} rows_bf16
+     * @param {Uint8Array | number[]} text_rows
      * @param {number} packet_frames
      * @param {string | null} [language]
      * @returns {Float32Array}
      */
-    synthesize_voice_with_text_rows(text, voice, seed, max_frames, rows_bf16, packet_frames, language) {
+    synthesize_voice_with_text_rows(text, voice, seed, max_frames, text_rows, packet_frames, language) {
         _assertClass(voice, WasmVoice);
         const val4 = BigInt.asIntN(64, seed);
         const val5 = +max_frames;
@@ -586,7 +588,7 @@ export class WasmEngine {
         try {
             ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passArray8ToWasm0(rows_bf16, wasm.__wbindgen_malloc);
+            ptr1 = passArray8ToWasm0(text_rows, wasm.__wbindgen_malloc);
             len1 = WASM_VECTOR_LEN;
             ptr2 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
@@ -607,9 +609,9 @@ export class WasmEngine {
     /**
      * [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
      *
-     * `rows_bf16` is one bf16 row per id from [`WasmEngine::text_row_ids`], in that order,
-     * concatenated. Roughly 4 KB per distinct token, so a long utterance costs a couple of MB of
-     * reads against 622 MB of permanently resident linear memory saved.
+     * Supply the distinct rows returned by [`WasmEngine::text_row_ids`], in order.
+     * A BF16 artifact uses concatenated two-byte elements. An elided Q8 artifact
+     * uses concatenated signed-byte rows followed by the corresponding f32 scale rows.
      *
      * # Errors
      *
@@ -619,12 +621,12 @@ export class WasmEngine {
      * @param {Float32Array | number[]} speaker
      * @param {bigint} seed
      * @param {number} max_frames
-     * @param {Uint8Array | number[]} rows_bf16
+     * @param {Uint8Array | number[]} text_rows
      * @param {number} packet_frames
      * @param {string | null} [language]
      * @returns {Float32Array}
      */
-    synthesize_with_text_rows(text, speaker, seed, max_frames, rows_bf16, packet_frames, language) {
+    synthesize_with_text_rows(text, speaker, seed, max_frames, text_rows, packet_frames, language) {
         const val5 = BigInt.asIntN(64, seed);
         const val6 = +max_frames;
         const val7 = +packet_frames;
@@ -634,7 +636,7 @@ export class WasmEngine {
             len0 = WASM_VECTOR_LEN;
             ptr1 = passArrayF32ToWasm0(speaker, wasm.__wbindgen_malloc);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = passArray8ToWasm0(rows_bf16, wasm.__wbindgen_malloc);
+            ptr2 = passArray8ToWasm0(text_rows, wasm.__wbindgen_malloc);
             len2 = WASM_VECTOR_LEN;
             ptr3 = isLikeNone(language) ? 0 : passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len3 = WASM_VECTOR_LEN;
@@ -1068,7 +1070,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined_______true_(a, state0.b, arg0, arg1);
+                        return wasm_bindgen_40e4b2b1e02e38fd___convert__closures_____invoke___js_sys_9bcfb607b5c0ffbc___Function_fn_wasm_bindgen_40e4b2b1e02e38fd___JsValue_____wasm_bindgen_40e4b2b1e02e38fd___sys__Undefined___js_sys_9bcfb607b5c0ffbc___Function_fn_wasm_bindgen_40e4b2b1e02e38fd___JsValue_____wasm_bindgen_40e4b2b1e02e38fd___sys__Undefined_______true_(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -1119,8 +1121,8 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 61, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___wasm_bindgen_3af334217bd4bcc6___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_3af334217bd4bcc6___JsError___true_);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 68, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_40e4b2b1e02e38fd___convert__closures_____invoke___wasm_bindgen_40e4b2b1e02e38fd___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_40e4b2b1e02e38fd___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
@@ -1143,15 +1145,15 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___wasm_bindgen_3af334217bd4bcc6___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_3af334217bd4bcc6___JsError___true_(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___wasm_bindgen_3af334217bd4bcc6___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_3af334217bd4bcc6___JsError___true_(arg0, arg1, arg2);
+function wasm_bindgen_40e4b2b1e02e38fd___convert__closures_____invoke___wasm_bindgen_40e4b2b1e02e38fd___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_40e4b2b1e02e38fd___JsError___true_(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen_40e4b2b1e02e38fd___convert__closures_____invoke___wasm_bindgen_40e4b2b1e02e38fd___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_40e4b2b1e02e38fd___JsError___true_(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen_3af334217bd4bcc6___convert__closures_____invoke___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined___js_sys_d788a51eec25c917___Function_fn_wasm_bindgen_3af334217bd4bcc6___JsValue_____wasm_bindgen_3af334217bd4bcc6___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
+function wasm_bindgen_40e4b2b1e02e38fd___convert__closures_____invoke___js_sys_9bcfb607b5c0ffbc___Function_fn_wasm_bindgen_40e4b2b1e02e38fd___JsValue_____wasm_bindgen_40e4b2b1e02e38fd___sys__Undefined___js_sys_9bcfb607b5c0ffbc___Function_fn_wasm_bindgen_40e4b2b1e02e38fd___JsValue_____wasm_bindgen_40e4b2b1e02e38fd___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen_40e4b2b1e02e38fd___convert__closures_____invoke___js_sys_9bcfb607b5c0ffbc___Function_fn_wasm_bindgen_40e4b2b1e02e38fd___JsValue_____wasm_bindgen_40e4b2b1e02e38fd___sys__Undefined___js_sys_9bcfb607b5c0ffbc___Function_fn_wasm_bindgen_40e4b2b1e02e38fd___JsValue_____wasm_bindgen_40e4b2b1e02e38fd___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
 }
 
 const ModelStagingFinalization = (typeof FinalizationRegistry === 'undefined')
