@@ -857,10 +857,10 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
     ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener(type, fn) { this[type] = fn; } };
   }
   Object.assign(ui.player, { pause: noop, load: noop, play: assert.fail });
-  const source = scriptMode ? '{"text":"1.","language":"fr"}\n{"text":"2."}' : "1. 2.";
+  const source = scriptMode ? '{"text":"1.","language":"fr","voice":"leo"}\n{"text":"2."}' : "1. 2.";
   Object.assign(ui.text, { value: source, maxLength: 6000 });
   ui.language.value = "japanese";
-  ui.voice.value = "matt";
+  ui.voice.value = "__cloned__";
   ui.seed.value = "23";
   ui.readSections.checked = true;
   const requests = [];
@@ -870,7 +870,8 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
   const run = synthesisHandler("ui", "readSections", "call", "noop", "setWavBlob", "globalThis",
-    `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
+    `const clonedPack = "test-quality-pack", clonedVector = [0.75];
+    const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop, showError = noop,
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["french", "japanese"], wavObjectUrl = () => "blob:reading",
       pcmToWavBlob = (s) => [...s];
@@ -878,7 +879,7 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
     app.slice(start, end) + "\nreturn () => unfinishedReading;");
   const globals = {};
   const checkpoint = run(ui, (opts) => readSections({ ...opts, createContext: silentPlayback }), async (_type, p, _transfer, emit) => {
-    requests.push([p.text, p.language, p.seed, p.voiceName]);
+    requests.push([p.text, p.language, p.seed, p.voiceName, p.voiceVector, p.voicePack]);
     if (p.text === "Two." && ++attempt < 3) {
       if (attempt === 1) await emit(packet(-1, -1));
       else await emit(packet(-1));
@@ -913,7 +914,7 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
   assert.equal(checkpoint(), null);
   assert.deepEqual(published[1], [0.25, 0.5]);
   assert.deepEqual(requests, ["One.", "Two.", "Two.", "Two."].map((s, i) =>
-    [s, scriptMode && i === 0 ? "french" : "japanese", 23, "matt"]));
+    [s, scriptMode && i === 0 ? "french" : "japanese", 23, ...(scriptMode && i === 0 ? ["leo", undefined, undefined] : [undefined, [0.75], "test-quality-pack"])]));
   assert.deepEqual(globals.__fttsLastRequestedLanguages, scriptMode ? ["french", "japanese"] : ["japanese"]);
   assert.equal(globals.__fttsLastLanguage, scriptMode ? null : "japanese");
 });
@@ -984,6 +985,7 @@ test("JSONL uses CLI language names, aliases, Auto and the selected default, wit
 
 test("JSONL rejects unknown, duplicate, empty and malformed later rows at their physical line", () => {
   for (const line of [
+    '{"text":"hello","voice":"./personal.ftvoice"}', '{"text":"x","voice":42}', '{"text":"x","voice":"leo","voice":"aria"}',
     '{"text":"hello","language":"xx"}', '{"text":" "}', '{"language":"fr"}',
     '{"text":"ok","lang":"fr"}', '{"text":42}', '{"text":"a","te\\u0078t":"b"}',
     '{"text":"a","language":"en","language":"fr"}', '{"text":"x","language":42}',

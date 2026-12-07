@@ -45,9 +45,8 @@ export async function readSections({
   passageSections = null, createContext = () => new AudioContext(),
 }) {
   const sections = passageSections ?? (split ? readingSections(text) : [text]).map(text => ({ text }));
-  // The key includes target languages and the exact prepared text. A prefix from
-  // a different language plan cannot be joined to these sections on retry.
-  const passageKey = passageSections ? JSON.stringify(sections.map(s => [s.text, s.language])) : undefined;
+  // Each section must have the same text, target language and speaker on resume.
+  const passageKey = passageSections ? JSON.stringify(sections.map(s => [s.text, s.language, s.voice])) : undefined;
   signal.throwIfAborted();
   // Only whole sections can be reused. A failed section may already have sent
   // playable packets, but its model state cannot be continued after a restart.
@@ -193,7 +192,7 @@ export async function readSections({
           if (!accepting || !sectionOpen) throw new Error("This reading has ended for this packet stream.");
           streamed = true;
           await receive(packet, true);
-        } : undefined, section.language);
+        } : undefined, section.language, section.voice);
       } finally {
         sectionOpen = false;
       }

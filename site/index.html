@@ -403,11 +403,11 @@
             <label class="pg-status" for="reading-format">Reading format</label>
             <select id="reading-format" class="pg-input" style="max-width: 270px">
               <option value="text">Plain text</option>
-              <option value="jsonl">Passages with languages (JSONL)</option>
+              <option value="jsonl">Passages with languages and voices (JSONL)</option>
             </select>
             <div id="passage-help" class="hidden pg-note">
-              Enter one object per line, such as <code>{"text":"Bonjour.","language":"fr"}</code>.
-              A passage can contain several sentences. Omit language to use the Speech language below.
+              Enter one object per line, such as <code>{"text":"Bonjour.","language":"fr","voice":"aria"}</code>.
+              Each passage can choose a built-in voice and speech language. Omitted fields use the selected voice and language.
               <button type="button" id="passage-example" class="pg-chip">Use a bilingual example</button>
               <p id="passage-status" role="status"></p>
             </div>

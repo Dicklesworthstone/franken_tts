@@ -77,7 +77,7 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   assert.equal(ui.pronunciations.value, "");
   assert.equal(ui.text.value, "WSAL");
 
-  const script = '{"text":"Bonjour GPU.","language":"fr"}\n{"text":"GPU is fast."}';
+  const script = '{"text":"Bonjour GPU.","language":"fr","voice":"aria"}\n{"text":"GPU is fast."}';
   ui.text.value = script;
   ui.readSections.checked = true;
   ui.readingFormat.value = "jsonl";
@@ -93,9 +93,17 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   assert.ok(ui.readSections.checked);
   assert.equal(ui.text.value, script);
   assert.deepEqual(preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value).sections, [
-    { text: "Bonjour gee pee you.", language: "french" },
+    { text: "Bonjour gee pee you.", language: "french", voice: "aria" },
     { text: "gee pee you is fast.", language: "english" },
   ]);
+  ui.text.value = '{"text":"First.","voice":"aria"}\n{"text":"Second.","voice":"leo"}';
+  ui.voice.value = "__cloned__";
+  const presetCast = new URLSearchParams(new URL(api.buildShareUrl()).hash.slice(1));
+  assert.equal(presetCast.get("voice"), "matt");
+  assert.equal(presetCast.has("vec"), false);
+  assert.equal(presetCast.has("name"), false);
+  ui.text.value = script;
+  ui.voice.value = "matt";
   location.hash = shared.hash.replace("read=1", "read=0");
   api.applySharedFragment();
   assert.match(errors.at(-1), /Unsupported shared reading format/);

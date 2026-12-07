@@ -1,6 +1,7 @@
 // The same JSONL passage schema as ftts say --document=jsonl, with browser budgets.
 import { normalizeSynthesisLanguage, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";
 import { compilePronunciation } from "./pronunciation.js?v=@SITEV@";
+import { PRESETS } from "./voices.js?v=@SITEV@";
 import { READING_TEXT_LIMIT, readingSections } from "./reading.js?v=@SITEV@";
 
 // JSON escaping and field names may need more space than the spoken text.
@@ -21,7 +22,7 @@ export function preparePassageScript(source, dictionary, defaultLanguage, suppor
       try { row = JSON.parse(line); } catch { throw new Error("Invalid JSON. Enter one object per line."); }
       if (row === null || Array.isArray(row) || typeof row !== "object") throw new Error("Expected a passage object.");
       const fields = Object.keys(row);
-      if (fields.some(key => key !== "text" && key !== "language")) throw new Error("Only text and language fields are supported.");
+      if (fields.some(key => key !== "text" && key !== "language" && key !== "voice")) throw new Error("Expected text, language, or voice fields.");
       // JSON.parse silently keeps the last duplicate. All allowed values are
       // scalars, so count property-name strings in the original valid JSON.
       const keys = line.matchAll(/"(?:\\.|[^"\\])*"\s*(:)?/gu);
@@ -31,6 +32,11 @@ export function preparePassageScript(source, dictionary, defaultLanguage, suppor
       if (typeof row.text !== "string" || /\p{Surrogate}/u.test(row.text) || row.text.includes("\0")) {
         throw new Error("text must be a Unicode string without NUL.");
       }
+      const voice = row.voice;
+      if (voice != null && !PRESETS.some(p => p.name === voice)) {
+        throw new Error("voice must name a built-in preset such as aria or matt.");
+      }
+      const selection = voice == null ? {} : { voice };
       const language = supportedLanguages
         ? requireSynthesisLanguage(row.language ?? defaultLanguage, supportedLanguages)
         : normalizeSynthesisLanguage(row.language ?? defaultLanguage);
@@ -42,8 +48,8 @@ export function preparePassageScript(source, dictionary, defaultLanguage, suppor
       if (spokenLength > READING_TEXT_LIMIT) throw new Error(`Spoken passages together exceed ${READING_TEXT_LIMIT} characters after pronunciation.`);
       const parts = readingSections(prepared.text);
       if (sections.length + parts.length > 100) throw new Error("Reading mode accepts up to 100 sections at a time.");
-      for (const text of parts) sections.push({ text, language });
-      passages.push({ text: prepared.text, language });
+      for (const text of parts) sections.push({ text, language, ...selection });
+      passages.push({ text: prepared.text, language, ...selection });
       for (const match of prepared.matches) {
         const previous = matches.get(match.line);
         if (previous) previous.count += match.count;

@@ -1411,7 +1411,7 @@ function updatePronunciationPreview() {
     }
     if (!ui.pronunciations.value) return;
     const { matches } = draft;
-    const spoken = scriptMode ? draft.passages.map(p => `[${p.language}] ${p.text}`).join("\n") : draft.text;
+    const spoken = scriptMode ? draft.passages.map(p => `[${[p.language, p.voice].filter(Boolean).join(" · ")}] ${p.text}`).join("\n") : draft.text;
     // The browser tokenizer applies Unicode NFC before encoding.
     ui.pronunciationPreview.textContent = `Spoken text · ${spoken.normalize("NFC")}`;
     ui.pronunciationTrace.textContent = matches.length
@@ -1435,7 +1435,7 @@ ui.readSections.addEventListener("change", updateReadingLimit);
 ui.readingFormat.addEventListener("change", updateReadingLimit);
 ui.language.addEventListener("change", updatePronunciationPreview);
 ui.passageExample.addEventListener("click", () => {
-  ui.text.value = '{"text":"Hello, and welcome.","language":"en"}\n{"text":"Bonjour et bienvenue.","language":"fr"}';
+  ui.text.value = '{"text":"Hello, and welcome.","language":"en"}\n{"text":"Bonjour et bienvenue.","language":"fr","voice":"aria"}';
   updateCharCount();
   ui.text.focus();
 });
@@ -1712,8 +1712,9 @@ async function synthesizeReading(retry = null) {
           playWhileGenerating: livePlayback,
           streamPackets: streaming,
           signal: readingController.signal,
-          synthesize: (text, onPacket, language) => call("synthesize", {
+          synthesize: (text, onPacket, language, voice) => call("synthesize", {
             ...payload, text, language: language ?? payload.language,
+            ...(voice ? { voiceName: voice, voiceVector: undefined, voicePack: undefined } : {}),
           }, [], onPacket),
           onAudio: (seconds) => { generatedSeconds = seconds; },
           onInterrupted: (recording, error) => {
@@ -1973,24 +1974,28 @@ function base64UrlDecode(text) {
 }
 
 function buildShareUrl() {
-  if (ui.voice.value === "__cloned__" && clonedUsesReference) {
-    throw new Error("This voice uses a reference transcript and speech codes. Export its .ftvoice pack to share the complete voice, or download the generated audio.");
-  }
   const params = new URLSearchParams();
   params.set("v", "1");
   if (activeLocalModel || sharedLocalSource) params.set("model", "local");
   const scriptMode = ui.readSections.checked && ui.readingFormat.value === "jsonl";
-  const { matches } = scriptMode
+  const draft = scriptMode
     ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value)
     : preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
+  const usesSelectedVoice = !scriptMode || draft.passages.some(p => !p.voice);
+  if (usesSelectedVoice && ui.voice.value === "__cloned__" && clonedUsesReference) {
+    throw new Error("This voice uses a reference transcript and speech codes. Export its .ftvoice pack to share the complete voice, or download the generated audio.");
+  }
   if (scriptMode) params.set("fmt", "jsonl");
   // A dictionary can contain private names unrelated to the shared passage.
-  if (matches.length) params.set("pron", matches.map(({ line }) => line).join("\n"));
+  if (draft.matches.length) params.set("pron", draft.matches.map(({ line }) => line).join("\n"));
   params.set("t", base64UrlEncode(new TextEncoder().encode(ui.text.value)));
   params.set("s", String(Number.parseInt(ui.seed.value, 10) || 0));
   params.set("lang", normalizeSynthesisLanguage(ui.language.value));
   if (ui.readSections.checked) params.set("read", "1");
-  if (ui.voice.value === "__cloned__" && clonedVector) {
+  if (!usesSelectedVoice) {
+    // An entirely preset-cast script never uses the selected private voice.
+    params.set("voice", "matt");
+  } else if (ui.voice.value === "__cloned__" && clonedVector) {
     params.set("vec", base64UrlEncode(encodeSpeakerVector(clonedVector)));
     params.set("name", encodeURIComponent(clonedName));
   } else {
