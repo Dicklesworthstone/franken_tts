@@ -3,6 +3,7 @@
 import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readSections } from "./reading.js?v=@SITEV@";
+import { preparePronunciation } from "./pronunciation.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { readReferenceWav, referenceInterval } from "./reference-audio.js?v=@SITEV@";
 import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
@@ -58,6 +59,10 @@ const ui = Object.fromEntries(
     "delete-saved-voice",
     "saved-voice-status",
     "text",
+    "pronunciations",
+    "pronunciation-editor",
+    "pronunciation-trace",
+    "pronunciation-preview",
     "language",
     "language-note",
     "seed",
@@ -1265,8 +1270,26 @@ function buildVoiceCards(presets) {
 function updateCharCount() {
   if (!ui.charCount) return;
   ui.charCount.textContent = `${ui.text.value.length} / ${ui.text.maxLength}`;
+  updatePronunciationPreview();
+}
+
+function updatePronunciationPreview() {
+  ui.pronunciationPreview.textContent = "";
+  ui.pronunciationTrace.textContent = "";
+  if (!ui.pronunciations.value) return;
+  try {
+    const { text, matches } = preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
+    // The browser tokenizer applies Unicode NFC before encoding.
+    ui.pronunciationPreview.textContent = `Spoken text · ${text.normalize("NFC")}`;
+    ui.pronunciationTrace.textContent = matches.length
+      ? matches.map(({ surface, spoken, count }) => `${surface} → ${spoken} (×${count})`).join(" · ")
+      : "No pronunciation entries match this text.";
+  } catch (error) {
+    ui.pronunciationTrace.textContent = error.message;
+  }
 }
 ui.text.addEventListener("input", updateCharCount);
+ui.pronunciations.addEventListener("input", updatePronunciationPreview);
 function updateReadingLimit() {
   ui.text.maxLength = ui.readSections.checked ? READING_TEXT_LIMIT : 600;
   updateCharCount();
@@ -1431,7 +1454,15 @@ ui.resumeReading.addEventListener("click", () => {
 async function synthesizeReading(retry = null) {
   if (!engineReady || engineOccupied()) return;
   clearError();
-  if (!retry) unfinishedReading = null;
+  let spokenText;
+  if (!retry) {
+    try {
+      spokenText = preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength).text;
+    } catch (error) {
+      showError(error);
+      return;
+    }
+  }
   engineBusy = true;
   updateEngineControls();
   ui.stopSynthesis.classList.remove("hidden");
@@ -1502,7 +1533,7 @@ async function synthesizeReading(retry = null) {
   }
   try {
     const payload = retry?.payload ?? {
-      text: ui.text.value,
+      text: spokenText,
       seed: Number.parseInt(ui.seed.value, 10) || 0,
       language: requireSynthesisLanguage(ui.language.value, supportedLanguages),
     };
@@ -1516,7 +1547,7 @@ async function synthesizeReading(retry = null) {
       if (Number.isFinite(globalThis.__fttsPacketFrames)) payload.packetFrames = globalThis.__fttsPacketFrames;
       if (globalThis.__fttsDebugTaps) payload.debugTaps = true;
       if (globalThis.__fttsCanonicalNorm) payload.canonicalNorm = true;
-      if (payload.text.length > ui.text.maxLength) throw new Error(`This mode accepts up to ${ui.text.maxLength} characters.`);
+      unfinishedReading = null;
     }
     const result = reading || streaming
       ? await readSections({
@@ -1790,6 +1821,9 @@ function buildShareUrl() {
   }
   const params = new URLSearchParams();
   params.set("v", "1");
+  const { matches } = preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
+  // A dictionary can contain private names unrelated to the shared passage.
+  if (matches.length) params.set("pron", matches.map(({ line }) => line).join("\n"));
   params.set("t", base64UrlEncode(new TextEncoder().encode(ui.text.value)));
   params.set("s", String(Number.parseInt(ui.seed.value, 10) || 0));
   params.set("lang", normalizeSynthesisLanguage(ui.language.value));
@@ -1807,7 +1841,7 @@ ui.share.addEventListener("click", async () => {
   try {
     const url = buildShareUrl();
     await navigator.clipboard.writeText(url);
-    ui.synthStatus.textContent = "share link copied; it carries the text, seed, language, and voice.";
+    ui.synthStatus.textContent = "Share link copied with the text, applied pronunciations, seed, language and voice.";
   } catch (error) {
     showError(error);
   }
@@ -1823,10 +1857,16 @@ function applySharedFragment() {
     const vec = params.get("vec");
     const sharedVector = vec === null ? null : decodeSpeakerVector(base64UrlDecode(vec));
     const sharedName = sharedVector ? decodeURIComponent(params.get("name") ?? "shared voice") : "";
-    const text = params.get("t");
-    ui.readSections.checked = params.get("read") === "1";
+    const encoded = params.get("t");
+    const text = encoded === null ? ui.text.value : new TextDecoder().decode(base64UrlDecode(encoded));
+    const dictionary = params.get("pron") ?? "";
+    const reading = params.get("read") === "1";
+    preparePronunciation(text, dictionary, reading ? READING_TEXT_LIMIT : 600);
+    ui.text.value = text;
+    ui.pronunciations.value = dictionary;
+    if (dictionary) ui.pronunciationEditor.open = true;
+    ui.readSections.checked = reading;
     updateReadingLimit();
-    if (text) ui.text.value = new TextDecoder().decode(base64UrlDecode(text));
     if (params.get("s")) ui.seed.value = params.get("s");
     ui.language.value = language;
     if (sharedVector) {

@@ -1,0 +1,9 @@
+[
+  ["GPUX GPU Gpu GPUs", [["G", "letter"], ["GPU", "gee pee you"], ["GPUX", "extended"], ["you", "U"]], "extended gee pee you letterpu gee pee yous"],
+  ["abc abc", [["bc", "tail"], ["ab", "head"]], "headc headc"],
+  ["🙂 Cafe\u0301/漢字!", [["Café", "coffee"], ["漢", "short"], ["漢字", "characters"], ["🙂", "smile"]], "smile coffee/characters!"],
+  ["I met Dr. Li. Then Dr. Li spoke.", [["Dr. Li", "Doctor Lee"], ["Dr.", "doctor"]], "I met Doctor Lee. Then Doctor Lee spoke."],
+  ["a.b a?b GPU X", [["a.b", "dot"], [" GPU ", " gee pee you "], ["X", "x=ex"]], "dot a?b gee pee you x=ex"],
+  ["x y", [["x", "y"], ["y", "x"]], "y x"],
+  ["X", [["X", "Cafe\u0301"]], "Cafe\u0301"]
+]

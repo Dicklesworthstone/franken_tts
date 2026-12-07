@@ -386,6 +386,13 @@
           <div class="pg-label">03 · The Utterance</div>
           <textarea id="text" class="pg-input" maxlength="600">The rainbow is a division of white light into many beautiful colors. Now, spoken entirely inside your browser.</textarea>
           <div class="pg-status" id="char-count" style="text-align: right; margin-top: -0.5rem"></div>
+          <details id="pronunciation-editor">
+            <summary class="pg-status" style="cursor: pointer">Pronunciation dictionary</summary>
+            <label class="pg-note" for="pronunciations">Enter one SURFACE=SPOKEN pair per line. Matching is literal and case-sensitive. Longer matches take precedence.</label>
+            <textarea id="pronunciations" class="pg-input" rows="3" maxlength="131200" placeholder="GPU=gee pee you&#10;Siobhán=Shivawn" spellcheck="false"></textarea>
+            <p id="pronunciation-trace" class="pg-status" role="status"></p>
+            <p id="pronunciation-preview" class="pg-note" style="white-space: pre-wrap; overflow-wrap: anywhere"></p>
+          </details>
           <label class="pg-status"><input id="read-sections" type="checkbox" /> Read aloud by section (up to 6,000 characters)</label>
           <p class="pg-note">Each sentence starts playing as soon as it is ready. Replay or download the recording when reading finishes. If you stop or synthesis fails, audio already received stays available to replay or download, including the unfinished section. This also works with live playback off. Recordings are limited to five minutes.</p>
           <label class="pg-status"><input id="play-while-generating" type="checkbox" disabled aria-describedby="live-playback-note" /> Play while generating</label>
@@ -415,7 +422,7 @@
             <button id="share" class="pg-btn" title="Copies a link that carries the text, seed, language, and voice (including a cloned voice's vector and name). Nothing is sent to a server; it all rides in the URL fragment.">🔗 Copy share link</button>
           </div>
           <p class="pg-note">
-            The share link is stateless: the text, seed, language, and voice travel inside the URL itself.
+            The text, applied pronunciation entries, seed, language, and voice travel inside the share link.
             A preset rides as its name; a cloned voice rides as its full 1,024-float vector plus
             the name you gave it, in the fragment, so it never touches a server.
           </p>

@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { readSections, readingSections, SPEECH_SAMPLE_LIMIT } from "./reading.js";
+import { preparePronunciation } from "./pronunciation.js";
+
+// Exercise the production click handlers with their actual text preparer.
+function synthesisHandler(...parameters) {
+  return new Function("preparePronunciation", ...parameters).bind(null, preparePronunciation);
+}
 
 function deferred() {
   let resolve;
@@ -275,7 +281,7 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
   assert.ok(start >= 0 && end > start);
-  const ui = {};
+  const ui = { pronunciations: { value: "One=First\nTwo=Second" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = {
@@ -298,7 +304,7 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
   const errors = [];
   const vector = new Float32Array(1024).fill(0.25);
   const pack = Uint8Array.of(1, 2, 3, 4);
-  const run = new Function("ui", "readSections", "call", "showError", "setWavBlob", "noop", "globalThis", "clonedVector", "clonedPack",
+  const run = synthesisHandler("ui", "readSections", "call", "showError", "setWavBlob", "noop", "globalThis", "clonedVector", "clonedPack",
     `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = false,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["french"], wavObjectUrl = () => "blob:final",
@@ -306,6 +312,7 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
     let unfinishedReading = null, readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` + app.slice(start, end));
   run(ui, (args) => readSections({ ...args, createContext: () => audio.context }), async (type, payload) => {
     requests.push({ type, ...payload });
+    ui.pronunciations.value = "Two=Changed mid-reading";
     ui.voice.value = "aria";
     ui.language.value = "english";
     ui.seed.value = "31";
@@ -320,8 +327,8 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
   await click;
   assert.deepEqual(errors, []);
   assert.deepEqual(requests.map((r) => [r.type,r.text,r.voiceName,r.language,r.seed]), [
-    ["synthesize","One.",qualityVoice ? undefined : "matt","french",17],
-    ["synthesize","Two.",qualityVoice ? undefined : "matt","french",17],
+    ["synthesize","First.",qualityVoice ? undefined : "matt","french",17],
+    ["synthesize","Second.",qualityVoice ? undefined : "matt","french",17],
   ]);
   for (const request of requests) {
     assert.equal(request.voiceVector, qualityVoice ? vector : undefined);
@@ -336,7 +343,7 @@ test("default single-utterance playback waits for complete audio even when the e
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
-  const ui = {};
+  const ui = { pronunciations: { value: "" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = {
@@ -355,7 +362,7 @@ test("default single-utterance playback waits for complete audio even when the e
   const completion = deferred();
   const received = deferred();
   const published = [];
-  const run = new Function("ui", "call", "noop", "setWavBlob", "readSections", "showError", "globalThis",
+  const run = synthesisHandler("ui", "call", "noop", "setWavBlob", "readSections", "showError", "globalThis",
     `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["english"], wavObjectUrl = () => "blob:final",
@@ -411,7 +418,7 @@ test("the page cues a partly played reading at the unheard tail and waits for an
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
-  const ui = {};
+  const ui = { pronunciations: { value: "" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener: (type, fn) => { ui[id][type] = fn; } };
@@ -421,7 +428,7 @@ test("the page cues a partly played reading at the unheard tail and waits for an
   ui.player.pause = noop;
   ui.player.load = () => { assert.equal(ui.player.src, "blob:final"); ui.player.currentTime = 0; };
   ui.player.play = assert.fail;
-  const run = new Function("ui", "readSections", "noop", "showError", "globalThis",
+  const run = synthesisHandler("ui", "readSections", "noop", "showError", "globalThis",
     `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
       requireSynthesisLanguage = () => "english", supportedLanguages = ["english"], wavObjectUrl = () => "blob:final",
@@ -602,7 +609,7 @@ for (const outcome of ["stop", "error", "no-audio", "default-stop", "default-err
     const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
     const start = app.indexOf('ui.speak.addEventListener("click"');
     const end = app.indexOf("// The enrollment script", start);
-    const ui = {};
+    const ui = { pronunciations: { value: "" } };
     for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
       "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
       const hidden = new Set(["hidden"]);
@@ -623,7 +630,7 @@ for (const outcome of ["stop", "error", "no-audio", "default-stop", "default-err
     const published = [];
     const errors = [];
     const globals = { __fttsLastPcm: Float32Array.of(-1), __fttsLastRecordingComplete: true };
-    const run = new Function("ui", "readSections", "call", "showError", "setWavBlob", "noop", "globalThis",
+    const run = synthesisHandler("ui", "readSections", "call", "showError", "setWavBlob", "noop", "globalThis",
       `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
         clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
         requireSynthesisLanguage = (v) => v, supportedLanguages = ["french"], wavObjectUrl = () => "blob:recovered",
@@ -841,13 +848,13 @@ test("resuming joins completed sections to regenerated speech and replaces a par
 });
 
 test("resume reuses the original synthesis settings, survives a failed retry and releases the checkpoint on success", async () => {
-  const ui = {};
+  const ui = { pronunciations: { value: "1=One\n2=Two" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating",
     "player", "text", "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener(type, fn) { this[type] = fn; } };
   }
   Object.assign(ui.player, { pause: noop, load: noop, play: assert.fail });
-  Object.assign(ui.text, { value: "One. Two.", maxLength: 6000 });
+  Object.assign(ui.text, { value: "1. 2.", maxLength: 6000 });
   ui.language.value = "japanese";
   ui.voice.value = "matt";
   ui.seed.value = "23";
@@ -858,7 +865,7 @@ test("resume reuses the original synthesis settings, survives a failed retry and
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
-  const run = new Function("ui", "readSections", "call", "noop", "setWavBlob", "globalThis",
+  const run = synthesisHandler("ui", "readSections", "call", "noop", "setWavBlob", "globalThis",
     `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop, showError = noop,
       requireSynthesisLanguage = (v) => v, supportedLanguages = ["japanese"], wavObjectUrl = () => "blob:reading",
@@ -877,6 +884,9 @@ test("resume reuses the original synthesis settings, survives a failed retry and
   await ui.speak.click();
   const saved = checkpoint();
   assert.equal(saved.from.sections, 1);
+  ui.pronunciations.value = "malformed current draft";
+  await ui.speak.click();
+  assert.equal(checkpoint(), saved, "invalid new pronunciation preserves the previous recording");
   ui.text.value = "Edited.";
   ui.voice.value = "aria";
   ui.seed.value = "42";

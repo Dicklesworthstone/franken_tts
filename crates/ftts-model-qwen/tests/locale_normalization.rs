@@ -21,6 +21,25 @@ fn literal(surface: &str, spoken: &str) -> PronunciationEntry {
     }
 }
 
+#[test]
+fn browser_and_native_pronunciation_share_literal_fixtures() {
+    type Fixture = (String, Vec<(String, String)>, String);
+    let fixtures: Vec<Fixture> =
+        serde_json::from_str(include_str!("fixtures/pronunciation.json")).unwrap();
+    for (source, rules, expected) in fixtures {
+        let policy = NormalizationOptions {
+            mode: NormalizationMode::LocaleAware,
+            pronunciation_lexicon: rules
+                .iter()
+                .map(|(surface, spoken)| literal(surface, spoken))
+                .collect(),
+            ..NormalizationOptions::default()
+        };
+        let actual = normalize_text_bounded(&source, &policy, 4096).unwrap();
+        assert_eq!(actual.text, expected, "source {source:?}");
+    }
+}
+
 /// A complete GPT-2 byte alphabet plus two real BPE merges. No model weights or
 /// substituted tokenizer/normalizer are involved; every input byte is encodable.
 fn tokenizer(mode: TokenizerRegex) -> QwenTokenizer {
