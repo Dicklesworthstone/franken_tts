@@ -56,12 +56,7 @@ pub(crate) struct AuditionArgs {
 
     /// Restrict discovery to annotated speech. Repeat once per input recording, in input order.
     /// Each single-recording RTTM is paired with its corresponding --reference-speaker.
-    #[arg(
-        long,
-        value_name = "FILE",
-        requires = "reference_speaker",
-        conflicts_with = "whole_recording_baseline"
-    )]
+    #[arg(long, value_name = "FILE", requires = "reference_speaker")]
     reference_rttm: Vec<PathBuf>,
 
     /// Exact speaker ID to audition from each RTTM. Repeat in input order, including repeated IDs.
@@ -169,6 +164,11 @@ impl AuditionArgs {
             ));
         }
         self.validate_probe()?;
+        if self.whole_recording_baseline && !self.reference_rttm.is_empty() {
+            return Err(FttsError::Usage(
+                "a --whole-recording-baseline may include other speakers; compare the selected speaker's exclusive excerpts without this option".into(),
+            ));
+        }
         if (!self.reference_rttm.is_empty() || !self.reference_speaker.is_empty())
             && (self.reference_rttm.len() != self.reference_audio.len()
                 || self.reference_speaker.len() != self.reference_audio.len())
@@ -2482,6 +2482,9 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(error, FttsError::EnrollmentQualityRefusal(_)));
+        args.whole_recording_baseline = true;
+        assert!(matches!(args.validate(), Err(FttsError::Usage(_))));
+        args.whole_recording_baseline = false;
         args.reference_speaker.pop();
         assert!(matches!(args.validate(), Err(FttsError::Usage(_))));
     }

@@ -20,6 +20,7 @@ struct Cue {
     start: usize,
     end: usize,
     text: String,
+    overlaps_another_cue: bool,
 }
 
 fn timestamp_samples(value: &str) -> Option<usize> {
@@ -82,9 +83,11 @@ fn unescape_caption(line: &str) -> String {
 fn parse(
     data: &str,
     samples: usize,
+    allow_overlapping_cues: bool,
     checkpoint: &dyn Fn() -> Result<(), FttsError>,
 ) -> Result<Vec<Cue>, FttsError> {
     let mut cues: Vec<Cue> = Vec::new();
+    let mut furthest_end = 0;
     let mut lines = data.trim_start_matches('\u{feff}').lines().map(str::trim);
     while let Some(index) = lines.find(|line| !line.is_empty()) {
         checkpoint()?;
@@ -101,7 +104,12 @@ fn parse(
         let start =
             timestamp_samples(start.trim()).ok_or_else(|| invalid("invalid start timestamp"))?;
         let end = timestamp_samples(end.trim()).ok_or_else(|| invalid("invalid end timestamp"))?;
-        if start >= end || end > samples || cues.last().is_some_and(|prev| start < prev.end) {
+        let overlaps_another_cue = start < furthest_end;
+        if start >= end
+            || end > samples
+            || cues.last().is_some_and(|prev| start < prev.start)
+            || (overlaps_another_cue && !allow_overlapping_cues)
+        {
             return Err(invalid(
                 "range overlaps, is out of order, or falls outside the recording",
             ));
@@ -133,7 +141,18 @@ fn parse(
         if text.is_empty() {
             return Err(invalid("missing spoken text"));
         }
-        cues.push(Cue { start, end, text });
+        if let Some(previous) = cues.last_mut()
+            && start < previous.end
+        {
+            previous.overlaps_another_cue = true;
+        }
+        furthest_end = furthest_end.max(end);
+        cues.push(Cue {
+            start,
+            end,
+            text,
+            overlaps_another_cue,
+        });
     }
     if cues.is_empty() {
         return Err(FttsError::Input(
@@ -244,15 +263,21 @@ pub(super) fn ranked(
     if data.len() as u64 > MAX_SRT_BYTES {
         return Err(FttsError::Input("reference SRT exceeds 2 MiB".into()));
     }
-    let cues = parse(&data, pcm.len(), checkpoint)?;
+    let cues = parse(&data, pcm.len(), speaker_ranges.is_some(), checkpoint)?;
     let mut best = Vec::new();
     if let Some(ranges) = speaker_ranges {
         for range in ranges {
             // Both timelines are ordered. Keep complete cues inside this one exclusive
             // turn; a caption crossing an overlap cannot supply words for a shorter clip.
             let first = cues.partition_point(|cue| cue.start < range.start);
-            let count = cues[first..].partition_point(|cue| cue.end <= range.end);
-            rank(&cues[first..first + count], pcm, &mut best, checkpoint)?;
+            let count = cues[first..].partition_point(|cue| cue.start < range.end);
+            // Cross-talk is common in conversation captions. Treat ambiguous cues as
+            // boundaries even when a diarizer attributed the time to just one person.
+            for passage in cues[first..first + count]
+                .split(|cue| cue.overlaps_another_cue || cue.end > range.end)
+            {
+                rank(passage, pcm, &mut best, checkpoint)?;
+            }
         }
     } else {
         rank(&cues, pcm, &mut best, checkpoint)?;
@@ -267,7 +292,7 @@ mod tests {
     #[test]
     fn subrip_timestamps_match_resampled_coordinates_and_preserve_words() {
         let data = "\u{feff}1\r\n00:00:00,125 --> 00:00:02,750\r\n<i>Bonjour,</i>\r\nmon ami!\r\n\r\n2\r\n00:00:02,750 --> 00:00:04,001\r\nNous parlons.\r\n";
-        let cues = parse(data, 5 * RATE, &|| Ok(())).unwrap();
+        let cues = parse(data, 5 * RATE, false, &|| Ok(())).unwrap();
         assert_eq!((cues[0].start, cues[0].end), (3_000, 66_000));
         assert_eq!(cues[0].text, "Bonjour, mon ami!");
         assert_eq!(cues[1].end, 96_024);
@@ -279,7 +304,7 @@ mod tests {
     #[test]
     fn caption_entities_decode_once_and_keep_escaped_markup_literal() {
         let input = "1\n00:00:00,000 --> 00:00:04,000\n<i>R&amp;D</i> &lt;i&gt; &amp;lt; &#233; &#x1F642; &#39; &unknown;\n";
-        let cues = parse(input, 4 * RATE, &|| Ok(())).unwrap();
+        let cues = parse(input, 4 * RATE, false, &|| Ok(())).unwrap();
         assert_eq!(cues[0].text, "R&D <i> &lt; é 🙂 ' &unknown;");
     }
 
@@ -293,8 +318,51 @@ mod tests {
             "2\n00:00:03,000 --> 00:00:04,000\n<span>Unsupported</span>\n",
             "2\n00:00:03,000 --> 00:00:04,000\n",
         ] {
-            assert!(parse(&format!("{base}{second}"), 5 * RATE, &|| Ok(())).is_err());
+            assert!(parse(&format!("{base}{second}"), 5 * RATE, false, &|| Ok(())).is_err());
         }
+    }
+
+    #[test]
+    fn scoped_subtitles_keep_clean_passages_on_either_side_of_overlapping_dialogue() {
+        let subtitles = concat!(
+            "1\n00:00:00,000 --> 00:00:03,000\nThe first guest speaks clearly.\n\n",
+            "2\n00:00:03,000 --> 00:00:03,600\nAn overlapping voice.\n\n",
+            "3\n00:00:03,100 --> 00:00:03,200\nYes.\n\n",
+            "4\n00:00:03,300 --> 00:00:03,400\nAgain.\n\n",
+            "5\n00:00:03,600 --> 00:00:06,600\nThe guest finishes the sentence.\n",
+        );
+        let path = std::env::temp_dir().join(format!("ftts-cross-talk-{}.srt", std::process::id()));
+        std::fs::write(&path, subtitles).unwrap();
+        let pcm = (0..7 * RATE)
+            .map(|i| {
+                if i % RATE < RATE * 4 / 5 {
+                    (i as f32 * 0.04).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        let range = 0..pcm.len();
+        let excerpts = ranked(&path, &pcm, Some(std::slice::from_ref(&range)), &|| Ok(())).unwrap();
+        let mut intervals: Vec<_> = excerpts
+            .iter()
+            .map(|e| {
+                (
+                    e.segment.start_sample,
+                    e.segment.end_sample,
+                    e.transcript.as_str(),
+                )
+            })
+            .collect();
+        intervals.sort_unstable();
+        assert_eq!(
+            intervals,
+            [
+                (0, 72_000, "The first guest speaks clearly."),
+                (86_400, 158_400, "The guest finishes the sentence."),
+            ]
+        );
+        assert!(ranked(&path, &pcm, None, &|| Ok(())).is_err());
     }
 
     #[test]
@@ -311,7 +379,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let data = "1\n00:00:00,000 --> 00:00:02,000\nThese clipped words must stay behind.\n\n2\n00:00:02,000 --> 00:00:06,000\nKeep only the clear complete passage.\n";
-        let cues = parse(data, pcm.len(), &|| Ok(())).unwrap();
+        let cues = parse(data, pcm.len(), false, &|| Ok(())).unwrap();
         let mut selected = Vec::new();
         rank(&cues, &pcm, &mut selected, &|| Ok(())).unwrap();
         assert_eq!(selected.len(), 1);
