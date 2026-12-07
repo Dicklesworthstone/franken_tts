@@ -2,7 +2,7 @@
 
 use std::io::Read;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ftts_artifacts::voice::ReferenceSegment;
 use ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ;
@@ -32,30 +32,39 @@ impl SpeakerSelection {
         let (Some(path), Some(speaker)) = (&self.reference_rttm, &self.reference_speaker) else {
             return Ok(None);
         };
-        checkpoint()?;
-        let io_error = |e| {
-            FttsError::Input(format!(
-                "cannot read reference RTTM {}: {e}",
-                path.display()
-            ))
-        };
-        let metadata = std::fs::metadata(path).map_err(io_error)?;
-        if !metadata.is_file() || metadata.len() > MAX_BYTES {
-            return Err(FttsError::Input(
-                "reference RTTM must be a regular UTF-8 file of at most 2 MiB".into(),
-            ));
-        }
-        let mut data = String::new();
-        std::fs::File::open(path)
-            .map_err(io_error)?
-            .take(MAX_BYTES + 1)
-            .read_to_string(&mut data)
-            .map_err(io_error)?;
-        if data.len() as u64 > MAX_BYTES {
-            return Err(FttsError::Input("reference RTTM exceeds 2 MiB".into()));
-        }
-        exclusive_ranges(&data, speaker, samples, checkpoint).map(Some)
+        read_ranges(path, speaker, samples, checkpoint).map(Some)
     }
+}
+
+pub(super) fn read_ranges(
+    path: &Path,
+    speaker: &str,
+    samples: usize,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<Vec<Range<usize>>, FttsError> {
+    checkpoint()?;
+    let io_error = |e| {
+        FttsError::Input(format!(
+            "cannot read reference RTTM {}: {e}",
+            path.display()
+        ))
+    };
+    let metadata = std::fs::metadata(path).map_err(io_error)?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err(FttsError::Input(
+            "reference RTTM must be a regular UTF-8 file of at most 2 MiB".into(),
+        ));
+    }
+    let mut data = String::new();
+    std::fs::File::open(path)
+        .map_err(io_error)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut data)
+        .map_err(io_error)?;
+    if data.len() as u64 > MAX_BYTES {
+        return Err(FttsError::Input("reference RTTM exceeds 2 MiB".into()));
+    }
+    exclusive_ranges(&data, speaker, samples, checkpoint)
 }
 
 /// Decimal seconds in RTTM can be added exactly before conversion to sample indices.

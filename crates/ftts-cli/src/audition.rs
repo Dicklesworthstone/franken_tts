@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AssemblePackInput, CancelState, EffectiveSettings, FttsError, VoicePackProfile,
-    assemble_enrollment_pack, diagnostics, enrollment_budget::EnrollmentBudget,
+    assemble_enrollment_pack, diagnostics, diarization, enrollment_budget::EnrollmentBudget,
     install_cancel_handler, mirror_diagnostics, segments, synth, unusable_reference_reason,
 };
 
@@ -53,6 +53,20 @@ pub(crate) struct AuditionArgs {
     /// up to three signal-ranked excerpts per source until recognition passes.
     #[arg(value_name = "REFERENCE_AUDIO", required = true, num_args = 1..=3)]
     reference_audio: Vec<PathBuf>,
+
+    /// Restrict discovery to annotated speech. Repeat once per input recording, in input order.
+    /// Each single-recording RTTM is paired with its corresponding --reference-speaker.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "reference_speaker",
+        conflicts_with = "whole_recording_baseline"
+    )]
+    reference_rttm: Vec<PathBuf>,
+
+    /// Exact speaker ID to audition from each RTTM. Repeat in input order, including repeated IDs.
+    #[arg(long, value_name = "ID", requires = "reference_rttm")]
+    reference_speaker: Vec<String>,
 
     /// Explicit local model directory or .fttsq model artifact.
     #[arg(long, value_name = "PATH")]
@@ -155,6 +169,14 @@ impl AuditionArgs {
             ));
         }
         self.validate_probe()?;
+        if (!self.reference_rttm.is_empty() || !self.reference_speaker.is_empty())
+            && (self.reference_rttm.len() != self.reference_audio.len()
+                || self.reference_speaker.len() != self.reference_audio.len())
+        {
+            return Err(FttsError::Usage(
+                "supply one --reference-rttm and one --reference-speaker per audition recording, in the same order".into()
+            ));
+        }
         if self.compare_mean && self.reference_audio.len() < 2 {
             return Err(FttsError::Usage(
                 "--compare-mean requires two or three recordings of the same speaker".into(),
@@ -190,6 +212,29 @@ impl AuditionArgs {
             ));
         }
         Ok(())
+    }
+
+    fn discover_source(
+        &self,
+        index: usize,
+        pcm: &[f32],
+        checkpoint: &dyn Fn() -> Result<(), FttsError>,
+    ) -> Result<Vec<Candidate>, FttsError> {
+        let ranges = if self.reference_rttm.is_empty() && self.reference_speaker.is_empty() {
+            None
+        } else {
+            let (Some(path), Some(name)) = (
+                self.reference_rttm.get(index),
+                self.reference_speaker.get(index),
+            ) else {
+                return Err(FttsError::Usage(format!(
+                    "missing speaker annotations for audition recording {}",
+                    index + 1
+                )));
+            };
+            Some(diarization::read_ranges(path, name, pcm.len(), checkpoint)?)
+        };
+        discover_candidates(pcm, ranges.as_deref(), checkpoint)
     }
 
     fn reference_language(&self) -> Option<String> {
@@ -472,10 +517,13 @@ pub(crate) fn run(
                 source_budget.checkpoint()?;
                 distinct?;
             }
-            let discovered =
-                candidates_for_source(&pcm, source.source_id, args.reference_audio.len() > 1);
+            let discovered = args.discover_source(index, &pcm, &|| source_budget.checkpoint());
             source_budget.checkpoint()?;
-            let mut candidates = discovered?;
+            let mut candidates = candidates_for_source(
+                discovered?,
+                source.source_id,
+                args.reference_audio.len() > 1,
+            );
             if args.whole_recording_baseline {
                 let id = include_whole_recording(
                     &mut candidates,
@@ -797,6 +845,20 @@ pub(crate) fn run(
         args.export_references,
         entries,
     );
+    if !args.reference_speaker.is_empty() {
+        require_report_schema(&mut report, 10);
+        for (source, name) in report["sources"]
+            .as_array_mut()
+            .expect("sources array")
+            .iter_mut()
+            .zip(&args.reference_speaker)
+        {
+            source["reference_speaker"] = json!(name);
+        }
+        report["limitations"][2] = json!(
+            "Candidate isolation relies on the supplied RTTM speaker labels and overlap annotations."
+        );
+    }
     if args.whole_recording_baseline {
         add_baseline_comparison(&mut report, &baselines);
     }
@@ -1254,7 +1316,7 @@ fn preflight_quality_sources(
             budget.checkpoint()?;
             distinct?;
         }
-        let discovered = discover_candidates(&pcm);
+        let discovered = args.discover_source(index, &pcm, &checkpoint);
         budget.checkpoint()?;
         let candidates = discovered?;
         let (selected, selection) = select_quality_candidate(
@@ -1417,16 +1479,15 @@ fn select_quality_candidate(
 // In a cross-recording comparison each source gets one vote. Use command-line
 // order for stable names across different recordings and signal rank within one.
 fn candidates_for_source(
-    pcm: &[f32],
+    mut candidates: Vec<Candidate>,
     source_id: usize,
     compare_recordings: bool,
-) -> Result<Vec<Candidate>, FttsError> {
-    let mut candidates = discover_candidates(pcm)?;
+) -> Vec<Candidate> {
     if compare_recordings {
         candidates.truncate(1);
         candidates[0].rank = source_id;
     }
-    Ok(candidates)
+    candidates
 }
 
 /// Preserve existing IDs for every excerpt. In multi-source mode they occupy
@@ -1457,13 +1518,28 @@ fn include_whole_recording(
     rank
 }
 
-fn discover_candidates(pcm: &[f32]) -> Result<Vec<Candidate>, FttsError> {
+fn discover_candidates(
+    pcm: &[f32],
+    speaker_ranges: Option<&[std::ops::Range<usize>]>,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<Vec<Candidate>, FttsError> {
+    checkpoint()?;
     if pcm.is_empty() || pcm.iter().any(|sample| !sample.is_finite()) {
         return Err(FttsError::Input(
             "reference must contain nonempty, finite decoded audio".to_owned(),
         ));
     }
-    let ranked = segments::ranked(pcm);
+    let ranked = if let Some(ranges) = speaker_ranges {
+        let selected = diarization::ranked(pcm, ranges, checkpoint)?;
+        if selected.is_empty() {
+            return Err(FttsError::EnrollmentQualityRefusal(
+                "no usable exclusive reference excerpt of at least three seconds for the requested audition speaker".into(),
+            ));
+        }
+        selected
+    } else {
+        segments::ranked_with_checkpoint(pcm, checkpoint)?
+    };
     if ranked.is_empty() {
         return Ok(vec![Candidate {
             rank: 1,
@@ -2280,7 +2356,7 @@ mod tests {
     fn quality_multisource_preflight_rejects_a_later_source_before_output_or_model_work() {
         let directory = scratch_directory("quality-source-refusals");
         let pcm = retry_recording();
-        let candidates_per_source = discover_candidates(&pcm).unwrap().len();
+        let candidates_per_source = discover_candidates(&pcm, None, &|| Ok(())).unwrap().len();
         let mut args = parse_args(&["--mode", "quality", "--transcript-verifier", "/unused"]);
         args.output_dir = directory.join("auditions");
         args.reference_audio = vec![directory.join("one.wav"), directory.join("two.wav")];
@@ -2309,6 +2385,105 @@ mod tests {
         assert_eq!(error.exit_code().as_u8(), 8);
         assert!(error.to_string().contains("source 2"));
         assert!(!args.output_dir.exists());
+    }
+
+    #[test]
+    fn diarized_multisource_audition_passes_only_selected_samples_to_recognition() {
+        let dir = scratch_directory("exclusive-audition");
+        let mut args = parse_args(&[
+            "second.wav",
+            "--mode",
+            "quality",
+            "--transcript-verifier",
+            "/unused",
+            "--reference-rttm",
+            "one.rttm",
+            "--reference-speaker",
+            "guest",
+            "--reference-rttm",
+            "two.rttm",
+            "--reference-speaker",
+            "B",
+        ]);
+        args.output_dir = dir.join("auditions");
+        args.reference_audio = vec![dir.join("one.wav"), dir.join("two.wav")];
+        args.reference_rttm = vec![dir.join("one.rttm"), dir.join("two.rttm")];
+        args.validate().unwrap();
+        let pcm = retry_recording();
+        fs::write(&args.reference_audio[0], encode_reference(&pcm).unwrap()).unwrap();
+        let quieter: Vec<_> = pcm.iter().map(|value| value * 0.7).collect();
+        fs::write(
+            &args.reference_audio[1],
+            encode_reference(&quieter).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &args.reference_rttm[0],
+            concat!(
+                "SPEAKER one 1 4 8 <NA> <NA> guest <NA> <NA>\n",
+                "SPEAKER one 1 0 8 <NA> <NA> host <NA> <NA>\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &args.reference_rttm[1],
+            concat!(
+                "SPEAKER two 1 0 10 <NA> <NA> B <NA> <NA>\n",
+                "SPEAKER two 1 5 7 <NA> <NA> A <NA> <NA>\n",
+            ),
+        )
+        .unwrap();
+        let rate = RATE as usize;
+        let expected = [8 * rate..12 * rate, 0..5 * rate];
+        let mut selected = Vec::new();
+        for (index, interval) in expected.iter().enumerate() {
+            let decoded = synth::decode_reference_audio(&args.reference_audio[index]).unwrap();
+            let clips = args.discover_source(index, &decoded, &|| Ok(())).unwrap();
+            assert_eq!(clips.len(), 1);
+            assert_eq!(clips[0].start_sample..clips[0].end_sample, *interval);
+            selected.push(decoded[interval.clone()].to_vec());
+        }
+        let mut calls = 0;
+        let verified = preflight_quality_sources(
+            &args,
+            None,
+            std::time::Duration::from_secs(30),
+            &CancelState::new(),
+            &mut |clip, _, _| {
+                assert_eq!(clip, &selected[calls]);
+                calls += 1;
+                Ok(RecognitionAttempt::Accepted(quality_transcript(
+                    "Please read this clearly.",
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        for (source, expected) in verified.iter().zip(&selected) {
+            assert_eq!(source.clips.len(), 1);
+            assert_eq!(&source.clips[0].pcm, expected);
+        }
+        assert!(!args.output_dir.exists());
+        fs::write(
+            &args.reference_rttm[0],
+            concat!(
+                "SPEAKER one 1 4 8 <NA> <NA> guest <NA> <NA>\n",
+                "SPEAKER one 1 0 12 <NA> <NA> host <NA> <NA>\n",
+            ),
+        )
+        .unwrap();
+        let error = preflight_quality_sources(
+            &args,
+            None,
+            std::time::Duration::from_secs(30),
+            &CancelState::new(),
+            &mut |_, _, _| panic!("mixed audio reached the recognizer"),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(error, FttsError::EnrollmentQualityRefusal(_)));
+        args.reference_speaker.pop();
+        assert!(matches!(args.validate(), Err(FttsError::Usage(_))));
     }
 
     #[test]
@@ -2694,7 +2869,7 @@ mod tests {
                 *sample = (index as f32 * 0.04).sin() * 0.3;
             }
         }
-        let candidates = discover_candidates(&pcm).expect("valid recording");
+        let candidates = discover_candidates(&pcm, None, &|| Ok(())).expect("valid recording");
         assert_eq!(candidates.len(), ReferenceSegment::MAX_CANDIDATES);
         for (index, candidate) in candidates.iter().enumerate() {
             assert_eq!(candidate.rank, index + 1);
@@ -2707,13 +2882,16 @@ mod tests {
                 );
             }
         }
-        assert_eq!(candidates, discover_candidates(&pcm).unwrap());
-        let short = discover_candidates(&[0.125; 200]).unwrap();
+        assert_eq!(
+            candidates,
+            discover_candidates(&pcm, None, &|| Ok(())).unwrap()
+        );
+        let short = discover_candidates(&[0.125; 200], None, &|| Ok(())).unwrap();
         assert_eq!(short[0].start_sample, 0);
         assert_eq!(short[0].end_sample, 200);
         assert_eq!(short[0].signal_score_bps, None);
-        assert!(discover_candidates(&[]).is_err());
-        assert!(discover_candidates(&[f32::NAN]).is_err());
+        assert!(discover_candidates(&[], None, &|| Ok(())).is_err());
+        assert!(discover_candidates(&[f32::NAN], None, &|| Ok(())).is_err());
     }
 
     #[test]
@@ -2812,6 +2990,8 @@ mod tests {
     fn missing_consent_refuses_before_examining_an_occupied_destination() {
         let directory = scratch_directory("consent");
         let args = AuditionArgs {
+            reference_rttm: vec![],
+            reference_speaker: vec![],
             reference_audio: vec![directory.join("nonexistent-source.wav")],
             model: None,
             mode: AuditionMode::Quick,
@@ -3014,7 +3194,11 @@ mod tests {
             let hash = write_new(&path, &encode_reference(&pcm).unwrap()).unwrap();
             let (source, decoded) = read_source(&path, id, &|| Ok(())).unwrap();
             assert_eq!(source.source_audio_sha256, hash);
-            let candidates = candidates_for_source(&decoded, id, true).unwrap();
+            let candidates = candidates_for_source(
+                discover_candidates(&decoded, None, &|| Ok(())).unwrap(),
+                id,
+                true,
+            );
             assert_eq!(candidates.len(), 1);
             let candidate = candidates[0];
             assert_eq!(candidate.rank, id);
