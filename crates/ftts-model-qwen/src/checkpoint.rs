@@ -1002,6 +1002,58 @@ impl TextEmbeddingTable {
         Ok(Self { rows, gathered })
     }
 
+    /// Materialize caller-supplied Q8 cold rows using the mapped loader's widening.
+    ///
+    /// The buffer contains all distinct rows' signed-byte values in ascending token
+    /// order, followed by their little-endian f32 group scales in the same order.
+    /// The caller supplies the scale count per row from the artifact directory.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid ids, scale geometry, payload lengths and non-finite scales.
+    pub fn from_provided_q8_rows(
+        ids: &[u32],
+        packed: &[u8],
+        groups_per_row: usize,
+    ) -> Result<Self, CheckpointError> {
+        let name = "talker.model.text_embedding.weight";
+        let path = Path::new("provided text rows");
+        let gathered = gather_ids(ids)?;
+        if groups_per_row == 0 || !TEXT_EMBED_WIDTH.is_multiple_of(groups_per_row) {
+            return Err(artifact_tensor_error(path, name, "invalid Q8 groups per row"));
+        }
+        let value_bytes = gathered.len() * TEXT_EMBED_WIDTH;
+        let expected = value_bytes + gathered.len() * groups_per_row * 4;
+        if packed.len() != expected {
+            return Err(CheckpointError::TensorShape {
+                tensor: name.to_owned(),
+                expected,
+                actual: packed.len(),
+            });
+        }
+        let mut rows = Vec::new();
+        if !gathered.is_empty() {
+            let (values, scales) = packed.split_at(value_bytes);
+            let validated = ColdQ8Scales::new(
+                scales.as_chunks::<4>().0,
+                gathered.len(),
+                TEXT_EMBED_WIDTH,
+                &OnceLock::new(),
+                path,
+                name,
+            )?;
+            rows.resize(value_bytes, 0.0);
+            for (slot, (source, dest)) in values
+                .chunks_exact(TEXT_EMBED_WIDTH)
+                .zip(rows.chunks_exact_mut(TEXT_EMBED_WIDTH))
+                .enumerate()
+            {
+                validated.widen_row(slot, source, dest);
+            }
+        }
+        Ok(Self { rows, gathered })
+    }
+
     fn gather_fttsq(
         artifact: &MappedFttsq,
         nonfinite_scale: &OnceLock<Option<usize>>,
@@ -3581,6 +3633,32 @@ mod tests {
                 "row for id {id} must widen bit-for-bit"
             );
         }
+    }
+
+    #[test]
+    fn supplied_q8_rows_preserve_signed_values_and_distinct_group_scales() {
+        for groups in [1, TEXT_EMBED_WIDTH / 64] {
+            let ids = [11, 3, 11];
+            let values: Vec<u8> = (0..2 * TEXT_EMBED_WIDTH)
+                .map(|i| (i % 256) as u8)
+                .collect();
+            let scales: Vec<_> = (0..2 * groups).map(|i| (i + 1) as f32 / 16.0).collect();
+            let mut packed = values.clone();
+            packed.extend(scales.iter().flat_map(|scale| scale.to_le_bytes()));
+            let table = TextEmbeddingTable::from_provided_q8_rows(&ids, &packed, groups).unwrap();
+            assert_eq!(table.gathered_ids(), &[3, 11]);
+            for (i, &sample) in table.compact_rows().iter().enumerate() {
+                let expected = f32::from(i8::from_ne_bytes([values[i]]))
+                    * scales[i / (TEXT_EMBED_WIDTH / groups)];
+                assert_eq!(sample.to_bits(), expected.to_bits());
+            }
+            assert!(TextEmbeddingTable::from_provided_q8_rows(&ids, &packed[1..], groups).is_err());
+            packed[values.len()..values.len() + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            assert!(TextEmbeddingTable::from_provided_q8_rows(&ids, &packed, groups).is_err());
+        }
+        assert!(TextEmbeddingTable::from_provided_q8_rows(&[], &[], 1).is_ok());
+        assert!(TextEmbeddingTable::from_provided_q8_rows(&[], &[], 3).is_err());
+        assert!(TextEmbeddingTable::from_provided_q8_rows(&[TEXT_VOCAB as u32], &[], 1).is_err());
     }
 
     #[test]
