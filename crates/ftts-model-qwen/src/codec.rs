@@ -1260,6 +1260,33 @@ fn causal_conv1d_suffix(
     if let Some(bias) = bias {
         assert_eq!(bias.len(), output_channels, "causal conv bias shape");
     }
+    // A pointwise convolution already has the GEMM input layout.
+    if kernel == 1 {
+        causal_conv1d_gemm(
+            &input[first_output * input_channels..],
+            output_frames,
+            input_channels,
+            weight,
+            bias,
+            output_channels,
+            output,
+        );
+        return;
+    }
+    // The decoder's 96 -> 1 waveform projection visits every output sample. On scalar-order
+    // backends compute adjacent samples together, without materializing seven copies of the
+    // waveform-stage activations. Preserve the complete GEMM call on the Apple BLAS route.
+    if output_channels == 1
+        && kernel == 7
+        && dilation == 1
+        && input_channels > 0
+        && output_frames >= MONO_TILE
+        && (!cfg!(any(target_os = "macos", target_os = "ios"))
+            || f32ref::canonical_norm_requested())
+    {
+        causal_mono7(input, first_output, input_channels, weight, bias, output);
+        return;
+    }
     // `slow_conv2d_update_output_frame` issues this convolution as ONE GEMM over an `im2col`
     // unfolding: columns ordered `[in_channel, tap]`-major and zero-padded on the left, with the
     // bias reaching the GEMM as its `beta = 1` accumulator seed rather than as a trailing add.
@@ -1311,6 +1338,47 @@ fn causal_conv1d_suffix(
             output,
         );
     });
+}
+
+const MONO_TILE: usize = 32;
+
+/// Accumulate across independent output samples. Each lane visits the same (channel, tap)
+/// sequence as a scalar GEMM row, including the six left-padding samples at stream start.
+fn causal_mono7(
+    input: &[f32],
+    first_output: usize,
+    channels: usize,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    output: &mut [f32],
+) {
+    for (tile, target) in output.chunks_mut(MONO_TILE).enumerate() {
+        let start = first_output + tile * MONO_TILE;
+        let padding = 6usize.saturating_sub(start);
+        let source = &input[start.saturating_sub(6) * channels..(start + target.len()) * channels];
+        let mut sums = [0.0; MONO_TILE];
+        let mut window = [0.0; MONO_TILE + 6];
+        for (channel, taps) in weight.chunks_exact(7).enumerate() {
+            // Gather a channel once per tile. Each sample feeds up to seven neighboring outputs.
+            for (slot, frame) in window[padding..]
+                .iter_mut()
+                .zip(source.chunks_exact(channels))
+            {
+                *slot = frame[channel];
+            }
+            for (tap, &scale) in taps.iter().enumerate() {
+                for (sum, &sample) in sums.iter_mut().zip(&window[tap..]) {
+                    *sum += sample * scale;
+                }
+            }
+        }
+        if let Some(bias) = bias {
+            for sum in &mut sums[..target.len()] {
+                *sum += bias[0];
+            }
+        }
+        target.copy_from_slice(&sums[..target.len()]);
+    }
 }
 
 /// The GEMM half of [`causal_conv1d`] over already-unfolded `columns`.
@@ -3507,6 +3575,69 @@ mod tests {
         let mut values = [core::f32::consts::FRAC_PI_2];
         snake_beta_in_place(&mut values, 1, &[0.0], &[0.0]);
         assert!((values[0] - (core::f32::consts::FRAC_PI_2 + 1.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn waveform_projection_matches_materialized_columns_bit_for_bit() {
+        let mut state = 937u32;
+        let mut signal = |len| -> Vec<f32> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 8) as f32 / 8_388_608.0 - 1.0
+                })
+                .collect()
+        };
+        for channels in [1, 5, 96] {
+            let input = signal(137 * channels);
+            let weight = signal(channels * 7);
+            for (start, count) in [(0, 32), (0, 97), (2, 33), (6, 65), (41, 96)] {
+                let columns: Vec<_> = (start..start + count)
+                    .flat_map(|frame: usize| {
+                        let input = &input;
+                        (0..channels).flat_map(move |channel| {
+                            (0..7).map(move |tap| {
+                                frame
+                                    .checked_sub(6 - tap)
+                                    .map_or(0.0, |index| input[index * channels + channel])
+                            })
+                        })
+                    })
+                    .collect();
+                for bias in [None, Some(&[0.123f32][..])] {
+                    let mut expected = vec![f32::NAN; count];
+                    causal_conv1d_gemm(
+                        &columns,
+                        count,
+                        channels * 7,
+                        &weight,
+                        bias,
+                        1,
+                        &mut expected,
+                    );
+                    let mut actual = vec![f32::NAN; count];
+                    causal_conv1d_suffix(
+                        &input[..(start + count) * channels],
+                        start + count,
+                        start,
+                        channels,
+                        &weight,
+                        bias,
+                        1,
+                        7,
+                        1,
+                        &mut actual,
+                    );
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "channels={channels}, start={start}, count={count}, bias={bias:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
