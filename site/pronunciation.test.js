@@ -51,7 +51,7 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   const location = { origin: "https://example.test", pathname: "/playground", hash: "" };
   const errors = [];
   const api = new Function("ui", "location", "preparePronunciation", "preparePassageScript", "showError",
-    "const READING_TEXT_LIMIT = 6000, normalizeSynthesisLanguage = l => l ?? 'english', updateReadingLimit = () => {}, updateVoiceCharacter = () => {};\n" +
+    "let activeLocalModel = null; const READING_TEXT_LIMIT = 6000, normalizeSynthesisLanguage = l => l ?? 'english', updateReadingLimit = () => {}, updateVoiceCharacter = () => {};\n" +
     handlers + "\nreturn { buildShareUrl, applySharedFragment };")(ui, location, preparePronunciation, preparePassageScript, e => errors.push(e));
   const url = new URL(api.buildShareUrl());
   assert.ok(url.hash.startsWith("#v=1&"));

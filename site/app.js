@@ -1,6 +1,7 @@
 // Playground orchestration: loader → worker-hosted engine → WebAudio playback.
 
 import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
+import { selectLocalModelFiles, readLocalModel } from "./local-model.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readSections } from "./reading.js?v=@SITEV@";
 import { PASSAGE_SOURCE_LIMIT, preparePassageScript } from "./passage-script.js?v=@SITEV@";
@@ -28,6 +29,10 @@ const ui = Object.fromEntries(
     "consent-yes",
     "consent-no",
     "load-model",
+    "choose-local-model",
+    "model-folder",
+    "retry-local-model",
+    "local-model-status",
     "cancel-model-load",
     "dl-bar",
     "dl-status",
@@ -101,6 +106,11 @@ let engineBusy = false;
 let modelLoading = false;
 let modelLoadCancelled = false;
 let resumeModelLoad = null;
+let localCandidate = null;
+let activeLocalModel = null;
+let lastModelSource = null;
+let localVerification = null;
+let loadingLocal = false;
 let cacheClearing = false;
 let unfinishedReading = null;
 let recordingState = "idle";
@@ -125,6 +135,11 @@ function updateEngineControls() {
   ui.cloneRecording.disabled = !engineReady || occupied;
   ui.importVoice.disabled = occupied;
   ui.loadModel.disabled = occupied;
+  ui.chooseLocalModel.disabled = occupied;
+  ui.retryLocalModel.disabled = occupied;
+  ui.retryLocalModel.classList.toggle("hidden", !localCandidate || localCandidate === activeLocalModel || modelLoading);
+  if (localCandidate) ui.retryLocalModel.textContent = `Retry local model · ${localCandidate.name}`;
+  ui.localModelStatus.textContent = activeLocalModel ? `Using local model · ${activeLocalModel.name}. Files are open for this session.` : "";
   ui.cancelModelLoad.classList.toggle("hidden", !modelLoading);
   ui.cancelModelLoad.disabled = !modelLoading || modelLoadCancelled;
   ui.clearCache.disabled = occupied;
@@ -378,7 +393,13 @@ function handleWorkerMessage({ data }) {
   if (!entry) return;
   pending.delete(matched);
   const modelFailure = /^(download|cachedModel|load)$/.test(data.type) && !data.ok && !data.cancelled;
-  if (modelFailure) {
+  if (data.type === "load" && !data.ok && data.previousEngineReady === true) {
+    const error = data.cancelled
+      ? entry.abortReason ?? new DOMException("Model loading stopped.", "AbortError")
+      : new Error(data.error);
+    error.previousEngineReady = true;
+    entry.reject(error);
+  } else if (modelFailure) {
     // A transactional writer can fail while closing after Stop. Report that
     // error even if a stop request raced its reply.
     entry.reject(new Error(data.error));
@@ -414,6 +435,7 @@ function retireWorker(reason) {
   workerInitialization = null;
   engineStreaming = false;
   previous?.terminate();
+  activeLocalModel = null;
   engineReady = false;
   ui.loadModel.classList.remove("hidden");
   ui.dlBar.style.width = "0%";
@@ -475,7 +497,7 @@ function stopSynthesis() {
   clearStage();
   ui.synthBar.style.width = "0%";
   ui.synthStatus.textContent = "Synthesis stopped.";
-  if (retired) ui.dlStatus.textContent = "Model unloaded. Load it from the cache to speak again.";
+  if (retired) ui.dlStatus.textContent = "Model unloaded. Load it again to speak.";
 }
 ui.stopSynthesis.addEventListener("click", stopSynthesis);
 
@@ -483,6 +505,12 @@ function stopModelLoading() {
   if (!modelLoading || modelLoadCancelled) return;
   modelLoadCancelled = true;
   const reason = new DOMException("Model loading stopped.", "AbortError");
+  if (localVerification) {
+    localVerification.abort(reason);
+    ui.dlStatus.textContent = "Stopping local verification…";
+    updateEngineControls();
+    return;
+  }
   const requests = [...pending.entries()].filter(([key]) =>
     /^(download|cachedModel|load):/.test(key));
   for (const [key, entry] of requests) {
@@ -496,7 +524,7 @@ function stopModelLoading() {
     }, 10_000);
   }
   if (!requests.length) retireWorker(reason); // initialization has no OPFS writer
-  ui.dlStatus.textContent = "Stopping model load; keeping downloaded data…";
+  ui.dlStatus.textContent = loadingLocal ? "Stopping local model load…" : "Stopping model load; keeping downloaded data…";
   updateEngineControls();
 }
 ui.cancelModelLoad.addEventListener("click", stopModelLoading);
@@ -832,7 +860,7 @@ async function boot() {
   const crashedHydrating =
     crash?.stage && !["compile-module", "create-memory", "instantiate"].includes(crash.stage);
   const cached = await cachedBytes();
-  if (worker !== bootWorker) return;
+  if (worker !== bootWorker || modelLoading || engineReady || localCandidate) return;
 
   if (crashedHydrating) {
     // The detail is the whole point on a device that was killed by the OS. It carries how far
@@ -966,6 +994,86 @@ async function getModelFiles(requestType, onProgress) {
   return files;
 }
 
+async function hydrateModel(files, local = null) {
+  ui.dlStatus.textContent = local ? `Loading local model · ${local.name}…` : "Hydrating the engine (this takes a minute at wasm speed)…";
+  hydrateTotalBytes = files.codec.bytes + files.fttsq.bytes;
+  const loaded = await call("load", {
+    fttsq: files.fttsq, codec: files.codec, vocab: files.vocab, merges: files.merges, tokenizerConfig: files.tokenizerConfig,
+  });
+  checkModelLoading();
+  if (local !== lastModelSource) {
+    // A partial reading and a synthesized preview belong to the old artifact.
+    // Keep the playable/downloadable recording, but never splice different models.
+    unfinishedReading = null;
+    if (clonedPreview?.url) URL.revokeObjectURL(clonedPreview.url);
+    clonedPreview = null;
+  }
+  lastModelSource = activeLocalModel = local;
+  engineThreads = loaded?.threads ?? 1;
+  ui.dlBar.style.width = "100%";
+  ui.dlStatus.textContent = (engineThreads > 1 ? `Model loaded - ${engineThreads} kernel threads.` : "Model loaded (single thread).") +
+    (engineRoute ? ` int8 route: ${engineRoute}.` : "") + " Ready to speak.";
+  engineReady = true;
+  if (local) {
+    ui.loadModel.textContent = "Use standard model…";
+    ui.loadModel.classList.remove("hidden");
+  }
+}
+
+async function loadLocalModel(selection) {
+  if (!selection || engineOccupied()) return;
+  clearError();
+  const previousStatus = ui.dlStatus.textContent;
+  const previousWidth = ui.dlBar.style.width;
+  localCandidate = selection;
+  loadingLocal = modelLoading = true;
+  modelLoadCancelled = false;
+  localVerification = new AbortController();
+  updateEngineControls();
+  ui.consent.classList.add("hidden");
+  const previousWorker = worker;
+  const previousReady = engineReady;
+  let verified = false;
+  let loadingEngine = false;
+  try {
+    const files = await readLocalModel(selection, localVerification.signal, ({ asset, bytesDone, bytesTotal }) => {
+      ui.dlBar.style.width = `${(100 * bytesDone / bytesTotal).toFixed(1)}%`;
+      ui.dlStatus.textContent = `Verifying local ${asset} · ${Math.floor(100 * bytesDone / bytesTotal)}%`;
+    });
+    checkModelLoading();
+    verified = true;
+    localVerification = null;
+    resumeModelLoad = null;
+    // The worker keeps a ready model during layout and checksum validation.
+    // Once it starts hydration it disposes of the superseded Wasm engine.
+    releasePageMemoryForEngine();
+    await initializeWorker();
+    checkModelLoading();
+    loadingEngine = true;
+    await hydrateModel(files, selection);
+  } catch (error) {
+    const keptPrevious = error.previousEngineReady && previousReady && worker === previousWorker;
+    if (loadingEngine && !keptPrevious) {
+      retireWorker(error);
+      clearStage();
+      ui.dlStatus.textContent = error.name === "AbortError" ? "Local model loading stopped." : "Local model failed to load.";
+    } else {
+      ui.dlStatus.textContent = previousStatus;
+      ui.dlBar.style.width = previousWidth;
+      // A verification failure needs a corrected selection. Stop permits a retry
+      // with the same immutable snapshots, without disturbing a working engine.
+      if (!verified && error.name !== "AbortError") localCandidate = activeLocalModel;
+      if (!previousReady && !verified && error.name === "AbortError") ui.dlStatus.textContent = "Local verification stopped.";
+    }
+    if (error.name !== "AbortError") showError(error);
+    if (!engineReady || activeLocalModel) ui.loadModel.classList.remove("hidden");
+  } finally {
+    localVerification = null;
+    loadingLocal = modelLoading = false;
+    updateEngineControls();
+  }
+}
+
 async function loadFromStore() {
   if (engineOccupied()) return;
   modelLoading = true;
@@ -979,28 +1087,7 @@ async function loadFromStore() {
       ui.dlBar.style.width = `${((bytesDone / bytesTotal) * 100).toFixed(1)}%`;
       ui.dlStatus.textContent = `${phase} ${asset ?? ""}: ${gigabytes(bytesDone)} / ${gigabytes(bytesTotal)} GB`;
     });
-    ui.dlStatus.textContent = "Hydrating the engine (this takes a minute at wasm speed)…";
-    hydrateTotalBytes = (files.codec?.bytes ?? 0) + (files.fttsq?.bytes ?? 0);
-    const loaded = await call(
-      "load",
-      {
-        fttsq: files.fttsq,
-        codec: files.codec,
-        vocab: files.vocab,
-        merges: files.merges,
-        tokenizerConfig: files.tokenizerConfig,
-      },
-    );
-    checkModelLoading();
-    engineThreads = loaded?.threads ?? 1;
-    ui.dlBar.style.width = "100%";
-    ui.dlStatus.textContent =
-      (engineThreads > 1
-        ? `Model loaded - ${engineThreads} kernel threads.`
-        : "Model loaded (single thread).") +
-      (engineRoute ? ` int8 route: ${engineRoute}.` : "") +
-      " Ready to speak.";
-    engineReady = true;
+    await hydrateModel(files);
   } catch (error) {
     modelLoadingFailed(error, loadFromStore);
   } finally {
@@ -1397,6 +1484,21 @@ function drawWaveform(samples) {
 // consent panel (size, storage location, resumability, removal); the download starts from
 // explicit consent, and progress then reports rate and estimated time remaining from a
 // rolling throughput window.
+ui.chooseLocalModel.addEventListener("click", () => {
+  if (!engineOccupied()) ui.modelFolder.click();
+});
+ui.modelFolder.addEventListener("change", () => {
+  if (engineOccupied() || !ui.modelFolder.files?.length) return;
+  try {
+    return loadLocalModel(selectLocalModelFiles(ui.modelFolder.files));
+  } catch (error) {
+    showError(error);
+  } finally {
+    ui.modelFolder.value = "";
+  }
+});
+ui.retryLocalModel.addEventListener("click", () => loadLocalModel(localCandidate));
+
 ui.loadModel.addEventListener("click", () => {
   if (engineOccupied()) return;
   clearError();
@@ -1425,6 +1527,12 @@ async function downloadAndLoadModel() {
   updateEngineControls();
   releasePageMemoryForEngine();
   ui.consent.classList.add("hidden");
+  if (activeLocalModel) {
+    retireWorker(new DOMException("Switching to the standard model.", "AbortError"));
+    ui.loadModel.classList.add("hidden");
+    ui.loadModel.textContent = "Download & load model…";
+  }
+  localCandidate = null;
   const samples = [];
   const eta = (bytesDone, bytesTotal) => {
     const now = performance.now();
@@ -1445,28 +1553,7 @@ async function downloadAndLoadModel() {
       const tail = phase === "downloading" ? eta(bytesDone, bytesTotal) : "";
       ui.dlStatus.textContent = `${phase} ${asset ?? ""}: ${gigabytes(bytesDone)} / ${gigabytes(bytesTotal)} GB${tail}`;
     });
-    ui.dlStatus.textContent = "Hydrating the engine (this takes a minute at wasm speed)…";
-    hydrateTotalBytes = (files.codec?.bytes ?? 0) + (files.fttsq?.bytes ?? 0);
-    const loaded = await call(
-      "load",
-      {
-        fttsq: files.fttsq,
-        codec: files.codec,
-        vocab: files.vocab,
-        merges: files.merges,
-        tokenizerConfig: files.tokenizerConfig,
-      },
-    );
-    checkModelLoading();
-    engineThreads = loaded?.threads ?? 1;
-    ui.dlBar.style.width = "100%";
-    ui.dlStatus.textContent =
-      (engineThreads > 1
-        ? `Model loaded - ${engineThreads} kernel threads.`
-        : "Model loaded (single thread).") +
-      (engineRoute ? ` int8 route: ${engineRoute}.` : "") +
-      " Ready to speak.";
-    engineReady = true;
+    await hydrateModel(files);
   } catch (error) {
     modelLoadingFailed(error, downloadAndLoadModel);
   } finally {
@@ -1862,6 +1949,7 @@ function buildShareUrl() {
   }
   const params = new URLSearchParams();
   params.set("v", "1");
+  if (activeLocalModel) params.set("model", "local");
   const scriptMode = ui.readSections.checked && ui.readingFormat.value === "jsonl";
   const { matches } = scriptMode
     ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value)
@@ -1924,7 +2012,9 @@ function applySharedFragment() {
       ui.voice.value = params.get("voice");
     }
     updateVoiceCharacter();
-    ui.synthStatus.textContent = "loaded a shared utterance. Load the model, then Synthesize.";
+    ui.synthStatus.textContent = params.get("model") === "local"
+      ? "Shared utterance loaded. Choose the same local model folder to reproduce this reading."
+      : "loaded a shared utterance. Load the model, then Synthesize.";
   } catch (error) {
     showError(`Cannot load the shared utterance: ${error.message}`);
   }
@@ -1935,13 +2025,14 @@ ui.clearCache.addEventListener("click", async () => {
   clearError();
   cacheClearing = true;
   resumeModelLoad = null;
-  ui.loadModel.textContent = "Download & load model…";
-  // Even a partially failed deletion may have removed cold embedding rows.
-  retireWorker(new DOMException("Model cache is being cleared.", "AbortError"));
+  ui.loadModel.textContent = activeLocalModel ? "Use standard model…" : "Download & load model…";
+  // A local worker reads File snapshots, so clearing OPFS cannot remove its cold rows.
+  const keepLocal = Boolean(activeLocalModel);
+  if (!keepLocal) retireWorker(new DOMException("Model cache is being cleared.", "AbortError"));
   try {
     await clearCache();
-    ui.dlStatus.textContent = "Model cache cleared.";
-    ui.dlBar.style.width = "0%";
+    ui.dlStatus.textContent = keepLocal ? "Standard model cache cleared. Local model ready to speak." : "Model cache cleared.";
+    if (!keepLocal) ui.dlBar.style.width = "0%";
   } catch (error) {
     showError(error);
   } finally {

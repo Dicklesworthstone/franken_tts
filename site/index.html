@@ -289,7 +289,7 @@
           <div>
             <div class="pg-label mb-3">01 · The Specimen (model)</div>
             <p class="pg-note mb-3">
-              First use downloads the quantized model (<strong>≈1.77 GB</strong>) into this
+              The standard model downloads once (<strong>≈1.77 GB</strong>) into this
               browser's private storage: verified against pinned SHA-256 digests, resumable,
               cached until you clear it. After that, the page loads it straight from storage.
             </p>
@@ -321,9 +321,14 @@
             ></div>
             <div class="flex flex-wrap gap-2">
               <button id="load-model" class="pg-btn primary">Download &amp; load model…</button>
+              <input id="model-folder" type="file" webkitdirectory multiple hidden />
+              <button id="choose-local-model" class="pg-btn" aria-describedby="local-folder-note">Open local model folder…</button>
+              <button id="retry-local-model" class="pg-btn hidden">Retry local model</button>
               <button id="cancel-model-load" class="pg-btn danger hidden">Cancel download / load</button>
               <button id="clear-cache" class="pg-btn danger" title="Remove the downloaded model from this browser's storage">Clear model cache</button>
             </div>
+            <p id="local-folder-note" class="pg-note mt-2">For a CLI model, choose a folder containing one .fttsq artifact, vocab.json, merges.txt, tokenizer_config.json and speech_tokenizer/model.safetensors (or speech_tokenizer_model.safetensors). BF16 and Q8 text embeddings are supported. Local files stay on your device for this session.</p>
+            <p id="local-model-status" class="pg-status mt-2" role="status"></p>
           </div>
 
           <div>

@@ -455,6 +455,7 @@ function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
     "speak", "resumeReading", "playWhileGenerating", "record", "cloneRecording", "importVoice", "loadModel", "cancelModelLoad", "clearCache", "consentYes",
     "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent", "consentNo",
+    "chooseLocalModel", "modelFolder", "retryLocalModel", "localModelStatus",
     "voice", "saveVoice", "savedVoices", "renameSavedVoice", "deleteSavedVoice",
   ].map((key) => [key, element()]));
   const errors = [];
@@ -648,8 +649,8 @@ test("a worker watchdog invalidates readiness and late replies cannot revive rec
   assert.equal(f.ui.speak.disabled, false);
 });
 
-function modelLoadingFixture() {
-  const f = appFixture();
+function modelLoadingFixture({ selectLocalModelFiles, readLocalModel, clearCache = async () => {} } = {}) {
+  const f = appFixture(clearCache);
   const timers = new Map(), workers = [];
   let nextTimer = 0;
   class TestWorker {
@@ -660,9 +661,9 @@ function modelLoadingFixture() {
     terminate() { this.terminated = true; }
     reply(message, payload = {}) { this.onmessage({ data: { ...message, ok: true, ...payload } }); }
   }
-  const api = new Function("ui", "Worker", "setTimeout", "clearTimeout", "showError", "createVoiceLibrary",
+  const api = new Function("ui", "Worker", "setTimeout", "clearTimeout", "showError", "createVoiceLibrary", "selectLocalModelFiles", "readLocalModel", "clearCache",
     [
-      "let clonedVector = null, engineRoute = '', engineThreads = 1, hydrateTotalBytes = 0;",
+      "let clonedVector = null, clonedPreview = null, engineRoute = '', engineThreads = 1, hydrateTotalBytes = 0;",
       "const location = {search: ''};",
       "const recordStage = () => {}, clearStage = () => {}, updateLanguageChoices = () => {};",
       "const clearError = () => {}, releasePageMemoryForEngine = () => {}, gigabytes = (n) => String(n);",
@@ -672,11 +673,12 @@ function modelLoadingFixture() {
       appSection("function retireWorker(", "function stopSynthesis("),
       appSection("function stopModelLoading(", "function showError("),
       appSection("async function getModelFiles(", "function updateVoiceCharacter("),
-      appSection('ui.loadModel.addEventListener("click"', 'ui.speak.addEventListener("click"'),
-      "return { autoLoad: loadFromStore, pending, ready: () => engineReady };",
+      clearSource,
+      appSection('ui.chooseLocalModel.addEventListener("click"', 'ui.speak.addEventListener("click"'),
+      "return { autoLoad: loadFromStore, pending, ready: () => engineReady, active: () => activeLocalModel, checkpoint: () => unfinishedReading, saveCheckpoint: value => { unfinishedReading = value; } };",
     ].join("\n"),
   )(f.ui, TestWorker, (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
-    (id) => timers.delete(id), (error) => f.errors.push(error), createVoiceLibrary);
+    (id) => timers.delete(id), (error) => f.errors.push(error), createVoiceLibrary, selectLocalModelFiles, readLocalModel, clearCache);
   return { ...f, ...api, workers, timers };
 }
 
@@ -862,4 +864,96 @@ test("the selected voice keeps nonfatal enrollment warnings visible", () => {
   assert.match(ui.recordStatus.textContent, /clipped/);
   events.onComplete({ vector }, "Local voice");
   assert.equal(ui.recordStatus.textContent.includes("clipped"), false, "a clean clone clears the old warning");
+});
+
+test("local folder opens directly, preserves the cache and reloads its original snapshots after a worker failure", async () => {
+  const selection = { name: "my-q8.fttsq" };
+  const model = new File(["model"], selection.name);
+  const codec = new File(["codec"], "model.safetensors");
+  const files = { ...modelFiles, fttsq: { asset: "local-model.fttsq", bytes: model.size, file: model },
+    codec: { asset: "local-codec.safetensors", bytes: codec.size, file: codec } };
+  let reads = 0, clears = 0;
+  const f = modelLoadingFixture({ selectLocalModelFiles: listing => {
+    assert.equal(listing[0], model); return selection;
+  }, readLocalModel: async (chosen, signal, progress) => {
+    assert.equal(chosen, selection); assert.ok(!signal.aborted); reads++;
+    progress({ asset: codec.name, bytesTotal: 10, bytesDone: 5 });
+    return files;
+  }, clearCache: async () => { clears++; } });
+  Object.assign(f.ui.modelFolder, { files: [model], value: "/picked" });
+  const first = f.ui.modelFolder.change();
+  await messageTurn();
+  const w = f.workers[0];
+  w.reply(w.messages[0]);
+  await messageTurn();
+  assert.deepEqual(w.messages.map(m => m.type), ["init", "load"]);
+  assert.equal(w.messages[1].fttsq.file, model);
+  assert.equal(w.messages[1].codec.file, codec);
+  assert.equal(f.ui.modelFolder.value, "");
+  w.reply(w.messages[1], { threads: 3 });
+  await first;
+  assert.equal(f.ready(), true);
+  assert.match(f.ui.localModelStatus.textContent, /my-q8\.fttsq/);
+  assert.match(f.ui.dlStatus.textContent, /3 kernel threads/);
+  await f.ui.clearCache.click();
+  assert.equal(clears, 1);
+  assert.equal(w.terminated, false);
+  assert.equal(f.ready(), true);
+  w.onerror({ message: "lost local engine" });
+  assert.equal(f.ready(), false);
+  assert.equal(f.ui.retryLocalModel.classList.contains("hidden"), false);
+  const retry = f.ui.retryLocalModel.click(); await messageTurn();
+  const next = f.workers[1]; next.reply(next.messages[0]); await messageTurn();
+  assert.equal(next.messages[1].fttsq.file, model);
+  next.reply(next.messages[1]); await retry;
+  assert.equal(f.ready(), true);
+  assert.equal(reads, 2);
+});
+
+test("an invalid, stopped or worker-refused local switch preserves the current engine and its partial reading", async () => {
+  const one = { name: "first.fttsq" }, two = { name: "next.fttsq" };
+  let read = async () => modelFiles;
+  const f = modelLoadingFixture({
+    selectLocalModelFiles: listing => listing[0],
+    readLocalModel: (...args) => read(...args),
+  });
+  function pick(candidate) { f.ui.modelFolder.files = [candidate]; return f.ui.modelFolder.change(); }
+  const first = pick(one); await messageTurn();
+  const w = f.workers[0]; w.reply(w.messages[0]); await messageTurn();
+  w.reply(w.messages[1]); await first;
+  const checkpoint = { from: { sections: 1 } };
+  f.saveCheckpoint(checkpoint);
+  read = async () => { throw new Error("SHA-256 mismatch"); };
+  await pick(two);
+  assert.equal(f.active(), one);
+  assert.equal(f.checkpoint(), checkpoint);
+  assert.equal(w.messages.length, 2);
+  read = async (_choice, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  const stopped = pick(two);
+  f.ui.cancelModelLoad.click(); await stopped;
+  assert.equal(f.ready(), true);
+  assert.equal(w.terminated, false);
+  assert.equal(f.active(), one);
+  assert.equal(w.messages.length, 2);
+  read = async () => modelFiles;
+  const invalid = f.ui.retryLocalModel.click(); await messageTurn();
+  const request = w.messages.at(-1);
+  w.reply(request, { ok: false, previousEngineReady: true, error: "invalid cold section" });
+  await invalid;
+  assert.equal(f.active(), one);
+  assert.equal(f.ready(), true);
+  assert.equal(f.checkpoint(), checkpoint);
+  const cancelled = f.ui.retryLocalModel.click(); await messageTurn();
+  const verifying = w.messages.at(-1); f.ui.cancelModelLoad.click();
+  w.reply(verifying, { ok: false, cancelled: true, previousEngineReady: true });
+  await cancelled;
+  assert.equal(f.active(), one);
+  const succeeds = f.ui.retryLocalModel.click(); await messageTurn(); w.reply(w.messages.at(-1)); await succeeds;
+  assert.equal(f.active(), two);
+  assert.equal(f.checkpoint(), null, "a reading cannot splice PCM from another model");
+  const failsAfterDrop = pick(one); await messageTurn();
+  w.reply(w.messages.at(-1), { ok: false, error: "hydration failed" }); await failsAfterDrop;
+  assert.equal(f.active(), null);
+  assert.equal(f.ready(), false);
+  assert.equal(w.terminated, true);
 });
