@@ -4,7 +4,9 @@
 //! borrowing the already-loaded [`CodecCheckpoint`]. Select [`CodecConditioning`]
 //! explicitly: an ICL generator and decoder must use the same reference codes.
 //! The adapter primes the causal decoder, discards only the reference waveform,
-//! and emits generated audio unchanged. It does not trim or resample streaming PCM.
+//! and emits generated audio unchanged. All generated packet sizes poll the caller’s
+//! checkpoint between codec transformer layers and waveform stages. A stopped packet
+//! publishes no PCM and must begin a fresh utterance before decoding resumes.
 //! Packet conversion scratch is reported to core admission. Loaded weights,
 //! persistent convolution state, and temporary model activations still require
 //! the caller's configured/measured memory policy; this is not an RSS guarantee.
@@ -131,16 +133,8 @@ impl<'a> QwenStreamingDecoder<'a> {
             .as_mut()
             .ok_or_else(|| codec_error("codec decoding requires a successfully begun utterance"))?;
         copy_codes(codes, &mut self.codes)?;
-        if frames <= 4 {
-            // Preserve the original fast path for the standard 1/2/4 frame schedules.
-            self.codec
-                .stream_push(state, &self.codes, frames, output)
-                .map_err(|error| codec_error(error.to_string()))?;
-            checkpoint()
-        } else {
-            self.codec
-                .stream_push_with_checkpoint(state, &self.codes, frames, output, checkpoint)
-        }
+        self.codec
+            .stream_push_with_checkpoint(state, &self.codes, frames, output, checkpoint)
     }
 }
 
@@ -472,4 +466,40 @@ mod tests {
             codes.iter().map(|&code| code as i32).collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    #[ignore = "requires the real codec; set FTTS_MODEL_DIR"]
+    fn default_packet_schedules_interrupt_before_pcm_and_restart_fresh() {
+        let model = std::env::var_os("FTTS_MODEL_DIR").expect("set FTTS_MODEL_DIR for this test");
+        let path = std::path::Path::new(&model).join("speech_tokenizer/model.safetensors");
+        let codec = CodecCheckpoint::load(&path).unwrap();
+        let mut decoder = QwenStreamingDecoder::new(&codec, CodecConditioning::XVector).unwrap();
+        for frames in [1, 2, 4] {
+            let codes = vec![0; frames * CODEC_GROUPS];
+            let mut pcm = vec![0.5];
+            decoder.begin_utterance(&|| Ok(())).unwrap();
+            let checks = std::cell::Cell::new(0);
+            let stopped = decoder.decode_packet(&codes, frames, &mut pcm, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 3 {
+                    Err(EngineError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(stopped, Err(EngineError::Cancelled)));
+            assert_eq!(checks.get(), 3);
+            assert!(pcm.is_empty());
+            assert!(decoder.decode_packet(&codes, frames, &mut pcm, &|| Ok(())).is_err());
+
+            let mut expected = Vec::new();
+            codec.stream_push(&mut codec.stream_state(), &vec![0; codes.len()], frames, &mut expected).unwrap();
+            decoder.begin_utterance(&|| Ok(())).unwrap();
+            decoder.decode_packet(&codes, frames, &mut pcm, &|| Ok(())).unwrap();
+            assert_eq!(pcm.len(), expected.len());
+            assert!(pcm.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+            decoder.end_utterance();
+        }
+    }
+
 }

@@ -4186,7 +4186,7 @@ fn prime_icl_codec_state(
     cancellation: &CancellationToken,
 ) -> Result<(), FttsError> {
     cancellation.checkpoint().map_err(engine_error)?;
-    let cache = icl_codec_cache_path(codec, codes)?;
+    let cache = icl_codec_cache_path(codec, codes, cancellation)?;
     cancellation.checkpoint().map_err(engine_error)?;
     if let Some((path, key)) = &cache
         && restore_icl_codec_state(path, key, state)
@@ -4234,6 +4234,7 @@ pub(crate) fn icl_voice_cache_dir() -> Option<PathBuf> {
 fn icl_codec_cache_path(
     codec: &CodecCheckpoint,
     codes: &[i32],
+    cancellation: &CancellationToken,
 ) -> Result<Option<(PathBuf, ftts_artifacts::voice::FtVoiceCacheKey)>, FttsError> {
     use ftts_artifacts::sha256::{digest, hex_digest};
     let Some(cache_dir) = icl_voice_cache_dir() else {
@@ -4243,13 +4244,14 @@ fn icl_codec_cache_path(
     let mut probe = codec.stream_state();
     let mut pcm = Vec::new();
     codec
-        .stream_push(
+        .stream_push_with_checkpoint(
             &mut probe,
             &[0; ftts_model_qwen::codec::CODEC_GROUPS],
             1,
             &mut pcm,
+            &|| cancellation.checkpoint(),
         )
-        .map_err(checkpoint_error)?;
+        .map_err(engine_error)?;
     let pcm_bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
     let code_bytes: Vec<u8> = codes.iter().flat_map(|c| c.to_le_bytes()).collect();
     let codes_sha256 = hex_digest(&digest(&code_bytes));

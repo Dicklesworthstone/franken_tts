@@ -854,10 +854,10 @@ fn forward_codec_pre_transformer_checked<E>(
         &mut hidden,
     );
     for frame in 0..frames {
-        checkpoint()?;
         let state = &mut hidden
             [frame * config.transformer_hidden_dim..(frame + 1) * config.transformer_hidden_dim];
         for (layer, cache) in weights.layers.iter().copied().zip(caches.iter_mut()) {
+            checkpoint()?;
             forward_codec_transformer_step(config, layer, start_position + frame, state, cache);
         }
     }
@@ -4082,6 +4082,42 @@ mod tests {
         assert_eq!(packeted, whole_sequence);
     }
 
+    #[test]
+    fn a_single_codec_frame_can_stop_between_transformer_layers() {
+        let config = small_config();
+        let identity = [1.0, 0.0, 0.0, 1.0];
+        let layer = CodecTransformerLayerWeights {
+            input_layernorm: &[1.0; 2],
+            q_proj: &identity,
+            k_proj: &identity,
+            v_proj: &identity,
+            o_proj: &identity,
+            self_attn_layer_scale: &[0.1; 2],
+            post_attention_layernorm: &[1.0; 2],
+            gate_proj: &identity,
+            up_proj: &identity,
+            down_proj: &identity,
+            mlp_layer_scale: &[0.1; 2],
+        };
+        let layers = [layer; 2];
+        let weights = CodecPreTransformerWeights {
+            input_proj: &identity, input_proj_bias: &[0.0; 2], layers: &layers,
+            final_norm: &[1.0; 2], output_proj: &identity, output_proj_bias: &[0.0; 2],
+        };
+        let mut caches = [CodecKvCache::new(config), CodecKvCache::new(config)];
+        let mut checks = 0;
+        let interrupted = forward_codec_pre_transformer_checked(
+            config, &weights, 0, &[1.0, -2.0], 1, &mut caches, &mut [0.0; 2],
+            &mut || {
+                checks += 1;
+                if checks == 2 { Err(ftts_core::EngineError::Cancelled) } else { Ok(()) }
+            },
+        );
+        assert!(matches!(interrupted, Err(ftts_core::EngineError::Cancelled)));
+        assert_eq!(caches[0].len(), 1);
+        assert_eq!(caches[1].len(), 0);
+    }
+
     fn with_small_decoder(
         run: impl FnOnce(CodecConfig, SplitResidualVectorQuantizer<'_>, CodecDecoderWeights<'_>),
     ) {
@@ -4897,9 +4933,14 @@ mod tests {
 
     #[test]
     fn a_checked_packet_preserves_samples_and_cache_and_discards_interrupted_audio() {
+        for frames in [1, 2, 4, 8] {
+            check_packet_cancellation(frames);
+        }
+    }
+
+    fn check_packet_cancellation(frames: usize) {
         with_small_decoder(|config, quantizer, weights| {
             let weights = &weights;
-            let frames = 8;
             let codes: Vec<_> = (0..frames * config.groups)
                 .map(|index| (index % 2) as i32)
                 .collect();
@@ -4930,7 +4971,7 @@ mod tests {
             assert!(checks > frames);
 
             let empty = CodecStreamingState::new(config, weights).save();
-            for stop in [0, 3, frames, checks - 2, checks - 1] {
+            for stop in [0, 3, checks / 2, checks - 2, checks - 1] {
                 // Exercise cancellation with a previously primed state and a dirty output buffer.
                 state
                     .push(quantizer, weights, &codes, frames, &mut observed)
