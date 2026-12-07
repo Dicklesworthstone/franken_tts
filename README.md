@@ -74,7 +74,8 @@ One command turns a sentence into a share-ready 1080p video — the FrankenTTS a
 
 ```bash
 ftts make-video "FrankenTTS renders its own share videos now." demo.mp4 --voice aria
-ftts make-video --audio existing.wav --label "My Voice" clip.mp4   # render audio you already have
+ftts make-video --audio existing.wav --label "My Voice" -o clip.mp4
+ftts make-video --document --file chapter.txt --voice aria -o chapter.mp4
 ```
 
 Every frame is drawn by memory-safe Rust inside the binary — the embedded illustration (QOI), the waveform, and the text (IBM Plex via `fmd-font`, rasterized in-process). Only the final H.264+AAC encode uses a system encoder, under the same contract as `.m4a` output: `.mp4` needs `ffmpeg`, while a `.y4m` output path renders natively with a `.wav` beside it and needs no encoder at all. Custom voices work exactly as in `say`, so a clip of your own cloned voice carries the project's look when you share it.

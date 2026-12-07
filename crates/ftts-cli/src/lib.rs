@@ -611,6 +611,14 @@ struct SayArgs {
 
 #[derive(Debug, clap::Args)]
 struct MakeVideoArgs {
+    /// Synthesize a long document as bounded passages through one loaded model.
+    #[arg(long, conflicts_with = "audio")]
+    document: bool,
+
+    /// Maximum Unicode characters in each document passage (default 500).
+    #[arg(long = "chunk-chars", value_name = "COUNT", requires = "document", value_parser = clap::value_parser!(u32).range(32..=4000))]
+    chunk_characters: Option<u32>,
+
     /// Target speech language, as a supported language name, ISO code, or auto.
     #[arg(long, value_name = "LANGUAGE", default_value = "english")]
     language: SynthesisLanguage,
@@ -2673,8 +2681,8 @@ fn run_make_video(
     };
     if let Some(staging_path) = &staging {
         let say_args = SayArgs {
-            document: false,
-            chunk_characters: None,
+            document: args.document,
+            chunk_characters: args.chunk_characters,
             language: args.language,
             pronounce: args.pronounce.clone(),
             text_locale: args.text_locale.clone(),
@@ -6647,6 +6655,41 @@ mod tests {
             args.input_format,
             telephony::TelephonyInputFormat::Pcm
         ));
+    }
+
+    #[test]
+    fn document_video_uses_the_document_synthesis_path() {
+        for invalid in [
+            vec!["--chunk-chars", "64"],
+            vec!["--document", "--chunk-chars", "31"],
+            vec!["--document", "--chunk-chars", "4001"],
+            vec!["--document", "--audio", "existing.wav"],
+        ] {
+            assert!(Cli::try_parse_from(
+                ["ftts", "make-video", "-o", "clip.y4m"].into_iter().chain(invalid)
+            ).is_err());
+        }
+
+        let cli = Cli::parse_from([
+            "ftts", "make-video", "--document", "--chunk-chars", "32",
+            "--file", "-", "--label", "Narrator", "-o", "clip.y4m",
+            "--model", "__ftts_missing_document_video_test_model__",
+        ]);
+        let Command::MakeVideo(args) = &cli.command else { panic!("video args") };
+        assert_eq!(args.chunk_characters, Some(32));
+        let mut events = Vec::new();
+        let mut errors = Vec::new();
+        let text = b"A first passage from the script. Another passage follows the first.";
+        let result = run_make_video(
+            &cli, args, &Environment::default(), &mut Cursor::new(text), &mut events,
+            &mut errors, IoCapabilities::default(),
+        );
+        // Fail at the explicit missing model, after preparing the supplied document.
+        assert!(matches!(result, Err(FttsError::ModelNotFound(_))));
+        let events: Vec<Value> = serde_json::Deserializer::from_slice(&events)
+            .into_iter::<Value>().collect::<Result<_, _>>().unwrap();
+        assert!(events.iter().any(|event| event["name"] == "document_prepare"));
+        assert!(!events.iter().any(|event| event["name"] == "video_render"));
     }
 
     #[test]
