@@ -890,3 +890,49 @@ test("resume reuses the original synthesis settings, survives a failed retry and
   assert.deepEqual(published[1], [0.25, 0.5]);
   assert.deepEqual(requests, ["One.", "Two.", "Two.", "Two."].map(s => [s, "japanese", 23, "matt"]));
 });
+
+test("the page rejects non-finite worker audio before acknowledging, accumulating or publishing it", async () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf("function checkedWorkerSamples(");
+  const end = app.indexOf("// ── crash breadcrumbs", start);
+  const replyStart = app.indexOf("function handleWorkerMessage(");
+  const replyEnd = app.indexOf("function retireWorker(", replyStart);
+  assert.ok(start >= 0 && end > start && replyEnd > replyStart);
+  const fixture = new Function("pending", "worker", "SPEECH_SAMPLE_LIMIT", "clearStage",
+    app.slice(start, end) + app.slice(replyStart, replyEnd) +
+    "\nreturn { chunk: receiveSynthesisChunk, reply: (data) => handleWorkerMessage({data}) };");
+  for (const invalid of [NaN, Infinity, -Infinity]) {
+    for (const streaming of [false, true]) {
+      const events = [];
+      const messages = [];
+      const entry = { streaming, chunks: [], sampleCount: 0, packetCount: 0,
+        resolve: () => assert.fail("invalid audio published"), reject: error => events.push(error) };
+      const pending = new Map([["synthesize:9", entry]]);
+      const { chunk, reply } = fixture(pending, { postMessage: (msg) => messages.push(msg) }, 8, noop);
+      if (streaming) {
+        await chunk({ requestId: 9, packetIndex: 0, ...packet(0.25, -0.25) });
+        await chunk({ requestId: 9, packetIndex: 1, ...packet(0.5, invalid) });
+        assert.deepEqual(messages.map(msg => msg.ok), [true, false]);
+        assert.deepEqual(entry.chunks.map(samples => [...samples]), [[0.25, -0.25]]);
+        assert.equal(entry.sampleCount, 2);
+        assert.equal(entry.packetCount, 1);
+      }
+      reply({ ok: true, type: "synthesize", requestId: 9, ...packet(0.25, invalid) });
+      assert.equal(events.length, 1);
+      assert.match(events[0].message, streaming ? /non-finite.*sample 3/ : /non-finite.*sample 1/);
+      assert.equal(pending.size, 0);
+    }
+  }
+});
+
+test("buffered synthesis applies the same format and duration limits before making a recording", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const checked = new Function("SPEECH_SAMPLE_LIMIT",
+    app.slice(app.indexOf("function checkedWorkerSamples("), app.indexOf("async function receiveSynthesisChunk(")) +
+    "\nreturn checkedWorkerSamples;")(2);
+  assert.throws(() => checked({ ...packet(1), sampleRate: 8000 }, 0), /invalid speech audio/);
+  assert.throws(() => checked({ pcm: new ArrayBuffer(3), sampleRate: 24000 }, 0), /invalid speech audio/);
+  assert.throws(() => checked(packet(), 0), /invalid speech audio/);
+  assert.throws(() => checked(packet(1, 2, 3), 0), /five minutes/);
+  assert.deepEqual([...checked(packet(-0.25, 0.25), 0)], [-0.25, 0.25]);
+});

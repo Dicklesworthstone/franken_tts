@@ -586,12 +586,15 @@ test("a worker watchdog invalidates readiness and late replies cannot revive rec
     constructor() { workers.push(this); }
     postMessage(message) { this.messages.push(message); }
     terminate() { this.terminated = true; }
-    reply(message) { this.onmessage({ data: { ...message, ok: true } }); }
+    reply(message) {
+      const audio = message.type === "synthesize" ? { pcm: Float32Array.of(0.25).buffer, sampleRate: 24000 } : {};
+      this.onmessage({ data: { ...message, ...audio, ok: true } });
+    }
   }
   const api = new Function("ui", "Worker", "setTimeout", "clearTimeout",
     "recordStage", "clearStage", "updateLanguageChoices", "showError", "createVoiceLibrary",
     [
-      "let clonedVector = null;",
+      "let clonedVector = null; const SPEECH_SAMPLE_LIMIT = 24_000 * 60 * 5;",
       controlsSource,
       appSection("let worker = null;", "// ── crash breadcrumbs"),
       appSection("function handleWorkerMessage(", "// A worker that dies"),

@@ -184,6 +184,24 @@ function call(type, payload = {}, transfer = [], onProgress) {
   });
 }
 
+// Used by streaming packets and by the single buffered reply from older engines.
+// A preview may have no progress consumer, so validate before acknowledging,
+// accumulating, or resolving any caller's audio.
+function checkedWorkerSamples(data, received) {
+  if (!(data.pcm instanceof ArrayBuffer) || data.pcm.byteLength % 4 ||
+      data.sampleRate !== 24000 || data.pcm.byteLength === 0) {
+    throw new Error("The engine returned invalid speech audio.");
+  }
+  const samples = new Float32Array(data.pcm);
+  if (samples.length > SPEECH_SAMPLE_LIMIT - received) {
+    throw new Error("Recording exceeds five minutes. Read a shorter passage.");
+  }
+  for (let i = 0; i < samples.length; i++) {
+    if (!Number.isFinite(samples[i])) throw new Error(`The engine returned non-finite speech audio at sample ${received + i}.`);
+  }
+  return samples;
+}
+
 async function receiveSynthesisChunk(data) {
   const entry = pending.get(`synthesize:${data.requestId}`);
   if (!entry?.streaming) return;
@@ -194,14 +212,7 @@ async function receiveSynthesisChunk(data) {
     if (entry.processing || data.packetIndex !== entry.packetCount) {
       throw new Error("Speech packets arrived out of order.");
     }
-    if (!(data.pcm instanceof ArrayBuffer) || data.pcm.byteLength % 4 ||
-        data.sampleRate !== 24000 || data.pcm.byteLength === 0) {
-      throw new Error("The engine returned invalid speech audio.");
-    }
-    const samples = new Float32Array(data.pcm);
-    if (samples.length > SPEECH_SAMPLE_LIMIT - entry.sampleCount) {
-      throw new Error("Recording exceeds five minutes. Read a shorter passage.");
-    }
+    const samples = checkedWorkerSamples(data, entry.sampleCount);
     entry.processing = true;
     entry.sampleCount += samples.length;
     entry.packetCount++;
@@ -373,6 +384,8 @@ function handleWorkerMessage({ data }) {
           throw new Error("The speech stream ended without a complete recording.");
         }
         if (entry.chunks) data.pcm = joinSpeech(entry.chunks, entry.sampleCount);
+      } else if (data.type === "synthesize") {
+        checkedWorkerSamples(data, 0);
       }
       entry.resolve(data);
     } catch (error) { entry.reject(error); }
