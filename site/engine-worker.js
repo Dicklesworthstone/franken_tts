@@ -286,6 +286,43 @@ function modelRange(offset, length, limit, name) {
   }
 }
 
+// A selected File is a snapshot for the lifetime of this engine. Expose only the
+// chosen entries to the same bounded readers that operate on OPFS handles.
+function selectedModelFiles(...entries) {
+  if (!entries.some(entry => entry?.file !== undefined)) return null;
+  const files = new Map();
+  for (const entry of entries) {
+    if (typeof entry?.asset !== "string" || !entry.asset || files.has(entry.asset) ||
+        typeof entry.file?.slice !== "function" || !Number.isSafeInteger(entry.file.size) ||
+        entry.file.size <= 0 || entry.file.size !== entry.bytes) {
+      throw new Error("Local model files must be distinct, complete file snapshots with their declared sizes.");
+    }
+    files.set(entry.asset, entry.file);
+  }
+  return {
+    getFileHandle(name) {
+      const file = files.get(name);
+      if (!file) throw new Error("Missing selected model file: " + name);
+      return { getFile: () => file };
+    },
+  };
+}
+
+async function verifySelectedCold(file, sections, signal) {
+  const { digestBlob } = await import("./sha256.js?v=@SITEV@");
+  for (const section of sections) {
+    await modelLoadCheckpoint(signal);
+    if (!/^[0-9a-fA-F]{64}$/.test(section.sha256 ?? "")) {
+      throw new Error("Missing or invalid SHA-256 for cold section " + section.name);
+    }
+    const bytes = file.slice(section.offset, section.offset + section.length);
+    const actual = await digestBlob(bytes, INGEST_SLICE, () => modelLoadCheckpoint(signal));
+    if (actual !== section.sha256.toLowerCase()) {
+      throw new Error("Cold section digest mismatch: " + section.name);
+    }
+  }
+}
+
 async function openModelFile(root, asset) {
   const handle = await root.getFileHandle(asset);
   const sync = handle.createSyncAccessHandle ? await handle.createSyncAccessHandle() : null;
@@ -407,8 +444,9 @@ async function planCodecDecoderOnly(root, asset) {
 
 /// The cold embedding remains in OPFS; only the hot prefix enters Wasm.
 let coldLayout = null;
+let localColdRoot = null;
 
-async function readColdLayout(root, asset) {
+async function readColdLayout(root, asset, verifyCold) {
   const file = await openModelFile(root, asset);
   try {
     const head = await file.read(0, 20);
@@ -451,6 +489,7 @@ async function readColdLayout(root, asset) {
     const cold = sorted.filter((section) => section.access_class === "COLD_TEXT_EMBEDDING");
     if (cold.length === 0) throw new Error("artifact declares no COLD_TEXT_EMBEDDING section");
     const hotBytes = cold[0].offset;
+    if (hotBytes > 0x7fff_ffff) throw new Error("Hot prefix exceeds the Wasm32 byte-vector limit");
     if (sorted.some((section) => section.access_class !== "COLD_TEXT_EMBEDDING" &&
         (section.offset >= hotBytes || section.offset + section.length > hotBytes))) {
       throw new Error("a retained section sits after the cold prefix boundary; cannot elide");
@@ -501,6 +540,7 @@ async function readColdLayout(root, asset) {
       }
       scaleBase = owner.offset + scale.offset;
     }
+    if (verifyCold) await verifyCold(cold);
     return {
       hotBytes,
       rowBase: owner.offset + tensor.offset,
@@ -716,6 +756,7 @@ async function handleMessage({ data }) {
   // actually received and in what order — the fact that no amount of reasoning could supply.
   stage(`msg:${data.type}`);
   let importedVoice = null;
+  let replacingEngine = false;
   const modelController = modelRequestTypes.has(data.type)
     ? (modelRequests.get(data.requestId) ?? new AbortController()) : null;
   if (modelController) modelRequests.set(data.requestId, modelController);
@@ -804,8 +845,20 @@ async function handleMessage({ data }) {
         break;
       }
       case "load": {
-        await withModelCacheLock(async () => {
+        const selected = selectedModelFiles(data.fttsq, data.codec);
+        // Local snapshots never compete with another tab's cache repair or download.
+        const withSource = selected ? operation => operation() : withModelCacheLock;
+        await withSource(async () => {
           await modelLoadCheckpoint(modelSignal);
+          // Check a local selection while the old engine can still serve requests.
+          // The old and new Wasm model allocations must never overlap.
+          const selectedLayout = selected && await readColdLayout(selected, data.fttsq.asset, sections => {
+            stage("verify-local-cold");
+            return verifySelectedCold(data.fttsq.file, sections, modelSignal);
+          });
+          const selectedCodec = selected && await planCodecDecoderOnly(selected, data.codec.asset);
+          await modelLoadCheckpoint(modelSignal);
+          replacingEngine = true;
           // A superseded engine's wasm-side buffers (~2 GB) must not wait for the
           // FinalizationRegistry: a second load alongside the orphan doubles peak memory,
           // which is exactly the reclaim threshold on iOS.
@@ -822,7 +875,9 @@ async function handleMessage({ data }) {
           // never materialized as JS ArrayBuffers: doing that put a 1.3 GB artifact in memory twice
           // (once for JS, once for wasm-bindgen's copy) and is what reclaimed the tab on iOS.
           // The engine still re-verifies the artifact's own digests in wasm before reading a tensor.
-          const root = await navigator.storage.getDirectory();
+          localColdRoot = null;
+          coldLayout = null;
+          const root = selected ?? await navigator.storage.getDirectory();
 
           // CODEC FIRST, and hydrated before the artifact is even reserved.
           //
@@ -837,7 +892,7 @@ async function handleMessage({ data }) {
           // staging buffers, and leaving it to the FinalizationRegistry means the retry the
           // error message invites allocates a second 2 GB alongside the orphan → tab death.
           // (`from_staging` consumes the handle on success, making the later free a no-op.)
-          const codecPlan = await planCodecDecoderOnly(root, data.codec.asset);
+          const codecPlan = selectedCodec ?? await planCodecDecoderOnly(root, data.codec.asset);
           await modelLoadCheckpoint(modelSignal);
           const staging = new ModelStaging();
           loadStaging = staging;
@@ -984,7 +1039,7 @@ async function handleMessage({ data }) {
           // Both of these run on EVERY browser rather than only the small ones. A path that runs
           // exclusively on phones is a path nothing tests, and this session already paid for that
           // lesson when a Chromium-only harness hid a WebKit-only failure (NE-007).
-          coldLayout = await readColdLayout(root, data.fttsq.asset);
+          coldLayout = selectedLayout ?? await readColdLayout(root, data.fttsq.asset);
           await modelLoadCheckpoint(modelSignal);
           stage("reserve-artifact", `${(coldLayout.hotBytes / 1e9).toFixed(2)} GB hot prefix`);
           // The full length rides along with the prefix length: the directory's declared ranges are
@@ -1023,6 +1078,8 @@ async function handleMessage({ data }) {
             data.merges,
             data.tokenizerConfig,
           );
+          // Keep only the artifact snapshot needed for subsequent token rows.
+          localColdRoot = selected && selectedModelFiles(data.fttsq);
           loadStaging = null; // consumed by from_staging
         }, modelSignal);
         await modelLoadCheckpoint(modelSignal);
@@ -1084,11 +1141,11 @@ async function handleMessage({ data }) {
         // Release the cache lock as soon as the selected rows are copied.
         // CPU synthesis owns no OPFS handles and must not block another tab's
         // download, hydration, or explicit cache removal.
-        const rows = await withModelCacheLock(async () => readColdRows(
-          await navigator.storage.getDirectory(),
-          coldLayout,
-          rowIds,
-        ), current.cacheWait?.signal);
+        const rows = localColdRoot
+          ? await readColdRows(localColdRoot, coldLayout, rowIds)
+          : await withModelCacheLock(async () => readColdRows(
+              await navigator.storage.getDirectory(), coldLayout, rowIds,
+            ), current.cacheWait?.signal);
         if (current.cancelled) throw new DOMException("Synthesis stopped.", "AbortError");
         // Synthesis has its own high-water mark, separate from hydration's, and it is now the one
         // that matters: a phone that reaches "ready to speak" and dies on the first press is being
@@ -1179,14 +1236,17 @@ async function handleMessage({ data }) {
     }
     const cancelled = (modelSignal?.aborted && error?.name === "AbortError") || (data.type === "synthesize" &&
       activeSynthesis?.requestId === data.requestId && activeSynthesis.cancelled);
-    if (data.type === "load") {
+    if (data.type === "load" && replacingEngine) {
       const abandoned = engine;
       engine = null;
       coldLayout = null;
+      localColdRoot = null;
       try { abandoned?.free(); } catch { /* preserve the original failure */ }
     }
     if (data.type === "synthesize") activeSynthesis = null;
-    reply(data.type, { ok: false, error: String(error), cancelled, requestId: data.requestId });
+    reply(data.type, { ok: false, error: String(error), cancelled, requestId: data.requestId,
+      ...(data.type === "load" && engine ? { previousEngineReady: true } : {}),
+    });
   } finally {
     if (modelRequests.get(data.requestId) === modelController) modelRequests.delete(data.requestId);
     importedVoice?.free();

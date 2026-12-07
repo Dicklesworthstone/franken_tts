@@ -2,6 +2,7 @@
 // Run: node site/model-layout.test.js
 // No model payloads, browser, or Wasm computation are needed for these boundaries.
 import { readFileSync } from "node:fs";
+import { digestBlob as realDigestBlob } from "./sha256.js";
 
 async function exerciseModelLayoutContract(workerSource) {
   let checks = 0;
@@ -120,14 +121,15 @@ async function exerciseModelLayoutContract(workerSource) {
     .replace(importLine, "")
     .replace("} = await import(PKG);", "} = dependencies;")
     .replace(loaderImport, "const { ensureModel } = loader;")
+    .replace('await import("./sha256.js?v=@SITEV@")', "hashing")
     .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const evaluate = new AsyncFunction("dependencies", "self", "navigator", "console", "TextDecoder",
-    "requireSynthesisLanguage", "performance", "loader",
+    "requireSynthesisLanguage", "performance", "loader", "hashing",
     executable + "\nreturn { planCodecDecoderOnly, readColdLayout, readColdRows, handleMessage, " +
-    "send(data) { self.onmessage({ data }); return queue; } };");
+    "verifySelectedCold, send(data) { self.onmessage({ data }); return queue; } };");
   function makeWorker(root, { locks, onHydration = () => {}, onSynthesis = () => {},
-    ensureModel } = {}) {
+    ensureModel, digestBlob = realDigestBlob } = {}) {
     const replies = [];
     const staging = { created: 0, freed: 0, engineFreed: 0, pushed: [] };
     const model = {
@@ -158,7 +160,7 @@ async function exerciseModelLayoutContract(workerSource) {
       dependencies, { crossOriginIsolated: false, postMessage: (data) => replies.push(data) },
       { userAgent: "model-layout-test", storage: { getDirectory: async () => root }, locks },
       { error() {} }, TextDecoder, (language = "english") => language,
-      { now: () => 0 }, { ensureModel },
+      { now: () => 0 }, { ensureModel }, { digestBlob },
     ).then((api) => ({ api, replies, staging }));
   }
   const { api } = await makeWorker({});
@@ -467,6 +469,63 @@ async function exerciseModelLayoutContract(workerSource) {
   }
   const response = (worker, requestId) =>
     worker.replies.find((entry) => entry.requestId === requestId && entry.ok !== undefined);
+
+  // Use the same load and synthesis messages as a page-selected folder. Sparse
+  // snapshots stand in for the large artifact. The checksum itself is also
+  // tested on real bounded Blob slices below, including cancellation and corruption.
+  {
+    const directory = baseDirectory();
+    const checksum = "a".repeat(64);
+    directory.sections[1].sha256 = checksum;
+    const files = { model: artifact(directory), codec: codec() };
+    const source = makeRoot(files, false);
+    let digestCalls = 0;
+    let rowSamples = 0;
+    const local = await makeWorker({
+      getFileHandle() { throw new Error("local files must never touch OPFS"); },
+    }, {
+      locks: { request() { throw new Error("local loading must never wait for the OPFS lock"); } },
+      async digestBlob(_section, chunkSize, onProgress) {
+        check(chunkSize <= 8 * 1024 * 1024, "local integrity checks use bounded reads");
+        await onProgress(8);
+        digestCalls++;
+        return checksum;
+      },
+      onSynthesis(args) { rowSamples = args[4].length; },
+    });
+    const { data } = loadMessage(files, 90);
+    for (const [meta, name] of [[data.fttsq, "model"], [data.codec, "codec"]]) {
+      meta.file = await (await source.root.getFileHandle(name)).getFile();
+    }
+    await local.api.send(data);
+    check(response(local, 90)?.ok === true && digestCalls === 1, "local model hydrates after cold verification");
+    await local.api.send(synthesisMessage(91).data);
+    check(response(local, 91)?.ok === true && rowSamples === 8192, "synthesis uses the selected snapshot for sparse rows");
+    check(source.stats.reads.some(({ name, offset }) => name === "model" && offset === 8192 + 7 * 4096),
+      "second requested token comes from the selected model");
+    await local.api.send({ ...data, requestId: 92, codec: { asset: "codec", bytes: files.codec.size } });
+    check(response(local, 92)?.ok === false, "a local artifact cannot silently mix with the default cached codec");
+    await local.api.send({ ...data, requestId: 93, fttsq: { ...data.fttsq, bytes: data.fttsq.bytes + 1 } });
+    check(response(local, 93)?.ok === false, "a stale local file size is rejected");
+
+    check(response(local, 93)?.previousEngineReady === true, "a refused local selection preserves the running engine");
+    await local.api.send(synthesisMessage(94).data);
+    check(response(local, 94)?.ok === true, "the previous model remains usable after a bad selection");
+
+    const checksumWorker = await makeWorker({});
+    const bytes = new Blob(["XabcdefghijY"]);
+    const exact = await realDigestBlob(new Blob(["abcdefghij"]), 3);
+    const section = { name: "cold", offset: 1, length: 10, sha256: exact };
+    await checksumWorker.api.verifySelectedCold(bytes, [section], new AbortController().signal);
+    await refuses(() => checksumWorker.api.verifySelectedCold(bytes, [{ ...section, length: 9 }],
+      new AbortController().signal), "corrupted local cold section refused");
+    await refuses(() => checksumWorker.api.verifySelectedCold(bytes, [{ ...section, sha256: "" }],
+      new AbortController().signal), "unverifiable local cold section refused");
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await refuses(() => checksumWorker.api.verifySelectedCold(bytes, [section], cancelled.signal),
+      "cancelled local verification stops before hashing");
+  }
 
   for (const syncMode of [true, false]) {
     const files = { model: artifact(), codec: codec() };
