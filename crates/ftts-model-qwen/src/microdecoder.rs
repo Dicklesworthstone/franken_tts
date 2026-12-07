@@ -1759,82 +1759,118 @@ pub fn decode_frame_greedy_speculative(
     talker_hidden: &[f32],
     primary_code: usize,
 ) -> Result<GreedySpeculativeFrame, crate::sampler::SamplerError> {
-    let drafted_codes = drafter.draft();
-    let hidden = verifier_hidden(
+    decode_frame_greedy_speculative_checked(
         config,
         rope,
         weights,
         route,
+        state,
+        drafter,
         talker_hidden,
         primary_code,
-        &drafted_codes,
-        state,
-    );
-    let heads = route.and_then(|route| route.heads.map(|heads| (heads, route.mode)));
-    // A head at position p reads inputs only through p. Its corrected code is
-    // therefore authoritative; its *embedding* first changes KV at position p+1.
-    // Stop reading the draft's head weights once their causal context is stale.
-    let mut prefix = Vec::with_capacity(RESIDUAL_DEPTHS);
-    let mut accepted_prefix_len = 0;
-    for (logits, &drafted) in score_frame_heads(config, weights, heads, &hidden).zip(&drafted_codes)
-    {
-        let Ok(code) = crate::sampler::greedy_microdecoder(&logits) else {
-            // Invalid verification still requires a complete checked replay.
-            prefix.clear();
-            accepted_prefix_len = 0;
-            break;
-        };
-        prefix.push(code);
-        if code != drafted {
-            break;
-        }
-        accepted_prefix_len += 1;
-    }
-    let repaired = accepted_prefix_len != RESIDUAL_DEPTHS;
-    if repaired && (crate::taps::taps_active() || spec_probe_enabled()) {
-        // The diagnostic streams describe a complete sequential repair.
-        prefix.clear();
-    }
-    let mut failure = None;
-    if prefix.len() < RESIDUAL_DEPTHS {
-        prefix = decode_frame_with_selector_inner(
+        &|| Ok::<(), std::convert::Infallible>(()),
+    )
+    .unwrap_or_else(|never| match never {})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_frame_greedy_speculative_checked<E>(
+    config: &MicrodecoderConfig,
+    rope: &RopeTable,
+    weights: &MicrodecoderWeights<'_>,
+    route: Option<&MicroQuantRoute<'_>>,
+    state: &mut FrameState,
+    drafter: &mut FrankenMtpDrafter,
+    talker_hidden: &[f32],
+    primary_code: usize,
+    checkpoint: &dyn Fn() -> Result<(), E>,
+) -> Result<Result<GreedySpeculativeFrame, crate::sampler::SamplerError>, E> {
+    let result = (|| {
+        checkpoint()?;
+        let drafted_codes = drafter.draft();
+        let hidden = verifier_hidden_with_checkpoint(
             config,
             rope,
             weights,
             route,
-            state,
             talker_hidden,
             primary_code,
-            prefix,
-            |logits| match crate::sampler::greedy_microdecoder(logits) {
-                Ok(code) => code,
-                Err(error) => {
-                    failure.get_or_insert(error);
-                    0
-                }
-            },
-        );
-    }
+            &drafted_codes,
+            state,
+            checkpoint,
+        )?;
+        let heads = route.and_then(|route| route.heads.map(|heads| (heads, route.mode)));
+        // A head at position p reads inputs only through p. Its corrected code is
+        // therefore authoritative; its *embedding* first changes KV at position p+1.
+        // Stop reading the draft's head weights once their causal context is stale.
+        let mut prefix = Vec::with_capacity(RESIDUAL_DEPTHS);
+        let mut accepted_prefix_len = 0;
+        for (logits, &drafted) in
+            score_frame_heads(config, weights, heads, &hidden).zip(&drafted_codes)
+        {
+            checkpoint()?;
+            let Ok(code) = crate::sampler::greedy_microdecoder(&logits) else {
+                // Invalid verification still requires a complete checked replay.
+                prefix.clear();
+                accepted_prefix_len = 0;
+                break;
+            };
+            prefix.push(code);
+            if code != drafted {
+                break;
+            }
+            accepted_prefix_len += 1;
+        }
+        let repaired = accepted_prefix_len != RESIDUAL_DEPTHS;
+        if repaired && (crate::taps::taps_active() || spec_probe_enabled()) {
+            // The diagnostic streams describe a complete sequential repair.
+            prefix.clear();
+        }
+        let mut failure = None;
+        if prefix.len() < RESIDUAL_DEPTHS {
+            prefix = decode_frame_with_selector_inner_with_checkpoint(
+                config,
+                rope,
+                weights,
+                route,
+                state,
+                talker_hidden,
+                primary_code,
+                prefix,
+                |logits| match crate::sampler::greedy_microdecoder(logits) {
+                    Ok(code) => code,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        0
+                    }
+                },
+                checkpoint,
+            )?;
+        }
+        state.reset();
+        if let Some(error) = failure {
+            return Ok(Err(error));
+        }
+        let codes = prefix
+            .try_into()
+            .expect("checked repair emits fifteen residual codes");
+        checkpoint()?;
+        drafter.observe(&codes);
+        if spec_probe_enabled() {
+            eprintln!(
+                "{{\"probe\":\"frankenmtp_greedy\",\"accepted_prefix\":{accepted_prefix_len},\"full_accept\":{},\"repaired\":{repaired}}}",
+                accepted_prefix_len == RESIDUAL_DEPTHS
+            );
+        }
+        Ok(Ok(GreedySpeculativeFrame {
+            drafted_codes,
+            codes,
+            accepted_prefix_len,
+            repaired,
+        }))
+    })();
     state.reset();
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    let codes = prefix
-        .try_into()
-        .expect("checked repair emits fifteen residual codes");
-    drafter.observe(&codes);
-    if spec_probe_enabled() {
-        eprintln!(
-            "{{\"probe\":\"frankenmtp_greedy\",\"accepted_prefix\":{accepted_prefix_len},\"full_accept\":{},\"repaired\":{repaired}}}",
-            accepted_prefix_len == RESIDUAL_DEPTHS
-        );
-    }
-    Ok(GreedySpeculativeFrame {
-        drafted_codes,
-        codes,
-        accepted_prefix_len,
-        repaired,
-    })
+    result
 }
 
 /// Reads one row of a row-major `[vocab, hidden]` embedding table.
@@ -1989,6 +2025,33 @@ fn verifier_hidden(
     drafted_codes: &[usize],
     state: &mut FrameState,
 ) -> Vec<f32> {
+    verifier_hidden_with_checkpoint(
+        config,
+        rope,
+        weights,
+        route,
+        talker_hidden,
+        primary_code,
+        drafted_codes,
+        state,
+        &|| Ok::<(), std::convert::Infallible>(()),
+    )
+    .unwrap_or_else(|never| match never {})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verifier_hidden_with_checkpoint<E>(
+    config: &MicrodecoderConfig,
+    rope: &RopeTable,
+    weights: &MicrodecoderWeights<'_>,
+    route: Option<&MicroQuantRoute<'_>>,
+    talker_hidden: &[f32],
+    primary_code: usize,
+    drafted_codes: &[usize],
+    state: &mut FrameState,
+    checkpoint: &dyn Fn() -> Result<(), E>,
+) -> Result<Vec<f32>, E> {
+    checkpoint()?;
     assert_frame_shapes(config, weights, talker_hidden);
     assert_eq!(
         drafted_codes.len(),
@@ -2020,6 +2083,7 @@ fn verifier_hidden(
     state.reset();
     let mut hidden = frame_input_block(config, weights, talker_hidden, primary_code, drafted_codes);
     for (index, (layer, kv)) in weights.layers.iter().zip(&mut state.layers).enumerate() {
+        checkpoint()?;
         hidden = if let Some(route) = route {
             layer_block_q8_cached(
                 config,
@@ -2033,12 +2097,14 @@ fn verifier_hidden(
         } else {
             let mut next = Vec::with_capacity(hidden.len());
             for (position, row) in hidden.chunks_exact(config.hidden_size).enumerate() {
+                checkpoint()?;
                 next.extend(layer_step(config, rope, layer, row, position, kv));
             }
             next
         };
     }
-    hidden
+    checkpoint()?;
+    Ok(hidden)
 }
 
 /// Builds the `[FRAME_POSITIONS, hidden]` verifier input: talker state, `c0`, then the draft.
@@ -2625,147 +2691,196 @@ impl ResidualCodeScratch {
         quant: Option<&MicroQuantRoute<'_>>,
         talker_hidden: &[f32],
         primary_code: usize,
-        mut select: impl FnMut(&[f32]) -> usize,
+        select: impl FnMut(&[f32]) -> usize,
         codes_out: &mut Vec<usize>,
     ) {
-        assert_frame_shapes(config, weights, talker_hidden);
-        assert_eq!(
-            talker_hidden.len(),
-            config.hidden_size,
-            "talker conditioning width"
-        );
-        if let Some(route) = quant {
-            assert_eq!(
-                route.layers.len(),
-                config.num_layers,
-                "the quantized route needs every microdecoder layer quantized"
-            );
-            if let Some(heads) = route.heads {
-                assert_eq!(
-                    heads.len(),
-                    RESIDUAL_DEPTHS,
-                    "the quantized head route needs every per-depth head quantized"
-                );
-            }
-        }
-        self.state.reset();
+        self.decode_frame_into_with_checkpoint(
+            config,
+            rope,
+            weights,
+            quant,
+            talker_hidden,
+            primary_code,
+            select,
+            codes_out,
+            &|| Ok::<(), std::convert::Infallible>(()),
+        )
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// Runs the frame with checkpoints between positions, body layers and head selection.
+    /// Interruption clears partial output and KV. Selector side effects, including
+    /// completed RNG draws, are retained. The caller invalidates the interrupted
+    /// utterance before beginning another one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_frame_into_with_checkpoint<E>(
+        &mut self,
+        config: &MicrodecoderConfig,
+        rope: &RopeTable,
+        weights: &MicrodecoderWeights<'_>,
+        quant: Option<&MicroQuantRoute<'_>>,
+        talker_hidden: &[f32],
+        primary_code: usize,
+        mut select: impl FnMut(&[f32]) -> usize,
+        codes_out: &mut Vec<usize>,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
         codes_out.clear();
-        let probe_draft =
-            spec_probe_enabled().then(|| PROBE_DRAFTER.with(|drafter| drafter.borrow().draft()));
-        if crate::taps::taps_active() {
-            crate::taps::tap_emit(&format!(
-                "ftts-tapM0 h={:016x} pc={primary_code}",
-                crate::taps::tap_hash_f32(talker_hidden),
-            ));
-        }
-        let mut previous_code = primary_code;
-        for position in 0..FRAME_POSITIONS {
-            let role = position_role(position);
-            match role {
-                PositionRole::Conditioning => {
-                    self.hidden_buf.copy_from_slice(talker_hidden);
-                }
-                PositionRole::PrimaryCodeEmbedding { .. } => {
-                    let start = previous_code * config.hidden_size;
-                    let row = &weights.talker_codec_embedding[start..start + config.hidden_size];
-                    self.hidden_buf.copy_from_slice(row);
-                }
-                PositionRole::ResidualEmbedding { table, .. } => {
-                    weights.residual_embeddings.row_into(
-                        table,
-                        previous_code,
-                        config.hidden_size,
-                        &mut self.hidden_buf,
+        let result = (|| {
+            checkpoint()?;
+            assert_frame_shapes(config, weights, talker_hidden);
+            assert_eq!(
+                talker_hidden.len(),
+                config.hidden_size,
+                "talker conditioning width"
+            );
+            if let Some(route) = quant {
+                assert_eq!(
+                    route.layers.len(),
+                    config.num_layers,
+                    "the quantized route needs every microdecoder layer quantized"
+                );
+                if let Some(heads) = route.heads {
+                    assert_eq!(
+                        heads.len(),
+                        RESIDUAL_DEPTHS,
+                        "the quantized head route needs every per-depth head quantized"
                     );
                 }
             }
-            for (index, layer) in weights.layers.iter().enumerate() {
-                let (cos, sin) = rope.row(position);
-                match quant {
-                    Some(route) => layer_step_q8_into(
-                        config,
-                        layer,
-                        &route.layers[index],
-                        cos,
-                        sin,
-                        &self.hidden_buf,
-                        &mut self.state.layers[index],
-                        route.mode,
-                        &mut self.next_buf,
-                    ),
-                    None => {
-                        let stepped = layer_step(
-                            config,
-                            rope,
-                            layer,
-                            &self.hidden_buf,
-                            position,
-                            &mut self.state.layers[index],
-                        );
-                        self.next_buf.copy_from_slice(&stepped);
-                    }
-                }
-                core::mem::swap(&mut self.hidden_buf, &mut self.next_buf);
-            }
-            let head = match role {
-                PositionRole::Conditioning => continue,
-                PositionRole::PrimaryCodeEmbedding { head }
-                | PositionRole::ResidualEmbedding { head, .. } => head,
-            };
-            // Match the allocating decoder's final-head normalization,
-            // including the opt-in canonical cross-target arithmetic.
-            ftts_kernels::f32ref::rms_norm(
-                &self.hidden_buf,
-                weights.final_norm,
-                config.rms_eps,
-                1,
-                self.hidden_buf.len(),
-                &mut self.normed_buf,
-            );
-            match quant.and_then(|route| route.heads.map(|heads| (heads, route.mode))) {
-                Some((heads, mode)) => score_head_refined_with_scratch(
-                    &heads[head],
-                    weights
-                        .heads
-                        .get(head)
-                        .copied()
-                        .filter(|row| !row.is_empty()),
-                    &self.normed_buf,
-                    mode,
-                    &mut self.logits_buf,
-                    &mut self.head_score,
-                ),
-                None => matvec(weights.heads[head], &self.normed_buf, &mut self.logits_buf),
-            }
-            if let Some(draft) = &probe_draft {
-                let depth = position - 1;
-                let acceptance =
-                    crate::sampler::production_probability(&self.logits_buf, draft[depth]);
-                eprintln!("{{\"probe\":\"spec\",\"depth\":{depth},\"p_draft\":{acceptance:.6}}}");
-            }
+            self.state.reset();
+            codes_out.clear();
+            let probe_draft = spec_probe_enabled()
+                .then(|| PROBE_DRAFTER.with(|drafter| drafter.borrow().draft()));
             if crate::taps::taps_active() {
                 crate::taps::tap_emit(&format!(
-                    "ftts-tapM d={} lg={:016x}",
-                    codes_out.len(),
-                    crate::taps::tap_hash_f32(&self.logits_buf),
+                    "ftts-tapM0 h={:016x} pc={primary_code}",
+                    crate::taps::tap_hash_f32(talker_hidden),
                 ));
             }
-            let code = select(&self.logits_buf);
-            if crate::taps::taps_active() {
-                crate::taps::tap_emit(&format!("ftts-tapM d={} c={code}", codes_out.len(),));
+            let mut previous_code = primary_code;
+            for position in 0..FRAME_POSITIONS {
+                checkpoint()?;
+                let role = position_role(position);
+                match role {
+                    PositionRole::Conditioning => {
+                        self.hidden_buf.copy_from_slice(talker_hidden);
+                    }
+                    PositionRole::PrimaryCodeEmbedding { .. } => {
+                        let start = previous_code * config.hidden_size;
+                        let row =
+                            &weights.talker_codec_embedding[start..start + config.hidden_size];
+                        self.hidden_buf.copy_from_slice(row);
+                    }
+                    PositionRole::ResidualEmbedding { table, .. } => {
+                        weights.residual_embeddings.row_into(
+                            table,
+                            previous_code,
+                            config.hidden_size,
+                            &mut self.hidden_buf,
+                        );
+                    }
+                }
+                for (index, layer) in weights.layers.iter().enumerate() {
+                    checkpoint()?;
+                    let (cos, sin) = rope.row(position);
+                    match quant {
+                        Some(route) => layer_step_q8_into(
+                            config,
+                            layer,
+                            &route.layers[index],
+                            cos,
+                            sin,
+                            &self.hidden_buf,
+                            &mut self.state.layers[index],
+                            route.mode,
+                            &mut self.next_buf,
+                        ),
+                        None => {
+                            let stepped = layer_step(
+                                config,
+                                rope,
+                                layer,
+                                &self.hidden_buf,
+                                position,
+                                &mut self.state.layers[index],
+                            );
+                            self.next_buf.copy_from_slice(&stepped);
+                        }
+                    }
+                    core::mem::swap(&mut self.hidden_buf, &mut self.next_buf);
+                }
+                checkpoint()?;
+                let head = match role {
+                    PositionRole::Conditioning => continue,
+                    PositionRole::PrimaryCodeEmbedding { head }
+                    | PositionRole::ResidualEmbedding { head, .. } => head,
+                };
+                // Match the allocating decoder's final-head normalization,
+                // including the opt-in canonical cross-target arithmetic.
+                ftts_kernels::f32ref::rms_norm(
+                    &self.hidden_buf,
+                    weights.final_norm,
+                    config.rms_eps,
+                    1,
+                    self.hidden_buf.len(),
+                    &mut self.normed_buf,
+                );
+                match quant.and_then(|route| route.heads.map(|heads| (heads, route.mode))) {
+                    Some((heads, mode)) => score_head_refined_with_scratch(
+                        &heads[head],
+                        weights
+                            .heads
+                            .get(head)
+                            .copied()
+                            .filter(|row| !row.is_empty()),
+                        &self.normed_buf,
+                        mode,
+                        &mut self.logits_buf,
+                        &mut self.head_score,
+                    ),
+                    None => matvec(weights.heads[head], &self.normed_buf, &mut self.logits_buf),
+                }
+                if let Some(draft) = &probe_draft {
+                    let depth = position - 1;
+                    let acceptance =
+                        crate::sampler::production_probability(&self.logits_buf, draft[depth]);
+                    eprintln!(
+                        "{{\"probe\":\"spec\",\"depth\":{depth},\"p_draft\":{acceptance:.6}}}"
+                    );
+                }
+                if crate::taps::taps_active() {
+                    crate::taps::tap_emit(&format!(
+                        "ftts-tapM d={} lg={:016x}",
+                        codes_out.len(),
+                        crate::taps::tap_hash_f32(&self.logits_buf),
+                    ));
+                }
+                checkpoint()?;
+                let code = select(&self.logits_buf);
+                if crate::taps::taps_active() {
+                    crate::taps::tap_emit(&format!("ftts-tapM d={} c={code}", codes_out.len(),));
+                }
+                assert!(
+                    code < RESIDUAL_VOCAB,
+                    "selector returned {code}, outside the residual vocab"
+                );
+                codes_out.push(code);
+                previous_code = code;
             }
-            assert!(
-                code < RESIDUAL_VOCAB,
-                "selector returned {code}, outside the residual vocab"
-            );
-            codes_out.push(code);
-            previous_code = code;
+            checkpoint()?;
+            if probe_draft.is_some()
+                && let Ok(frame_codes) = <[usize; RESIDUAL_DEPTHS]>::try_from(codes_out.as_slice())
+            {
+                PROBE_DRAFTER.with(|drafter| drafter.borrow_mut().observe(&frame_codes));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.state.reset();
+            codes_out.clear();
         }
-        if probe_draft.is_some()
-            && let Ok(frame_codes) = <[usize; RESIDUAL_DEPTHS]>::try_from(codes_out.as_slice())
-        {
-            PROBE_DRAFTER.with(|drafter| drafter.borrow_mut().observe(&frame_codes));
-        }
+        result
     }
 
     /// Decodes one frame using strict-greedy FrankenMTP speculation into `codes_out`,
@@ -2795,6 +2910,38 @@ impl ResidualCodeScratch {
             talker_hidden,
             primary_code,
         )?;
+        codes_out.extend_from_slice(&result.codes);
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_frame_greedy_speculative_with_checkpoint(
+        &mut self,
+        config: &MicrodecoderConfig,
+        rope: &RopeTable,
+        weights: &MicrodecoderWeights<'_>,
+        quant: Option<&MicroQuantRoute<'_>>,
+        drafter: &mut FrankenMtpDrafter,
+        talker_hidden: &[f32],
+        primary_code: usize,
+        codes_out: &mut Vec<usize>,
+        checkpoint: &dyn Fn() -> Result<(), ftts_core::EngineError>,
+    ) -> Result<GreedySpeculativeFrame, ftts_core::EngineError> {
+        codes_out.clear();
+        let result = decode_frame_greedy_speculative_checked(
+            config,
+            rope,
+            weights,
+            quant,
+            &mut self.state,
+            drafter,
+            talker_hidden,
+            primary_code,
+            checkpoint,
+        )?
+        .map_err(|error| {
+            ftts_core::EngineError::Generation(ftts_core::GenerationError::new(error.to_string()))
+        })?;
         codes_out.extend_from_slice(&result.codes);
         Ok(result)
     }
@@ -2944,9 +3091,38 @@ fn decode_frame_with_selector_inner(
     state: &mut FrameState,
     talker_hidden: &[f32],
     primary_code: usize,
+    codes: Vec<usize>,
+    select: impl FnMut(&[f32]) -> usize,
+) -> Vec<usize> {
+    decode_frame_with_selector_inner_with_checkpoint(
+        config,
+        rope,
+        weights,
+        quant,
+        state,
+        talker_hidden,
+        primary_code,
+        codes,
+        select,
+        &|| Ok::<(), std::convert::Infallible>(()),
+    )
+    .unwrap_or_else(|never| match never {})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_frame_with_selector_inner_with_checkpoint<E>(
+    config: &MicrodecoderConfig,
+    rope: &RopeTable,
+    weights: &MicrodecoderWeights<'_>,
+    quant: Option<&MicroQuantRoute<'_>>,
+    state: &mut FrameState,
+    talker_hidden: &[f32],
+    primary_code: usize,
     mut codes: Vec<usize>,
     mut select: impl FnMut(&[f32]) -> usize,
-) -> Vec<usize> {
+    checkpoint: &dyn Fn() -> Result<(), E>,
+) -> Result<Vec<usize>, E> {
+    checkpoint()?;
     assert_frame_shapes(config, weights, talker_hidden);
 
     // A nonempty prefix includes the corrected token. Its producing positions
@@ -2967,6 +3143,7 @@ fn decode_frame_with_selector_inner(
     }
 
     for position in start_position..FRAME_POSITIONS {
+        checkpoint()?;
         let role = position_role(position);
         let mut hidden = match role {
             PositionRole::Conditioning => talker_hidden.to_vec(),
@@ -2986,6 +3163,7 @@ fn decode_frame_with_selector_inner(
         };
 
         for (index, layer) in weights.layers.iter().enumerate() {
+            checkpoint()?;
             hidden = match quant {
                 Some(route) => {
                     let (quant_layers, mode) = (route.layers, route.mode);
@@ -3012,6 +3190,7 @@ fn decode_frame_with_selector_inner(
             };
         }
 
+        checkpoint()?;
         let head = match role {
             // Position 0 conditions the frame and is never scored.
             PositionRole::Conditioning => continue,
@@ -3047,6 +3226,7 @@ fn decode_frame_with_selector_inner(
                 crate::taps::tap_hash_f32(&logits),
             ));
         }
+        checkpoint()?;
         let code = select(&logits);
         if crate::taps::taps_active() {
             crate::taps::tap_emit(&format!("ftts-tapM d={} c={code}", codes.len(),));
@@ -3059,12 +3239,13 @@ fn decode_frame_with_selector_inner(
         previous_code = code;
     }
 
+    checkpoint()?;
     if probe_draft.is_some()
         && let Ok(frame_codes) = <[usize; RESIDUAL_DEPTHS]>::try_from(codes.as_slice())
     {
         PROBE_DRAFTER.with(|drafter| drafter.borrow_mut().observe(&frame_codes));
     }
-    codes
+    Ok(codes)
 }
 
 #[cfg(test)]
@@ -3501,6 +3682,103 @@ mod tests {
                     .accepted_greedy_prefix_len(&[0; RESIDUAL_DEPTHS])
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn frame_checkpoints_discard_partial_kv_output_and_drafter_state() {
+        use ftts_core::{EngineError, EngineStage};
+        let config = tiny();
+        let rope = RopeTable::new(&config);
+        let bundle = TestBundle::new(&config);
+        let (layers, embeddings, heads) = bundle.views();
+        let weights = bundle.weights(&layers, &embeddings, &heads);
+        let quant: Vec<_> = layers
+            .iter()
+            .map(|layer| MicroLayerQuant::quantize(&config, layer))
+            .collect();
+        let q8 = MicroQuantRoute {
+            layers: &quant,
+            heads: None,
+            mode: QuantLinearMode::W8A8(KernelPlanV0::pinned(ftts_kernels::int8::Int8Tier::Scalar)),
+        };
+        let hidden = weights_of(config.hidden_size, 39);
+        for route in [None, Some(&q8)] {
+            let mut scratch = ResidualCodeScratch::new(&config);
+            let mut expected = Vec::new();
+            scratch.decode_frame_into(
+                &config,
+                &rope,
+                &weights,
+                route,
+                &hidden,
+                17,
+                argmax,
+                &mut expected,
+            );
+            for (speculative, reject) in [(false, false), (true, false), (true, true)] {
+                let mut initial = FrankenMtpDrafter::new();
+                let mut draft: [usize; RESIDUAL_DEPTHS] = expected.as_slice().try_into().unwrap();
+                if reject {
+                    draft[6] = (draft[6] + 1) % RESIDUAL_VOCAB;
+                }
+                initial.previous_frame = Some(draft);
+                let decode =
+                    |scratch: &mut ResidualCodeScratch,
+                     drafter: &mut FrankenMtpDrafter,
+                     output: &mut Vec<usize>,
+                     check: &dyn Fn() -> Result<(), EngineError>| {
+                        if speculative {
+                            scratch
+                                .decode_frame_greedy_speculative_with_checkpoint(
+                                    &config, &rope, &weights, route, drafter, &hidden, 17, output,
+                                    check,
+                                )
+                                .map(|_| ())
+                        } else {
+                            scratch.decode_frame_into_with_checkpoint(
+                                &config, &rope, &weights, route, &hidden, 17, argmax, output, check,
+                            )
+                        }
+                    };
+                let calls = std::cell::Cell::new(0);
+                let mut output = Vec::new();
+                decode(&mut scratch, &mut initial.clone(), &mut output, &|| {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(output, expected);
+                let total = calls.get();
+                assert!(total > config.num_layers + RESIDUAL_DEPTHS);
+                for stop_at in [1, 3, total / 2, total - 1, total] {
+                    for error in [
+                        EngineError::Cancelled,
+                        EngineError::BudgetExceeded(EngineStage::Synthesis),
+                    ] {
+                        let calls = std::cell::Cell::new(0);
+                        let mut drafter = initial.clone();
+                        let result = decode(&mut scratch, &mut drafter, &mut output, &|| {
+                            calls.set(calls.get() + 1);
+                            if calls.get() == stop_at {
+                                Err(error.clone())
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        assert_eq!(result, Err(error));
+                        assert_eq!(calls.get(), stop_at, "work continued after interruption");
+                        assert!(output.is_empty());
+                        assert!((0..config.num_layers).all(|layer| scratch.state.is_empty(layer)));
+                        assert_eq!(
+                            drafter, initial,
+                            "interrupted frames must not train the drafter"
+                        );
+                        decode(&mut scratch, &mut drafter, &mut output, &|| Ok(())).unwrap();
+                        assert_eq!(output, expected, "a new frame must ignore discarded KV");
+                    }
+                }
+            }
         }
     }
 

@@ -2290,6 +2290,13 @@ impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
         self.inner.next_frame()
     }
 
+    fn next_frame_with_checkpoint(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), ftts_core::EngineError>,
+    ) -> Result<ftts_core::FrameStep, ftts_core::EngineError> {
+        self.inner.next_frame_with_checkpoint(checkpoint)
+    }
+
     fn next_frames(
         generators: &mut [&mut Self],
         outputs: &mut [Result<ftts_core::FrameStep, GenerationError>],

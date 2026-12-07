@@ -1788,6 +1788,40 @@ impl FrameGenerator for QwenGenerator<'_> {
         }
     }
 
+    fn next_frame_with_checkpoint(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<FrameStep, EngineError> {
+        let interrupted = std::cell::Cell::new(false);
+        let check = || checkpoint().inspect_err(|_| interrupted.set(true));
+        let result = (|| {
+            check()?;
+            let selected = self.prepare_next_frame();
+            check()?;
+            let selected = selected.map_err(EngineError::Generation)?;
+            let stepped = match selected {
+                FrameStart::Ready(selected) => {
+                    self.decode_selected_frame_with_checkpoint(selected, &check)
+                }
+                FrameStart::Step(step) => Ok(step),
+            };
+            if interrupted.get() {
+                stepped
+            } else {
+                check().and(stepped)
+            }
+        })();
+        if interrupted.get() {
+            self.utterance = None;
+            self.kv.clear();
+            self.microdecoder_scratch.reset_frame();
+            self.microdecoder_codes.clear();
+            self.mtp_drafter = FrankenMtpDrafter::new();
+            self.mtp_monitor.reset();
+        }
+        result
+    }
+
     fn next_frames(
         generators: &mut [&mut Self],
         outputs: &mut [Result<FrameStep, GenerationError>],
@@ -2154,6 +2188,19 @@ impl QwenGenerator<'_> {
         &mut self,
         selected: SelectedFrame,
     ) -> Result<FrameStep, GenerationError> {
+        self.decode_selected_frame_with_checkpoint(selected, &|| Ok(()))
+            .map_err(|error| match error {
+                EngineError::Generation(error) => error,
+                error => generation_error(error),
+            })
+    }
+
+    fn decode_selected_frame_with_checkpoint(
+        &mut self,
+        selected: SelectedFrame,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<FrameStep, EngineError> {
+        checkpoint()?;
         let primary = selected.primary;
         let utterance = self
             .utterance
@@ -2194,7 +2241,7 @@ impl QwenGenerator<'_> {
         if spec_mtp {
             let spec_frame = self
                 .microdecoder_scratch
-                .decode_frame_greedy_speculative(
+                .decode_frame_greedy_speculative_with_checkpoint(
                     &self.microdecoder_config,
                     &self.microdecoder_rope,
                     &self.microdecoder_weights,
@@ -2203,27 +2250,37 @@ impl QwenGenerator<'_> {
                     &utterance.pending_hidden,
                     primary as usize,
                     &mut self.microdecoder_codes,
-                )
-                .map_err(generation_error)?;
+                    checkpoint,
+                )?;
             let is_anomaly = spec_frame.accepted_prefix_len == 0;
             self.mtp_monitor.observe(is_anomaly);
         } else {
-            self.microdecoder_scratch.decode_frame_into(
-                &self.microdecoder_config,
-                &self.microdecoder_rope,
-                &self.microdecoder_weights,
-                quant.as_ref(),
-                &utterance.pending_hidden,
-                primary as usize,
-                select,
-                &mut self.microdecoder_codes,
-            );
+            self.microdecoder_scratch
+                .decode_frame_into_with_checkpoint(
+                    &self.microdecoder_config,
+                    &self.microdecoder_rope,
+                    &self.microdecoder_weights,
+                    quant.as_ref(),
+                    &utterance.pending_hidden,
+                    primary as usize,
+                    select,
+                    &mut self.microdecoder_codes,
+                    checkpoint,
+                )?;
         }
         if let Some(error) = sampler_failure {
-            return Err(generation_error(error));
+            return Err(EngineError::Generation(generation_error(error)));
         }
         self.timings.microdecoder += microdecoder_started.elapsed();
-        Ok(self.finish_generated_frame(selected))
+        checkpoint()?;
+        let mut feedback = self.prepare_frame_feedback(selected);
+        checkpoint()?;
+        let started = StageTimer::start();
+        let logits =
+            self.step_talker_feedback_with_checkpoint(&mut feedback.next_input, checkpoint)?;
+        self.timings.talker += started.elapsed();
+        checkpoint()?;
+        Ok(self.publish_generated_frame(feedback, logits))
     }
 
     fn finish_generated_frame(&mut self, selected: SelectedFrame) -> FrameStep {
@@ -2288,6 +2345,18 @@ impl QwenGenerator<'_> {
     }
 
     fn step_talker_feedback(&mut self, next_input: &mut [f32]) -> Vec<f32> {
+        self.step_talker_feedback_with_checkpoint(next_input, &|| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    fn step_talker_feedback_with_checkpoint<E>(
+        &mut self,
+        next_input: &mut [f32],
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Vec<f32>, E> {
+        checkpoint()?;
         let position = self
             .utterance
             .as_ref()
@@ -2302,31 +2371,33 @@ impl QwenGenerator<'_> {
             sin: &sin,
         };
         match self.int8.as_ref().filter(|route| !route.talker.is_empty()) {
-            Some(route) => talker::forward_talker_q8(
+            Some(route) => talker::forward_talker_q8_masked_with_checkpoint(
                 &self.talker_config,
                 &self.talker_weights,
                 &route.talker,
                 rotary,
-                &mask,
+                AttentionMask::Dense(&mask),
                 next_input,
                 1,
                 &mut self.kv,
                 &mut logits,
                 route.mode,
-            ),
-            None => talker::forward_talker(
+                checkpoint,
+            )?,
+            None => talker::forward_talker_masked_with_checkpoint(
                 &self.talker_config,
                 &self.talker_weights,
                 rotary,
-                &mask,
+                AttentionMask::Dense(&mask),
                 next_input,
                 1,
                 &mut self.kv,
                 &mut logits,
-            ),
+                checkpoint,
+            )?,
         }
 
-        logits
+        Ok(logits)
     }
 
     fn publish_generated_frame(
@@ -4295,6 +4366,102 @@ mod tests {
         let right = drive(&weights, 42, SamplingMode::Production, 6);
         assert!(!left.is_empty());
         assert_eq!(left, right);
+    }
+
+    #[test]
+    fn frame_checkpoints_preserve_normal_output_and_invalidate_interrupted_utterances() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); microdecoder_config().num_layers];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let text = prepared(&[1, 2, 1, 3]);
+        for quantized in [false, true] {
+            for (mode, speculative) in [
+                (SamplingMode::Production, false),
+                (SamplingMode::CanonicalGreedy, true),
+            ] {
+                microdecoder::set_spec_mtp_override(Some(speculative));
+                crate::af3::set_af3_monitor_override(Some(true));
+                let make = || {
+                    let mut generator = shared_batch_generator(
+                        &weights, &layers, &residual, &heads, &route, 42, mode,
+                    );
+                    if !quantized {
+                        generator.int8 = None;
+                    }
+                    generator
+                        .begin_utterance(&text, UtteranceStart::Fresh)
+                        .unwrap();
+                    generator
+                };
+                let mut expected = make();
+                let reference = expected.next_frame().unwrap();
+                let mut checked = make();
+                let calls = std::cell::Cell::new(0);
+                assert_eq!(
+                    checked
+                        .next_frame_with_checkpoint(&|| {
+                            calls.set(calls.get() + 1);
+                            Ok(())
+                        })
+                        .unwrap(),
+                    reference
+                );
+                assert_shared_batch_state(&checked, &expected, "checkpointed frame");
+                let total = calls.get();
+                assert!(total > TALKER_LAYER_COUNT + microdecoder::RESIDUAL_DEPTHS);
+                // Before sampling, inside residual work, inside talker layers,
+                // and after the completed frame but before returning it.
+                for stop_at in [1, 5, total / 2, total - TALKER_LAYER_COUNT / 2, total] {
+                    for error in [
+                        EngineError::Cancelled,
+                        EngineError::BudgetExceeded(ftts_core::EngineStage::Synthesis),
+                    ] {
+                        let mut generator = make();
+                        let calls = std::cell::Cell::new(0);
+                        let result = generator.next_frame_with_checkpoint(&|| {
+                            calls.set(calls.get() + 1);
+                            if calls.get() == stop_at {
+                                Err(error.clone())
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        assert_eq!(result, Err(error));
+                        assert_eq!(calls.get(), stop_at);
+                        assert!(generator.utterance.is_none());
+                        assert!(generator.kv.is_empty());
+                        assert!(generator.microdecoder_codes.is_empty());
+                        assert!(
+                            generator.next_frame().is_err(),
+                            "an interrupted frame must not resume"
+                        );
+                        // Fresh keeps the generator's current RNG stream. Match
+                        // that state in a clean owner to test recovery of model state.
+                        let mut fresh = make();
+                        fresh.sampler = generator.sampler.clone();
+                        generator
+                            .begin_utterance(&text, UtteranceStart::Fresh)
+                            .unwrap();
+                        assert_shared_batch_state(&generator, &fresh, "restarted frame state");
+                        for _ in 0..2 {
+                            assert_eq!(
+                                generator.next_frame_with_checkpoint(&|| Ok(())).unwrap(),
+                                fresh.next_frame().unwrap()
+                            );
+                            assert_shared_batch_state(&generator, &fresh, "restarted frame output");
+                        }
+                    }
+                }
+            }
+        }
+        microdecoder::set_spec_mtp_override(None);
+        crate::af3::set_af3_monitor_override(None);
     }
 
     #[test]

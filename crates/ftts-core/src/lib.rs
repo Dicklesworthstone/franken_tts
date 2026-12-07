@@ -872,6 +872,21 @@ pub trait FrameGenerator {
     /// would. The engine owns all waiting — implementations never block here.
     fn next_frame(&mut self) -> Result<FrameStep, GenerationError>;
 
+    /// Advances one frame with cooperative cancellation and deadline checks.
+    ///
+    /// Model implementations should check between bounded layers and discard an
+    /// interrupted utterance's partial KV and output. Existing implementations
+    /// receive checks before and after their synchronous frame call, with a
+    /// checkpoint error taking precedence over a simultaneous model failure.
+    fn next_frame_with_checkpoint(
+        &mut self,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<FrameStep, EngineError> {
+        checkpoint()?;
+        let stepped = self.next_frame().map_err(EngineError::Generation);
+        checkpoint().and(stepped)
+    }
+
     /// Advances each member of a scheduling cohort by one independent frame step.
     ///
     /// `outputs` has exactly one slot per generator, in the same order. Implementations
@@ -1713,11 +1728,12 @@ impl TtsEngine {
                 }
             }
             checkpoint(generated_frames, stalled_total)?;
-            let step = frame_generator.next_frame();
+            let step = frame_generator
+                .next_frame_with_checkpoint(&|| checkpoint(generated_frames, stalled_total));
             // A frame earns its time allowance only after delivery. Check the
             // current deadline and cancellation before exposing a frame or EOS.
             checkpoint(generated_frames, stalled_total)?;
-            match step.map_err(EngineError::Generation)? {
+            match step? {
                 FrameStep::Frame(frame) => {
                     let work_frames = consumer.consume_work_frames();
                     let delivery = consumer.consume(frame, &|| {
@@ -2853,6 +2869,80 @@ mod tests {
     }
 
     #[test]
+    fn cooperative_frame_cancellation_stops_before_delivery_and_releases_engine() {
+        struct FrameCheckpoint {
+            inner: ScriptedFrameGenerator,
+            cancel: Option<CancellationToken>,
+        }
+        impl FrameGenerator for FrameCheckpoint {
+            fn begin_utterance(
+                &mut self,
+                prepared: &PreparedText,
+                mode: UtteranceStart,
+            ) -> Result<(), GenerationError> {
+                self.inner.begin_utterance(prepared, mode)
+            }
+            fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+                self.inner.append_text(prepared)
+            }
+            fn finish_text(&mut self) -> Result<(), GenerationError> {
+                self.inner.finish_text()
+            }
+            fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+                panic!("the engine bypassed the cooperative frame hook")
+            }
+            fn next_frame_with_checkpoint(
+                &mut self,
+                checkpoint: &dyn Fn() -> Result<(), EngineError>,
+            ) -> Result<FrameStep, EngineError> {
+                checkpoint()?;
+                if let Some(token) = &self.cancel {
+                    token.cancel();
+                }
+                checkpoint()?;
+                self.inner.next_frame().map_err(EngineError::Generation)
+            }
+        }
+        let engine = engine_with_budget(Duration::from_secs(5));
+        let token = CancellationToken::new();
+        let mut generator = FrameCheckpoint {
+            inner: ScriptedFrameGenerator::emitting(1),
+            cancel: Some(token.clone()),
+        };
+        let observer = RecordingObserver::default();
+        let error = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &token,
+                &observer,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error, EngineError::Cancelled);
+        assert_eq!(generator.inner.polls, 0);
+        assert!(
+            !observer
+                .events()
+                .iter()
+                .any(|event| matches!(event, SynthesisEvent::FrameProgress { .. }))
+        );
+        generator.cancel = None;
+        let result = engine
+            .synthesize(
+                SynthesisRequest::new(""),
+                &TestTextPreparer,
+                &mut generator,
+                &CancellationToken::new(),
+                &RecordingObserver::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(result.generated_frames, 1);
+    }
+
+    #[test]
     fn default_prefill_postcheck_keeps_cancellation_over_a_model_failure() {
         struct CancellingFailure(CancellationToken);
         impl FrameGenerator for CancellingFailure {
@@ -2874,7 +2964,8 @@ mod tests {
             }
 
             fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
-                unreachable!()
+                self.0.cancel();
+                Err(GenerationError::new("simultaneous frame failure"))
             }
         }
         let token = CancellationToken::new();
@@ -2887,6 +2978,11 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error, EngineError::Cancelled);
+        let token = CancellationToken::new();
+        assert_eq!(
+            CancellingFailure(token.clone()).next_frame_with_checkpoint(&|| token.checkpoint()),
+            Err(EngineError::Cancelled)
+        );
     }
 
     struct GeneratorWithGeometry<G> {
