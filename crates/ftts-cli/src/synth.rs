@@ -52,6 +52,7 @@ use ftts_model_qwen::tokenizer::{QwenTokenizer, TokenizerFiles};
 use std::cell::Cell;
 use std::fs;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -711,6 +712,10 @@ impl VoiceConditioning {
     pub fn from_voice_pack(bytes: &[u8]) -> Result<Self, FttsError> {
         let pack = ftts_artifacts::voice::parse_voice_pack(bytes)
             .map_err(|error| FttsError::Input(error.to_string()))?;
+        Self::from_parsed_pack(pack)
+    }
+
+    fn from_parsed_pack(pack: ftts_artifacts::voice::VoicePack) -> Result<Self, FttsError> {
         if let (Some(codes), Some(transcript)) = (pack.codec_codes, pack.transcript) {
             let codec_codes = codes
                 .into_iter()
@@ -770,6 +775,91 @@ impl VoiceConditioning {
     }
 }
 
+// Reference recordings can be much larger than either an embedding or a pack.
+// Only containers that need an in-memory artifact parser are read in full here.
+enum VoiceSource {
+    Pack(ftts_artifacts::voice::VoicePack),
+    Embedding(Vec<f32>),
+    Audio,
+}
+
+impl VoiceSource {
+    fn open(path: &Path) -> Result<Self, FttsError> {
+        let file = fs::File::open(path).map_err(|error| {
+            FttsError::Input(format!(
+                "cannot read voice source {}: {error}",
+                path.display()
+            ))
+        })?;
+        Self::read(path, file)
+    }
+
+    fn read(path: &Path, mut reader: impl Read) -> Result<Self, FttsError> {
+        let input_error = |error| {
+            FttsError::Input(format!(
+                "cannot read voice source {}: {error}",
+                path.display()
+            ))
+        };
+        let mut bytes = Vec::with_capacity(12);
+        (&mut reader)
+            .take(12)
+            .read_to_end(&mut bytes)
+            .map_err(input_error)?;
+        if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
+            reader.read_to_end(&mut bytes).map_err(input_error)?;
+            let pack = ftts_artifacts::voice::parse_voice_pack(&bytes).map_err(|error| {
+                FttsError::Input(format!(
+                    "voice pack {} cannot be used: {error}",
+                    path.display()
+                ))
+            })?;
+            return Ok(Self::Pack(pack));
+        }
+        // JPEG requires the first marker following SOI. A two-byte test would
+        // misclassify valid raw embeddings starting with FF D8.
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            reader.read_to_end(&mut bytes).map_err(input_error)?;
+            return crate::card::decode_card(&bytes).map(|(_, vector)| Self::Embedding(vector));
+        }
+        if bytes.len() == 12
+            && (bytes.starts_with(b"RIFF")
+                || bytes.starts_with(b"fLaC")
+                || bytes.starts_with(b"ID3")
+                || bytes.starts_with(b"OggS")
+                || &bytes[4..8] == b"ftyp")
+        {
+            return Ok(Self::Audio);
+        }
+        // Headerless vectors have exactly one accepted length. One lookahead
+        // byte distinguishes them from larger inputs, including untagged MP3s.
+        let remaining = SPEAKER_VECTOR_BYTES + 1 - bytes.len();
+        reader
+            .take(remaining as u64)
+            .read_to_end(&mut bytes)
+            .map_err(input_error)?;
+        if bytes.len() == SPEAKER_VECTOR_BYTES {
+            return decode_speaker_vector(path, &bytes).map(Self::Embedding);
+        }
+        Ok(Self::Audio)
+    }
+
+    fn into_embedding(
+        self,
+        bundle: &ModelBundle,
+        path: &Path,
+        cleanup: ReferenceCleanup<'_>,
+    ) -> Result<Vec<f32>, FttsError> {
+        match self {
+            Self::Pack(pack) => Ok(pack.embedding),
+            Self::Embedding(vector) => Ok(vector),
+            Self::Audio => {
+                speaker_from_reference_pcm(bundle, decode_reference_audio_any(path)?, cleanup)
+            }
+        }
+    }
+}
+
 /// Derive a speaker vector from a voice source: a raw x-vector file, or reference audio.
 ///
 /// Passing `Some` for a cleanup slot opts the reference into that stage and fills the slot with
@@ -785,51 +875,7 @@ pub fn speaker_from_voice(
     path: &Path,
     cleanup: ReferenceCleanup<'_>,
 ) -> Result<Vec<f32>, FttsError> {
-    let bytes = fs::read(path).map_err(|error| {
-        FttsError::Input(format!(
-            "cannot read voice source {}: {error}",
-            path.display()
-        ))
-    })?;
-    // Size alone must not decide: a perfectly plausible 4,096-byte audio clip would
-    // otherwise reinterpret as garbage floats and enroll a nonsense voice without any
-    // error. A recognizable audio container magic wins over the size sniff.
-    let looks_like_audio = bytes.len() >= 12
-        && (bytes.starts_with(b"RIFF")
-            || bytes.starts_with(b"fLaC")
-            || bytes.starts_with(b"ID3")
-            || bytes.starts_with(b"OggS")
-            || &bytes[4..8] == b"ftyp");
-    // A voice-card image (PNG or JPEG) IS a voice: decode it directly, no explicit
-    // `ftts card import` step needed. Card decoding never touches the model bundle.
-    // Checked BEFORE the raw-vector size branch for the same reason the audio sniff
-    // exists: a 4,096-byte image would otherwise reinterpret as garbage floats.
-    // The JPEG sniff is three bytes (SOI plus the next marker's FF), not two: every
-    // real JPEG has it, and a bare FF D8 matches one legitimate .spk in 65,536 —
-    // which would then FAIL to load through the image path instead of speaking.
-    let looks_like_image = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-        || bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
-    if looks_like_image {
-        let (_, vector) = crate::card::decode_card(&bytes)?;
-        return Ok(vector);
-    }
-    // A `.ftvoice` voice pack IS a voice: its validated embedding section is the x-vector,
-    // and the reader has already refused truncation, corruption, and privacy-profile lies.
-    // Checked before the raw-vector size sniff: magic beats size, same as audio and images.
-    if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
-        let pack = ftts_artifacts::voice::parse_voice_pack(&bytes).map_err(|error| {
-            FttsError::Input(format!(
-                "voice pack {} cannot be used: {error}",
-                path.display()
-            ))
-        })?;
-        return Ok(pack.embedding);
-    }
-    if bytes.len() == SPEAKER_VECTOR_BYTES && !looks_like_audio {
-        return decode_speaker_vector(path, &bytes);
-    }
-    let pcm = decode_reference_audio_any(path)?;
-    speaker_from_reference_pcm(bundle, pcm, cleanup)
+    VoiceSource::open(path)?.into_embedding(bundle, path, cleanup)
 }
 
 /// Derive a speaker vector from already-decoded mono 24 kHz reference PCM.
@@ -865,29 +911,16 @@ pub fn say_voice_conditioning(
     path: &Path,
     denoise_report: Option<&mut Option<DenoiseReport>>,
 ) -> Result<VoiceConditioning, FttsError> {
-    let bytes = fs::read(path).map_err(|error| {
-        FttsError::Input(format!(
-            "cannot read voice source {}: {error}",
-            path.display()
-        ))
-    })?;
-    if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
-        return VoiceConditioning::from_voice_pack(&bytes).map_err(|error| match error {
-            FttsError::Input(message) => FttsError::Input(format!(
-                "voice pack {} cannot be used: {message}",
-                path.display()
-            )),
-            error => error,
-        });
+    match VoiceSource::open(path)? {
+        VoiceSource::Pack(pack) => VoiceConditioning::from_parsed_pack(pack),
+        source => source
+            .into_embedding(
+                bundle,
+                path,
+                ReferenceCleanup { denoise: denoise_report, dereverb: None },
+            )
+            .map(VoiceConditioning::XVector),
     }
-    Ok(VoiceConditioning::XVector(speaker_from_voice(
-        bundle,
-        path,
-        ReferenceCleanup {
-            denoise: denoise_report,
-            dereverb: None,
-        },
-    )?))
 }
 
 /// The enrollment half of [`speaker_from_reference_pcm`], also returning the CLEANED pcm the
@@ -4450,6 +4483,34 @@ pub fn generation_error(message: &str) -> GenerationError {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn voice_source_sniff_leaves_recordings_for_the_decoder() {
+        use std::io::{Cursor, Error};
+
+        // Any read past the header fails, even if an accidental full read
+        // would have appeared to work on a small fixture.
+        struct UnexpectedRead;
+        impl Read for UnexpectedRead {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(Error::other("voice detection read into the audio payload"))
+            }
+        }
+
+        let path = Path::new("recording");
+        for header in [b"RIFF1234WAVE", b"fLaC12345678", b"OggS12345678", b"1234ftypM4A "] {
+            let source = Cursor::new(header).chain(UnexpectedRead);
+            assert!(matches!(VoiceSource::read(path, source), Ok(VoiceSource::Audio)));
+        }
+        let unknown = vec![0u8; SPEAKER_VECTOR_BYTES + 1];
+        let source = Cursor::new(unknown).chain(UnexpectedRead);
+        assert!(matches!(VoiceSource::read(path, source), Ok(VoiceSource::Audio)));
+        let raw = vec![0u8; SPEAKER_VECTOR_BYTES];
+        assert!(matches!(VoiceSource::read(path, raw.as_slice()),
+            Ok(VoiceSource::Embedding(vector)) if vector.len() == TALKER_HIDDEN));
+        assert!(matches!(VoiceSource::read(path, ftts_artifacts::voice::VOICE_MAGIC.as_slice()),
+            Err(FttsError::Input(message)) if message.contains("voice pack")));
+    }
 
     // These fixtures exercise preflight geometry and refusal without model weights.
     fn xvector_batch_plan_fixture(
