@@ -61,6 +61,50 @@ private final class AudioFeedContext: @unchecked Sendable {
     }
 }
 
+/// The export task owns this reader. It resolves each window before launching
+/// a parallel frame draw, so workers never seek the same audio file.
+final class NarrationVideoAudio {
+    private let file: AVAudioFile
+    private let buffer: AVAudioPCMBuffer
+    let sampleCount: Int
+
+    init(wav: URL, fps: Int) throws {
+        guard fps > 0 else { throw EngineError.native("invalid video frame rate") }
+        let file = try AVAudioFile(
+            forReading: wav, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let format = file.processingFormat
+        // One frame of audio plus the adjacent sample used for interpolation.
+        let capacity = (WavWriter.sampleRate - 1) / fps + 2
+        guard format.channelCount == 1, format.sampleRate == Double(WavWriter.sampleRate),
+              file.length > 0, let sampleCount = Int(exactly: file.length),
+              let buffer = AVAudioPCMBuffer(
+                pcmFormat: format, frameCapacity: AVAudioFrameCount(capacity))
+        else { throw EngineError.native("cannot read the narration for video export") }
+        self.file = file
+        self.buffer = buffer
+        self.sampleCount = sampleCount
+    }
+
+    func read(offset: Int, count: Int) throws -> [Float] {
+        try Task.checkCancellation()
+        guard offset >= 0, offset <= sampleCount, count >= 0,
+              count <= Int(buffer.frameCapacity), count <= sampleCount - offset else {
+            throw EngineError.native("video renderer requested an invalid narration window")
+        }
+        if count == 0 { return [] }
+        // Consecutive windows can overlap by one interpolation sample.
+        if file.framePosition != AVAudioFramePosition(offset) {
+            file.framePosition = AVAudioFramePosition(offset)
+        }
+        try file.read(into: buffer, frameCount: AVAudioFrameCount(count))
+        guard buffer.frameLength == AVAudioFrameCount(count),
+              let samples = buffer.floatChannelData?[0] else {
+            throw EngineError.native("the narration ended before its declared length")
+        }
+        return Array(UnsafeBufferPointer(start: samples, count: count))
+    }
+}
+
 enum MediaExporter {
     /// Transcode the played WAV into an AAC .m4a (an order of magnitude smaller).
     ///
@@ -83,39 +127,6 @@ enum MediaExporter {
         return output
     }
 
-    /// The native renderer takes contiguous floats during construction. Convert a
-    /// document WAV a block at a time and map that temporary input only for the call.
-    private static func documentVideoRenderer(wav: URL, voice: String) throws -> OpaquePointer? {
-        let source = try AVAudioFile(forReading: wav, commonFormat: .pcmFormatFloat32, interleaved: false)
-        let format = source.processingFormat
-        guard format.channelCount == 1, format.sampleRate == Double(WavWriter.sampleRate),
-              source.length > 0,
-              let block = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32_768) else {
-            throw EngineError.native("cannot read the narration for video export")
-        }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try Data().write(to: url, options: .withoutOverwriting)
-        defer { try? FileManager.default.removeItem(at: url) }
-        let destination = try FileHandle(forWritingTo: url)
-        defer { try? destination.close() }
-        while source.framePosition < source.length {
-            try Task.checkCancellation()
-            try source.read(into: block)
-            guard block.frameLength > 0, let samples = block.floatChannelData?[0] else {
-                throw EngineError.native("the narration ended before its declared length")
-            }
-            try destination.write(contentsOf: Data(
-                bytes: samples, count: Int(block.frameLength) * MemoryLayout<Float>.stride))
-        }
-        try destination.synchronize()
-        try Task.checkCancellation()
-        let mapped = try Data(contentsOf: url, options: .alwaysMapped)
-        return mapped.withUnsafeBytes { bytes in
-            let floats = bytes.bindMemory(to: Float.self)
-            return ftts_video_open(floats.baseAddress, floats.count, 24_000, voice)
-        }
-    }
-
     /// Render and encode the branded share video. `progress` is 0...1 on any thread.
     static func exportVideo(
         pcm: [Float]?, voiceLabel: String, wavUrl: URL,
@@ -129,13 +140,18 @@ enum MediaExporter {
         let height = Int(ftts_video_height())
         let fps = Int32(ftts_video_fps())
 
+        try Task.checkCancellation()
         let renderer: OpaquePointer?
+        let narration: NarrationVideoAudio?
         if let pcm {
+            narration = nil
             renderer = pcm.withUnsafeBufferPointer {
                 ftts_video_open($0.baseAddress, $0.count, 24_000, voiceLabel)
             }
         } else {
-            renderer = try documentVideoRenderer(wav: wavUrl, voice: voiceLabel)
+            let source = try NarrationVideoAudio(wav: wavUrl, fps: Int(fps))
+            narration = source
+            renderer = ftts_video_open_windowed(source.sampleCount, 24_000, voiceLabel)
         }
         guard let renderer else { throw EngineError.lastFromNative() }
         defer { ftts_video_close(renderer) }
@@ -145,6 +161,8 @@ enum MediaExporter {
         }
 
         let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
+        var completed = false
+        defer { if !completed { try? FileManager.default.removeItem(at: output) } }
         let videoInput = AVAssetWriterInput(
             mediaType: .video,
             outputSettings: [
@@ -228,10 +246,30 @@ enum MediaExporter {
                     of: (Int, [UInt8]).self
                 ) { group in
                     for frame in chunk {
+                        try Task.checkCancellation()
+                        let audio: [Float]?
+                        if let narration {
+                            var offset = 0
+                            var count = 0
+                            guard ftts_video_frame_window(renderer, frame, &offset, &count) == 0 else {
+                                throw EngineError.lastFromNative()
+                            }
+                            audio = try narration.read(offset: offset, count: count)
+                        } else {
+                            audio = nil
+                        }
                         group.addTask {
+                            try Task.checkCancellation()
                             var bgra = [UInt8](repeating: 0, count: bgraStride * height)
                             let code = bgra.withUnsafeMutableBufferPointer { buffer in
-                                ftts_video_render_frame_bgra(
+                                if let audio {
+                                    return audio.withUnsafeBufferPointer {
+                                        ftts_video_render_window_bgra(
+                                            renderer, frame, $0.baseAddress, $0.count,
+                                            buffer.baseAddress, bgraStride)
+                                    }
+                                }
+                                return ftts_video_render_frame_bgra(
                                     renderer, frame, buffer.baseAddress, bgraStride)
                             }
                             guard code == 0 else { throw EngineError.lastFromNative() }
@@ -317,6 +355,8 @@ enum MediaExporter {
         if writer.status != .completed {
             throw writer.error ?? EngineError.native("video encode did not complete")
         }
+        try Task.checkCancellation()
+        completed = true
         progress(1.0)
         return output
     }
