@@ -382,11 +382,16 @@ impl FrameKvState {
     /// **Called at every frame boundary.** Frame *N* seeing frame *N-1*'s keys is a silent
     /// correctness failure that degrades slowly rather than crashing.
     pub fn reset(&mut self) {
+        self.truncate(0);
+    }
+
+    fn truncate(&mut self, positions: usize) {
+        assert!(positions <= self.len);
         for head in 0..self.num_kv_heads {
-            self.keys[head].clear();
-            self.values[head].clear();
+            self.keys[head].truncate(positions * self.head_dim);
+            self.values[head].truncate(positions * self.head_dim);
         }
-        self.len = 0;
+        self.len = positions;
     }
 
     fn push(&mut self, key: &[f32], value: &[f32]) {
@@ -825,6 +830,27 @@ pub fn layer_block_q8(
     hidden: &[f32],
     mode: QuantLinearMode,
 ) -> Vec<f32> {
+    layer_block_q8_cached(
+        config,
+        weights,
+        quant,
+        rope,
+        hidden,
+        mode,
+        &mut FrameKvState::new(config),
+    )
+}
+
+fn layer_block_q8_cached(
+    config: &MicrodecoderConfig,
+    weights: &LayerWeights<'_>,
+    quant: &MicroLayerQuant,
+    rope: &RopeTable,
+    hidden: &[f32],
+    mode: QuantLinearMode,
+    state: &mut FrameKvState,
+) -> Vec<f32> {
+    debug_assert!(state.is_empty());
     let width = config.hidden_size;
     assert_eq!(
         hidden.len(),
@@ -849,7 +875,6 @@ pub fn layer_block_q8(
 
     // Per-position work: QK-Norm, rotary, and causal attention stay in position order against a
     // single frame cache, so the reduction order the reference defines is preserved exactly.
-    let mut state = FrameKvState::new(config);
     let mut context = vec![0.0_f32; FRAME_POSITIONS * q_width];
     let mut normed_head = vec![0.0_f32; config.head_dim];
     let mut scores = Vec::with_capacity(FRAME_POSITIONS);
@@ -867,7 +892,7 @@ pub fn layer_block_q8(
         state.push(k, v);
 
         let out = &mut context[position * q_width..(position + 1) * q_width];
-        attend_one_position(config, q, &state, out, &mut scores);
+        attend_one_position(config, q, state, out, &mut scores);
     }
 
     // Hoisted dispatches 2, 3 and 4: output projection, fused SwiGLU gate‖up, and down.
@@ -1697,10 +1722,9 @@ pub struct GreedySpeculativeFrame {
 
 /// Runs drafter #1 with strict greedy verification and an exact sequential fallback.
 ///
-/// A complete accepted proposal is returned directly. At the first mismatch the entire
-/// authoritative sequential frame is regenerated; this conservative v1 repair never emits a
-/// stale verified suffix after the causal context changes. A later suffix-only repair may reuse
-/// the accepted prefix, but must preserve these exact output semantics.
+/// At the first mismatch the verifier supplies the corrected token. Each layer retains KV
+/// through the position that predicted it; subsequent positions resume sequentially from the
+/// corrected embedding. Invalid verification and diagnostic replay use the full sequential walk.
 ///
 /// `route` selects the numerics for **both** verification and repair. `Some` runs the packed
 /// seq-16 kernel ([`verify_frame_draft_q8`]), which is where the speculation actually pays: the
@@ -1735,90 +1759,69 @@ pub fn decode_frame_greedy_speculative(
     talker_hidden: &[f32],
     primary_code: usize,
 ) -> Result<GreedySpeculativeFrame, crate::sampler::SamplerError> {
-    state.reset();
     let drafted_codes = drafter.draft();
-
-    // Verification and repair MUST run the same numerics. Verifying a draft under int8 and then
-    // repairing it under f32 would make an accepted frame and a repaired frame come from two
-    // different routes, so whether a frame was drafted well would leak into the audio — a
-    // speculation mechanism is only sound while it cannot change the output.
-    let verification = match route {
-        Some(route) => verify_frame_draft_q8(
+    let hidden = verifier_hidden(
+        config,
+        rope,
+        weights,
+        route,
+        talker_hidden,
+        primary_code,
+        &drafted_codes,
+        state,
+    );
+    let heads = route.and_then(|route| route.heads.map(|heads| (heads, route.mode)));
+    // A head at position p reads inputs only through p. Its corrected code is
+    // therefore authoritative; its *embedding* first changes KV at position p+1.
+    // Stop reading the draft's head weights once their causal context is stale.
+    let mut prefix = Vec::with_capacity(RESIDUAL_DEPTHS);
+    let mut accepted_prefix_len = 0;
+    for (logits, &drafted) in score_frame_heads(config, weights, heads, &hidden).zip(&drafted_codes)
+    {
+        let Ok(code) = crate::sampler::greedy_microdecoder(&logits) else {
+            // Invalid verification still requires a complete checked replay.
+            prefix.clear();
+            accepted_prefix_len = 0;
+            break;
+        };
+        prefix.push(code);
+        if code != drafted {
+            break;
+        }
+        accepted_prefix_len += 1;
+    }
+    let repaired = accepted_prefix_len != RESIDUAL_DEPTHS;
+    if repaired && (crate::taps::taps_active() || spec_probe_enabled()) {
+        // The diagnostic streams describe a complete sequential repair.
+        prefix.clear();
+    }
+    let mut failure = None;
+    if prefix.len() < RESIDUAL_DEPTHS {
+        prefix = decode_frame_with_selector_inner(
             config,
             rope,
             weights,
             route,
+            state,
             talker_hidden,
             primary_code,
-            &drafted_codes,
-        ),
-        None => verify_frame_draft(
-            config,
-            rope,
-            weights,
-            talker_hidden,
-            primary_code,
-            &drafted_codes,
-        ),
-    };
-    // An invalid verifier row cannot authorize any output. Repair through the
-    // checked sequential path, which remains authoritative even when a discarded
-    // draft prefix encountered invalid numerical state.
-    let accepted_prefix_len = verification
-        .accepted_greedy_prefix_len(&drafted_codes)
-        .unwrap_or(0);
-    // Postcondition, uniform across BOTH exits: `state` leaves this function EMPTY. The
-    // verifier used its own per-layer caches, so on a full accept the caller's state would
-    // otherwise keep the previous frame's entries; and if the repair path left the frame's
-    // 16 positions cached while the accept path left none, whether the draft was lucky
-    // would leak to the caller through cache state — the exact class of divergence this
-    // module exists to make impossible. Every decode entry resets on the way in as well;
-    // the reset here is what makes that a guarantee instead of a convention.
-    let (codes, repaired) = if accepted_prefix_len == RESIDUAL_DEPTHS {
-        state.reset();
-        (drafted_codes, false)
-    } else {
-        let mut failure = None;
-        let select = |logits: &[f32]| match crate::sampler::greedy_microdecoder(logits) {
-            Ok(code) => code,
-            Err(error) => {
-                failure.get_or_insert(error);
-                0
-            }
-        };
-        let sequential = match route {
-            Some(route) => decode_frame_with_selector_q8(
-                config,
-                rope,
-                weights,
-                route,
-                state,
-                talker_hidden,
-                primary_code,
-                select,
-            ),
-            None => decode_frame_with_selector(
-                config,
-                rope,
-                weights,
-                state,
-                talker_hidden,
-                primary_code,
-                select,
-            ),
-        };
-        // Discard the repair pass's cached positions so both exits agree (see above).
-        state.reset();
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        (
-            sequential
-                .try_into()
-                .expect("sequential microdecoder emits exactly 15 residual codes"),
-            true,
-        )
-    };
+            prefix,
+            |logits| match crate::sampler::greedy_microdecoder(logits) {
+                Ok(code) => code,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    0
+                }
+            },
+        );
+    }
+    state.reset();
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let codes = prefix
+        .try_into()
+        .expect("checked repair emits fifteen residual codes");
     drafter.observe(&codes);
     if spec_probe_enabled() {
         eprintln!(
@@ -1910,46 +1913,18 @@ pub fn verify_frame_draft(
     primary_code: usize,
     drafted_codes: &[usize],
 ) -> DraftVerification {
-    assert_frame_shapes(config, weights, talker_hidden);
-    assert_eq!(
-        drafted_codes.len(),
-        RESIDUAL_DEPTHS,
-        "expected {RESIDUAL_DEPTHS} drafted residual codes"
+    let hidden = verifier_hidden(
+        config,
+        rope,
+        weights,
+        None,
+        talker_hidden,
+        primary_code,
+        drafted_codes,
+        &mut FrameState::new(config),
     );
-    for (depth, code) in drafted_codes.iter().enumerate() {
-        assert!(
-            *code < RESIDUAL_VOCAB,
-            "drafted c{}={code} is outside residual vocab {RESIDUAL_VOCAB}",
-            depth + 1
-        );
-    }
-
-    // Flattened [position, hidden] storage is the fixed seq-16 interface the packed verifier
-    // shares; `frame_input_block` is the single definition of the position/table index map, so
-    // the scalar reference and `verify_frame_draft_q8` can never disagree about layout.
-    let mut hidden = frame_input_block(config, weights, talker_hidden, primary_code, drafted_codes);
-
-    // Layer-major order is the training-mode block forward. Each layer owns an independent
-    // 16-position causal cache, exactly as in the sequential position-major decoder.
-    for layer in weights.layers {
-        let mut state = FrameKvState::new(config);
-        let mut next = Vec::with_capacity(FRAME_POSITIONS * config.hidden_size);
-        for position in 0..FRAME_POSITIONS {
-            let start = position * config.hidden_size;
-            next.extend_from_slice(&layer_step(
-                config,
-                rope,
-                layer,
-                &hidden[start..start + config.hidden_size],
-                position,
-                &mut state,
-            ));
-        }
-        hidden = next;
-    }
-
     DraftVerification {
-        logits: score_frame_heads(config, weights, None, &hidden),
+        logits: score_frame_heads(config, weights, None, &hidden).collect(),
     }
 }
 
@@ -1981,48 +1956,89 @@ pub fn verify_frame_draft_q8(
     primary_code: usize,
     drafted_codes: &[usize],
 ) -> DraftVerification {
-    assert_frame_shapes(config, weights, talker_hidden);
-    assert_eq!(
-        route.layers.len(),
-        config.num_layers,
-        "the quantized route needs every microdecoder layer quantized"
+    let hidden = verifier_hidden(
+        config,
+        rope,
+        weights,
+        Some(route),
+        talker_hidden,
+        primary_code,
+        drafted_codes,
+        &mut FrameState::new(config),
     );
-    if let Some(heads) = route.heads {
-        assert_eq!(
-            heads.len(),
-            RESIDUAL_DEPTHS,
-            "the quantized head route needs every per-depth head quantized"
-        );
-    }
-    assert_eq!(
-        drafted_codes.len(),
-        RESIDUAL_DEPTHS,
-        "expected {RESIDUAL_DEPTHS} drafted residual codes"
-    );
-    for (depth, code) in drafted_codes.iter().enumerate() {
-        assert!(
-            *code < RESIDUAL_VOCAB,
-            "drafted c{}={code} is outside residual vocab {RESIDUAL_VOCAB}",
-            depth + 1
-        );
-    }
-
-    let mut hidden = frame_input_block(config, weights, talker_hidden, primary_code, drafted_codes);
-
-    // One pass over each layer's body for the whole frame, versus fifteen in the sequential
-    // schedule. Layer-major order and the per-layer fresh cache match the scalar verifier.
-    for (layer, quant) in weights.layers.iter().zip(route.layers) {
-        hidden = layer_block_q8(config, layer, quant, rope, &hidden, route.mode);
-    }
-
     DraftVerification {
         logits: score_frame_heads(
             config,
             weights,
             route.heads.map(|heads| (heads, route.mode)),
             &hidden,
-        ),
+        )
+        .collect(),
     }
+}
+
+/// Computes the block and retains its per-layer causal KV for optional prefix repair.
+#[allow(clippy::too_many_arguments)]
+fn verifier_hidden(
+    config: &MicrodecoderConfig,
+    rope: &RopeTable,
+    weights: &MicrodecoderWeights<'_>,
+    route: Option<&MicroQuantRoute<'_>>,
+    talker_hidden: &[f32],
+    primary_code: usize,
+    drafted_codes: &[usize],
+    state: &mut FrameState,
+) -> Vec<f32> {
+    assert_frame_shapes(config, weights, talker_hidden);
+    assert_eq!(
+        drafted_codes.len(),
+        RESIDUAL_DEPTHS,
+        "expected {RESIDUAL_DEPTHS} drafted residual codes"
+    );
+    assert_eq!(state.layer_count(), config.num_layers);
+    for (depth, &code) in drafted_codes.iter().enumerate() {
+        assert!(
+            code < RESIDUAL_VOCAB,
+            "drafted c{}={code} is outside residual vocab {RESIDUAL_VOCAB}",
+            depth + 1
+        );
+    }
+    if let Some(route) = route {
+        assert_eq!(
+            route.layers.len(),
+            config.num_layers,
+            "the quantized route needs every microdecoder layer quantized"
+        );
+        if let Some(heads) = route.heads {
+            assert_eq!(
+                heads.len(),
+                RESIDUAL_DEPTHS,
+                "the quantized head route needs every per-depth head quantized"
+            );
+        }
+    }
+    state.reset();
+    let mut hidden = frame_input_block(config, weights, talker_hidden, primary_code, drafted_codes);
+    for (index, (layer, kv)) in weights.layers.iter().zip(&mut state.layers).enumerate() {
+        hidden = if let Some(route) = route {
+            layer_block_q8_cached(
+                config,
+                layer,
+                &route.layers[index],
+                rope,
+                &hidden,
+                route.mode,
+                kv,
+            )
+        } else {
+            let mut next = Vec::with_capacity(hidden.len());
+            for (position, row) in hidden.chunks_exact(config.hidden_size).enumerate() {
+                next.extend(layer_step(config, rope, layer, row, position, kv));
+            }
+            next
+        };
+    }
+    hidden
 }
 
 /// Builds the `[FRAME_POSITIONS, hidden]` verifier input: talker state, `c0`, then the draft.
@@ -2062,9 +2078,8 @@ fn score_frame_heads(
     weights: &MicrodecoderWeights<'_>,
     quant_heads: Option<(&[QuantizedMatrix], QuantLinearMode)>,
     hidden: &[f32],
-) -> Vec<Vec<f32>> {
-    let mut logits = Vec::with_capacity(RESIDUAL_DEPTHS);
-    for position in 1..FRAME_POSITIONS {
+) -> impl Iterator<Item = Vec<f32>> {
+    (1..FRAME_POSITIONS).map(move |position| {
         let head = match position_role(position) {
             PositionRole::PrimaryCodeEmbedding { head }
             | PositionRole::ResidualEmbedding { head, .. } => head,
@@ -2095,9 +2110,8 @@ fn score_frame_heads(
             }
             None => matvec(weights.heads[head], &normed, &mut row),
         }
-        logits.push(row);
-    }
-    logits
+        row
+    })
 }
 
 /// Runs the full 15-step sequential loop for one frame under greedy decode.
@@ -2162,6 +2176,7 @@ pub fn decode_frame_with_selector(
         state,
         talker_hidden,
         primary_code,
+        Vec::with_capacity(RESIDUAL_DEPTHS),
         select,
     )
 }
@@ -2870,6 +2885,7 @@ pub fn decode_frame_with_selector_q8(
         state,
         talker_hidden,
         primary_code,
+        Vec::with_capacity(RESIDUAL_DEPTHS),
         select,
     )
 }
@@ -2928,17 +2944,21 @@ fn decode_frame_with_selector_inner(
     state: &mut FrameState,
     talker_hidden: &[f32],
     primary_code: usize,
+    mut codes: Vec<usize>,
     mut select: impl FnMut(&[f32]) -> usize,
 ) -> Vec<usize> {
     assert_frame_shapes(config, weights, talker_hidden);
 
-    // Frame boundary: frame N must not see frame N-1's keys.
-    state.reset();
+    // A nonempty prefix includes the corrected token. Its producing positions
+    // are 0 (conditioning) through codes.len(); only these KV rows survive.
+    let start_position = if codes.is_empty() { 0 } else { codes.len() + 1 };
+    for layer in &mut state.layers {
+        layer.truncate(start_position);
+    }
 
     let probe_draft =
         spec_probe_enabled().then(|| PROBE_DRAFTER.with(|drafter| drafter.borrow().draft()));
-    let mut codes = Vec::with_capacity(RESIDUAL_DEPTHS);
-    let mut previous_code = primary_code;
+    let mut previous_code = codes.last().copied().unwrap_or(primary_code);
     if crate::taps::taps_active() {
         crate::taps::tap_emit(&format!(
             "ftts-tapM0 h={:016x} pc={primary_code}",
@@ -2946,7 +2966,7 @@ fn decode_frame_with_selector_inner(
         ));
     }
 
-    for position in 0..FRAME_POSITIONS {
+    for position in start_position..FRAME_POSITIONS {
         let role = position_role(position);
         let mut hidden = match role {
             PositionRole::Conditioning => talker_hidden.to_vec(),
@@ -3638,36 +3658,109 @@ mod tests {
         .try_into()
         .expect("sequential decode has fifteen residuals");
 
-        const FIRST_MISMATCH: usize = 6;
-        let mut stale_draft = sequential;
-        stale_draft[FIRST_MISMATCH] = (stale_draft[FIRST_MISMATCH] + 1) % RESIDUAL_VOCAB;
-        let mut drafter = FrankenMtpDrafter::new();
-        drafter.previous_frame = Some(stale_draft);
         let mut speculative_state = FrameState::new(&config);
-        let result = decode_frame_greedy_speculative(
+        for rejected in 0..RESIDUAL_DEPTHS {
+            let mut draft = sequential;
+            for code in &mut draft[rejected..] {
+                *code = (*code + 1) % RESIDUAL_VOCAB;
+            }
+            let mut drafter = FrankenMtpDrafter::new();
+            drafter.previous_frame = Some(draft);
+            let result = decode_frame_greedy_speculative(
+                &config,
+                &rope,
+                &weights,
+                None,
+                &mut speculative_state,
+                &mut drafter,
+                &talker_hidden,
+                41,
+            )
+            .unwrap();
+
+            assert_eq!(result.drafted_codes, draft);
+            assert_eq!(result.accepted_prefix_len, rejected);
+            assert!(result.repaired);
+            assert_eq!(result.codes, sequential);
+            assert!((0..config.num_layers).all(|layer| speculative_state.is_empty(layer)));
+        }
+    }
+
+    // Q8 verification must leave a prefix that the position-major walk can
+    // actually consume. Check every resumed logit, and make any replay of an
+    // accepted or corrected head fail immediately rather than just waste work.
+    #[test]
+    fn q8_suffix_resumes_verified_kv_without_rescoring_the_prefix() {
+        let config = tiny();
+        let rope = RopeTable::new(&config);
+        let bundle = TestBundle::new(&config);
+        let (layers, embeddings, heads) = bundle.views();
+        let weights = bundle.weights(&layers, &embeddings, &heads);
+        let quant = layers
+            .iter()
+            .map(|l| MicroLayerQuant::quantize(&config, l))
+            .collect::<Vec<_>>();
+        let route = MicroQuantRoute {
+            layers: &quant,
+            heads: None,
+            mode: QuantLinearMode::W8A8(KernelPlanV0::pinned(ftts_kernels::int8::Int8Tier::Scalar)),
+        };
+        let hidden = weights_of(config.hidden_size, 61);
+        let mut state = FrameState::new(&config);
+        let mut reference = Vec::new();
+        let exact = decode_frame_with_selector_q8(
             &config,
             &rope,
             &weights,
-            None,
-            &mut speculative_state,
-            &mut drafter,
-            &talker_hidden,
-            41,
-        )
-        .unwrap();
-
-        assert_eq!(result.drafted_codes, stale_draft);
-        assert_eq!(result.accepted_prefix_len, FIRST_MISMATCH);
-        assert!(result.repaired, "the mismatched draft must enter repair");
-        assert_eq!(
-            result.codes, sequential,
-            "repair must use the authoritative frame"
+            &route,
+            &mut state,
+            &hidden,
+            43,
+            |row| {
+                reference.push(row.to_vec());
+                argmax(row)
+            },
         );
-        assert_ne!(
-            result.codes[FIRST_MISMATCH..],
-            stale_draft[FIRST_MISMATCH..],
-            "the rejected causal suffix must not be emitted from the stale draft"
-        );
+        for rejected in [0, 6, 13] {
+            let mut draft = exact.clone();
+            draft[rejected..]
+                .iter_mut()
+                .for_each(|c| *c = (*c + 1) % RESIDUAL_VOCAB);
+            let _ = verifier_hidden(
+                &config,
+                &rope,
+                &weights,
+                Some(&route),
+                &hidden,
+                43,
+                &draft,
+                &mut state,
+            );
+            let mut suffix_heads = heads.clone();
+            suffix_heads[..=rejected].fill(&[]);
+            let suffix_weights = bundle.weights(&layers, &embeddings, &suffix_heads);
+            let mut depth = rejected + 1;
+            let repaired = decode_frame_with_selector_inner(
+                &config,
+                &rope,
+                &suffix_weights,
+                Some(&route),
+                &mut state,
+                &hidden,
+                43,
+                exact[..depth].to_vec(),
+                |row| {
+                    assert_eq!(
+                        row, reference[depth],
+                        "resumed logit mismatch at depth {depth}"
+                    );
+                    depth += 1;
+                    argmax(row)
+                },
+            );
+            assert_eq!(repaired, exact);
+            assert_eq!(depth, RESIDUAL_DEPTHS);
+        }
     }
 
     #[test]
@@ -4183,7 +4276,7 @@ mod tests {
                 }
                 hidden = next;
             }
-            let expected = score_frame_heads(&config, &weights, None, &hidden);
+            let expected: Vec<_> = score_frame_heads(&config, &weights, None, &hidden).collect();
 
             let packed = verify_frame_draft_q8(
                 &config,
