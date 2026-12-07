@@ -447,6 +447,49 @@ pub struct FeedbackTables<'a> {
     pub residual: FeedbackResidual<'a>,
 }
 
+impl FeedbackTables<'_> {
+    /// Add the primary row, then the fifteen residual rows, to the text/pad
+    /// input in model order. Only the current Q8 row needs widening.
+    fn add_to_frame(
+        &self,
+        codes: &[u32],
+        output: &mut [f32],
+        q8_row: &mut Vec<f32>,
+        mut tapped_rows: Option<&mut Vec<f32>>,
+    ) {
+        assert_eq!(codes.len(), CODE_GROUP_COUNT);
+        let hidden = output.len();
+        let mut add = |row: &[f32]| {
+            talker::add_frame_embedding(output, row);
+            if let Some(flat) = tapped_rows.as_mut() {
+                flat.extend_from_slice(row);
+            }
+        };
+        let start = codes[0] as usize * hidden;
+        add(&self.talker_codec[start..start + hidden]);
+        match &self.residual {
+            FeedbackResidual::Widened(tables) => {
+                for (depth, &code) in codes[1..].iter().enumerate() {
+                    let start = code as usize * hidden;
+                    add(&tables[depth][start..start + hidden]);
+                }
+            }
+            FeedbackResidual::Quantized(tables) => {
+                q8_row.resize(hidden, 0.0);
+                for (depth, &code) in codes[1..].iter().enumerate() {
+                    microdecoder::residual_embedding_row_into(
+                        &tables[depth],
+                        code as usize,
+                        hidden,
+                        q8_row,
+                    );
+                    add(q8_row);
+                }
+            }
+        }
+    }
+}
+
 /// The fifteen per-depth residual feedback tables, widened or artifact-native Q8.
 ///
 /// The quantized arm carries the exact [`QuantizedMatrix`] bytes the converter's
@@ -801,6 +844,7 @@ pub struct QwenGenerator<'a> {
     overlay_ids: Vec<u32>,
     overlay_rows: Vec<f32>,
     feedback: FeedbackTables<'a>,
+    feedback_q8_row: Vec<f32>,
     microdecoder_config: MicrodecoderConfig,
     microdecoder_weights: MicrodecoderWeights<'a>,
     microdecoder_rope: RopeTable,
@@ -1013,6 +1057,7 @@ impl<'a> QwenGenerator<'a> {
             talker_weights: config.talker_weights,
             text: config.text,
             feedback: config.feedback,
+            feedback_q8_row: Vec::new(),
             microdecoder_config: config.microdecoder_config,
             microdecoder_weights: config.microdecoder_weights,
             microdecoder_rope,
@@ -2200,58 +2245,25 @@ impl QwenGenerator<'_> {
         codes.push(primary);
         codes.extend(self.microdecoder_codes.iter().map(|&code| code as u32));
 
-        // Feedback: sum the 16 code embeddings onto one trailing-text hidden (or tts_pad).
-        // Q8 tables dequantize each gathered row into `q8_rows` scratch — the same
-        // scale-multiply the widened hydration ran, so the summed input is bit-identical
-        // across the two table forms (frankentts-x7bt).
-        let hidden = self.talker_config.hidden_size;
-        let mut rows: Vec<&[f32]> = Vec::with_capacity(CODE_GROUP_COUNT);
-        let mut q8_rows: Vec<Vec<f32>> = Vec::new();
-        match &self.feedback.residual {
-            FeedbackResidual::Widened(tables) => {
-                for (depth, &code) in codes.iter().enumerate() {
-                    let table = if depth == 0 {
-                        self.feedback.talker_codec
-                    } else {
-                        tables[depth - 1]
-                    };
-                    rows.push(&table[code as usize * hidden..(code as usize + 1) * hidden]);
-                }
-            }
-            FeedbackResidual::Quantized(tables) => {
-                // Push every dequantized row BEFORE borrowing them into `rows`: rows
-                // holds immutable borrows of this scratch through form_frame_input.
-                q8_rows.reserve(codes.len() - 1);
-                for (index, &code) in self.microdecoder_codes.iter().enumerate() {
-                    q8_rows.push(microdecoder::residual_embedding_row(
-                        &tables[index],
-                        code,
-                        hidden,
-                    ));
-                }
-                rows.push(
-                    &self.feedback.talker_codec
-                        [primary as usize * hidden..(primary as usize + 1) * hidden],
-                );
-                for row in &q8_rows {
-                    rows.push(row.as_slice());
-                }
-            }
-        }
         let text_row = utterance
             .trailing_text_hidden
             .get(utterance.frames_emitted)
             .map(Vec::as_slice);
-        let mut next_input = vec![0.0_f32; self.talker_config.hidden_size];
-        if taps_active() {
-            // Component probe for the frame input (frankentts-uuac): hash the
-            // sixteen feedback embedding rows and the text/pad row separately,
-            // so a divergence in the assembled next_input attributes to its
-            // inputs versus the summation itself.
-            let mut flat = Vec::with_capacity(rows.len() * self.talker_config.hidden_size);
-            for row in &rows {
-                flat.extend_from_slice(row);
-            }
+        let mut next_input = text_row.unwrap_or(&self.header.tts_pad).to_vec();
+        assert_eq!(
+            next_input.len(),
+            self.talker_config.hidden_size,
+            "frame-input width"
+        );
+        let mut tapped_rows =
+            taps_active().then(|| Vec::with_capacity(CODE_GROUP_COUNT * next_input.len()));
+        self.feedback.add_to_frame(
+            &codes,
+            &mut next_input,
+            &mut self.feedback_q8_row,
+            tapped_rows.as_mut(),
+        );
+        if let Some(flat) = tapped_rows {
             let text_tag = text_row
                 .map(|row| format!("{:016x}", tap_hash_f32(row)))
                 .unwrap_or_else(|| "pad".to_owned());
@@ -2260,9 +2272,6 @@ impl QwenGenerator<'_> {
                 utterance.frames_emitted,
                 tap_hash_f32(&flat),
             ));
-        }
-        talker::form_frame_input(&rows, text_row, &self.header.tts_pad, &mut next_input);
-        if taps_active() {
             tap_emit(&format!(
                 "ftts-tapI fi={} h={:016x}",
                 utterance.frames_emitted,
@@ -2358,7 +2367,7 @@ impl QwenGenerator<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::microdecoder::{LayerWeights, RESIDUAL_DEPTHS, residual_embedding_row};
+    use crate::microdecoder::{LayerWeights, RESIDUAL_DEPTHS};
     use crate::prompt::CloneMode;
     use crate::talker::{TALKER_LAYER_COUNT, TalkerLayerWeights};
     use ftts_core::{NormalizationMode, NormalizationTrace};
@@ -2468,28 +2477,42 @@ mod tests {
         let mut widened_sum = vec![0.0_f32; hidden];
         crate::talker::form_frame_input(&widened_rows, None, &tts_pad, &mut widened_sum);
 
-        // Quantized arm: the generator's on-demand path, byte-for-byte the same helper.
-        let mut q8_rows: Vec<&[f32]> = Vec::with_capacity(CODE_GROUP_COUNT);
-        let mut scratch: Vec<Vec<f32>> = Vec::new();
-        q8_rows.push(&talker_codec[codes[0] as usize * hidden..(codes[0] as usize + 1) * hidden]);
-        for (index, &code) in codes.iter().skip(1).enumerate() {
-            scratch.push(residual_embedding_row(
-                &q8_tables[index],
-                code as usize,
-                hidden,
-            ));
-        }
-        for row in &scratch {
-            q8_rows.push(row.as_slice());
-        }
-        let mut q8_sum = vec![0.0_f32; hidden];
-        crate::talker::form_frame_input(&q8_rows, None, &tts_pad, &mut q8_sum);
-
-        for (index, (wide, quantized)) in widened_sum.iter().zip(q8_sum.iter()).enumerate() {
-            assert_eq!(
-                wide.to_bits(),
-                quantized.to_bits(),
-                "feedback sum element {index} differs between widened and Q8 tables"
+        let widened = FeedbackTables {
+            talker_codec: &talker_codec,
+            residual: FeedbackResidual::Widened(hydrated.iter().map(Vec::as_slice).collect()),
+        };
+        let q8 = FeedbackTables {
+            talker_codec: &talker_codec,
+            residual: FeedbackResidual::Quantized(&q8_tables),
+        };
+        let expected_tap: Vec<f32> = widened_rows
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        let mut row_scratch = Vec::new();
+        for tables in [&widened, &q8] {
+            let mut tapped = Vec::new();
+            let mut output = tts_pad.clone();
+            tables.add_to_frame(&codes, &mut output, &mut row_scratch, Some(&mut tapped));
+            assert_eq!(tapped, expected_tap);
+            assert!(
+                output
+                    .iter()
+                    .zip(&widened_sum)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            // Warm feedback gathering and accumulation use no heap allocations
+            // when seam taps are disabled, including the native Q8 route.
+            let (_, allocations) = ftts_kernels::test_alloc::CountingAlloc::with_counting(|| {
+                output.copy_from_slice(&tts_pad);
+                tables.add_to_frame(&codes, &mut output, &mut row_scratch, None);
+            });
+            assert_eq!(allocations, 0);
+            assert!(
+                output
+                    .iter()
+                    .zip(&widened_sum)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
             );
         }
     }

@@ -1705,10 +1705,15 @@ pub fn form_frame_input(
     assert_eq!(output.len(), tts_pad_embed.len(), "frame-input width");
     output.copy_from_slice(trailing_text_hidden.unwrap_or(tts_pad_embed));
     for embedding in code_embeddings {
-        assert_eq!(embedding.len(), output.len(), "code embedding width");
-        for (result, value) in output.iter_mut().zip(*embedding) {
-            *result += *value;
-        }
+        add_frame_embedding(output, embedding);
+    }
+}
+
+/// Add one gathered frame row in the same order for widened and Q8 inputs.
+pub(crate) fn add_frame_embedding(output: &mut [f32], embedding: &[f32]) {
+    assert_eq!(embedding.len(), output.len(), "code embedding width");
+    for (result, value) in output.iter_mut().zip(embedding) {
+        *result += *value;
     }
 }
 
