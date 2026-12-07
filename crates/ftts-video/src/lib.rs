@@ -229,10 +229,18 @@ pub fn render(
         }
     };
 
-    let audio_bytes = fs::read(request.audio)
+    if paths_share_file(request.audio, request.output) {
+        return Err("video output would overwrite its source audio".into());
+    }
+    let file = fs::File::open(request.audio)
         .map_err(|error| format!("cannot read audio {}: {error}", request.audio.display()))?;
-    let audio = wav::decode(&audio_bytes)?;
-    let renderer = FrameRenderer::new(audio.samples, audio.sample_rate, request.voice_label)?;
+    let mut audio = wav::WavReader::new(file)?;
+    audio.validate_float_samples()?;
+    let renderer = WindowedFrameRenderer::new(
+        audio.sample_count(),
+        audio.sample_rate(),
+        request.voice_label,
+    )?;
     let total_frames = renderer.total_frames();
 
     let mut sink = if is_mp4 {
@@ -259,8 +267,12 @@ pub fn render(
         let mut u_plane = vec![0u8; WIDTH * HEIGHT / 4];
         let mut v_plane = vec![0u8; WIDTH * HEIGHT / 4];
 
+        let mut samples = Vec::new();
         for frame in 0..total_frames {
-            renderer.render_into(frame, &mut rgb);
+            let range = renderer.frame_window(frame)?;
+            samples.resize(range.len(), 0.0);
+            audio.read_window(range, &mut samples)?;
+            renderer.render_window(frame, &samples, &mut rgb)?;
             yuv::rgb_to_i420(
                 &rgb,
                 WIDTH,
@@ -285,18 +297,8 @@ pub fn render(
         Sink::Encoder(encoder) => encoder.finish()?,
         Sink::Y4m(file) => {
             drop(file);
-            // Keep the audio playable next to the native video. Comparing
-            // canonical paths (not spellings) keeps `fs::copy` from ever
-            // truncating the source when both names reach the same file.
             let wav_sibling = request.output.with_extension("wav");
-            let same_file = match (
-                fs::canonicalize(request.audio),
-                fs::canonicalize(&wav_sibling),
-            ) {
-                (Ok(audio), Ok(sibling)) => audio == sibling,
-                _ => false,
-            };
-            if !same_file {
+            if !paths_share_file(request.audio, &wav_sibling) {
                 fs::copy(request.audio, &wav_sibling).map_err(|error| {
                     format!("cannot place audio at {}: {error}", wav_sibling.display())
                 })?;
@@ -304,6 +306,19 @@ pub fn render(
         }
     }
     Ok(())
+}
+
+// A file-backed source must remain readable throughout rendering. Also recognize hard
+// links on Unix so copying the WAV beside a Y4M cannot truncate the input through an alias.
+fn paths_share_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Composite the premultiplied-free (straight alpha) overlay onto RGB24.
