@@ -8,6 +8,7 @@ mod captioned_reference;
 pub(crate) mod card;
 mod codec_conversion;
 pub mod diagnostics;
+mod diarization;
 mod document;
 mod enrollment_budget;
 mod enrollment_selection;
@@ -933,6 +934,9 @@ fn prepare_enrollment_transcript(
 
 #[derive(Debug, clap::Args)]
 struct EnrollArgs {
+    #[command(flatten)]
+    speaker_selection: diarization::SpeakerSelection,
+
     /// Language spoken in the reference: a supported name, ISO code, or auto.
     /// Passed to the verifier and retained as reference metadata; choose the target
     /// speech language separately with `say --language` for cross-language cloning.
@@ -1087,6 +1091,8 @@ enum VoiceCommand {
     /// Rank reference excerpts by signal quality without loading a model. Prints JSON.
     Segments {
         path: PathBuf,
+        #[command(flatten)]
+        speaker_selection: diarization::SpeakerSelection,
         /// Show the complete passages and spoken text available from a matching SubRip file.
         #[arg(long, value_name = "FILE")]
         reference_srt: Option<PathBuf>,
@@ -1665,12 +1671,15 @@ fn dispatch(
                 VoiceCommand::Segments {
                     path,
                     reference_srt,
+                    speaker_selection,
                 },
         }) => {
             let pcm = synth::decode_reference_audio_any(path)?;
-            if let Some(path) = reference_srt {
-                let excerpts = captioned_reference::ranked(path, &pcm, &|| Ok(()))?;
-                let segments = excerpts
+            let ranges = speaker_selection.ranges(pcm.len(), &|| Ok(()))?;
+            let (version, selection, candidates) = if let Some(path) = reference_srt {
+                let excerpts =
+                    captioned_reference::ranked(path, &pcm, ranges.as_deref(), &|| Ok(()))?;
+                let candidates = excerpts
                     .iter()
                     .map(|excerpt| {
                         let mut segment = excerpt.segment.to_json();
@@ -1678,28 +1687,42 @@ fn dispatch(
                         segment
                     })
                     .collect::<Vec<_>>();
-                return write_json_line(
-                    stdout,
-                    &json!({
-                        "schema_version": 2,
-                        "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
-                        "source_samples": pcm.len(),
-                        "selection": "caption_aligned",
-                        "reference_segments": segments,
-                    }),
-                );
+                (2, "caption_aligned", candidates)
+            } else {
+                let (selection, candidates) = if let Some(ranges) = &ranges {
+                    (
+                        "speaker_turns",
+                        diarization::ranked(&pcm, ranges, &|| Ok(()))?,
+                    )
+                } else {
+                    let candidates = segments::ranked(&pcm);
+                    (
+                        if candidates.is_empty() {
+                            "whole_file"
+                        } else {
+                            "ranked"
+                        },
+                        candidates,
+                    )
+                };
+                (
+                    1,
+                    selection,
+                    candidates.iter().map(|c| c.to_json()).collect(),
+                )
+            };
+            let mut report = json!({
+                "schema_version": version,
+                "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
+                "source_samples": pcm.len(),
+                "selection": selection,
+                "reference_segments": candidates,
+            });
+            if let Some(speaker) = &speaker_selection.reference_speaker {
+                report["schema_version"] = json!(3);
+                report["reference_speaker"] = json!(speaker);
             }
-            let candidates = segments::ranked(&pcm);
-            write_json_line(
-                stdout,
-                &json!({
-                    "schema_version": 1,
-                    "sample_rate_hz": ftts_model_qwen::speaker::SPEAKER_SAMPLE_RATE_HZ,
-                    "source_samples": pcm.len(),
-                    "selection": if candidates.is_empty() { "whole_file" } else { "ranked" },
-                    "reference_segments": candidates.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
-                }),
-            )
+            write_json_line(stdout, &report)
         }
         Command::Voice(VoiceArgs {
             command: VoiceCommand::Audition(args),
@@ -4422,12 +4445,23 @@ fn resolve_requested_voice(
 fn enrollment_segments(
     args: &EnrollArgs,
     pcm: &[f32],
+    speaker_ranges: Option<&[std::ops::Range<usize>]>,
     checkpoint: &dyn Fn() -> Result<(), FttsError>,
 ) -> Result<Vec<ftts_artifacts::voice::ReferenceSegment>, FttsError> {
-    if !args.select_segment && args.segment_rank.is_none() {
+    if !args.select_segment && args.segment_rank.is_none() && speaker_ranges.is_none() {
         return Ok(Vec::new());
     }
-    let candidates = segments::ranked_with_checkpoint(pcm, checkpoint)?;
+    let candidates = if let Some(ranges) = speaker_ranges {
+        let chosen = diarization::ranked(pcm, ranges, checkpoint)?;
+        if chosen.is_empty() {
+            return Err(FttsError::EnrollmentQualityRefusal(
+                "no usable exclusive reference excerpt of at least three seconds for the requested speaker".into(),
+            ));
+        }
+        chosen
+    } else {
+        segments::ranked_with_checkpoint(pcm, checkpoint)?
+    };
     let Some(rank) = args.segment_rank else {
         return Ok(candidates);
     };
@@ -4500,12 +4534,21 @@ fn run_enroll_with_cancellation(
                 .to_owned(),
         ));
     }
-    if args.select_segment
+    let auto_segment = args.select_segment
+        || (args.speaker_selection.reference_speaker.is_some()
+            && args.segment_rank.is_none()
+            && args.reference_srt.is_none());
+    if auto_segment && (args.transcript_text.is_some() || args.transcript_file.is_some()) {
+        return Err(FttsError::Usage(
+            "preview the requested speaker with ftts voice segments and choose --segment-rank when supplying excerpt text".into(),
+        ));
+    }
+    if auto_segment
         && !args.transcribe
         && (args.mode == EnrollMode::Quality || args.transcript_verifier.is_some())
     {
         return Err(FttsError::Usage(
-            "--select-segment requires --transcribe with --transcript-verifier to obtain words from the exact excerpt for QUALITY; use --mode quick for transcript-free enrollment".to_owned(),
+            "automatic segment selection requires --transcribe with --transcript-verifier to obtain words from the exact excerpt for QUALITY; use --mode quick for transcript-free enrollment".to_owned(),
         ));
     }
     let started = std::time::Instant::now();
@@ -4551,8 +4594,10 @@ fn run_enroll_with_cancellation(
     })();
     checkpoint()?;
     let (source, raw_pcm) = decoded?;
+    let speaker_ranges = args.speaker_selection.ranges(raw_pcm.len(), &checkpoint)?;
     let (mut candidates, transcript) = if let Some(path) = &args.reference_srt {
-        let excerpts = captioned_reference::ranked(path, &raw_pcm, &checkpoint)?;
+        let excerpts =
+            captioned_reference::ranked(path, &raw_pcm, speaker_ranges.as_deref(), &checkpoint)?;
         let rank = args.segment_rank.unwrap_or(1);
         let chosen = excerpts.into_iter().nth(usize::from(rank - 1)).ok_or_else(|| {
             FttsError::EnrollmentQualityRefusal(format!(
@@ -4562,13 +4607,12 @@ fn run_enroll_with_cancellation(
         (vec![chosen.segment], Some(chosen.transcript))
     } else {
         (
-            enrollment_segments(args, &raw_pcm, &checkpoint)?,
+            enrollment_segments(args, &raw_pcm, speaker_ranges.as_deref(), &checkpoint)?,
             transcript,
         )
     };
     checkpoint()?;
-    let selected_transcription = if args.select_segment && args.transcribe && !candidates.is_empty()
-    {
+    let selected_transcription = if auto_segment && args.transcribe && !candidates.is_empty() {
         let selection = enrollment_selection::select(args, &raw_pcm, &candidates, &source, &budget);
         checkpoint()?;
         let selection = selection?;
@@ -9393,6 +9437,148 @@ mod tests {
     }
 
     #[test]
+    fn diarized_preview_and_enrollment_exclude_interfering_speakers() {
+        let dir = voice_writer_test_dir("diarized-preview-enroll");
+        let recording = dir.join("conversation.wav");
+        let turns = dir.join("conversation.rttm");
+        let captions = dir.join("conversation.srt");
+        let model = dir.join("model.safetensors");
+        let output = dir.join("voice.ftvoice");
+        let rate = 16_000;
+        let pcm = (0..rate * 12)
+            .map(|i| {
+                if i % rate < rate * 4 / 5 {
+                    (i as f32 * 0.06).sin() * 0.3
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        fs::write(
+            &recording,
+            ftts_core::audio::encode_reference_wav(&pcm, rate as u32).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &turns,
+            concat!(
+                "SPEAKER call 1 0 7 <NA> <NA> guest <NA> <NA>\n",
+                "SPEAKER call 1 5 7 <NA> <NA> host <NA> <NA>\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &captions,
+            concat!(
+                "1\n00:00:00,000 --> 00:00:04,000\nThe guest discusses a different topic.\n\n",
+                "2\n00:00:04,000 --> 00:00:07,001\nThis cue crosses the overlap.\n\n",
+                "3\n00:00:07,500 --> 00:00:11,500\nOnly the host speaks during this sentence.\n",
+            ),
+        )
+        .unwrap();
+        let source_args = [
+            recording.to_str().unwrap(),
+            "--reference-rttm",
+            turns.to_str().unwrap(),
+            "--reference-speaker",
+            "host",
+        ];
+        let preview = |extra: &[&str]| {
+            let cli = Cli::parse_from(
+                ["ftts", "voice", "segments"]
+                    .into_iter()
+                    .chain(source_args)
+                    .chain(extra.iter().copied()),
+            );
+            let mut bytes = Vec::new();
+            dispatch(
+                cli,
+                &Environment::default(),
+                &mut io::empty(),
+                &mut bytes,
+                &mut Vec::new(),
+                IoCapabilities::default(),
+            )
+            .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let report = preview(&[]);
+        assert_eq!(report["reference_speaker"], "host");
+        assert_eq!(report["reference_segments"].as_array().unwrap().len(), 1);
+        assert_eq!(report["reference_segments"][0]["start_sample"], 7 * 24_000);
+        assert_eq!(report["reference_segments"][0]["end_sample"], 12 * 24_000);
+        let report = preview(&["--reference-srt", captions.to_str().unwrap()]);
+        let passages = report["reference_segments"].as_array().unwrap();
+        assert_eq!(passages.len(), 1);
+        assert_eq!(
+            passages[0]["transcript"],
+            "Only the host speaks during this sentence."
+        );
+        assert_eq!(passages[0]["start_sample"], 180_000);
+        assert_eq!(passages[0]["end_sample"], 276_000);
+        let parsed = Cli::parse_from(["ftts", "enroll"].into_iter().chain(source_args));
+        let Command::Enroll(args) = parsed.command else {
+            unreachable!()
+        };
+        let decoded = synth::decode_reference_audio(&recording).unwrap();
+        let ranges = args
+            .speaker_selection
+            .ranges(decoded.len(), &|| Ok(()))
+            .unwrap();
+        let chosen = enrollment_segments(&args, &decoded, ranges.as_deref(), &|| Ok(())).unwrap();
+        assert_eq!(chosen[0].start_sample, 7 * 24_000);
+        assert_eq!(chosen[0].end_sample, 12 * 24_000);
+
+        // A fully overlapped speaker can never fall back to the original mixed audio,
+        // including the explicit force path. Refuse before loading an encoder or writing.
+        fs::write(
+            &turns,
+            concat!(
+                "SPEAKER call 1 5 7 <NA> <NA> host <NA> <NA>\n",
+                "SPEAKER call 1 0 12 <NA> <NA> guest <NA> <NA>\n",
+            ),
+        )
+        .unwrap();
+        assert!(
+            preview(&[])["reference_segments"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(&model, b"no encoder should load").unwrap();
+        fs::write(&output, b"keep existing voice").unwrap();
+        let cli = Cli::parse_from(["ftts", "enroll"].into_iter().chain(source_args).chain([
+            "--mode",
+            "quick",
+            "--model",
+            model.to_str().unwrap(),
+            "--force",
+            "--consent-attest",
+            "--overwrite",
+            "-o",
+            output.to_str().unwrap(),
+        ]));
+        let Command::Enroll(args) = cli.command else {
+            unreachable!()
+        };
+        let error = run_enroll_with_cancellation(
+            &args,
+            VoicePackProfile::Private,
+            &Environment::default(),
+            &mut io::empty(),
+            &mut Vec::new(),
+            IoCapabilities::default(),
+            &CancelState::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, FttsError::EnrollmentQualityRefusal(_)),
+            "{error}"
+        );
+        assert_eq!(fs::read(output).unwrap(), b"keep existing voice");
+    }
+
+    #[test]
     fn segment_preview_uses_decoded_source_coordinates_without_a_model() {
         let path = std::env::temp_dir().join(format!("ftts-segments-{}.wav", std::process::id()));
         let rate = 16_000;
@@ -9473,11 +9659,11 @@ mod tests {
         assert!(preview.len() >= 2);
         let args = parse("2").unwrap();
         assert_eq!(
-            enrollment_segments(&args, &pcm, &|| Ok(())).unwrap(),
+            enrollment_segments(&args, &pcm, None, &|| Ok(())).unwrap(),
             [preview[1]]
         );
         assert!(matches!(
-            enrollment_segments(&args, &pcm[..24_000], &|| Ok(())),
+            enrollment_segments(&args, &pcm[..24_000], None, &|| Ok(())),
             Err(FttsError::Input(_))
         ));
     }

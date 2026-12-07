@@ -1556,7 +1556,7 @@ mod tests {
         publish_subtitles(&path, &doc, &[pcm.len() as u64], &|| Ok(())).unwrap();
         let srt = fs::read_to_string(&path).unwrap();
         assert!(srt.contains("R&amp;D") && srt.contains("3 &lt; 5") && srt.contains("&amp;lt;"));
-        let excerpts = crate::captioned_reference::ranked(&path, &pcm, &|| Ok(())).unwrap();
+        let excerpts = crate::captioned_reference::ranked(&path, &pcm, None, &|| Ok(())).unwrap();
         assert_eq!(excerpts.len(), 1);
         assert_eq!(excerpts[0].transcript, spoken);
         assert_eq!(excerpts[0].segment.start_sample, 0);

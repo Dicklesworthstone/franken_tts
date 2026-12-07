@@ -189,9 +189,9 @@ fn consider(cues: &[Cue], pcm: &[f32], best: &mut Vec<Excerpt>) -> bool {
 fn rank(
     cues: &[Cue],
     pcm: &[f32],
+    best: &mut Vec<Excerpt>,
     checkpoint: &dyn Fn() -> Result<(), FttsError>,
-) -> Result<Vec<Excerpt>, FttsError> {
-    let mut best = Vec::new();
+) -> Result<(), FttsError> {
     let mut first = 0;
     while first < cues.len() {
         checkpoint()?;
@@ -203,23 +203,23 @@ fn rank(
         {
             last += 1;
         }
-        if !consider(&cues[first..=last], pcm, &mut best) && first != last {
+        if !consider(&cues[first..=last], pcm, best) && first != last {
             // A clipped or mistranscribed neighbor must not rule out a useful
             // complete caption. These subranges remain disjoint.
             for cue in &cues[first..=last] {
                 checkpoint()?;
-                consider(std::slice::from_ref(cue), pcm, &mut best);
+                consider(std::slice::from_ref(cue), pcm, best);
             }
         }
         first = last + 1;
     }
-    checkpoint()?;
-    Ok(best)
+    checkpoint()
 }
 
 pub(super) fn ranked(
     path: &Path,
     pcm: &[f32],
+    speaker_ranges: Option<&[std::ops::Range<usize>]>,
     checkpoint: &dyn Fn() -> Result<(), FttsError>,
 ) -> Result<Vec<Excerpt>, FttsError> {
     checkpoint()?;
@@ -245,7 +245,19 @@ pub(super) fn ranked(
         return Err(FttsError::Input("reference SRT exceeds 2 MiB".into()));
     }
     let cues = parse(&data, pcm.len(), checkpoint)?;
-    rank(&cues, pcm, checkpoint)
+    let mut best = Vec::new();
+    if let Some(ranges) = speaker_ranges {
+        for range in ranges {
+            // Both timelines are ordered. Keep complete cues inside this one exclusive
+            // turn; a caption crossing an overlap cannot supply words for a shorter clip.
+            let first = cues.partition_point(|cue| cue.start < range.start);
+            let count = cues[first..].partition_point(|cue| cue.end <= range.end);
+            rank(&cues[first..first + count], pcm, &mut best, checkpoint)?;
+        }
+    } else {
+        rank(&cues, pcm, &mut best, checkpoint)?;
+    }
+    Ok(best)
 }
 
 #[cfg(test)]
@@ -300,7 +312,8 @@ mod tests {
             .collect::<Vec<_>>();
         let data = "1\n00:00:00,000 --> 00:00:02,000\nThese clipped words must stay behind.\n\n2\n00:00:02,000 --> 00:00:06,000\nKeep only the clear complete passage.\n";
         let cues = parse(data, pcm.len(), &|| Ok(())).unwrap();
-        let selected = rank(&cues, &pcm, &|| Ok(())).unwrap();
+        let mut selected = Vec::new();
+        rank(&cues, &pcm, &mut selected, &|| Ok(())).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(
             selected[0].transcript,
@@ -314,11 +327,13 @@ mod tests {
             (48_000, 144_000)
         );
         let silent = vec![0.0; pcm.len()];
-        assert!(rank(&cues, &silent, &|| Ok(())).unwrap().is_empty());
+        let mut selected = Vec::new();
+        rank(&cues, &silent, &mut selected, &|| Ok(())).unwrap();
+        assert!(selected.is_empty());
         assert!(
-            rank(&cues, &pcm, &|| Err(FttsError::BudgetTimeout(
-                "expired".into()
-            )))
+            rank(&cues, &pcm, &mut selected, &|| Err(
+                FttsError::BudgetTimeout("expired".into())
+            ))
             .is_err()
         );
     }

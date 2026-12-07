@@ -809,6 +809,19 @@ refuses enrollment; AUTO warns and uses the original highest-signal excerpt for 
 without retaining rejected words. An explicit `--segment-rank` still selects exactly
 that excerpt and never tries another rank.
 
+For an interview or conversation with local speaker annotations, use a single-recording
+RTTM file and the exact speaker ID it contains. Preview uses the original audio clock:
+
+```bash
+ftts voice segments interview.wav --reference-rttm interview.rttm --reference-speaker guest
+ftts enroll interview.wav --reference-rttm interview.rttm --reference-speaker guest \
+  --mode quick --consent-attest -o guest.ftvoice
+```
+
+Both commands rank excerpts from the guest's labelled turns and exclude time shared
+with another speaker. Enrollment requires at least three seconds of usable exclusive
+audio. With `--reference-srt interview.srt`, only captions wholly inside one exclusive
+turn supply words for an excerpt. The speaker labels come from the supplied RTTM file.
 
 A quality pack carries the reference's codec tokens and transcript, and synthesis continues from them the way the upstream model does — including priming the codec with the reference audio, so the voice's acoustic context carries into every utterance. That priming decodes the whole reference once per voice (seconds on Apple Silicon, tens of seconds on a small x86 VM); the result is cached under `~/.cache/franken_tts/voice-cache/` and reused bit-identically afterwards (`FTTS_VOICE_CACHE=0` turns the cache off). Both buffered and raw `ftts say` requests can reuse the resident model with quality packs. Requests larger than the resident protocol’s 1 MiB limit synthesize in-process. A listening-based comparison of ICL against x-vector cloning is still open.
 
