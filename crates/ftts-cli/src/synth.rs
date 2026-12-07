@@ -2282,6 +2282,14 @@ impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
         self.inner.append_text(prepared)
     }
 
+    fn append_text_with_checkpoint(
+        &mut self,
+        prepared: &PreparedText,
+        checkpoint: &dyn Fn() -> Result<(), ftts_core::EngineError>,
+    ) -> Result<(), ftts_core::EngineError> {
+        self.inner.append_text_with_checkpoint(prepared, checkpoint)
+    }
+
     fn finish_text(&mut self) -> Result<(), GenerationError> {
         self.inner.finish_text()
     }

@@ -222,7 +222,7 @@ impl BatchAdmission {
 
 /// A control applied at a frame boundary in either batch scheduler.
 pub(super) enum BatchTextUpdate<'a> {
-    Append(&'a PreparedText),
+    Append(&'a PreparedText, &'a dyn Fn() -> Result<(), EngineError>),
     Finish,
 }
 
@@ -248,7 +248,7 @@ impl BatchTextUpdate<'_> {
             )));
         }
         match self {
-            Self::Append(chunk) => {
+            Self::Append(chunk, checkpoint) => {
                 let added = generator
                     .appended_text_tokens(chunk)
                     .map_err(EngineError::Generation)?;
@@ -259,9 +259,7 @@ impl BatchTextUpdate<'_> {
                     .expect("scheduled streams have an admission plan")
                     .with_appended_tokens(added, generated_frames)?;
                 validate_admission(next.plan, added)?;
-                generator
-                    .append_text(chunk)
-                    .map_err(EngineError::Generation)?;
+                generator.append_text_with_checkpoint(chunk, checkpoint)?;
                 *admission = Some(next);
             }
             Self::Finish => generator.finish_text().map_err(EngineError::Generation)?,
@@ -729,7 +727,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         id: StreamId,
         prepared: &PreparedText,
     ) -> Result<(), EngineError> {
-        self.update_text(id, BatchTextUpdate::Append(prepared))
+        self.update_text(id, BatchTextUpdate::Append(prepared, &|| Ok(())))
     }
 
     /// Marks an open continuation stream's text finished.
@@ -754,9 +752,14 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         &mut self,
         id: StreamId,
         prepared: &PreparedText,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
         validate_admission: impl FnOnce(AdmissionPlan, u64) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        self.update_text_checked(id, BatchTextUpdate::Append(prepared), validate_admission)
+        self.update_text_checked(
+            id,
+            BatchTextUpdate::Append(prepared, checkpoint),
+            validate_admission,
+        )
     }
 
     fn update_text_checked(

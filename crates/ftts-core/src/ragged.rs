@@ -403,7 +403,7 @@ impl<G: SpeculativeFrameGenerator> RaggedBatchScheduler<G> {
         id: StreamId,
         prepared: &PreparedText,
     ) -> Result<(), EngineError> {
-        self.update_text(id, BatchTextUpdate::Append(prepared))
+        self.update_text(id, BatchTextUpdate::Append(prepared, &|| Ok(())))
     }
 
     /// Marks continuation text complete and schedules a stalled stream to reach EOS.

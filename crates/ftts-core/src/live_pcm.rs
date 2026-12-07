@@ -229,19 +229,22 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         let rows = &self.rows;
         let budget = self.engine.config.admission.budget_bytes;
         let mut accepted = None;
-        let result = self
-            .scheduler
-            .append_text_checked(id, prepared, |plan, added| {
-                require_aggregate(
-                    rows.iter()
-                        .filter(|(other, _)| **other != id)
-                        .map(|(_, row)| row.plan)
-                        .chain([plan]),
-                    budget,
-                )?;
-                accepted = Some((plan, added));
-                Ok(())
-            });
+        let config = &self.engine.config;
+        let progress = &rows.get(&id).expect("live row remains admitted").progress;
+        let checkpoint = || progress.checkpoint(config);
+        let result =
+            self.scheduler
+                .append_text_checked(id, prepared, &checkpoint, |plan, added| {
+                    require_aggregate(
+                        rows.iter()
+                            .filter(|(other, _)| **other != id)
+                            .map(|(_, row)| row.plan)
+                            .chain([plan]),
+                        budget,
+                    )?;
+                    accepted = Some((plan, added));
+                    Ok(())
+                });
         let row = self.rows.get_mut(&id).expect("live row remains admitted");
         if let Some((plan, added)) = accepted {
             // A failing model append may already have allocated state. Keep its
@@ -913,6 +916,7 @@ mod tests {
         finished: bool,
         fail_at: Option<usize>,
         fail_append: bool,
+        cancel_during_append: Option<CancellationToken>,
         finish_tail: usize,
         audit_engine: Option<Arc<TtsEngine>>,
     }
@@ -937,6 +941,18 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn append_text_with_checkpoint(
+            &mut self,
+            prepared: &PreparedText,
+            checkpoint: &dyn Fn() -> Result<(), EngineError>,
+        ) -> Result<(), EngineError> {
+            if let Some(token) = &self.cancel_during_append {
+                token.cancel();
+            }
+            checkpoint()?;
+            self.append_text(prepared).map_err(EngineError::Generation)
         }
 
         fn finish_text(&mut self) -> Result<(), GenerationError> {
@@ -1109,6 +1125,7 @@ mod tests {
                 finished: false,
                 fail_at: None,
                 fail_append: false,
+                cancel_during_append: None,
                 finish_tail: 0,
                 audit_engine: None,
             },
@@ -1375,6 +1392,42 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].result, Err(error));
         assert_eq!(session.reserved_memory_bytes(), 0);
+    }
+
+    #[test]
+    fn interrupted_live_append_does_not_acknowledge_text_or_block_a_peer() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let mut request_a = request(10, 1, 1, UtteranceStart::Continuation, &trace);
+        request_a.generator.cancel_during_append = Some(request_a.cancellation.clone());
+        let a = session.admit(request_a).unwrap();
+        let b = session
+            .admit(request(30, 1, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+
+        assert_eq!(
+            session.append_text(a, &prepared(2)),
+            Err(EngineError::Cancelled)
+        );
+        assert_eq!(session.stream_prepared_token_count(a), Some(1));
+        assert_eq!(trace.appends.load(Ordering::Relaxed), 0);
+        let done = session
+            .step(|id, pcm, _| {
+                assert_eq!(id, b);
+                assert_eq!(pcm, expected(30, 1));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].stream_id, a);
+        assert_eq!(done[0].result, Err(EngineError::Cancelled));
+        let done = session
+            .step(|_, _, _| panic!("peer should finish"))
+            .unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].stream_id, b);
+        assert!(done[0].result.is_ok());
     }
 
     #[test]

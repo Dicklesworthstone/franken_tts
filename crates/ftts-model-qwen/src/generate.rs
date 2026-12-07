@@ -1128,64 +1128,71 @@ impl<'a> QwenGenerator<'a> {
         }
     }
 
-    /// Embeds token ids through the cold table and projects them to talker width.
-    /// Makes every id in `ids` resolvable by [`Self::project_text_ids`], batch-gathering
-    /// the misses through the cold-row source into the overlay.
-    ///
-    /// Runs on the synthesis thread between frames (the `append_text` path), never in
-    /// the frame hot loop; the gather is one bounded read per missing id from the cold
-    /// table. Partial coverage from the source is an error — a silently missing row
-    /// would surface later as fluent wrong audio.
-    fn ensure_text_rows(&mut self, ids: &[u32]) -> Result<(), GenerationError> {
-        let mut missing: Vec<u32> = ids
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.text.gathered.binary_search(id).is_err()
-                    && self.overlay_ids.binary_search(id).is_err()
-            })
-            .collect();
+    /// Gather missing continuation embeddings in bounded batches. Successfully
+    /// read rows may remain cached after interruption; accepting spoken text and
+    /// spending the ICL append allowance happen only after projection completes.
+    fn ensure_text_rows(
+        &mut self,
+        ids: &[u32],
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let mut missing = Vec::new();
+        for &id in ids {
+            checkpoint()?;
+            if self.text.gathered.binary_search(&id).is_err()
+                && self.overlay_ids.binary_search(&id).is_err()
+            {
+                missing.push(id);
+            }
+        }
         if missing.is_empty() {
             return Ok(());
         }
         missing.sort_unstable();
         missing.dedup();
         let Some(source) = self.cold_rows else {
-            return Err(GenerationError::new(format!(
+            return Err(EngineError::Generation(GenerationError::new(format!(
                 "append reaches {} text id(s) outside the gathered table (first: {}) and no \
                  cold-row source is attached; construct the generator with `cold_rows` to \
                  support continuation appends over the open vocabulary",
                 missing.len(),
                 missing[0]
-            )));
+            ))));
         };
-        let (got_ids, rows) = source.gather_rows(&missing)?;
         let width = self.text.embed_width;
-        if got_ids.len() * width != rows.len() {
-            return Err(GenerationError::new(format!(
-                "cold-row source returned {} rows worth of data for {} ids at width {width}",
-                rows.len() / width.max(1),
-                got_ids.len()
-            )));
-        }
-        for id in &missing {
-            if got_ids.binary_search(id).is_err() {
-                return Err(GenerationError::new(format!(
-                    "cold-row source did not cover text id {id}"
-                )));
+        for batch in missing.chunks(32) {
+            checkpoint()?;
+            let gathered = source.gather_rows(batch);
+            checkpoint()?;
+            let (got_ids, rows) = gathered.map_err(EngineError::Generation)?;
+            if got_ids.len().checked_mul(width) != Some(rows.len()) {
+                return Err(EngineError::Generation(GenerationError::new(format!(
+                    "cold-row source returned {} rows worth of data for {} ids at width {width}",
+                    rows.len() / width.max(1),
+                    got_ids.len()
+                ))));
             }
-        }
-        for (slot, id) in got_ids.iter().enumerate() {
-            if let Err(at) = self.overlay_ids.binary_search(id) {
-                self.overlay_ids.insert(at, *id);
-                let row = &rows[slot * width..(slot + 1) * width];
-                self.overlay_rows
-                    .splice(at * width..at * width, row.iter().copied());
+            for id in batch {
+                if got_ids.binary_search(id).is_err() {
+                    return Err(EngineError::Generation(GenerationError::new(format!(
+                        "cold-row source did not cover text id {id}"
+                    ))));
+                }
+            }
+            for (slot, id) in got_ids.iter().enumerate() {
+                checkpoint()?;
+                if let Err(at) = self.overlay_ids.binary_search(id) {
+                    self.overlay_ids.insert(at, *id);
+                    let row = &rows[slot * width..(slot + 1) * width];
+                    self.overlay_rows
+                        .splice(at * width..at * width, row.iter().copied());
+                }
             }
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn project_text_ids(&self, ids: &[u32]) -> Result<Vec<HiddenState>, GenerationError> {
         self.project_text_ids_with_checkpoint(ids, &|| Ok(()))
             .map_err(initialization_error)
@@ -1716,10 +1723,20 @@ impl FrameGenerator for QwenGenerator<'_> {
     }
 
     fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+        self.append_text_with_checkpoint(prepared, &|| Ok(()))
+            .map_err(initialization_error)
+    }
+
+    fn append_text_with_checkpoint(
+        &mut self,
+        prepared: &PreparedText,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        checkpoint()?;
         if self.utterance.is_none() {
-            return Err(GenerationError::new(
+            return Err(EngineError::Generation(GenerationError::new(
                 "append_text called before begin_utterance",
-            ));
+            )));
         }
         let (continuation, text_finished, finished) = match &self.utterance {
             Some(utterance) => (
@@ -1730,24 +1747,27 @@ impl FrameGenerator for QwenGenerator<'_> {
             None => unreachable!("checked above"),
         };
         if finished {
-            return Err(GenerationError::new(
+            return Err(EngineError::Generation(GenerationError::new(
                 "append_text after the model emitted codec EOS; the utterance is over",
-            ));
+            )));
         }
         if !continuation {
-            return Err(GenerationError::new(
+            return Err(EngineError::Generation(GenerationError::new(
                 "append_text on a fresh utterance whose terminal EOS already rode in the prompt",
-            ));
+            )));
         }
         if text_finished {
-            return Err(GenerationError::new(
+            return Err(EngineError::Generation(GenerationError::new(
                 "append_text after finish_text: the terminal EOS is already reachable",
-            ));
+            )));
         }
-        self.appended_text_tokens(prepared)?;
-        let ids = prompt::target_text_ids(&prepared.token_ids).map_err(generation_error)?;
-        self.ensure_text_rows(ids)?;
-        let rows = self.project_text_ids(ids)?;
+        self.appended_text_tokens(prepared)
+            .map_err(EngineError::Generation)?;
+        let ids = prompt::target_text_ids(&prepared.token_ids)
+            .map_err(|error| EngineError::Generation(generation_error(error)))?;
+        self.ensure_text_rows(ids, checkpoint)?;
+        let rows = self.project_text_ids_with_checkpoint(ids, checkpoint)?;
+        checkpoint()?;
         // Appended rows join the trailing stream and are consumed at their index — position
         // numbering (`next_position`, the KV cache) is untouched by construction, which the
         // chunked-versus-whole test pins bit-for-bit.
@@ -5084,6 +5104,41 @@ mod tests {
         assert_eq!(live.next_frame().unwrap(), FrameStep::AwaitingText);
 
         let free = live.utterance.as_ref().unwrap().icl_append_budget.unwrap();
+        // Refuse the append at every checkpoint, including the projection and
+        // final commit boundary. Each failure leaves the accepted ICL text and
+        // frame trajectory intact; the same chunk can then be applied exactly once.
+        let mut probe = make();
+        probe
+            .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Continuation)
+            .unwrap();
+        let chunk = prepared(&[3, 0]);
+        let calls = std::cell::Cell::new(0);
+        probe
+            .append_text_with_checkpoint(&chunk, &|| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert!(calls.get() > 2, "projection must check inside the append");
+        for stop in 1..=calls.get() {
+            let seen = std::cell::Cell::new(0);
+            let result = live.append_text_with_checkpoint(&chunk, &|| {
+                seen.set(seen.get() + 1);
+                if seen.get() == stop {
+                    Err(EngineError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, Err(EngineError::Cancelled));
+            assert_eq!(seen.get(), stop);
+            assert_eq!(
+                live.utterance.as_ref().unwrap().icl_append_budget,
+                Some(free)
+            );
+            assert_eq!(live.next_frame().unwrap(), FrameStep::AwaitingText);
+            assert_eq!(live.kv, whole.kv);
+        }
         let oversize = prepared(&vec![3; free + 1]);
         assert!(live.appended_text_tokens(&oversize).is_err());
         assert!(live.append_text(&oversize).is_err());
@@ -5318,6 +5373,59 @@ mod tests {
         begun.overlay_rows.clear();
         assert!(begun.with_owned_text_rows(vec![], vec![]).is_err());
         assert!(empty().with_owned_text_rows(vec![], vec![]).is_ok());
+    }
+
+    #[test]
+    fn cancellation_during_a_cold_read_stops_later_batches_before_acceptance() {
+        struct ColdSource(std::cell::Cell<usize>);
+
+        impl ColdTextRows for ColdSource {
+            fn gather_rows(&self, ids: &[u32]) -> Result<(Vec<u32>, Vec<f32>), GenerationError> {
+                self.0.set(self.0.get() + ids.len());
+                Ok((ids.to_vec(), vec![0.125; 4 * ids.len()]))
+            }
+        }
+
+        let weights = TinyWeights::new(1.0);
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let feedback = weights
+            .residual_feedback
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let source = ColdSource(std::cell::Cell::new(0));
+        let mut live = generator_with_text(
+            &weights,
+            &layers,
+            &residual,
+            &heads,
+            feedback,
+            &weights.text_table,
+            &[0, 1, 2, 3],
+            Some(&source),
+        );
+        live.begin_utterance(&prepared(&[1]), UtteranceStart::Continuation)
+            .unwrap();
+        assert_eq!(live.next_frame().unwrap(), FrameStep::AwaitingText);
+        let ids: Vec<u32> = (4..100).collect();
+        let result = live.append_text_with_checkpoint(&prepared(&ids), &|| {
+            if source.0.get() == 0 {
+                Ok(())
+            } else {
+                Err(EngineError::Cancelled)
+            }
+        });
+        assert_eq!(result, Err(EngineError::Cancelled));
+        assert!((1..ids.len()).contains(&source.0.get()));
+        assert_eq!(live.next_frame().unwrap(), FrameStep::AwaitingText);
+        live.append_text(&prepared(&[4])).unwrap();
+        assert!(matches!(live.next_frame().unwrap(), FrameStep::Frame(_)));
     }
 
     /// The cold-row gate (bead frankentts-edz0's re-gather seam): a continuation append

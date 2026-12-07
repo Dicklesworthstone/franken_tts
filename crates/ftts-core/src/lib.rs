@@ -861,6 +861,20 @@ pub trait FrameGenerator {
     /// rows are consumed at future frame indices exactly as if they had always been there.
     fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError>;
 
+    /// Check for cancellation and expiry while preparing a continuation append.
+    ///
+    /// A successful return means the model accepted the entire chunk. Implementations
+    /// that can interrupt preparation must check before committing text or consuming its
+    /// admission allowance. Owners account for accepted text before the next checkpoint.
+    fn append_text_with_checkpoint(
+        &mut self,
+        prepared: &PreparedText,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        checkpoint()?;
+        self.append_text(prepared).map_err(EngineError::Generation)
+    }
+
     /// Marks the open continuation's text stream complete, making the terminal EOS reachable.
     fn finish_text(&mut self) -> Result<(), GenerationError>;
 
@@ -1705,6 +1719,7 @@ impl TtsEngine {
                                 &mut text_done,
                                 observer,
                                 policy,
+                                &|| checkpoint(generated_frames, stalled_total),
                             )? {
                                 break;
                             }
@@ -1809,6 +1824,12 @@ impl TtsEngine {
                                         &mut text_done,
                                         observer,
                                         policy,
+                                        &|| {
+                                            checkpoint(
+                                                generated_frames,
+                                                stalled_total.saturating_add(stall_waited),
+                                            )
+                                        },
                                     )?;
                                     checkpoint(
                                         generated_frames,
@@ -1886,6 +1907,7 @@ impl TtsEngine {
     /// [`SynthesisEvent::TextAppendRejected`] and the utterance speaks the text it has);
     /// an admitted one updates the frame cap so a growing utterance earns proportionally
     /// more frames, with the context ceiling as the hard bound protecting the KV budget.
+    #[allow(clippy::too_many_arguments)]
     fn apply_text_control(
         control: TextControl,
         frame_generator: &mut dyn FrameGenerator,
@@ -1894,6 +1916,7 @@ impl TtsEngine {
         text_done: &mut bool,
         observer: &dyn SynthesisObserver,
         policy: admission::AdmissionPolicy,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
     ) -> Result<bool, EngineError> {
         match control {
             TextControl::Append(prepared) => {
@@ -1923,9 +1946,7 @@ impl TtsEngine {
                 }
                 match Self::admit_prompt_with_policy(policy, geometry, requested) {
                     Ok(new_plan) => {
-                        frame_generator
-                            .append_text(&prepared)
-                            .map_err(EngineError::Generation)?;
+                        frame_generator.append_text_with_checkpoint(&prepared, checkpoint)?;
                         observer.on_event(SynthesisEvent::ResourceAdmission {
                             admitted: true,
                             predicted_max_frames: new_plan.predicted_max_frames,
@@ -4731,6 +4752,7 @@ mod tests {
         cancel_after: Option<usize>,
         append_delay: Duration,
         stall_before_append: bool,
+        cancel_before_append: bool,
     }
 
     impl ReplenishingGenerator {
@@ -4743,6 +4765,7 @@ mod tests {
                 cancel_after: None,
                 append_delay: Duration::ZERO,
                 stall_before_append: false,
+                cancel_before_append: false,
             }
         }
     }
@@ -4772,6 +4795,18 @@ mod tests {
                 self.cancellation.cancel();
             }
             Ok(())
+        }
+
+        fn append_text_with_checkpoint(
+            &mut self,
+            prepared: &PreparedText,
+            checkpoint: &dyn Fn() -> Result<(), EngineError>,
+        ) -> Result<(), EngineError> {
+            if self.cancel_before_append {
+                self.cancellation.cancel();
+            }
+            checkpoint()?;
+            self.append_text(prepared).map_err(EngineError::Generation)
         }
 
         fn finish_text(&mut self) -> Result<(), GenerationError> {
@@ -4820,6 +4855,43 @@ mod tests {
             receiver.try_next().expect("live producer").is_some(),
             "speech must progress while more input is still queued"
         );
+    }
+
+    #[test]
+    fn interrupted_append_never_acknowledges_queued_or_stalled_input() {
+        for stalled in [false, true] {
+            let engine = stall_engine(Duration::from_secs(5));
+            let cancellation = CancellationToken::new();
+            let (sender, receiver) = text_control_queue(1).expect("queue");
+            if !stalled {
+                sender
+                    .send(TextControl::Append(appended_text(1)), &cancellation)
+                    .expect("initial control");
+            }
+            let mut generator = ReplenishingGenerator::new(sender, cancellation.clone());
+            generator.stall_before_append = stalled;
+            generator.cancel_before_append = true;
+            let observer = RecordingObserver::default();
+            let error = engine
+                .synthesize(
+                    SynthesisRequest::new(""),
+                    &TestTextPreparer,
+                    &mut generator,
+                    &cancellation,
+                    &observer,
+                    Some(&receiver),
+                )
+                .unwrap_err();
+            assert_eq!(error, EngineError::Cancelled);
+            assert_eq!(generator.appends, 0);
+            assert_eq!(generator.frames, 0);
+            assert!(
+                !observer
+                    .events()
+                    .iter()
+                    .any(|event| matches!(event, SynthesisEvent::TextAppendAccepted { .. }))
+            );
+        }
     }
 
     #[test]
