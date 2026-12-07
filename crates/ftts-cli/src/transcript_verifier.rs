@@ -5,7 +5,9 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+
+use crate::enrollment_budget::EnrollmentChild;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -88,19 +90,6 @@ impl Drop for TemporaryReference {
     }
 }
 
-struct VerifierChild(Child);
-
-impl Drop for VerifierChild {
-    fn drop(&mut self) {
-        // Settle the direct helper on every early return. Helpers own their subprocesses and
-        // must not leave inherited pipes open; this is not process-tree containment.
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-        }
-        let _ = self.0.wait();
-    }
-}
-
 enum PipeResult {
     Input(io::Result<()>),
     Output(io::Result<Vec<u8>>),
@@ -152,7 +141,7 @@ pub(crate) fn verify(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("cannot start verifier {}: {error}", executable.display()))?;
-    let mut child = VerifierChild(child);
+    let mut child = EnrollmentChild(child);
     let mut stdin = child
         .0
         .stdin

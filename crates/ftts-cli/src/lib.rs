@@ -4368,11 +4368,12 @@ fn resolve_requested_voice(
 fn enrollment_segments(
     args: &EnrollArgs,
     pcm: &[f32],
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
 ) -> Result<Vec<ftts_artifacts::voice::ReferenceSegment>, FttsError> {
     if !args.select_segment && args.segment_rank.is_none() {
         return Ok(Vec::new());
     }
-    let candidates = segments::ranked(pcm);
+    let candidates = segments::ranked_with_checkpoint(pcm, checkpoint)?;
     let Some(rank) = args.segment_rank else {
         return Ok(candidates);
     };
@@ -4479,12 +4480,12 @@ fn run_enroll_with_cancellation(
     // with exit 8 unless --force says otherwise.
     let decoded = (|| {
         let source = reference_source::ReferenceSource::capture(&args.reference_audio)?;
-        let pcm = synth::decode_reference_audio_any(&args.reference_audio)?;
+        let pcm = synth::decode_reference_audio_any_with_checkpoint(&args.reference_audio, &checkpoint)?;
         Ok::<_, FttsError>((source, pcm))
     })();
     checkpoint()?;
     let (source, raw_pcm) = decoded?;
-    let selected = enrollment_segments(args, &raw_pcm);
+    let selected = enrollment_segments(args, &raw_pcm, &checkpoint);
     checkpoint()?;
     let mut candidates = selected?;
     let selected_transcription = if args.select_segment && args.transcribe && !candidates.is_empty()
@@ -9149,9 +9150,9 @@ mod tests {
         let preview = segments::ranked(&pcm);
         assert!(preview.len() >= 2);
         let args = parse("2").unwrap();
-        assert_eq!(enrollment_segments(&args, &pcm).unwrap(), [preview[1]]);
+        assert_eq!(enrollment_segments(&args, &pcm, &|| Ok(())).unwrap(), [preview[1]]);
         assert!(matches!(
-            enrollment_segments(&args, &pcm[..24_000]),
+            enrollment_segments(&args, &pcm[..24_000], &|| Ok(())),
             Err(FttsError::Input(_))
         ));
     }

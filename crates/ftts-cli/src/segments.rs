@@ -19,26 +19,35 @@ fn at_rail(sample: f32) -> bool {
 /// Prefer six-second candidates or a whole clean short take. When the full
 /// short take is severely clipped, try to salvage a clean three-second excerpt.
 pub fn ranked(pcm: &[f32]) -> Vec<ReferenceSegment> {
+    ranked_with_checkpoint(pcm, &|| Ok(())).expect("an unconditional checkpoint succeeds")
+}
+
+pub(crate) fn ranked_with_checkpoint(
+    pcm: &[f32],
+    checkpoint: &dyn Fn() -> Result<(), crate::FttsError>,
+) -> Result<Vec<ReferenceSegment>, crate::FttsError> {
+    checkpoint()?;
     if pcm.len() <= SHORT_WINDOW {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if pcm.len() <= WINDOW {
         let rail_count = pcm.iter().filter(|s| at_rail(**s)).count();
         if (rail_count as f64) < pcm.len() as f64 * MAX_RAIL_FRACTION {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        return rank_windows(pcm, SHORT_WINDOW, short_starts(pcm));
+        return rank_windows(pcm, SHORT_WINDOW, short_starts(pcm), checkpoint);
     }
     let last_start = pcm.len() - WINDOW;
     let long = rank_windows(
         pcm,
         WINDOW,
         (0..last_start).step_by(HOP).chain([last_start]),
-    );
+        checkpoint,
+    )?;
     if !long.is_empty() {
-        return long;
+        return Ok(long);
     }
-    rank_windows(pcm, SHORT_WINDOW, short_starts(pcm))
+    rank_windows(pcm, SHORT_WINDOW, short_starts(pcm), checkpoint)
 }
 
 /// Evaluate one short window per half-window of possible start positions.
@@ -69,7 +78,8 @@ fn rank_windows(
     pcm: &[f32],
     window: usize,
     starts: impl IntoIterator<Item = usize>,
-) -> Vec<ReferenceSegment> {
+    checkpoint: &dyn Fn() -> Result<(), crate::FttsError>,
+) -> Result<Vec<ReferenceSegment>, crate::FttsError> {
     // Starts occur at most once per half-window bucket (the long grid also
     // includes its last endpoint). A chosen window rules out at most five
     // ranked candidates, including itself: their starts must lie strictly
@@ -78,6 +88,7 @@ fn rank_windows(
     const SHORTLIST: usize = 5 * (ReferenceSegment::MAX_CANDIDATES - 1) + 1;
     let mut candidates = Vec::with_capacity(SHORTLIST);
     for start in starts {
+        checkpoint()?;
         let clip = &pcm[start..start + window];
         if clip.iter().any(|sample| !sample.is_finite()) {
             continue;
@@ -136,12 +147,29 @@ fn rank_windows(
             }
         }
     }
-    distinct
+    checkpoint()?;
+    Ok(distinct)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enrollment_interrupts_discovery_without_returning_partial_candidates() {
+        let pcm = vec![0.0; 4 * WINDOW];
+        let polls = std::cell::Cell::new(0);
+        let result = ranked_with_checkpoint(&pcm, &|| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 4 {
+                Err(crate::FttsError::BudgetTimeout("out of enrollment time".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(crate::FttsError::BudgetTimeout(_))));
+        assert_eq!(polls.get(), 4);
+    }
 
     #[test]
     fn prefers_clean_speech_to_clipped_and_silent_windows() {

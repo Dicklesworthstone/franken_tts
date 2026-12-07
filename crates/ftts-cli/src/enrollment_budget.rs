@@ -28,6 +28,19 @@ pub(crate) fn configured(environment: &Environment) -> Duration {
         .unwrap_or_else(|| ftts_core::EngineConfig::default().enroll_stage_budget)
 }
 
+pub(crate) struct EnrollmentChild(pub(crate) std::process::Child);
+
+impl Drop for EnrollmentChild {
+    fn drop(&mut self) {
+        // Settle the direct helper on every early return. Helpers own their subprocesses and
+        // must not leave inherited pipes open; this is not process-tree containment.
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
 pub(crate) struct EnrollmentBudget<'a> {
     cancellation: &'a CancelState,
     limit: Duration,

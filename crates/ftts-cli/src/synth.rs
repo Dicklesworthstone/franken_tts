@@ -1150,12 +1150,76 @@ pub(crate) fn private_staging_dir() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// One transcoder invocation owns this directory, including on cancellation.
+struct DecodeStaging(PathBuf);
+
+impl DecodeStaging {
+    fn create() -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = private_staging_dir()?;
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        for _ in 0..64 {
+            let path = parent.join(format!(
+                "ftts-decode-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    }
+}
+
+impl Drop for DecodeStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("reference.wav"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn await_decoder(
+    child: std::process::Child,
+    tool: &str,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<std::process::ExitStatus, FttsError> {
+    let mut owned = crate::enrollment_budget::EnrollmentChild(child);
+    loop {
+        checkpoint()?;
+        let status = owned.0.try_wait().map_err(|error| {
+            FttsError::Input(format!("cannot wait for reference decoder {tool}: {error}"))
+        })?;
+        if let Some(status) = status {
+            checkpoint()?;
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Decodes reference audio of any supported container to mono f32 PCM.
 ///
 /// WAV and FLAC decode through the embedded pure-Rust path. Compressed containers (m4a, mp3, …)
 /// are first transcoded to a temporary WAV by the first system decoder found — `afconvert` on
 /// macOS, then `ffmpeg` — with a clear error naming both tools when neither exists.
 pub(crate) fn decode_reference_audio_any(path: &Path) -> Result<Vec<f32>, FttsError> {
+    decode_reference_audio_any_with_checkpoint(path, &|| Ok(()))
+}
+
+pub(crate) fn decode_reference_audio_any_with_checkpoint(
+    path: &Path,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<Vec<f32>, FttsError> {
+    checkpoint()?;
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -1164,18 +1228,12 @@ pub(crate) fn decode_reference_audio_any(path: &Path) -> Result<Vec<f32>, FttsEr
         .as_deref()
         .is_some_and(|extension| SYSTEM_DECODED_EXTENSIONS.contains(&extension));
     if !needs_system_decoder {
-        return decode_reference_audio(path);
+        return decode_reference_audio_with_limit(path, None, checkpoint);
     }
 
-    let staging_dir = private_staging_dir()
-        .map_err(|error| FttsError::Generic(format!("cannot create staging directory: {error}")))?;
-    let staging = staging_dir.join(format!(
-        "ftts-enroll-{}-{}.wav",
-        std::process::id(),
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("reference")
-    ));
+    let owned_dir = DecodeStaging::create()
+        .map_err(|error| FttsError::Generic(format!("cannot create reference staging directory: {error}")))?;
+    let staging = owned_dir.0.join("reference.wav");
     let attempts: &[(&str, Vec<&std::ffi::OsStr>)] = &[
         // Both decoders are told to resample to the speaker encoder's pinned 24 kHz mono here
         // rather than leaving the source rate intact: phone and Mac voice memos default to
@@ -1212,37 +1270,33 @@ pub(crate) fn decode_reference_audio_any(path: &Path) -> Result<Vec<f32>, FttsEr
             ],
         ),
     ];
-    let mut ran = false;
     for (tool, arguments) in attempts {
-        match std::process::Command::new(tool).args(arguments).status() {
-            Ok(status) if status.success() => {
-                ran = true;
-                break;
-            }
-            Ok(status) => {
-                let _ = fs::remove_file(&staging);
-                return Err(FttsError::Input(format!(
-                    "{tool} failed decoding reference audio {} (exit {status})",
-                    path.display()
-                )));
-            }
-            Err(_) => continue, // tool not installed; try the next one
+        checkpoint()?;
+        let child = match std::process::Command::new(tool)
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => continue, // Unavailable decoder; try the next configured tool.
+        };
+        let status = await_decoder(child, tool, checkpoint)?;
+        if !status.success() {
+            return Err(FttsError::Input(format!(
+                "{tool} failed decoding reference audio {} (exit {status})", path.display()
+            )));
         }
+        return decode_reference_audio_with_limit(&staging, None, checkpoint);
     }
-    if !ran {
-        return Err(FttsError::Input(format!(
-            "reference audio {} is a compressed container and no system decoder was found; \
-             install afconvert (macOS) or ffmpeg, or supply WAV/FLAC",
-            path.display()
-        )));
-    }
-    let decoded = decode_reference_audio(&staging);
-    let _ = fs::remove_file(&staging);
-    decoded
+    Err(FttsError::Input(format!(
+        "reference audio {} is a compressed container and no system decoder was found; \
+         install afconvert (macOS) or ffmpeg, or supply WAV/FLAC",
+        path.display()
+    )))
 }
 
 pub(crate) fn decode_reference_audio(path: &Path) -> Result<Vec<f32>, FttsError> {
-    decode_reference_audio_with_limit(path, None)
+    decode_reference_audio_with_limit(path, None, &|| Ok(()))
 }
 
 /// Decode a file for an explicit audio conversion, bounding decoded allocation before
@@ -1252,7 +1306,7 @@ pub(crate) fn decode_reference_audio_limited(
     path: &Path,
     max_duration_seconds: u32,
 ) -> Result<Vec<f32>, FttsError> {
-    let pcm = decode_reference_audio_with_limit(path, Some(max_duration_seconds))?;
+    let pcm = decode_reference_audio_with_limit(path, Some(max_duration_seconds), &|| Ok(()))?;
     if pcm.iter().any(|sample| !sample.is_finite()) {
         return Err(FttsError::Input(format!(
             "audio {} contains non-finite samples",
@@ -1265,7 +1319,9 @@ pub(crate) fn decode_reference_audio_limited(
 fn decode_reference_audio_with_limit(
     path: &Path,
     max_duration_seconds: Option<u32>,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
 ) -> Result<Vec<f32>, FttsError> {
+    checkpoint()?;
     // A duration ceiling alone allows almost a gigabyte of mono scratch at
     // 384 kHz. Keep the explicit file-conversion path bounded at every rate.
     const MAX_BOUNDED_AUDIO_FRAMES: u64 = 32 * 1024 * 1024;
@@ -1331,6 +1387,7 @@ fn decode_reference_audio_with_limit(
     let mut sample_rate = None;
     let mut mono = Vec::new();
     loop {
+        checkpoint()?;
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(SymphoniaError::IoError(error))
@@ -1417,7 +1474,7 @@ fn decode_reference_audio_with_limit(
             path.display()
         )));
     }
-    let pcm = resample_to_speaker_rate(mono, rate);
+    let pcm = resample_to_speaker_rate(mono, rate, checkpoint)?;
     // Downsampling shortens the signal, and a clip of a few samples at a high source rate can
     // round to nothing. The mel front end would then see an empty slice, so the emptiness check
     // has to be made against the PCM actually handed on, not only against what was decoded.
@@ -1441,21 +1498,19 @@ fn decode_reference_audio_with_limit(
 /// Audio already at the pinned rate is returned untouched, so this cannot perturb any existing
 /// enrollment: it only turns a former hard error into a working path.
 ///
-/// Windowed-sinc (Lanczos-3) with the kernel cutoff clamped to the lower of the two rates, which
+/// Windowed-sinc (Lanczos-6) with the kernel cutoff clamped to the lower of the two rates, which
 /// is what suppresses aliasing on the common downsampling direction. Taps are normalized by their
 /// own sum so DC gain stays 1 even where the window runs off the ends of the signal.
-fn resample_to_speaker_rate(mono: Vec<f32>, from_rate: u32) -> Vec<f32> {
+fn resample_to_speaker_rate(
+    mono: Vec<f32>,
+    from_rate: u32,
+    checkpoint: &dyn Fn() -> Result<(), FttsError>,
+) -> Result<Vec<f32>, FttsError> {
+    checkpoint()?;
     if from_rate == SPEAKER_SAMPLE_RATE_HZ {
-        return mono;
+        return Ok(mono);
     }
-    resample_lanczos(&mono, from_rate, SPEAKER_SAMPLE_RATE_HZ)
-}
-
-/// The Lanczos-6 core, rate-agnostic: also carries the denoiser's 24 <-> 48 kHz round trip.
-fn resample_lanczos(mono: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if from_rate == to_rate {
-        return mono.to_vec();
-    }
+    let to_rate = SPEAKER_SAMPLE_RATE_HZ;
     // Six lobes, not three: with the cutoff at the output Nyquist a 3-lobe kernel's transition
     // band sits inside the passband — measured -2.2 dB at 10 kHz for 48->24 kHz and only ~18 dB
     // of alias rejection, right where the speaker encoder reads sibilance. Six lobes halves the
@@ -1468,6 +1523,9 @@ fn resample_lanczos(mono: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
 
     let mut out = Vec::with_capacity(out_len);
     for index in 0..out_len {
+        if index.is_multiple_of(1024) {
+            checkpoint()?;
+        }
         let center = index as f64 / ratio;
         let first = center.floor() as isize - half + 1;
         let mut acc = 0.0_f64;
@@ -1489,7 +1547,8 @@ fn resample_lanczos(mono: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
             0.0
         });
     }
-    out
+    checkpoint()?;
+    Ok(out)
 }
 
 /// STFT window for reference denoising: 512 samples is ~21 ms at the pinned 24 kHz, long enough
@@ -5349,6 +5408,81 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn stalled_reference_decoder_is_stopped_on_cancellation_and_deadline() {
+        for expired in [false, true] {
+            let child = std::process::Command::new("sleep").arg("10").spawn().unwrap();
+            #[cfg(target_os = "linux")]
+            let process = PathBuf::from(format!("/proc/{}", child.id()));
+            let polls = std::cell::Cell::new(0);
+            let started = Instant::now();
+            let error = await_decoder(child, "sleep", &|| {
+                polls.set(polls.get() + 1);
+                if polls.get() < 3 {
+                    return Ok(());
+                }
+                if expired {
+                    Err(FttsError::BudgetTimeout("enrollment deadline".into()))
+                } else {
+                    Err(FttsError::Cancelled("cancelled enrollment".into()))
+                }
+            }).unwrap_err();
+            assert!(matches!((expired, error),
+                (true, FttsError::BudgetTimeout(_)) | (false, FttsError::Cancelled(_))));
+            assert!(started.elapsed() < Duration::from_secs(5));
+            #[cfg(target_os = "linux")]
+            assert!(!process.exists(), "direct child must be reaped before returning");
+        }
+    }
+
+    #[test]
+    fn reference_decode_staging_is_isolated_and_removed_on_failure() {
+        let first = DecodeStaging::create().unwrap();
+        let other = DecodeStaging::create().unwrap();
+        assert_ne!(first.0, other.0);
+        let dir = first.0.clone();
+        fs::write(dir.join("reference.wav"), b"incomplete decoder output").unwrap();
+        fs::write(other.0.join("reference.wav"), b"other request").unwrap();
+        drop(first);
+        assert!(!dir.exists());
+        assert_eq!(fs::read(other.0.join("reference.wav")).unwrap(), b"other request");
+    }
+
+    #[test]
+    fn native_reference_ingestion_observes_packet_and_resampling_checkpoints() {
+        let staging = DecodeStaging::create().unwrap();
+        let path = staging.0.join("reference.wav");
+        let pcm = vec![0.25; 96_000];
+        fs::write(&path, ftts_core::audio::encode_reference_wav(&pcm, 48_000).unwrap()).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let decoded = decode_reference_audio_any_with_checkpoint(&path, &|| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 4 {
+                Err(FttsError::BudgetTimeout("stop during input".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(decoded, Err(FttsError::BudgetTimeout(_))));
+        assert_eq!(polls.get(), 4);
+
+        polls.set(0);
+        let converted = resample_to_speaker_rate(pcm, 48_000, &|| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 4 {
+                Err(FttsError::Cancelled("stop during resampling".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(converted, Err(FttsError::Cancelled(_))));
+        assert_eq!(polls.get(), 4);
+        let decoded = decode_reference_audio_any(&path).unwrap();
+        assert_eq!(decoded.len(), 48_000);
+        assert!(decoded.iter().all(|sample| (*sample - 0.25).abs() < 1e-6));
+    }
+
     /// Audio already at the pinned rate must come back untouched — the resample path is additive
     /// and may not perturb any enrollment that worked before it existed.
     #[test]
@@ -5356,7 +5490,7 @@ mod tests {
         let pcm: Vec<f32> = (0..4_096)
             .map(|n| (n as f32 * 0.017).sin() * 0.4 + (n as f32 * 0.31).sin() * 0.05)
             .collect();
-        let out = resample_to_speaker_rate(pcm.clone(), SPEAKER_SAMPLE_RATE_HZ);
+        let out = resample_to_speaker_rate(pcm.clone(), SPEAKER_SAMPLE_RATE_HZ, &|| Ok(())).unwrap();
         assert_eq!(out.len(), pcm.len());
         for (index, (a, b)) in out.iter().zip(pcm.iter()).enumerate() {
             assert!(
@@ -5599,7 +5733,7 @@ mod tests {
     /// re-checks emptiness against the resampled PCM instead of only the decoded PCM.
     #[test]
     fn a_clip_shorter_than_its_downsample_ratio_resamples_to_nothing() {
-        let out = resample_to_speaker_rate(vec![0.25], 192_000);
+        let out = resample_to_speaker_rate(vec![0.25], 192_000, &|| Ok(())).unwrap();
         assert!(
             out.is_empty(),
             "one sample at 192 kHz is less than half an output sample at \
@@ -5622,7 +5756,7 @@ mod tests {
             })
             .collect();
 
-        let out = resample_to_speaker_rate(pcm, SOURCE_HZ);
+        let out = resample_to_speaker_rate(pcm, SOURCE_HZ, &|| Ok(())).unwrap();
 
         let expected_len = SPEAKER_SAMPLE_RATE_HZ as usize;
         assert!(
