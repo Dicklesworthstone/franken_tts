@@ -381,6 +381,20 @@ uint32_t ftts_video_fps(void);
 /* Opens a renderer over finished speech PCM. NULL on failure. */
 FttsVideoRenderer *ftts_video_open(const float *pcm, size_t len, uint32_t sample_rate,
                                    const char *voice_label);
+/* Open a renderer without retaining audio. The caller supplies the exact mono
+ * PCM window for each rendered frame. Either constructor uses ftts_video_close.
+ * Queries and frame renders may run concurrently; serialize them against close. */
+FttsVideoRenderer *ftts_video_open_windowed(size_t sample_count, uint32_t sample_rate,
+                                            const char *voice_label);
+/* Return the absolute sample offset and count (including interpolation lookahead).
+ * The two output pointers must be distinct. Returns 0 on success. */
+int32_t ftts_video_frame_window(const FttsVideoRenderer *renderer, size_t frame,
+                                size_t *offset, size_t *count);
+/* Borrow the samples from the queried range for this call only. len must equal
+ * count; pcm may be NULL when count == 0. out is disjoint from pcm and must
+ * hold stride * height bytes, stride >= width * 4. Returns 0 on success. */
+int32_t ftts_video_render_window_bgra(const FttsVideoRenderer *renderer, size_t frame,
+                                      const float *pcm, size_t len, uint8_t *out, size_t stride);
 size_t ftts_video_frame_count(const FttsVideoRenderer *renderer);
 /* Renders RGB24 into out (width*height*3 bytes). 0 on success. Frames are pure
  * functions of immutable renderer state, so concurrent calls over ONE renderer are

@@ -2475,7 +2475,8 @@ pub unsafe extern "C" fn ftts_enroll_icl_voice(
 
 /// The branded share-video frame renderer, host-encoded (AVAssetWriter on iOS).
 pub struct FttsVideoRenderer {
-    inner: ftts_video::FrameRenderer,
+    inner: ftts_video::WindowedFrameRenderer,
+    samples: Option<Vec<f32>>,
 }
 
 /// Frame width in pixels. Matches the CLI's `ftts make-video` output exactly.
@@ -2514,24 +2515,71 @@ pub unsafe extern "C" fn ftts_video_open(
             set_error("null pointer to ftts_video_open");
             return std::ptr::null_mut();
         }
-        // SAFETY: pcm valid for len floats and voice_label NUL-terminated, per the header.
-        #[allow(unsafe_code)]
-        let (samples, label) = unsafe {
-            (
-                std::slice::from_raw_parts(pcm, len).to_vec(),
-                CStr::from_ptr(voice_label),
-            )
-        };
-        let Ok(label) = label.to_str() else {
-            set_error("voice label is not UTF-8");
+        if len > isize::MAX as usize / size_of::<f32>() {
+            set_error("video PCM length exceeds the addressable range");
             return std::ptr::null_mut();
-        };
-        match ftts_video::FrameRenderer::new(samples, sample_rate, label) {
-            Ok(inner) => Box::into_raw(Box::new(FttsVideoRenderer { inner })),
-            Err(error) => {
-                set_error(error);
-                std::ptr::null_mut()
+        }
+        // SAFETY: caller supplies a readable label and len valid floats.
+        let (label, samples) = unsafe { (CStr::from_ptr(voice_label), std::slice::from_raw_parts(pcm, len)) };
+        open_video(len, sample_rate, label, Some(samples))
+    })
+}
+
+fn open_video(len: usize, rate: u32, label: &CStr, samples: Option<&[f32]>) -> *mut FttsVideoRenderer {
+    let Ok(label) = label.to_str() else {
+        set_error("voice label is not UTF-8");
+        return std::ptr::null_mut();
+    };
+    match ftts_video::WindowedFrameRenderer::new(len, rate, label) {
+        Ok(inner) => Box::into_raw(Box::new(FttsVideoRenderer { inner, samples: samples.map(<[f32]>::to_vec) })),
+        Err(error) => {
+            set_error(error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Open a renderer that borrows one frame's PCM only while that frame renders.
+///
+/// # Safety
+/// `voice_label` must be NUL-terminated UTF-8.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_video_open_windowed(
+    sample_count: usize, sample_rate: u32, voice_label: *const c_char,
+) -> *mut FttsVideoRenderer {
+    guarded(std::ptr::null_mut(), || {
+        if voice_label.is_null() {
+            set_error("null video voice label");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: caller supplies a NUL-terminated label, borrowed only here.
+        open_video(sample_count, sample_rate, unsafe { CStr::from_ptr(voice_label) }, None)
+    })
+}
+
+/// Query the absolute mono sample offset and length including interpolation lookahead.
+///
+/// # Safety
+/// `renderer` must be live; `offset` and `count` must point to distinct writable
+/// usize values. Close must be serialized against all queries and renders.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_video_frame_window(
+    renderer: *const FttsVideoRenderer, frame: usize, offset: *mut usize, count: *mut usize,
+) -> i32 {
+    guarded(1, || {
+        if renderer.is_null() || offset.is_null() || count.is_null() || offset == count {
+            set_error("invalid pointers for video frame window");
+            return 1;
+        }
+        // SAFETY: live immutable renderer and caller-owned outputs, per the contract.
+        match unsafe { &*renderer }.inner.frame_window(frame) {
+            Ok(range) => {
+                unsafe { offset.write(range.start); count.write(range.len()); }
+                0
             }
+            Err(error) => { set_error(error); 1 }
         }
     })
 }
@@ -2539,7 +2587,7 @@ pub unsafe extern "C" fn ftts_video_open(
 /// Total frames the clip renders to.
 ///
 /// # Safety
-/// `renderer` must come from [`ftts_video_open`] and not yet be closed.
+/// `renderer` must come from either video constructor and not yet be closed.
 #[allow(unsafe_code)] // audited export, part of the C ABI surface
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftts_video_frame_count(renderer: *const FttsVideoRenderer) -> usize {
@@ -2576,12 +2624,7 @@ pub unsafe extern "C" fn ftts_video_render_frame(
         // SAFETY: per the contract above.
         #[allow(unsafe_code)]
         let (renderer, rgb) = unsafe { (&*renderer, std::slice::from_raw_parts_mut(out, bytes)) };
-        if frame >= renderer.inner.total_frames() {
-            set_error("frame index past the end of the clip");
-            return 1;
-        }
-        renderer.inner.render_into(frame, rgb);
-        0
+        video_status(owned_video_window(renderer, frame).and_then(|samples| renderer.inner.render_window(frame, samples, rgb)))
     })
 }
 
@@ -2606,31 +2649,76 @@ pub unsafe extern "C" fn ftts_video_render_frame_bgra(
             set_error("null pointer to ftts_video_render_frame_bgra");
             return 1;
         }
-        if stride < ftts_video::WIDTH * 4 {
-            set_error("stride narrower than a BGRA row");
-            return 1;
-        }
-        let Some(buffer_len) = stride.checked_mul(ftts_video::HEIGHT) else {
-            set_error("BGRA buffer size overflow");
-            return 1;
-        };
+        let Some(buffer_len) = bgra_len(stride) else { return 1; };
         // SAFETY: per the contract above.
         #[allow(unsafe_code)]
         let (renderer, bgra) =
             unsafe { (&*renderer, std::slice::from_raw_parts_mut(out, buffer_len)) };
-        if frame >= renderer.inner.total_frames() {
-            set_error("frame index past the end of the clip");
+        video_status(owned_video_window(renderer, frame).and_then(|samples| renderer.inner.render_window_bgra(frame, samples, bgra, stride)))
+    })
+}
+
+fn owned_video_window(renderer: &FttsVideoRenderer, frame: usize) -> Result<&[f32], String> {
+    let range = renderer.inner.frame_window(frame)?;
+    renderer.samples.as_ref().map(|samples| &samples[range]).ok_or_else(|| "video frame requires a caller-supplied PCM window".into())
+}
+
+fn video_status(result: Result<(), String>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => { set_error(error); 1 }
+    }
+}
+
+fn bgra_len(stride: usize) -> Option<usize> {
+    if stride < ftts_video::WIDTH * 4 {
+        set_error("stride narrower than a BGRA row");
+        return None;
+    }
+    let len = stride.checked_mul(ftts_video::HEIGHT).filter(|&len| len <= isize::MAX as usize);
+    if len.is_none() { set_error("BGRA buffer size overflow"); }
+    len
+}
+
+/// Render from exactly the range returned by [`ftts_video_frame_window`].
+///
+/// # Safety
+/// `renderer` must be live. `pcm` must be readable for `len` floats (null is
+/// permitted for an empty window). `out` must be exclusively writable for
+/// `stride * height` bytes, disjoint from the input, throughout this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_video_render_window_bgra(
+    renderer: *const FttsVideoRenderer, frame: usize, pcm: *const f32, len: usize,
+    out: *mut u8, stride: usize,
+) -> i32 {
+    guarded(1, || {
+        if renderer.is_null() || (len != 0 && pcm.is_null()) || out.is_null() {
+            set_error("invalid pointers for windowed video rendering");
             return 1;
         }
-        renderer.inner.render_into_bgra(frame, bgra, stride);
-        0
+        let Some(buffer_len) = bgra_len(stride) else { return 1; };
+        // SAFETY: live immutable renderer per the contract.
+        let renderer = unsafe { &*renderer };
+        let required = match renderer.inner.frame_window(frame) {
+            Ok(range) => range.len(),
+            Err(error) => { set_error(error); return 1; }
+        };
+        if len != required || len > isize::MAX as usize / size_of::<f32>() {
+            set_error("incorrect PCM window length for video frame");
+            return 1;
+        }
+        // SAFETY: validated lengths; caller owns disjoint, correctly sized buffers.
+        let samples = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(pcm, len) } };
+        let bgra = unsafe { std::slice::from_raw_parts_mut(out, buffer_len) };
+        video_status(renderer.inner.render_window_bgra(frame, samples, bgra, stride))
     })
 }
 
 /// Releases a renderer. Null is a no-op.
 ///
 /// # Safety
-/// `renderer` must be null or from [`ftts_video_open`], passed exactly once.
+/// `renderer` must be null or from either video constructor, passed exactly once.
 #[allow(unsafe_code)] // audited export, part of the C ABI surface
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftts_video_close(renderer: *mut FttsVideoRenderer) {
@@ -4178,6 +4266,38 @@ mod tests {
             events_before_close,
             "no callback may fire after the engine is closed"
         );
+    }
+
+    #[test]
+    fn windowed_video_abi_matches_owned_frames_and_refuses_short_windows() {
+        let pcm: Vec<f32> = (0..1601).map(|i| ((i * 5 % 19) - 9) as f32 / 16.0).collect();
+        let label = CString::new("window").unwrap();
+        let stride = ftts_video::WIDTH * 4 + 8;
+        let owned = ftts_video::FrameRenderer::new(pcm.clone(), 24_000, "window").unwrap();
+        // SAFETY: valid label and caller-owned buffers. The handle stays live through all calls.
+        unsafe {
+            let handle = ftts_video_open_windowed(pcm.len(), 24_000, label.as_ptr());
+            assert!(!handle.is_null(), "{}", last_error());
+            assert_eq!(ftts_video_frame_count(handle), 3);
+            let mut expected = vec![0x6d; stride * ftts_video::HEIGHT];
+            let mut actual = expected.clone();
+            for frame in [1, 2] {
+                let (mut offset, mut count) = (0, 0);
+                assert_eq!(ftts_video_frame_window(handle, frame, &raw mut offset, &raw mut count), 0);
+                let window = &pcm[offset..offset + count];
+                assert_eq!(count, if frame == 1 { 801 } else { 1 });
+                assert_eq!(ftts_video_render_window_bgra(handle, frame, window.as_ptr(), count - 1, actual.as_mut_ptr(), stride), 1);
+                assert!(actual == expected, "a short window must not touch the target");
+                owned.render_into_bgra(frame, &mut expected, stride);
+                assert_eq!(ftts_video_render_window_bgra(handle, frame, window.as_ptr(), count, actual.as_mut_ptr(), stride), 0);
+                assert!(actual == expected, "owned and windowed BGRA (including padding) must match");
+            }
+            let (mut offset, mut count) = (7, 11);
+            assert_eq!(ftts_video_frame_window(handle, 3, &raw mut offset, &raw mut count), 1);
+            assert_eq!((offset, count), (7, 11));
+            assert_eq!(ftts_video_render_frame_bgra(handle, 1, actual.as_mut_ptr(), stride), 1);
+            ftts_video_close(handle);
+        }
     }
 
     #[test]

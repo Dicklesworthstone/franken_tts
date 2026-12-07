@@ -60,40 +60,86 @@ enum Sink {
 /// `ftts-ffi` into `AVAssetWriter`, where the system's hardware H.264 encoder replaces
 /// ffmpeg. One implementation, two encoders — the frames are identical by construction.
 pub struct FrameRenderer {
+    scene: WindowedFrameRenderer,
+    samples: Vec<f32>,
+}
+
+/// Immutable scene for hosts that read one frame's PCM from a seekable source.
+/// Its storage is independent of the recording's duration.
+pub struct WindowedFrameRenderer {
     background: qoi::Image,
     overlay: raster::Surface,
-    samples: Vec<f32>,
+    sample_count: usize,
     sample_rate: u32,
     total_frames: usize,
 }
 
-// Frames are pure functions of (frame index, immutable renderer state), so hosts may
-// render several frames concurrently over one renderer. This assertion keeps that
-// property load-bearing: a future field with interior mutability must break the build,
-// not the iOS exporter that renders chunks in parallel.
+// Any frame may render concurrently against the shared immutable scene.
 const _: fn() = || {
     fn requires_sync<T: Sync>() {}
     requires_sync::<FrameRenderer>();
+    requires_sync::<WindowedFrameRenderer>();
 };
 
 impl FrameRenderer {
     /// Build a renderer over finished speech PCM (mono, any positive sample rate).
     ///
     /// # Errors
-    ///
-    /// When the embedded assets fail to decode or the overlay cannot be built.
+    /// When the audio geometry is invalid or the embedded assets cannot be decoded.
     pub fn new(samples: Vec<f32>, sample_rate: u32, voice_label: &str) -> Result<Self, String> {
-        if samples.is_empty() || sample_rate == 0 {
+        Ok(Self {
+            scene: WindowedFrameRenderer::new(samples.len(), sample_rate, voice_label)?,
+            samples,
+        })
+    }
+
+    #[must_use]
+    pub fn total_frames(&self) -> usize {
+        self.scene.total_frames()
+    }
+
+    /// Draw one frame as BGRA32, leaving any row padding unmodified.
+    ///
+    /// # Panics
+    /// If the row stride or buffer is too small.
+    pub fn render_into_bgra(&self, frame: usize, bgra: &mut [u8], stride: usize) {
+        assert!(stride >= WIDTH * 4, "stride must cover a BGRA row");
+        assert!(bgra.len() >= stride * HEIGHT, "bgra must hold HEIGHT rows");
+        let mut rgb = vec![0; WIDTH * HEIGHT * 3];
+        self.render_into(frame, &mut rgb);
+        rgb_to_bgra(&rgb, bgra, stride);
+    }
+
+    /// Draw frame `frame` into `rgb`, which must be `WIDTH * HEIGHT * 3` bytes.
+    ///
+    /// # Panics
+    /// If `rgb` has the wrong length.
+    pub fn render_into(&self, frame: usize, rgb: &mut [u8]) {
+        assert_eq!(rgb.len(), WIDTH * HEIGHT * 3, "rgb must be WIDTH*HEIGHT*3");
+        self.scene.draw(frame, &self.samples, 0, rgb);
+    }
+}
+
+impl WindowedFrameRenderer {
+    /// Build the scene without reading or retaining any PCM.
+    ///
+    /// # Errors
+    /// Returns an error for invalid audio geometry or undecodable assets.
+    pub fn new(sample_count: usize, sample_rate: u32, voice_label: &str) -> Result<Self, String> {
+        if sample_count == 0 || sample_rate == 0 {
             return Err("video needs non-empty audio and a positive sample rate".to_owned());
         }
-        let duration = samples.len() as f64 / f64::from(sample_rate);
-        let total_frames = (duration * f64::from(FPS)).ceil().max(1.0) as usize;
+        let duration = sample_count as f64 / f64::from(sample_rate);
+        let frames = (duration * f64::from(FPS)).ceil().max(1.0);
+        if frames >= usize::MAX as f64 {
+            return Err("video frame count exceeds the addressable range".to_owned());
+        }
         Ok(Self {
             background: qoi::decode(ILLUSTRATION_QOI)?,
             overlay: overlay::build(voice_label)?,
-            samples,
+            sample_count,
             sample_rate,
-            total_frames,
+            total_frames: frames as usize,
         })
     }
 
@@ -102,56 +148,60 @@ impl FrameRenderer {
         self.total_frames
     }
 
-    /// Draw frame `frame` as BGRA32 with a caller-chosen row stride — the layout
-    /// CoreVideo pixel buffers want, so the iOS exporter copies rows instead of
-    /// swizzling two million pixels per frame in Swift.
+    /// Absolute mono sample range needed for a frame, including interpolation lookahead.
     ///
-    /// # Panics
-    ///
-    /// If `stride < WIDTH * 4` or `bgra` is shorter than `stride * HEIGHT`.
-    pub fn render_into_bgra(&self, frame: usize, bgra: &mut [u8], stride: usize) {
-        assert!(stride >= WIDTH * 4, "stride must cover a BGRA row");
-        assert!(bgra.len() >= stride * HEIGHT, "bgra must hold HEIGHT rows");
-        let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
-        self.render_into(frame, &mut rgb);
-        for (source_row, target_row) in rgb
-            .as_chunks::<{ WIDTH * 3 }>()
-            .0
-            .iter()
-            .zip(bgra.chunks_mut(stride))
-        {
-            for (source, target) in source_row
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(target_row.as_chunks_mut::<4>().0.iter_mut())
-            {
-                *target = [source[2], source[1], source[0], 255];
-            }
+    /// # Errors
+    /// Returns an error for a frame outside this clip.
+    pub fn frame_window(&self, frame: usize) -> Result<std::ops::Range<usize>, String> {
+        if frame >= self.total_frames {
+            return Err("frame index past the end of the clip".into());
         }
+        Ok(waveform::sample_range(self.sample_count, self.sample_rate, FPS, frame, WIDTH))
     }
 
-    /// Draw frame `frame` into `rgb`, which must be `WIDTH * HEIGHT * 3` bytes.
+    /// Draw RGB24 from the samples at exactly [`Self::frame_window`].
     ///
-    /// # Panics
+    /// # Errors
+    /// Rejects invalid frames, sample counts or buffer lengths before drawing.
+    pub fn render_window(&self, frame: usize, samples: &[f32], rgb: &mut [u8]) -> Result<(), String> {
+        let range = self.frame_window(frame)?;
+        if samples.len() != range.len() {
+            return Err("incorrect PCM window length for video frame".into());
+        }
+        if rgb.len() != WIDTH * HEIGHT * 3 {
+            return Err("incorrect RGB output length for video frame".into());
+        }
+        self.draw(frame, samples, range.start, rgb);
+        Ok(())
+    }
+
+    /// Draw BGRA32 from the same PCM window as [`Self::render_window`].
     ///
-    /// If `rgb` has the wrong length.
-    pub fn render_into(&self, frame: usize, rgb: &mut [u8]) {
-        assert_eq!(rgb.len(), WIDTH * HEIGHT * 3, "rgb must be WIDTH*HEIGHT*3");
+    /// # Errors
+    /// Rejects an invalid frame, sample count, stride, or output length.
+    pub fn render_window_bgra(&self, frame: usize, samples: &[f32], bgra: &mut [u8], stride: usize) -> Result<(), String> {
+        if stride < WIDTH * 4 || stride.checked_mul(HEIGHT).is_none_or(|n| n > bgra.len()) {
+            return Err("incorrect BGRA output geometry for video frame".into());
+        }
+        let mut rgb = vec![0; WIDTH * HEIGHT * 3];
+        self.render_window(frame, samples, &mut rgb)?;
+        rgb_to_bgra(&rgb, bgra, stride);
+        Ok(())
+    }
+
+    fn draw(&self, frame: usize, samples: &[f32], offset: usize, rgb: &mut [u8]) {
         let camera = kenburns::Camera::new(&self.background);
         camera.render(frame, self.total_frames, WIDTH, HEIGHT, rgb);
         composite_overlay(rgb, &self.overlay);
-        waveform::draw(
-            rgb,
-            WIDTH,
-            HEIGHT,
-            &self.samples,
-            self.sample_rate,
-            FPS,
-            frame,
-            885,
-            135.0,
-        );
+        waveform::draw_window(rgb, WIDTH, HEIGHT, samples, offset, self.sample_rate, FPS, frame, 885, 135.0);
+    }
+}
+
+fn rgb_to_bgra(rgb: &[u8], bgra: &mut [u8], stride: usize) {
+    for (source_row, target_row) in rgb.as_chunks::<{ WIDTH * 3 }>().0.iter().zip(bgra.chunks_mut(stride)) {
+        for (source, target) in source_row.as_chunks::<3>().0.iter().zip(target_row.as_chunks_mut::<4>().0.iter_mut()) {
+            *target = [source[2], source[1], source[0], 255];
+        }
     }
 }
 
