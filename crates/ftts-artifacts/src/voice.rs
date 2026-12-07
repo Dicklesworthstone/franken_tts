@@ -557,6 +557,46 @@ pub struct VoicePack {
 }
 
 impl VoicePack {
+    /// Export the retained identity under a chosen privacy profile.
+    ///
+    /// Private keeps available ICL features while removing recordings. Minimal
+    /// keeps embeddings and consent/provenance, including each mean member's
+    /// source identity. Portable requires the retained recording for every
+    /// source. A profile change cannot recover previously discarded features.
+    ///
+    /// Consumes the pack so discarded recordings need not be cloned. The writer
+    /// recomputes section checksums for the resulting payloads.
+    pub fn into_profile(mut self, profile: VoiceProfile) -> Result<Self, FtVoiceError> {
+        if profile == VoiceProfile::Portable
+            && self.mean_members.is_empty()
+            && self.reference_audio.is_none()
+        {
+            return Err(FtVoiceError::Field {
+                path: "reference_audio".to_owned(),
+                expected: "retained audio for portable export; enroll with a portable profile to preserve the recording".to_owned(),
+            });
+        }
+        self.mean_members = self
+            .mean_members
+            .into_iter()
+            .map(|member| member.into_profile(profile))
+            .collect::<Result<_, _>>()?;
+        self.profile = profile;
+        if !profile.allows_reference_audio() {
+            self.reference_audio = None;
+        }
+        if profile == VoiceProfile::Minimal {
+            self.language = None;
+            self.transcript = None;
+            self.codec_codes = None;
+            self.speech_regions.clear();
+            self.diagnostics = None;
+            self.preprocessing = None;
+        }
+        self.section_digests.clear();
+        Ok(self)
+    }
+
     /// Stable content hash of the whole voice recipe: the `voice_recipe_hash` component of every
     /// cache key. Digests the embedding plus every identity-affecting primitive; excludes nothing
     /// user-visible on purpose — two packs with the same hash ARE the same voice recipe.
@@ -1838,6 +1878,80 @@ mod tests {
         pack.provenance.source_audio_sha256 = Some(source.repeat(64));
         pack.embedding.fill(value);
         pack
+    }
+
+    #[test]
+    fn profile_export_preserves_icl_in_private_and_strips_minimal_metadata() {
+        let original = sample_pack(VoiceProfile::Portable);
+        let original_bytes = serialize_voice_pack(&original).unwrap();
+        for profile in [VoiceProfile::Private, VoiceProfile::Minimal] {
+            let exported = original.clone().into_profile(profile).unwrap();
+            assert_eq!(exported.embedding, original.embedding);
+            assert_eq!(exported.consent, original.consent);
+            assert_eq!(exported.provenance, original.provenance);
+            assert!(exported.reference_audio.is_none());
+            if profile == VoiceProfile::Private {
+                assert_eq!(exported.transcript, original.transcript);
+                assert_eq!(exported.codec_codes, original.codec_codes);
+                assert_eq!(exported.preprocessing, original.preprocessing);
+            } else {
+                assert!(exported.transcript.is_none());
+                assert!(exported.codec_codes.is_none());
+                assert!(exported.language.is_none());
+                assert!(exported.speech_regions.is_empty());
+                assert!(exported.diagnostics.is_none());
+                assert!(exported.preprocessing.is_none());
+            }
+            let bytes = serialize_voice_pack(&exported).unwrap();
+            let reloaded = parse_voice_pack(&bytes).unwrap();
+            assert_eq!(serialize_voice_pack(&reloaded).unwrap(), bytes);
+            assert!(!reloaded.section_digests.contains_key("reference_audio"));
+            assert!(reloaded.into_profile(VoiceProfile::Portable).is_err());
+        }
+        assert_eq!(
+            serialize_voice_pack(
+                &original
+                    .clone()
+                    .into_profile(VoiceProfile::Portable)
+                    .unwrap()
+            )
+            .unwrap(),
+            original_bytes,
+        );
+        assert_eq!(serialize_voice_pack(&original).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn mean_profile_export_removes_recordings_from_every_member_and_retains_ordered_identity() {
+        let members = vec![
+            mean_source(VoiceProfile::Portable, "a", 0.125),
+            mean_source(VoiceProfile::Portable, "b", 0.375),
+        ];
+        let original = VoicePack::from_mean_members(members).unwrap();
+        for profile in [VoiceProfile::Private, VoiceProfile::Minimal] {
+            let exported = original.clone().into_profile(profile).unwrap();
+            let bytes = serialize_voice_pack(&exported).unwrap();
+            assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
+            let reloaded = parse_voice_pack(&bytes).unwrap();
+            assert_eq!(reloaded.embedding, original.embedding);
+            assert_eq!(reloaded.mean_members.len(), 2);
+            for (member, source) in reloaded.mean_members.iter().zip(&original.mean_members) {
+                assert_eq!(member.profile, profile);
+                assert_eq!(member.embedding, source.embedding);
+                assert_eq!(member.provenance, source.provenance);
+                assert_eq!(member.consent, source.consent);
+                assert!(member.reference_audio.is_none());
+                assert!(!member.section_digests.contains_key("reference_audio"));
+                if profile == VoiceProfile::Minimal {
+                    assert!(member.language.is_none());
+                    assert!(member.diagnostics.is_none());
+                    assert!(member.preprocessing.is_none());
+                    assert!(member.speech_regions.is_empty());
+                }
+            }
+            assert_eq!(serialize_voice_pack(&reloaded).unwrap(), bytes);
+            assert!(reloaded.into_profile(VoiceProfile::Portable).is_err());
+        }
     }
 
     #[test]

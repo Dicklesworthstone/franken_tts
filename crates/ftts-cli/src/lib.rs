@@ -1042,6 +1042,14 @@ struct VoiceArgs {
 enum VoiceCommand {
     /// Inspect a .ftvoice header without synthesizing.
     Inspect { path: PathBuf },
+    /// Export an enrolled .ftvoice using --voice-pack private (default), minimal, or portable.
+    /// Private retains ICL features; minimal keeps embeddings and source provenance.
+    Export {
+        path: PathBuf,
+        /// New destination. The complete export is published atomically.
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+    },
     /// Recover a contributing QUICK voice from a multi-reference mean pack.
     ExtractMember {
         /// Self-contained .ftvoice created by voice audition --compare-mean.
@@ -1608,6 +1616,14 @@ fn dispatch(
         Command::Voice(VoiceArgs {
             command: VoiceCommand::Inspect { path },
         }) => run_voice_inspect(path, stdout),
+        Command::Voice(VoiceArgs {
+            command: VoiceCommand::Export { path, output },
+        }) => run_voice_export(
+            path,
+            output,
+            cli.voice_pack.unwrap_or(VoicePackProfile::Private),
+            stdout,
+        ),
         Command::Voice(VoiceArgs {
             command:
                 VoiceCommand::ExtractMember {
@@ -5830,12 +5846,7 @@ fn list_preset_voices(stdout: &mut dyn Write, human: bool) -> Result<(), FttsErr
     .map_err(output_error)
 }
 
-fn run_voice_extract_member(
-    path: &Path,
-    index: u8,
-    output: &Path,
-    stdout: &mut dyn Write,
-) -> Result<(), FttsError> {
+fn read_voice_pack(path: &Path) -> Result<ftts_artifacts::voice::VoicePack, FttsError> {
     const MAX_INPUT: u64 = 64 * 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -5843,11 +5854,54 @@ fn run_voice_extract_member(
         .map_err(|error| FttsError::Input(format!("cannot read {}: {error}", path.display())))?;
     if bytes.len() as u64 > MAX_INPUT {
         return Err(FttsError::Input(
-            "mean voice pack exceeds the 64 MiB input limit".into(),
+            "voice pack exceeds the 64 MiB input limit".into(),
         ));
     }
-    let pack = ftts_artifacts::voice::parse_voice_pack(&bytes)
+    ftts_artifacts::voice::parse_voice_pack(&bytes)
+        .map_err(|error| FttsError::ArtifactFormat(error.to_string()))
+}
+
+fn run_voice_export(
+    path: &Path,
+    output: &Path,
+    profile: VoicePackProfile,
+    stdout: &mut dyn Write,
+) -> Result<(), FttsError> {
+    use ftts_artifacts::voice::{VoiceProfile, serialize_voice_pack};
+    let profile = match profile {
+        VoicePackProfile::Portable => VoiceProfile::Portable,
+        VoicePackProfile::Private => VoiceProfile::Private,
+        VoicePackProfile::Minimal => VoiceProfile::Minimal,
+    };
+    let pack = read_voice_pack(path)?
+        .into_profile(profile)
+        .map_err(|error| FttsError::Input(error.to_string()))?;
+    let bytes = serialize_voice_pack(&pack)
         .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
+    write_voice_pack_new(output, &bytes, &|| Ok(()))?;
+    write_json_line(
+        stdout,
+        &json!({
+            "schema_version": 1,
+            "event": "voice_export",
+            "output": output.display().to_string(),
+            "profile": profile.as_str(),
+            "conditioning": if pack.codec_codes.is_some() { "icl" } else { "x_vector" },
+            "mean_members": pack.mean_members.len(),
+            "reference_audio_present": pack.reference_audio.is_some()
+                || pack.mean_members.iter().any(|member| member.reference_audio.is_some()),
+            "sha256": ftts_artifacts::sha256::hex_digest(&bytes),
+        }),
+    )
+}
+
+fn run_voice_extract_member(
+    path: &Path,
+    index: u8,
+    output: &Path,
+    stdout: &mut dyn Write,
+) -> Result<(), FttsError> {
+    let pack = read_voice_pack(path)?;
     let member = index
         .checked_sub(1)
         .and_then(|i| pack.mean_members.get(usize::from(i)))
@@ -9136,6 +9190,165 @@ mod tests {
                 matches!(err, FttsError::Usage(ref message) if message.contains("--transcribe"))
             );
         }
+    }
+
+    #[test]
+    fn voice_profile_export_through_dispatch_preserves_sources_and_both_conditioning_modes() {
+        use ftts_artifacts::voice::{
+            ConsentAttestation, ConsentMethod, Provenance, VoicePack, VoiceProfile,
+            parse_voice_pack, serialize_voice_pack,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "ftts-voice-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let quality = VoicePack {
+            profile: VoiceProfile::Portable,
+            consent: ConsentAttestation {
+                attested: true,
+                method: ConsentMethod::Imported,
+            },
+            language: Some("en".into()),
+            transcript: Some("The exact reference words.".into()),
+            speech_regions: vec![(0, 1_920)],
+            diagnostics: None,
+            preprocessing: None,
+            provenance: Provenance {
+                source_audio_sha256: Some("a".repeat(64)),
+                ..Provenance::default()
+            },
+            embedding: vec![0.25; 1_024],
+            codec_codes: Some(vec![7; 16]),
+            reference_audio: Some(
+                ftts_core::audio::encode_reference_wav(&[0.125; 1_920], 24_000).unwrap(),
+            ),
+            mean_members: Vec::new(),
+            section_digests: Default::default(),
+        };
+        let mut first = quality.clone();
+        first.transcript = None;
+        first.codec_codes = None;
+        let mut second = first.clone();
+        second.provenance.source_audio_sha256 = Some("b".repeat(64));
+        second.embedding.fill(0.5);
+        let mean = VoicePack::from_mean_members(vec![first, second]).unwrap();
+        for (name, source) in [("quality", quality), ("mean", mean)] {
+            let input = dir.join(format!("{name}.ftvoice"));
+            let original = serialize_voice_pack(&source).unwrap();
+            std::fs::write(&input, &original).unwrap();
+            for (profile, expected) in [
+                ("private", VoiceProfile::Private),
+                ("minimal", VoiceProfile::Minimal),
+            ] {
+                let output = dir.join(format!("{name}-{profile}.ftvoice"));
+                let mut args = vec![
+                    "ftts",
+                    "voice",
+                    "export",
+                    input.to_str().unwrap(),
+                    "-o",
+                    output.to_str().unwrap(),
+                ];
+                if profile == "minimal" {
+                    args.extend(["--voice-pack", profile]);
+                }
+                let mut stdout = Vec::new();
+                dispatch(
+                    Cli::parse_from(args.clone()),
+                    &Environment::default(),
+                    &mut &[][..],
+                    &mut stdout,
+                    &mut Vec::new(),
+                    IoCapabilities::default(),
+                )
+                .unwrap();
+                let event: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(event["profile"], profile);
+                assert_eq!(event["event"], "voice_export");
+                assert_eq!(
+                    event["conditioning"],
+                    if name == "quality" && profile == "private" {
+                        "icl"
+                    } else {
+                        "x_vector"
+                    }
+                );
+                let exported_bytes = std::fs::read(&output).unwrap();
+                assert_eq!(
+                    event["sha256"],
+                    ftts_artifacts::sha256::hex_digest(&exported_bytes)
+                );
+                let exported = parse_voice_pack(&exported_bytes).unwrap();
+                assert_eq!(exported.profile, expected);
+                assert_eq!(exported.embedding, source.embedding);
+                assert_eq!(exported.consent, source.consent);
+                assert_eq!(exported.provenance, source.provenance);
+                assert!(exported.reference_audio.is_none());
+                assert_eq!(exported.mean_members.len(), source.mean_members.len());
+                assert!(
+                    exported.mean_members.iter().all(
+                        |member| member.profile == expected && member.reference_audio.is_none()
+                    )
+                );
+                assert_eq!(
+                    exported.codec_codes.is_some(),
+                    name == "quality" && profile == "private"
+                );
+                assert!(
+                    dispatch(
+                        Cli::parse_from(args),
+                        &Environment::default(),
+                        &mut &[][..],
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                        IoCapabilities::default(),
+                    )
+                    .is_err()
+                );
+                assert_eq!(std::fs::read(&output).unwrap(), exported_bytes);
+                assert_eq!(std::fs::read(&input).unwrap(), original);
+
+                let unavailable = dir.join(format!("{name}-{profile}-portable.ftvoice"));
+                assert!(
+                    run_voice_export(
+                        &output,
+                        &unavailable,
+                        VoicePackProfile::Portable,
+                        &mut Vec::new()
+                    )
+                    .is_err()
+                );
+                assert!(!unavailable.exists());
+            }
+            assert!(
+                run_voice_export(&input, &input, VoicePackProfile::Private, &mut Vec::new())
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&input).unwrap(), original);
+        }
+
+        let corrupt = dir.join("corrupt.ftvoice");
+        std::fs::write(&corrupt, b"incomplete voice header").unwrap();
+        let protected = dir.join("existing.ftvoice");
+        std::fs::write(&protected, b"keep this existing voice").unwrap();
+        assert!(matches!(
+            run_voice_export(
+                &corrupt,
+                &protected,
+                VoicePackProfile::Private,
+                &mut Vec::new()
+            ),
+            Err(FttsError::ArtifactFormat(_)),
+        ));
+        assert_eq!(
+            std::fs::read(&protected).unwrap(),
+            b"keep this existing voice"
+        );
     }
 
     #[test]

@@ -890,6 +890,24 @@ Rust callers that construct a single-reference `VoicePack` with a struct literal
 should add `mean_members: Vec::new()`. Use `VoicePack::from_mean_members` for
 an aggregate. Parsing and serializing a mean pack preserves its member recipes.
 
+### Export a voice with a different privacy profile
+
+Export an existing voice without loading the model or repeating enrollment.
+
+```bash
+ftts voice export archive.ftvoice --voice-pack private -o shared.ftvoice
+ftts voice export archive.ftvoice --voice-pack minimal -o embedding.ftvoice
+```
+
+Private exports retain the available ICL transcript and codec tokens and strip embedded
+recordings. Minimal exports retain the speaker embedding, consent and source provenance.
+The same policy applies to every source inside a mean voice pack. The command defaults
+to private, requires a new destination, and publishes the completed file atomically.
+
+Portable export requires the audio for every source to be present in the input pack.
+Once audio or ICL features have been discarded, re-enroll the source recording to obtain
+those features. The JSON result reports the exported profile and conditioning mode.
+
 ## Robot mode
 
 `ftts say --trace DIR` writes a separate `ftts.generation` schema-v1 receipt named
