@@ -42,13 +42,16 @@ export function readingSections(text) {
 export async function readSections({
   text, signal, synthesize, onProgress, split = true, playWhileGenerating = false, onAudio = () => {},
   streamPackets = playWhileGenerating, onInterrupted = () => {}, resumeFrom = null,
-  createContext = () => new AudioContext(),
+  passageSections = null, createContext = () => new AudioContext(),
 }) {
-  const sections = split ? readingSections(text) : [text];
+  const sections = passageSections ?? (split ? readingSections(text) : [text]).map(text => ({ text }));
+  // The key includes target languages and the exact prepared text. A prefix from
+  // a different language plan cannot be joined to these sections on retry.
+  const passageKey = passageSections ? JSON.stringify(sections.map(s => [s.text, s.language])) : undefined;
   signal.throwIfAborted();
   // Only whole sections can be reused. A failed section may already have sent
   // playable packets, but its model state cannot be continued after a restart.
-  if (resumeFrom && (!split || resumeFrom.text !== text ||
+  if (resumeFrom && (!split || resumeFrom.text !== text || resumeFrom.passageKey !== passageKey ||
       !Number.isInteger(resumeFrom.sections) || resumeFrom.sections < 1 ||
       resumeFrom.sections >= sections.length || !(resumeFrom.prefix instanceof Float32Array) ||
       !resumeFrom.prefix.length || resumeFrom.prefix.length > SPEECH_SAMPLE_LIMIT)) {
@@ -75,7 +78,7 @@ export async function readSections({
       // The download includes the partial section. The retry view shares its
       // buffer and ends exactly at the last confirmed section boundary.
       resumeFrom: interrupted && split && completedSections > 0 && completedSections < sections.length
-        ? { text, sections: completedSections, prefix: new Float32Array(pcm, 0, completedSamples), elapsedMs }
+        ? { text, passageKey, sections: completedSections, prefix: new Float32Array(pcm, 0, completedSamples), elapsedMs }
         : null,
       played: playedSamples === total,
       resumeSample: (scheduled || prefixLength > 0) && playedSamples < total ? playedSamples : null,
@@ -186,11 +189,11 @@ export async function readSections({
       let sectionOpen = true;
       let result;
       try {
-        result = await synthesize(section, streamPackets ? async (packet) => {
+        result = await synthesize(section.text, streamPackets ? async (packet) => {
           if (!accepting || !sectionOpen) throw new Error("This reading has ended for this packet stream.");
           streamed = true;
           await receive(packet, true);
-        } : undefined);
+        } : undefined, section.language);
       } finally {
         sectionOpen = false;
       }

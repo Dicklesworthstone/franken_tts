@@ -1,0 +1,58 @@
+// The same JSONL passage schema as ftts say --document=jsonl, with browser budgets.
+import { normalizeSynthesisLanguage, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";
+import { compilePronunciation } from "./pronunciation.js?v=@SITEV@";
+import { READING_TEXT_LIMIT, readingSections } from "./reading.js?v=@SITEV@";
+
+// JSON escaping and field names may need more space than the spoken text.
+export const PASSAGE_SOURCE_LIMIT = 65536;
+
+export function preparePassageScript(source, dictionary, defaultLanguage, supportedLanguages) {
+  if (source.length > PASSAGE_SOURCE_LIMIT) throw new Error(`Passage scripts accept up to ${PASSAGE_SOURCE_LIMIT} characters of JSONL.`);
+  const pronounce = compilePronunciation(dictionary);
+  const sections = [];
+  const passages = [];
+  const matches = new Map();
+  let inputLength = 0;
+  let spokenLength = 0;
+  for (const [index, line] of source.split("\n").entries()) {
+    if (/^\p{White_Space}*$/u.test(line)) continue;
+    try {
+      let row;
+      try { row = JSON.parse(line); } catch { throw new Error("Invalid JSON. Enter one object per line."); }
+      if (row === null || Array.isArray(row) || typeof row !== "object") throw new Error("Expected a passage object.");
+      const fields = Object.keys(row);
+      if (fields.some(key => key !== "text" && key !== "language")) throw new Error("Only text and language fields are supported.");
+      // JSON.parse silently keeps the last duplicate. All allowed values are
+      // scalars, so count property-name strings in the original valid JSON.
+      const keys = line.matchAll(/"(?:\\.|[^"\\])*"\s*(:)?/gu);
+      let fieldCount = 0;
+      for (const key of keys) if (key[1]) fieldCount++;
+      if (fieldCount !== fields.length) throw new Error("Passage contains duplicate fields or a nested object.");
+      if (typeof row.text !== "string" || /\p{Surrogate}/u.test(row.text) || row.text.includes("\0")) {
+        throw new Error("text must be a Unicode string without NUL.");
+      }
+      const language = supportedLanguages
+        ? requireSynthesisLanguage(row.language ?? defaultLanguage, supportedLanguages)
+        : normalizeSynthesisLanguage(row.language ?? defaultLanguage);
+      inputLength += row.text.length;
+      if (inputLength > READING_TEXT_LIMIT) throw new Error(`Passages together exceed ${READING_TEXT_LIMIT} characters.`);
+      const prepared = pronounce(row.text, READING_TEXT_LIMIT);
+      if (/^\p{White_Space}*$/u.test(prepared.text)) throw new Error("Passage has no spoken text.");
+      spokenLength += prepared.text.length;
+      if (spokenLength > READING_TEXT_LIMIT) throw new Error(`Spoken passages together exceed ${READING_TEXT_LIMIT} characters after pronunciation.`);
+      const parts = readingSections(prepared.text);
+      if (sections.length + parts.length > 100) throw new Error("Reading mode accepts up to 100 sections at a time.");
+      for (const text of parts) sections.push({ text, language });
+      passages.push({ text: prepared.text, language });
+      for (const match of prepared.matches) {
+        const previous = matches.get(match.line);
+        if (previous) previous.count += match.count;
+        else matches.set(match.line, match);
+      }
+    } catch (error) {
+      throw new Error(`Passage line ${index + 1}: ${error.message}`);
+    }
+  }
+  if (!passages.length) throw new Error("Enter at least one JSONL passage.");
+  return { sections, passages, matches: [...matches.values()] };
+}

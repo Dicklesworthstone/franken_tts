@@ -6,8 +6,7 @@ const MAX_DICTIONARY_LENGTH = MAX_RULES * (2 * MAX_COMPONENT_BYTES + 2);
 const utf8 = new TextEncoder();
 const blank = /^\p{White_Space}*$/u;
 
-export function preparePronunciation(source, dictionary, maxLength) {
-  if (source.length > maxLength) throw new Error(`This mode accepts up to ${maxLength} characters.`);
+export function compilePronunciation(dictionary) {
   if (dictionary.length > MAX_DICTIONARY_LENGTH) throw new Error("Pronunciation dictionary is too large.");
   const rules = [];
   const surfaces = new Set();
@@ -27,14 +26,24 @@ export function preparePronunciation(source, dictionary, maxLength) {
     const normalized = surface.normalize("NFC");
     if (surfaces.has(normalized)) throw new Error(`${where} repeats a surface after Unicode NFC normalization.`);
     surfaces.add(normalized);
-    rules.push({ surface: normalized, spoken, line, count: 0 });
+    rules.push({ surface: normalized, spoken, line });
   }
-  if (!rules.length) return { text: source, matches: [] };
 
   // At one starting position, matching longer strings are always extensions of
   // shorter ones. Sorting by UTF-16 length thus chooses the same rule as the
   // Rust UTF-8 scanner. Advance only over original Unicode scalars or matches.
   const longestFirst = [...rules].sort((a, b) => b.surface.length - a.surface.length);
+  return (source, maxLength) => applyPronunciation(source, maxLength, rules, longestFirst);
+}
+
+export function preparePronunciation(source, dictionary, maxLength) {
+  return compilePronunciation(dictionary)(source, maxLength);
+}
+
+function applyPronunciation(source, maxLength, rules, longestFirst) {
+  if (source.length > maxLength) throw new Error(`This mode accepts up to ${maxLength} characters.`);
+  if (!rules.length) return { text: source, matches: [] };
+  const counts = new Map();
   const original = source.normalize("NFC");
   let text = "";
   for (let pos = 0; pos < original.length;) {
@@ -45,10 +54,10 @@ export function preparePronunciation(source, dictionary, maxLength) {
       throw new Error(`Spoken text exceeds ${maxLength} characters after pronunciation. Shorten the passage or a replacement.`);
     }
     text += piece;
-    if (rule) rule.count++;
+    if (rule) counts.set(rule, (counts.get(rule) ?? 0) + 1);
     pos += width;
   }
-  const matches = rules.filter((rule) => rule.count);
+  const matches = rules.filter(rule => counts.has(rule)).map(rule => ({ ...rule, count: counts.get(rule) }));
   // An unused dictionary must leave section boundaries and share-link replays
   // identical to the ordinary reading, including decomposed source text.
   return { text: matches.length ? text : source, matches };

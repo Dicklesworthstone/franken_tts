@@ -394,6 +394,19 @@
             <p id="pronunciation-preview" class="pg-note" style="white-space: pre-wrap; overflow-wrap: anywhere"></p>
           </details>
           <label class="pg-status"><input id="read-sections" type="checkbox" /> Read aloud by section (up to 6,000 characters)</label>
+          <div id="reading-format-wrap" class="hidden">
+            <label class="pg-status" for="reading-format">Reading format</label>
+            <select id="reading-format" class="pg-input" style="max-width: 270px">
+              <option value="text">Plain text</option>
+              <option value="jsonl">Passages with languages (JSONL)</option>
+            </select>
+            <div id="passage-help" class="hidden pg-note">
+              Enter one object per line, such as <code>{"text":"Bonjour.","language":"fr"}</code>.
+              A passage can contain several sentences. Omit language to use the Speech language below.
+              <button type="button" id="passage-example" class="pg-chip">Use a bilingual example</button>
+              <p id="passage-status" role="status"></p>
+            </div>
+          </div>
           <p class="pg-note">Each sentence starts playing as soon as it is ready. Replay or download the recording when reading finishes. If you stop or synthesis fails, audio already received stays available to replay or download, including the unfinished section. This also works with live playback off. Recordings are limited to five minutes.</p>
           <label class="pg-status"><input id="play-while-generating" type="checkbox" disabled aria-describedby="live-playback-note" /> Play while generating</label>
           <p id="live-playback-note" class="pg-note">Start listening before the sentence finishes generating. You may hear pauses if your device cannot keep up. Leave this off to play each complete sentence smoothly.</p>

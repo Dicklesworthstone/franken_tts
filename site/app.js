@@ -3,6 +3,7 @@
 import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readSections } from "./reading.js?v=@SITEV@";
+import { PASSAGE_SOURCE_LIMIT, preparePassageScript } from "./passage-script.js?v=@SITEV@";
 import { preparePronunciation } from "./pronunciation.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { readReferenceWav, referenceInterval } from "./reference-audio.js?v=@SITEV@";
@@ -78,6 +79,11 @@ const ui = Object.fromEntries(
     "clear-cache",
     "char-count",
     "read-sections",
+    "reading-format",
+    "reading-format-wrap",
+    "passage-help",
+    "passage-status",
+    "passage-example",
     "play-while-generating",
     "dice",
     "wave-canvas",
@@ -784,7 +790,7 @@ for (const preset of PRESETS) {
 buildVoiceCards(PRESETS);
 applySharedFragment();
 updateVoiceCharacter();
-updateCharCount();
+updateReadingLimit();
 void loadSavedVoices({ restore: !location.hash.startsWith("#v=") });
 
 /// Partitions the engine actually armed, reported by the worker after hydration.
@@ -1276,25 +1282,47 @@ function updateCharCount() {
 function updatePronunciationPreview() {
   ui.pronunciationPreview.textContent = "";
   ui.pronunciationTrace.textContent = "";
-  if (!ui.pronunciations.value) return;
+  const scriptMode = ui.readSections.checked && ui.readingFormat.value === "jsonl";
+  ui.passageStatus.textContent = "";
+  if (!scriptMode && !ui.pronunciations.value) return;
   try {
-    const { text, matches } = preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
+    const draft = scriptMode
+      ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value)
+      : preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
+    if (scriptMode) {
+      const languages = [...new Set(draft.sections.map(section => section.language))].join(", ");
+      ui.passageStatus.textContent = `${draft.passages.length} passages · ${draft.sections.length} sections · ${languages}`;
+    }
+    if (!ui.pronunciations.value) return;
+    const { matches } = draft;
+    const spoken = scriptMode ? draft.passages.map(p => `[${p.language}] ${p.text}`).join("\n") : draft.text;
     // The browser tokenizer applies Unicode NFC before encoding.
-    ui.pronunciationPreview.textContent = `Spoken text · ${text.normalize("NFC")}`;
+    ui.pronunciationPreview.textContent = `Spoken text · ${spoken.normalize("NFC")}`;
     ui.pronunciationTrace.textContent = matches.length
       ? matches.map(({ surface, spoken, count }) => `${surface} → ${spoken} (×${count})`).join(" · ")
       : "No pronunciation entries match this text.";
   } catch (error) {
-    ui.pronunciationTrace.textContent = error.message;
+    if (scriptMode) ui.passageStatus.textContent = error.message;
+    if (ui.pronunciations.value) ui.pronunciationTrace.textContent = error.message;
   }
 }
 ui.text.addEventListener("input", updateCharCount);
 ui.pronunciations.addEventListener("input", updatePronunciationPreview);
 function updateReadingLimit() {
-  ui.text.maxLength = ui.readSections.checked ? READING_TEXT_LIMIT : 600;
+  const scriptMode = ui.readSections.checked && ui.readingFormat.value === "jsonl";
+  ui.readingFormatWrap.classList.toggle("hidden", !ui.readSections.checked);
+  ui.passageHelp.classList.toggle("hidden", !scriptMode);
+  ui.text.maxLength = scriptMode ? PASSAGE_SOURCE_LIMIT : ui.readSections.checked ? READING_TEXT_LIMIT : 600;
   updateCharCount();
 }
 ui.readSections.addEventListener("change", updateReadingLimit);
+ui.readingFormat.addEventListener("change", updateReadingLimit);
+ui.language.addEventListener("change", updatePronunciationPreview);
+ui.passageExample.addEventListener("click", () => {
+  ui.text.value = '{"text":"Hello, and welcome.","language":"en"}\n{"text":"Bonjour et bienvenue.","language":"fr"}';
+  updateCharCount();
+  ui.text.focus();
+});
 
 // One-click sample texts, kept short so a first try returns quickly. At 0.31x real time a
 // sentence is seconds of compute rather than the minutes the single-threaded build cost.
@@ -1313,7 +1341,8 @@ const SAMPLE_TEXTS = [
       chip.textContent = `${sample.slice(0, 34)}…`;
       chip.title = sample;
       chip.addEventListener("click", () => {
-        ui.text.value = sample;
+        ui.text.value = ui.readSections.checked && ui.readingFormat.value === "jsonl"
+          ? JSON.stringify({ text: sample }) : sample;
         updateCharCount();
         ui.text.focus();
       });
@@ -1455,9 +1484,15 @@ async function synthesizeReading(retry = null) {
   if (!engineReady || engineOccupied()) return;
   clearError();
   let spokenText;
+  let passageScript = retry?.passageScript;
   if (!retry) {
     try {
-      spokenText = preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength).text;
+      if (ui.readSections.checked && ui.readingFormat.value === "jsonl") {
+        passageScript = preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value, supportedLanguages);
+        spokenText = ui.text.value;
+      } else {
+        spokenText = preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength).text;
+      }
     } catch (error) {
       showError(error);
       return;
@@ -1499,7 +1534,10 @@ async function synthesizeReading(retry = null) {
     // interrupted recording. Only complete runs qualify for conformance checks.
     globalThis.__fttsLastPcm = samples;
     globalThis.__fttsLastSampleRate = sampleRate;
-    globalThis.__fttsLastLanguage = language;
+    const requestedLanguages = passageScript
+      ? [...new Set(passageScript.sections.map(section => section.language))] : [language];
+    globalThis.__fttsLastRequestedLanguages = requestedLanguages;
+    globalThis.__fttsLastLanguage = requestedLanguages.length === 1 ? requestedLanguages[0] : null;
     globalThis.__fttsLastRecordingComplete = !interruption;
     lastMp3Blob = null;
     drawWaveform(samples);
@@ -1553,22 +1591,25 @@ async function synthesizeReading(retry = null) {
       ? await readSections({
           text: payload.text,
           split: reading,
+          passageSections: passageScript?.sections,
           resumeFrom: retry?.from,
           playWhileGenerating: livePlayback,
           streamPackets: streaming,
           signal: readingController.signal,
-          synthesize: (text, onPacket) => call("synthesize", { ...payload, text }, [], onPacket),
+          synthesize: (text, onPacket, language) => call("synthesize", {
+            ...payload, text, language: language ?? payload.language,
+          }, [], onPacket),
           onAudio: (seconds) => { generatedSeconds = seconds; },
           onInterrupted: (recording, error) => {
             if (retry && recording.completedSections === retry.from.sections &&
                 recording.pcm.byteLength <= retry.from.prefix.buffer.byteLength) return;
-            unfinishedReading = recording.resumeFrom ? { payload, from: recording.resumeFrom, totalSections: recording.totalSections } : null;
+            unfinishedReading = recording.resumeFrom ? { payload, passageScript, from: recording.resumeFrom, totalSections: recording.totalSections } : null;
             publishRecording(recording, payload.language, error);
           },
           onProgress: (done, total) => {
             if (done === total) clearInterval(ticker);
             ui.synthStatus.textContent = done === total ? "Finishing playback…" : reading
-              ? `Generating section ${done + 1} of ${total}…`
+              ? `Generating section ${done + 1} of ${total}${passageScript ? " · " + passageScript.sections[done].language : ""}…`
               : "Generating speech…";
             ui.synthBar.style.width = `${100 * done / total}%`;
           },
@@ -1821,7 +1862,11 @@ function buildShareUrl() {
   }
   const params = new URLSearchParams();
   params.set("v", "1");
-  const { matches } = preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
+  const scriptMode = ui.readSections.checked && ui.readingFormat.value === "jsonl";
+  const { matches } = scriptMode
+    ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value)
+    : preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
+  if (scriptMode) params.set("fmt", "jsonl");
   // A dictionary can contain private names unrelated to the shared passage.
   if (matches.length) params.set("pron", matches.map(({ line }) => line).join("\n"));
   params.set("t", base64UrlEncode(new TextEncoder().encode(ui.text.value)));
@@ -1861,14 +1906,18 @@ function applySharedFragment() {
     const text = encoded === null ? ui.text.value : new TextDecoder().decode(base64UrlDecode(encoded));
     const dictionary = params.get("pron") ?? "";
     const reading = params.get("read") === "1";
-    preparePronunciation(text, dictionary, reading ? READING_TEXT_LIMIT : 600);
+    const format = params.get("fmt") ?? "text";
+    if (format === "jsonl" && reading) preparePassageScript(text, dictionary, language);
+    else if (format === "text") preparePronunciation(text, dictionary, reading ? READING_TEXT_LIMIT : 600);
+    else throw new Error("Unsupported shared reading format.");
+    ui.readingFormat.value = format;
     ui.text.value = text;
     ui.pronunciations.value = dictionary;
     if (dictionary) ui.pronunciationEditor.open = true;
     ui.readSections.checked = reading;
+    ui.language.value = language;
     updateReadingLimit();
     if (params.get("s")) ui.seed.value = params.get("s");
-    ui.language.value = language;
     if (sharedVector) {
       selectClonedVoice(sharedVector, sharedName);
     } else if (params.get("voice")) {

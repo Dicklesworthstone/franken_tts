@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { preparePronunciation } from "./pronunciation.js";
+import { preparePassageScript } from "./passage-script.js";
 
 const fixtures = JSON.parse(readFileSync(new URL(
   "../crates/ftts-model-qwen/tests/fixtures/pronunciation.json", import.meta.url), "utf8"));
@@ -44,14 +45,14 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   const handlers = app.slice(app.indexOf("function base64UrlEncode("), app.indexOf('ui.clearCache.addEventListener("click"'));
   const ui = {
     voice: { value: "matt" }, text: { value: "GPU is fast.", maxLength: 600 }, language: { value: "english" },
-    seed: { value: "17" }, readSections: { checked: false }, pronunciationEditor: {}, synthStatus: {},
+    seed: { value: "17" }, readSections: { checked: false }, readingFormat: { value: "text" }, pronunciationEditor: {}, synthStatus: {},
     share: { addEventListener() {} }, pronunciations: { value: "GPU=gee pee you\nprivate name=unused secret" },
   };
   const location = { origin: "https://example.test", pathname: "/playground", hash: "" };
   const errors = [];
-  const api = new Function("ui", "location", "preparePronunciation", "showError",
+  const api = new Function("ui", "location", "preparePronunciation", "preparePassageScript", "showError",
     "const READING_TEXT_LIMIT = 6000, normalizeSynthesisLanguage = l => l ?? 'english', updateReadingLimit = () => {}, updateVoiceCharacter = () => {};\n" +
-    handlers + "\nreturn { buildShareUrl, applySharedFragment };")(ui, location, preparePronunciation, e => errors.push(e));
+    handlers + "\nreturn { buildShareUrl, applySharedFragment };")(ui, location, preparePronunciation, preparePassageScript, e => errors.push(e));
   const url = new URL(api.buildShareUrl());
   assert.ok(url.hash.startsWith("#v=1&"));
   assert.equal(new URLSearchParams(url.hash.slice(1)).get("pron"), "GPU=gee pee you");
@@ -73,4 +74,28 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   api.applySharedFragment();
   assert.equal(ui.pronunciations.value, "");
   assert.equal(ui.text.value, "WSAL");
+
+  const script = '{"text":"Bonjour GPU.","language":"fr"}\n{"text":"GPU is fast."}';
+  ui.text.value = script;
+  ui.readSections.checked = true;
+  ui.readingFormat.value = "jsonl";
+  ui.pronunciations.value = "GPU=gee pee you\nlanguage=private unused name";
+  const shared = new URL(api.buildShareUrl());
+  assert.doesNotMatch(decodeURIComponent(shared.hash), /private|unused/);
+  ui.text.value = "reset";
+  ui.readSections.checked = false;
+  ui.readingFormat.value = "text";
+  location.hash = shared.hash;
+  api.applySharedFragment();
+  assert.equal(ui.readingFormat.value, "jsonl");
+  assert.ok(ui.readSections.checked);
+  assert.equal(ui.text.value, script);
+  assert.deepEqual(preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value).sections, [
+    { text: "Bonjour gee pee you.", language: "french" },
+    { text: "gee pee you is fast.", language: "english" },
+  ]);
+  location.hash = shared.hash.replace("read=1", "read=0");
+  api.applySharedFragment();
+  assert.match(errors.at(-1), /Unsupported shared reading format/);
+  assert.equal(ui.text.value, script);
 });

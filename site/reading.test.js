@@ -3,10 +3,12 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { readSections, readingSections, SPEECH_SAMPLE_LIMIT } from "./reading.js";
 import { preparePronunciation } from "./pronunciation.js";
+import { preparePassageScript } from "./passage-script.js";
 
 // Exercise the production click handlers with their actual text preparer.
 function synthesisHandler(...parameters) {
-  return new Function("preparePronunciation", ...parameters).bind(null, preparePronunciation);
+  return new Function("preparePronunciation", "preparePassageScript", ...parameters)
+    .bind(null, preparePronunciation, preparePassageScript);
 }
 
 function deferred() {
@@ -281,7 +283,7 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
   assert.ok(start >= 0 && end > start);
-  const ui = { pronunciations: { value: "One=First\nTwo=Second" } };
+  const ui = { readingFormat: { value: "text" }, pronunciations: { value: "One=First\nTwo=Second" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = {
@@ -343,7 +345,7 @@ test("default single-utterance playback waits for complete audio even when the e
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
-  const ui = { pronunciations: { value: "" } };
+  const ui = { readingFormat: { value: "text" }, pronunciations: { value: "" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = {
@@ -418,7 +420,7 @@ test("the page cues a partly played reading at the unheard tail and waits for an
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
-  const ui = { pronunciations: { value: "" } };
+  const ui = { readingFormat: { value: "text" }, pronunciations: { value: "" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
     "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener: (type, fn) => { ui[id][type] = fn; } };
@@ -609,7 +611,7 @@ for (const outcome of ["stop", "error", "no-audio", "default-stop", "default-err
     const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
     const start = app.indexOf('ui.speak.addEventListener("click"');
     const end = app.indexOf("// The enrollment script", start);
-    const ui = { pronunciations: { value: "" } };
+    const ui = { readingFormat: { value: "text" }, pronunciations: { value: "" } };
     for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating", "player", "text",
       "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
       const hidden = new Set(["hidden"]);
@@ -847,14 +849,16 @@ test("resuming joins completed sections to regenerated speech and replaces a par
   await assert.rejects(readSections({ ...options, text: "Other. Text.", resumeFrom: partial.resumeFrom }), /does not match/);
 });
 
-test("resume reuses the original synthesis settings, survives a failed retry and releases the checkpoint on success", async () => {
-  const ui = { pronunciations: { value: "1=One\n2=Two" } };
+for (const scriptMode of [false, true]) {
+test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain reading"} through failed retries and edited settings`, async () => {
+  const ui = { readingFormat: { value: scriptMode ? "jsonl" : "text" }, pronunciations: { value: "1=One\n2=Two" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating",
     "player", "text", "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener(type, fn) { this[type] = fn; } };
   }
   Object.assign(ui.player, { pause: noop, load: noop, play: assert.fail });
-  Object.assign(ui.text, { value: "1. 2.", maxLength: 6000 });
+  const source = scriptMode ? '{"text":"1.","language":"fr"}\n{"text":"2."}' : "1. 2.";
+  Object.assign(ui.text, { value: source, maxLength: 6000 });
   ui.language.value = "japanese";
   ui.voice.value = "matt";
   ui.seed.value = "23";
@@ -868,10 +872,11 @@ test("resume reuses the original synthesis settings, survives a failed retry and
   const run = synthesisHandler("ui", "readSections", "call", "noop", "setWavBlob", "globalThis",
     `const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop, showError = noop,
-      requireSynthesisLanguage = (v) => v, supportedLanguages = ["japanese"], wavObjectUrl = () => "blob:reading",
+      requireSynthesisLanguage = (v) => v, supportedLanguages = ["french", "japanese"], wavObjectUrl = () => "blob:reading",
       pcmToWavBlob = (s) => [...s];
     let unfinishedReading = null, readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` +
     app.slice(start, end) + "\nreturn () => unfinishedReading;");
+  const globals = {};
   const checkpoint = run(ui, (opts) => readSections({ ...opts, createContext: silentPlayback }), async (_type, p, _transfer, emit) => {
     requests.push([p.text, p.language, p.seed, p.voiceName]);
     if (p.text === "Two." && ++attempt < 3) {
@@ -880,10 +885,18 @@ test("resume reuses the original synthesis settings, survives a failed retry and
       throw new Error("interrupted");
     }
     return packet(p.text === "One." ? 0.25 : 0.5);
-  }, noop, (samples) => published.push(samples), {});
+  }, noop, (samples) => published.push(samples), globals);
   await ui.speak.click();
   const saved = checkpoint();
   assert.equal(saved.from.sections, 1);
+  assert.equal(ui.text.value, source, "synthesis must preserve the editable original");
+  if (scriptMode) {
+    ui.text.value += '\n{"text":"unsupported","language":"korean"}';
+    await ui.speak.click();
+    assert.equal(requests.length, 2, "a later unsupported language must fail before the first worker request");
+    assert.equal(checkpoint(), saved);
+    ui.text.value = source;
+  }
   ui.pronunciations.value = "malformed current draft";
   await ui.speak.click();
   assert.equal(checkpoint(), saved, "invalid new pronunciation preserves the previous recording");
@@ -892,14 +905,19 @@ test("resume reuses the original synthesis settings, survives a failed retry and
   ui.seed.value = "42";
   ui.language.value = "english";
   ui.readSections.checked = false;
+  ui.readingFormat.value = "text";
   await ui.resumeReading.click();
   assert.equal(checkpoint(), saved);
   assert.deepEqual(published, [[0.25, -1, -1]]);
   await ui.resumeReading.click();
   assert.equal(checkpoint(), null);
   assert.deepEqual(published[1], [0.25, 0.5]);
-  assert.deepEqual(requests, ["One.", "Two.", "Two.", "Two."].map(s => [s, "japanese", 23, "matt"]));
+  assert.deepEqual(requests, ["One.", "Two.", "Two.", "Two."].map((s, i) =>
+    [s, scriptMode && i === 0 ? "french" : "japanese", 23, "matt"]));
+  assert.deepEqual(globals.__fttsLastRequestedLanguages, scriptMode ? ["french", "japanese"] : ["japanese"]);
+  assert.equal(globals.__fttsLastLanguage, scriptMode ? null : "japanese");
 });
+}
 
 test("the page rejects non-finite worker audio before acknowledging, accumulating or publishing it", async () => {
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
@@ -945,4 +963,62 @@ test("buffered synthesis applies the same format and duration limits before maki
   assert.throws(() => checked(packet(), 0), /invalid speech audio/);
   assert.throws(() => checked(packet(1, 2, 3), 0), /five minutes/);
   assert.deepEqual([...checked(packet(-0.25, 0.25), 0)], [-0.25, 0.25]);
+});
+
+test("JSONL uses CLI language names, aliases, Auto and the selected default, with pronunciation scoped to each row", () => {
+  const source = [
+    '{"text":"X Y. Next!","language":" FR "}', "", '{"text":"X","language":"ja"}',
+    '{"text":"Y","language":null}', '{"text":"é🙂","language":"auto"}', '{"text":"Hi."}',
+  ].join("\r\n");
+  const script = preparePassageScript(source, "X Y=spoken\nspoken=never", "german");
+  assert.deepEqual(script.sections, [
+    { text: "spoken.", language: "french" }, { text: "Next!", language: "french" },
+    { text: "X", language: "japanese" }, { text: "Y", language: "german" },
+    { text: "é🙂", language: "auto" }, { text: "Hi.", language: "german" },
+  ]);
+  assert.equal(script.passages.length, 5);
+  assert.deepEqual(script.matches.map(({ line, count }) => [line, count]), [["X Y=spoken", 1]]);
+  const escaped = JSON.stringify({ text: 'The key "text": means “words”, not {"language":"fr"}.', language: "en" });
+  assert.equal(preparePassageScript(escaped, "", "auto").sections[0].language, "english");
+});
+
+test("JSONL rejects unknown, duplicate, empty and malformed later rows at their physical line", () => {
+  for (const line of [
+    '{"text":"hello","language":"xx"}', '{"text":" "}', '{"language":"fr"}',
+    '{"text":"ok","lang":"fr"}', '{"text":42}', '{"text":"a","te\\u0078t":"b"}',
+    '{"text":"a","language":"en","language":"fr"}', '{"text":"x","language":42}',
+    '{"text":"\\u0000"}', '{"text":"\\ud800"}', '{"text":[{}],"text":"later"}',
+    '["nested"]', 'null', 'false', 'broken',
+  ]) {
+    assert.throws(() => preparePassageScript('{"text":"ok"}\n\n' + line, "", "english"), /Passage line 3/);
+  }
+  assert.throws(() => preparePassageScript(" \n ", "", "auto"), /at least one/);
+  assert.throws(() => preparePassageScript('{"text":"A"}\n{"text":"B","language":"fr"}', "", "en", ["english"]),
+    /line 2: This speech engine cannot synthesize french/);
+});
+
+test("JSONL enforces combined source, spoken text, section count and wire limits before synthesis", () => {
+  const row = text => JSON.stringify({ text });
+  assert.throws(() => preparePassageScript(" ".repeat(65537), "", "en"), /65536/);
+  assert.throws(() => preparePassageScript(row("a".repeat(3500)) + "\n" + row("b".repeat(2501)), "", "en"), /line 2.*6000/);
+  const expand = "X=" + "b".repeat(1000);
+  assert.throws(() => preparePassageScript(row("XXX") + "\n" + row("XXXX"), expand, "en"), /line 2.*6000/);
+  const full = preparePassageScript(row("XXXX") + "\n" + row("A".repeat(3000)), expand + "\nAAA=z", "en");
+  assert.equal(full.passages.map(p => p.text.length).join(","), "4000,1000");
+  assert.throws(() => preparePassageScript(Array(101).fill(row("one")).join("\n"), "", "en"), /line 101.*100 sections/);
+});
+
+test("a retry prefix cannot be joined to the same JSON source with changed languages", async () => {
+  let prefix;
+  const source = '{"text":"one"}\n{"text":"two"}';
+  const options = { text: source, signal: new AbortController().signal, createContext: silentPlayback, onProgress: noop,
+    passageSections: preparePassageScript(source, "", "fr").sections,
+    synthesize: text => { if (text === "two") throw new Error("interrupted"); return packet(0.25); },
+    onInterrupted: recording => { prefix = recording.resumeFrom; },
+  };
+  await assert.rejects(readSections(options), /interrupted/);
+  assert.equal(prefix.sections, 1);
+  await assert.rejects(readSections({ ...options, resumeFrom: prefix,
+    passageSections: preparePassageScript(source, "", "de").sections, synthesize: assert.fail,
+  }), /does not match/);
 });
