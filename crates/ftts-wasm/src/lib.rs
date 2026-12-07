@@ -2109,6 +2109,7 @@ mod tests {
             embedding: vec![0.25; ftts_artifacts::voice::SPEAKER_EMBEDDING_LEN],
             codec_codes: quality.then(|| (0..32).collect()),
             reference_audio: None,
+            mean_members: Vec::new(),
             section_digests: Default::default(),
         }
     }

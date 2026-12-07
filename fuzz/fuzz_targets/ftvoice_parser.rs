@@ -39,6 +39,7 @@ fn valid_seed() -> &'static [u8] {
                 .collect(),
             codec_codes: Some((0..32).map(|code| code * 63).collect()),
             reference_audio: Some(vec![1, 2, 3, 4]),
+            mean_members: Vec::new(),
             section_digests: BTreeMap::new(),
         };
         serialize_voice_pack(&pack).expect("the fixed fuzz seed must be a valid pack")

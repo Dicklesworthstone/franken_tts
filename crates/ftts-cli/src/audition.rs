@@ -800,25 +800,20 @@ pub(crate) fn run(
     if score_identity {
         add_identity_comparison(&mut report, identity_scores, held_out.as_ref());
     }
-    if let Some((members, embedding)) = mean {
-        let audio = render(&embedding)?;
+    if let Some((members, pack)) = mean {
+        let audio = render(&pack.embedding)?;
         let identity_score = if let Some(encoder) = scorer.as_mut() {
             let budget = EnrollmentBudget::new(enroll_stage_budget, &cancellation);
             let (reference, target) =
-                mean_score_target(&embedding, held_out.as_ref(), &baseline_embeddings)?;
+                mean_score_target(&pack.embedding, held_out.as_ref(), &baseline_embeddings)?;
             Some((reference, audio.speaker_cosine(encoder, &target, &budget)?))
         } else {
             None
         };
         check_cancelled(&cancellation)?;
-        require_report_schema(&mut report, 6);
-        report["mean_comparison"] = publish_mean(
-            &args.output_dir,
-            &members,
-            &embedding,
-            audio,
-            identity_score,
-        )?;
+        require_report_schema(&mut report, 9);
+        report["mean_comparison"] =
+            publish_mean(&args.output_dir, &members, &pack, audio, identity_score)?;
     }
     if args.mode == AuditionMode::Quality {
         add_quality_metadata(&mut report, args.reference_language());
@@ -1141,35 +1136,35 @@ fn mean_score_target(
 
 // Multi-source discovery gives the selected excerpt the source ID. A
 // whole-recording control either aliases that excerpt or has a separate ID.
-fn selected_mean(candidates: &[PreparedCandidate]) -> Result<(Vec<usize>, Vec<f32>), FttsError> {
-    let selected: Vec<_> = candidates
+fn selected_mean(candidates: &[PreparedCandidate]) -> Result<(Vec<usize>, VoicePack), FttsError> {
+    let (ids, members): (Vec<_>, Vec<_>) = candidates
         .iter()
         .filter(|c| c.candidate.rank == c.source_id)
-        .collect();
-    let vectors: Vec<_> = selected
-        .iter()
-        .map(|item| item.pack.embedding.as_slice())
-        .collect();
-    let mean = identity::mean_embedding(&vectors, ftts_artifacts::voice::SPEAKER_EMBEDDING_LEN)
-        .map_err(|reason| FttsError::Input(reason.into()))?;
-    Ok((
-        selected.iter().map(|item| item.candidate.rank).collect(),
-        mean,
-    ))
+        .map(|c| (c.candidate.rank, c.pack.clone()))
+        .unzip();
+    let pack = VoicePack::from_mean_members(members)
+        .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
+    Ok((ids, pack))
 }
 
 fn publish_mean(
     directory: &Path,
     members: &[usize],
-    embedding: &[f32],
+    pack: &VoicePack,
     CompleteProbe(audio): CompleteProbe,
     identity_score: Option<(&str, f64)>,
 ) -> Result<Value, FttsError> {
-    // No single source waveform, transcript or preprocessing recipe describes
-    // a mean. Keep it as a usable raw x-vector with provenance in this report.
+    let pack_file = "mean.ftvoice";
+    let pack_bytes =
+        serialize_voice_pack(pack).map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
     let vector_file = "mean.spk";
     let pcm_file = "mean.audition.wav";
-    let vector_bytes: Vec<u8> = embedding.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let pack_hash = write_new(&directory.join(pack_file), &pack_bytes)?;
+    let vector_bytes: Vec<u8> = pack
+        .embedding
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     let vector_hash = write_new(&directory.join(vector_file), &vector_bytes)?;
     let audio_hash = write_new(
         &directory.join(pcm_file),
@@ -1178,6 +1173,7 @@ fn publish_mean(
     Ok(json!({
         "method": "equal_weight_arithmetic_mean_raw_xvectors",
         "member_candidates": members,
+        "voice_pack": {"file": pack_file, "sha256": pack_hash},
         "speaker_vector": {"file": vector_file, "sha256": vector_hash},
         "audition": {
             "file": pcm_file, "sha256": audio_hash, "stop_reason": audio.stop_reason.as_str(),
@@ -2852,21 +2848,37 @@ mod tests {
         second.pack.embedding.fill(0.375);
         let mut control = prepared(VoiceProfile::Private, false);
         control.candidate.rank = 3;
-        let (members, vector) = selected_mean(&[first, control, second]).unwrap();
+        second.pack.provenance.source_audio_sha256 = Some("b".repeat(64));
+        let (members, pack) = selected_mean(&[first, control, second]).unwrap();
         assert_eq!(members, [1, 2]);
-        assert_eq!(vector, vec![0.25; SPEAKER_EMBEDDING_LEN]);
+        assert_eq!(pack.embedding, vec![0.25; SPEAKER_EMBEDDING_LEN]);
         let directory = scratch_directory("mean");
         let record = publish_mean(
             &directory,
             &members,
-            &vector,
+            &pack,
             complete_probe(rendered(StopReason::EndOfSpeech)).unwrap(),
             Some(("held_out_recording_embedding", 0.875)),
         )
         .unwrap();
         assert_eq!(record["member_candidates"], json!([1, 2]));
         assert_eq!(record["identity_comparison"]["cosine"], 0.875);
-        for key in ["speaker_vector", "audition"] {
+        let parsed = parse_voice_pack(&fs::read(directory.join("mean.ftvoice")).unwrap()).unwrap();
+        assert_eq!(parsed.embedding, pack.embedding);
+        assert_eq!(parsed.mean_members.len(), 2);
+        assert_eq!(parsed.mean_members[1].embedding[0], 0.375);
+        let recovered = directory.join("recovered.ftvoice");
+        let archive = directory.join("mean.ftvoice");
+        crate::run_voice_extract_member(&archive, 2, &recovered, &mut Vec::new()).unwrap();
+        assert_eq!(
+            fs::read(&recovered).unwrap(),
+            serialize_voice_pack(&pack.mean_members[1]).unwrap()
+        );
+        assert!(crate::run_voice_extract_member(&archive, 1, &recovered, &mut Vec::new()).is_err());
+        let absent = directory.join("missing.ftvoice");
+        assert!(crate::run_voice_extract_member(&archive, 3, &absent, &mut Vec::new()).is_err());
+        assert!(!absent.exists());
+        for key in ["speaker_vector", "audition", "voice_pack"] {
             let path = directory.join(record[key]["file"].as_str().unwrap());
             assert_eq!(
                 record[key]["sha256"],
@@ -2875,7 +2887,7 @@ mod tests {
         }
         assert_eq!(
             synth::read_speaker_vector(&directory.join("mean.spk")).unwrap(),
-            vector
+            pack.embedding
         );
     }
 

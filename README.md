@@ -876,9 +876,19 @@ Add `--compare-mean` to hear the same probe conditioned on the equal-weight mean
 the selected raw speaker vectors. Each recording contributes one excerpt, even when
 you also request whole-recording controls. Listen to `mean.audition.wav` alongside
 the individual probes. You can use `mean.spk` directly with `ftts say --voice`.
-The schema v6 report links the mean to its individual candidate packs. With
+The schema v9 report also links `mean.ftvoice`, a self-contained v2 pack with
+the same conditioning vector, every contributing QUICK pack, and the original
+source hashes. It works with `ftts say --voice` and `ftts voice inspect`. Member
+packs keep the chosen privacy profile, including cleaned audio for portable packs.
+Recover an individual v1 pack in recording order with
+`ftts voice extract-member takes/mean.ftvoice 2 -o second.ftvoice`.
+Use `mean.spk` with older installations that only read v1 voice packs. With
 `--identity-reference`, it also gives the mean's cosine score against the same
 held-out take. Selection remains a listening decision.
+
+Rust callers that construct a single-reference `VoicePack` with a struct literal
+should add `mean_members: Vec::new()`. Use `VoicePack::from_mean_members` for
+an aggregate. Parsing and serializing a mean pack preserves its member recipes.
 
 ## Robot mode
 

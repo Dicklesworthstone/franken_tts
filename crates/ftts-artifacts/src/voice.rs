@@ -52,6 +52,9 @@ use std::fmt;
 
 use crate::sha256::{digest, hex_digest, to_hex};
 
+mod mean;
+pub use mean::mean_embedding;
+
 /// File magic for a portable `.ftvoice` pack.
 pub const VOICE_MAGIC: &[u8; 8] = b"FTVCE\0\0\0";
 
@@ -62,7 +65,8 @@ pub const CACHE_MAGIC: &[u8; 8] = b"FTVCACH\0";
 ///
 /// A reader refuses anything newer: a future version may relocate bytes this binary would
 /// otherwise misinterpret, and reading anyway is how a container acquires silent corruption.
-pub const VOICE_FORMAT_VERSION: u32 = 1;
+pub const VOICE_FORMAT_VERSION: u32 = 2;
+const SINGLE_VOICE_VERSION: u32 = 1;
 
 /// Format version for `.ftvoice-cache`; independent of [`VOICE_FORMAT_VERSION`] so the two
 /// surfaces can evolve without coupling.
@@ -77,7 +81,7 @@ pub const HEADER_PREFIX_BYTES: u64 = 20;
 /// limits is a bug waiting to be found.
 pub const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Most sections one pack may declare. Three exist today; headroom is for alignment,
+/// Most sections one pack may declare. Four exist today; headroom is for alignment,
 /// multi-reference, and future derived features.
 pub const MAX_SECTIONS: usize = 16;
 
@@ -91,10 +95,11 @@ pub const EMBEDDING_BYTES: usize = SPEAKER_EMBEDDING_LEN * 4;
 
 /// Canonical section order. The writer emits exactly this sequence; the reader accepts any
 /// declaration order but the writer's determinism depends on this one.
-pub const CANONICAL_SECTION_ORDER: [&str; 3] = [
+pub const CANONICAL_SECTION_ORDER: [&str; 4] = [
     "speaker_embedding",
     "reference_codec_codes",
     "reference_audio",
+    "mean_members",
 ];
 
 /// Consent statement recorded at enrollment. Versioned text: bumping the wording bumps the id so
@@ -545,6 +550,8 @@ pub struct VoicePack {
     pub codec_codes: Option<Vec<u32>>,
     /// Embedded normalized reference audio (portable profile only), verbatim section bytes.
     pub reference_audio: Option<Vec<u8>>,
+    /// Complete source recipes of a v2 equal-weight QUICK mean. Empty for ordinary v1 packs.
+    pub mean_members: Vec<VoicePack>,
     /// Digests by section name, as recorded in the directory (verified during parse).
     pub section_digests: BTreeMap<String, String>,
 }
@@ -570,7 +577,7 @@ impl VoicePack {
             None => String::new(),
         };
         // serde_json's map is order-canonical (BTreeMap), so identical recipes hash identically.
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "profile": self.profile.as_str(),
             "consent_attested": self.consent.attested,
             "language": self.language,
@@ -582,6 +589,9 @@ impl VoicePack {
             "embedding_sha256": hex_digest(&digest(f32_le_bytes(&self.embedding).as_slice())),
             "codec_codes_sha256": codes_digest,
         });
+        if !self.mean_members.is_empty() {
+            value["mean_members_sha256"] = hex_digest(&mean::encode(self)?).into();
+        }
         Ok(hex_digest(&digest(value.to_string().as_bytes())))
     }
 }
@@ -852,7 +862,7 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
         return Err(FtVoiceError::BadMagic { found });
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
-    if version > VOICE_FORMAT_VERSION {
+    if !(SINGLE_VOICE_VERSION..=VOICE_FORMAT_VERSION).contains(&version) {
         return Err(FtVoiceError::UnsupportedVersion {
             found: version,
             supported: VOICE_FORMAT_VERSION,
@@ -898,11 +908,11 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
         .get("schema_version")
         .and_then(serde_json::Value::as_u64);
     match schema_version {
-        Some(1) => {}
+        Some(found) if found == u64::from(version) => {}
         other => {
             return Err(FtVoiceError::Field {
                 path: "schema_version".to_owned(),
-                expected: format!("1, found {other:?}"),
+                expected: format!("{version}, found {other:?}"),
             });
         }
     }
@@ -1031,7 +1041,9 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
                     path: "sections[].name".to_owned(),
                     expected: "a string".to_owned(),
                 })?;
-            if !CANONICAL_SECTION_ORDER.contains(&name) {
+            if !CANONICAL_SECTION_ORDER.contains(&name)
+                || (name == "mean_members" && version == SINGLE_VOICE_VERSION)
+            {
                 return Err(FtVoiceError::UnknownValue {
                     path: "sections[].name".to_owned(),
                     found: name.to_owned(),
@@ -1098,7 +1110,7 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
                     length: *length,
                     bound: file_len,
                 })?;
-            if end > file_len {
+            if *offset < directory_end || end > file_len {
                 return Err(FtVoiceError::RangeOutOfBounds {
                     what: format!("section `{name}`"),
                     offset: *offset,
@@ -1124,6 +1136,16 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
         }
     }
 
+    if version == VOICE_FORMAT_VERSION
+        && !sections
+            .get("mean_members")
+            .is_some_and(|(_, length, _)| (1..=mean::MAX_PAYLOAD_BYTES as u64).contains(length))
+    {
+        return Err(FtVoiceError::Field {
+            path: "sections.mean_members".into(),
+            expected: "a bounded, nonempty aggregate member section".into(),
+        });
+    }
     // -- digests, then payloads --------------------------------------------------
     let mut section_digests = BTreeMap::new();
     for (name, (offset, length, sha256)) in &sections {
@@ -1178,7 +1200,13 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
     let reference_audio = sections
         .get("reference_audio")
         .map(|&(offset, length, _)| bytes[offset as usize..(offset + length) as usize].to_vec());
-    Ok(VoicePack {
+    let mean_members = match sections.get("mean_members") {
+        Some(&(offset, length, _)) => {
+            mean::decode(&bytes[offset as usize..(offset + length) as usize])?
+        }
+        None => Vec::new(),
+    };
+    let pack = VoicePack {
         profile,
         consent,
         language,
@@ -1190,8 +1218,13 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
         embedding,
         codec_codes,
         reference_audio,
+        mean_members,
         section_digests,
-    })
+    };
+    if version == VOICE_FORMAT_VERSION {
+        mean::validate(&pack)?;
+    }
+    Ok(pack)
 }
 
 /// Serializes a pack to canonical bytes: fixed header, sorted-key JSON directory, sections in
@@ -1271,11 +1304,22 @@ pub fn serialize_voice_pack(pack: &VoicePack) -> Result<Vec<u8>, FtVoiceError> {
                 None => continue,
                 Some(audio) => audio.clone(),
             },
+            "mean_members" => {
+                if pack.mean_members.is_empty() {
+                    continue;
+                }
+                mean::encode(pack)?
+            }
             other => unreachable!("canonical section set gained `{other}` without a writer arm"),
         };
         section_payloads.push((name, bytes));
     }
 
+    let version = if pack.mean_members.is_empty() {
+        SINGLE_VOICE_VERSION
+    } else {
+        VOICE_FORMAT_VERSION
+    };
     let build_directory = |directory_len: u64| {
         let base = HEADER_PREFIX_BYTES + directory_len;
         let mut cursor = 0u64;
@@ -1303,7 +1347,7 @@ pub fn serialize_voice_pack(pack: &VoicePack) -> Result<Vec<u8>, FtVoiceError> {
             "preprocessing": pack.preprocessing.as_ref().map(PreprocessingRecipe::to_json),
             "profile": pack.profile.as_str(),
             "provenance": pack.provenance.to_json(),
-            "schema_version": VOICE_FORMAT_VERSION,
+            "schema_version": version,
             "sections": sections_json,
             "speech_regions": pack.speech_regions.iter().map(|(start, end)| [start, end]).collect::<Vec<_>>(),
             "transcript": pack.transcript,
@@ -1328,7 +1372,7 @@ pub fn serialize_voice_pack(pack: &VoicePack) -> Result<Vec<u8>, FtVoiceError> {
     let mut out =
         Vec::with_capacity(HEADER_PREFIX_BYTES as usize + directory_bytes.len() + payload.len());
     out.extend_from_slice(VOICE_MAGIC);
-    out.extend_from_slice(&VOICE_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(directory_bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(&directory_bytes);
     out.extend_from_slice(&payload);
@@ -1782,8 +1826,82 @@ mod tests {
             embedding: sample_embedding(),
             codec_codes: (profile != VoiceProfile::Minimal).then(|| vec![0, 2_047, 12]),
             reference_audio: (profile == VoiceProfile::Portable).then(|| vec![1u8, 2, 3, 4]),
+            mean_members: Vec::new(),
             section_digests: BTreeMap::new(),
         }
+    }
+
+    fn mean_source(profile: VoiceProfile, source: &str, value: f32) -> VoicePack {
+        let mut pack = sample_pack(profile);
+        pack.transcript = None;
+        pack.codec_codes = None;
+        pack.provenance.source_audio_sha256 = Some(source.repeat(64));
+        pack.embedding.fill(value);
+        pack
+    }
+
+    #[test]
+    fn equal_weight_pack_preserves_reusable_member_recipes_and_profile() {
+        for profile in [
+            VoiceProfile::Portable,
+            VoiceProfile::Private,
+            VoiceProfile::Minimal,
+        ] {
+            let first = mean_source(profile, "a", 0.125);
+            let second = mean_source(profile, "b", 0.375);
+            let originals = [&first, &second].map(|p| serialize_voice_pack(p).unwrap());
+            assert_eq!(&originals[0][8..12], &1u32.to_le_bytes());
+            let pack = VoicePack::from_mean_members(vec![first, second]).unwrap();
+            let bytes = serialize_voice_pack(&pack).unwrap();
+            assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
+            let decoded = parse_voice_pack(&bytes).unwrap();
+            assert_eq!(decoded.embedding, vec![0.25; SPEAKER_EMBEDDING_LEN]);
+            assert_eq!(decoded.mean_members.len(), 2);
+            for (member, original) in decoded.mean_members.iter().zip(originals) {
+                assert_eq!(serialize_voice_pack(member).unwrap(), original);
+                assert_eq!(
+                    member.reference_audio.is_some(),
+                    profile == VoiceProfile::Portable
+                );
+            }
+            assert_eq!(serialize_voice_pack(&decoded).unwrap(), bytes);
+            assert_eq!(pack.recipe_hash().unwrap(), decoded.recipe_hash().unwrap());
+            let mut changed = decoded.clone();
+            changed.mean_members[1].provenance.source_audio_sha256 = Some("c".repeat(64));
+            assert_ne!(pack.recipe_hash().unwrap(), changed.recipe_hash().unwrap());
+        }
+    }
+
+    #[test]
+    fn mean_packs_reject_mixed_privacy_duplicate_sources_and_false_aggregate_identity() {
+        let first = mean_source(VoiceProfile::Minimal, "a", 0.125);
+        let second = mean_source(VoiceProfile::Minimal, "b", 0.375);
+        assert!(VoicePack::from_mean_members(vec![first.clone(), first.clone()]).is_err());
+        let portable = mean_source(VoiceProfile::Portable, "b", 0.375);
+        assert!(VoicePack::from_mean_members(vec![first.clone(), portable]).is_err());
+        let mut pack = VoicePack::from_mean_members(vec![first.clone(), second.clone()]).unwrap();
+        assert!(VoicePack::from_mean_members(vec![first, pack.clone()]).is_err());
+        pack.embedding[0] = 0.0;
+        assert!(serialize_voice_pack(&pack).is_err());
+        pack.embedding[0] = 0.25;
+        pack.consent.attested = false;
+        assert!(serialize_voice_pack(&pack).is_err());
+        pack.consent = second.consent;
+        pack.profile = VoiceProfile::Private;
+        assert!(serialize_voice_pack(&pack).is_err());
+    }
+
+    #[test]
+    fn mean_member_decoder_refuses_nested_versions_incomplete_records_and_four_sources() {
+        let pack = mean_source(VoiceProfile::Private, "a", 0.125);
+        let bytes = serialize_voice_pack(&pack).unwrap();
+        let mut record = (bytes.len() as u32).to_le_bytes().to_vec();
+        record.extend_from_slice(&bytes);
+        assert!(mean::decode(&record[..3]).is_err());
+        assert!(mean::decode(&record[..record.len() - 1]).is_err());
+        assert!(mean::decode(&record.repeat(4)).is_err());
+        record[12..16].copy_from_slice(&2u32.to_le_bytes());
+        assert!(mean::decode(&record).is_err());
     }
 
     #[test]
@@ -2070,10 +2188,10 @@ mod tests {
     fn future_version_refused() {
         let bytes = serialize_voice_pack(&sample_pack(VoiceProfile::Minimal)).expect("bytes");
         let mut bumped = bytes.clone();
-        bumped[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bumped[8..12].copy_from_slice(&3u32.to_le_bytes());
         assert!(matches!(
             parse_voice_pack(&bumped),
-            Err(FtVoiceError::UnsupportedVersion { found: 2, .. })
+            Err(FtVoiceError::UnsupportedVersion { found: 3, .. })
         ));
     }
 

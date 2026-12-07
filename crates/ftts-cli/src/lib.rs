@@ -1042,6 +1042,17 @@ struct VoiceArgs {
 enum VoiceCommand {
     /// Inspect a .ftvoice header without synthesizing.
     Inspect { path: PathBuf },
+    /// Recover a contributing QUICK voice from a multi-reference mean pack.
+    ExtractMember {
+        /// Self-contained .ftvoice created by voice audition --compare-mean.
+        path: PathBuf,
+        /// Member number in input recording order, starting at 1.
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=3))]
+        member: u8,
+        /// New output file for the original single-reference pack.
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+    },
     /// Rank reference excerpts by signal quality without loading a model. Prints JSON.
     Segments { path: PathBuf },
     /// Enroll candidate excerpts and compare them with the same fixed English speech probe.
@@ -1597,6 +1608,14 @@ fn dispatch(
         Command::Voice(VoiceArgs {
             command: VoiceCommand::Inspect { path },
         }) => run_voice_inspect(path, stdout),
+        Command::Voice(VoiceArgs {
+            command:
+                VoiceCommand::ExtractMember {
+                    path,
+                    member,
+                    output,
+                },
+        }) => run_voice_extract_member(path, *member, output, stdout),
         Command::Voice(VoiceArgs {
             command: VoiceCommand::Segments { path },
         }) => {
@@ -4909,6 +4928,7 @@ fn assemble_enrollment_pack(input: AssemblePackInput) -> ftts_artifacts::voice::
         } else {
             None
         },
+        mean_members: Vec::new(),
         section_digests: Default::default(),
     }
 }
@@ -5810,6 +5830,46 @@ fn list_preset_voices(stdout: &mut dyn Write, human: bool) -> Result<(), FttsErr
     .map_err(output_error)
 }
 
+fn run_voice_extract_member(
+    path: &Path,
+    index: u8,
+    output: &Path,
+    stdout: &mut dyn Write,
+) -> Result<(), FttsError> {
+    const MAX_INPUT: u64 = 64 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_INPUT + 1).read_to_end(&mut bytes))
+        .map_err(|error| FttsError::Input(format!("cannot read {}: {error}", path.display())))?;
+    if bytes.len() as u64 > MAX_INPUT {
+        return Err(FttsError::Input(
+            "mean voice pack exceeds the 64 MiB input limit".into(),
+        ));
+    }
+    let pack = ftts_artifacts::voice::parse_voice_pack(&bytes)
+        .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
+    let member = index
+        .checked_sub(1)
+        .and_then(|i| pack.mean_members.get(usize::from(i)))
+        .ok_or_else(|| {
+            FttsError::Input(format!(
+                "member {index} is unavailable; this pack has {} mean members",
+                pack.mean_members.len()
+            ))
+        })?;
+    let single = ftts_artifacts::voice::serialize_voice_pack(member)
+        .map_err(|error| FttsError::ArtifactFormat(error.to_string()))?;
+    write_voice_pack_new(output, &single, &|| Ok(()))?;
+    write_json_line(
+        stdout,
+        &json!({
+            "member": index, "output": output.display().to_string(),
+            "source_audio_sha256": member.provenance.source_audio_sha256,
+            "sha256": ftts_artifacts::sha256::hex_digest(&single),
+        }),
+    )
+}
+
 fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsError> {
     let path = resolve_existing_file(path, "voice pack")?;
     let bytes = std::fs::read(path)
@@ -5830,6 +5890,21 @@ fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsErro
             ),
         )
         .map_err(|error| FttsError::Generic(error.to_string()))?;
+        let has_audio = pack.reference_audio.is_some()
+            || pack
+                .mean_members
+                .iter()
+                .any(|member| member.reference_audio.is_some());
+        if !pack.mean_members.is_empty() {
+            style::info(
+                stdout,
+                &format!(
+                    "equal-weight QUICK mean of {} reference packs",
+                    pack.mean_members.len()
+                ),
+            )
+            .map_err(output_error)?;
+        }
         let consent = if pack.consent.attested {
             format!("attested ({})", pack.consent.method.as_str())
         } else {
@@ -5852,11 +5927,7 @@ fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsErro
                     ),
                     None => "none".to_owned(),
                 },
-                if pack.reference_audio.is_some() {
-                    "embedded"
-                } else {
-                    "absent"
-                },
+                if has_audio { "embedded" } else { "absent" },
             ),
         )
         .map_err(|error| FttsError::Generic(error.to_string()))?;
@@ -5879,7 +5950,12 @@ fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsErro
                 "language": pack.language,
                 "transcript_present": pack.transcript.is_some(),
                 "codec_codes_present": pack.codec_codes.is_some(),
-                "reference_audio_present": pack.reference_audio.is_some(),
+                "reference_audio_present": has_audio,
+                "mean_members": pack.mean_members.iter().map(|member| json!({
+                    "source_audio_sha256": member.provenance.source_audio_sha256,
+                    "recipe_hash": member.recipe_hash().ok(),
+                    "reference_audio_present": member.reference_audio.is_some(),
+                })).collect::<Vec<_>>(),
                 "reference_segments": pack.preprocessing.as_ref().map(|recipe| recipe.reference_segments
                     .iter().map(|c| c.to_json()).collect::<Vec<_>>()),
                 "diagnostics": pack.diagnostics
@@ -9089,6 +9165,7 @@ mod tests {
             embedding,
             codec_codes: Some(vec![7, 9]),
             reference_audio: None,
+            mean_members: Vec::new(),
             section_digests: Default::default(),
         };
         let bytes = ftts_artifacts::voice::serialize_voice_pack(&pack).expect("serialize pack");

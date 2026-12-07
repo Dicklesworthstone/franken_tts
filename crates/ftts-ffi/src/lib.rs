@@ -2341,6 +2341,7 @@ pub unsafe extern "C" fn ftts_voice_export_enrolled_private(
             embedding: embedding.clone(),
             codec_codes: Some(codec_codes.iter().map(|&code| u32::from(code)).collect()),
             reference_audio: None,
+            mean_members: Vec::new(),
             section_digests: Default::default(),
         };
         match serialize_voice_pack(&pack) {
@@ -3154,6 +3155,7 @@ mod tests {
                 .collect(),
             codec_codes: quality.then(|| (0..32).map(|index| index * 67 % 2048).collect()),
             reference_audio: None,
+            mean_members: Vec::new(),
             section_digests: std::collections::BTreeMap::new(),
         }
     }

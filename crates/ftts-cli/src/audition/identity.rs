@@ -31,31 +31,7 @@ pub(super) fn rank_scores(scores: &mut [(usize, f64)]) {
 
 /// Qwen conditions directly on raw ECAPA output, with no L2 normalization.
 /// Accumulate in f64 so finite inputs near f32::MAX retain their scale.
-pub(super) fn mean_embedding(vectors: &[&[f32]], width: usize) -> Result<Vec<f32>, &'static str> {
-    if !(2..=3).contains(&vectors.len()) {
-        return Err("expected one selected embedding from each of two or three sources");
-    }
-    let mut sums = vec![0.0_f64; width];
-    for &vector in vectors {
-        if vector.len() != width
-            || vector.iter().any(|v| !v.is_finite())
-            || vector.iter().all(|&v| v == 0.0)
-        {
-            return Err("invalid source embedding for mean comparison");
-        }
-        for (sum, &value) in sums.iter_mut().zip(vector) {
-            *sum += f64::from(value);
-        }
-    }
-    let mean: Vec<_> = sums
-        .into_iter()
-        .map(|sum| (sum / vectors.len() as f64) as f32)
-        .collect();
-    if mean.iter().all(|&v| v == 0.0) {
-        return Err("mean speaker embedding has zero norm");
-    }
-    Ok(mean)
-}
+pub(super) use ftts_artifacts::voice::mean_embedding;
 
 #[cfg(test)]
 mod tests {
