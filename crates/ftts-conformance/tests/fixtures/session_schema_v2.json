@@ -196,6 +196,12 @@
           "type": "string"
         },
         {
+          "name": "language",
+          "required": false,
+          "summary": "canonical target synthesis language when the open operation specifies language",
+          "type": "string"
+        },
+        {
           "name": "seed",
           "required": true,
           "summary": "the context seed in force; per-utterance seeds derive from it",
@@ -855,6 +861,12 @@
           "name": "voice",
           "required": false,
           "summary": "preset name, .spk or .ftvoice path, or voice-card image path; default voice when absent",
+          "type": "string"
+        },
+        {
+          "name": "language",
+          "required": false,
+          "summary": "target synthesis language name, two-letter ISO alias, or auto; inherits the talk --language setting when absent",
           "type": "string"
         },
         {

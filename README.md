@@ -383,6 +383,23 @@ arrives. `flush` also starts speech when the entire first chunk is withheld,
 including CJK text without spaces; `cancel` discards that pending text even
 before synthesis starts.
 
+Each context can select its own target language while sharing the warm model.
+For example, open two contexts in one session:
+
+```jsonl
+{"op":"open","context":"guide","voice":"matt","language":"ja"}
+{"op":"open","context":"guest","voice":"matt","language":"fr"}
+{"op":"say","context":"guide","text":"こんにちは。"}
+```
+
+After the `speak_complete` receipt, send a `say` for `guest` to speak French.
+`open.language` accepts the same names, aliases and `auto` as `talk --language`.
+Omitting it uses the session default. An explicit choice appears in `context_open.language`
+under its canonical name. The choice applies to every utterance and continuation
+in that context, including ICL and resident synthesis. Reopen an idle context to
+change its language. Reference transcription and text normalization retain their
+own settings.
+
 Use `ftts talk --resident` to share the daemon's loaded model with other `talk`
 and `say` clients. The talk process loads its tokenizer and voice conditioning,
 while the daemon owns synthesis, ongoing text appends, and cancellation. Set

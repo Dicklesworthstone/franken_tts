@@ -475,6 +475,12 @@ pub const SESSION_EVENTS: &[EventSpec] = &[
                 summary: "xvector accepts live appends; icl buffers its alignment prefix, then accepts live appends",
             },
             FieldSpec {
+                name: "language",
+                ty: "string",
+                required: false,
+                summary: "canonical target synthesis language when the open operation specifies language",
+            },
+            FieldSpec {
                 name: "seed",
                 ty: "u64",
                 required: true,
@@ -822,6 +828,12 @@ pub const SESSION_OPS: &[EventSpec] = &[
                           absent",
             },
             FieldSpec {
+                name: "language",
+                ty: "string",
+                required: false,
+                summary: "target synthesis language name, two-letter ISO alias, or auto; inherits the talk --language setting when absent",
+            },
+            FieldSpec {
                 name: "seed",
                 ty: "u64",
                 required: false,
@@ -935,6 +947,13 @@ pub fn validate_session_op(value: &Value) -> Vec<String> {
         errors.push(format!(
             "voice exceeds {MAX_SESSION_VOICE_BYTES} UTF-8 bytes; use a shorter preset name or path"
         ));
+    }
+    if value
+        .get("language")
+        .and_then(Value::as_str)
+        .is_some_and(|language| language.len() > 32)
+    {
+        errors.push("language exceeds 32 UTF-8 bytes".to_owned());
     }
     if value
         .get("text")

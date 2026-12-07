@@ -154,6 +154,7 @@ enum PcmJob {
 
 /// Everything the router tracks per open context.
 struct ContextState {
+    language: ftts_core::SynthesisLanguage,
     voice: Arc<synth::VoiceConditioning>,
     reference: Option<ReferenceGeometry>,
     seed: u64,
@@ -483,8 +484,7 @@ pub(crate) enum RouterIn {
 struct SpeakJob {
     context: String,
     utterance: u64,
-    text: String,
-    normalization: ftts_core::NormalizationOptions,
+    request: SynthesisRequest,
     effective_seed: u64,
     live_text: bool,
     voice: Arc<synth::VoiceConditioning>,
@@ -540,7 +540,6 @@ impl TalkBackend {
         &self,
         bundle: &synth::ModelBundle,
         engine: &TtsEngine,
-        request: &SynthesisRequest,
         job: &SpeakJob,
         observer: &dyn ftts_core::SynthesisObserver,
         sink: &mut dyn PcmPacketSink,
@@ -550,7 +549,7 @@ impl TalkBackend {
             Self::Inline(loaded) => synth::synthesize(
                 loaded,
                 engine,
-                request,
+                &job.request,
                 &job.voice,
                 job.effective_seed,
                 &job.cancellation,
@@ -561,7 +560,7 @@ impl TalkBackend {
             ),
             Self::Resident(tokenizer) => crate::resident::talk_client::synthesize(
                 bundle,
-                request,
+                &job.request,
                 &job.voice,
                 job.effective_seed,
                 tokenizer.fingerprint(),
@@ -1282,13 +1281,9 @@ pub(crate) fn run_talk_with_conditioning(
                     // latches the shared transport fault and prevents a settled receipt.
                     let _ = emit(&observer_events, object, coalescable);
                 };
-                let request = SynthesisRequest::new(job.text.clone())
-                    .with_language(language)
-                    .with_normalization_options(job.normalization.clone());
                 let result = backend_ref.synthesize(
                     bundle,
                     engine_ref,
-                    &request,
                     &job,
                     &observer,
                     sink.as_mut(),
@@ -1684,6 +1679,28 @@ fn route(
                             )?;
                             continue;
                         }
+                        let language_override = match value
+                            .get("language")
+                            .and_then(Value::as_str)
+                            .map(str::parse::<ftts_core::SynthesisLanguage>)
+                            .transpose()
+                        {
+                            Ok(language) => language,
+                            Err(error) => {
+                                emit(
+                                    events,
+                                    error_event(
+                                        "input",
+                                        error.to_string(),
+                                        "use a supported target language or omit language to inherit the session default",
+                                        next_seq(),
+                                    ),
+                                    false,
+                                )?;
+                                continue;
+                            }
+                        };
+                        let context_language = language_override.unwrap_or(language);
                         let voice = value
                             .get("voice")
                             .and_then(Value::as_str)
@@ -1698,7 +1715,10 @@ fn route(
                                 ReferenceGeometry::from_voice(&conditioning, tokenizer)?;
                             if let Some(reference) = reference {
                                 engine
-                                    .admit_prompt(reference.prompt_geometry(language, 0)?, 0)
+                                    .admit_prompt(
+                                        reference.prompt_geometry(context_language, 0)?,
+                                        0,
+                                    )
                                     .map_err(|error| {
                                         FttsError::Input(format!(
                                             "ICL reference was not accepted: {error}"
@@ -1712,6 +1732,7 @@ fn route(
                                 contexts.insert(
                                     context_name.clone(),
                                     ContextState {
+                                        language: context_language,
                                         voice: conditioning,
                                         reference,
                                         seed,
@@ -1726,6 +1747,9 @@ fn route(
                                 let mut object = SessionEvent::ContextOpen.object(sid, next_seq());
                                 object.insert("context".to_owned(), json!(context_name));
                                 object.insert("voice".to_owned(), json!(voice));
+                                if let Some(selected) = language_override {
+                                    object.insert("language".to_owned(), json!(selected.as_str()));
+                                }
                                 if report_conditioning {
                                     object.insert(
                                         "conditioning".to_owned(),
@@ -2050,7 +2074,7 @@ fn route(
                                     engine,
                                     tokenizer,
                                     normalization,
-                                    language,
+                                    state.language,
                                     state.reference,
                                     head,
                                     keep_open,
@@ -2127,8 +2151,9 @@ fn route(
                                 jobs.send(SpeakJob {
                                     context: context_name.clone(),
                                     utterance: utterance_index,
-                                    text: head.to_owned(),
-                                    normalization: normalization.clone(),
+                                    request: SynthesisRequest::new(head)
+                                        .with_language(state.language)
+                                        .with_normalization_options(normalization.clone()),
                                     effective_seed,
                                     live_text,
                                     voice: Arc::clone(&state.voice),
@@ -3285,7 +3310,11 @@ mod tests {
         config: ftts_core::EngineConfig,
         failure_followup: Option<Vec<Value>>,
         normalization: ftts_core::NormalizationOptions,
-    ) -> (RouterScriptResult, Vec<u64>) {
+    ) -> (
+        RouterScriptResult,
+        Vec<u64>,
+        Vec<ftts_core::SynthesisLanguage>,
+    ) {
         let (done_tx, done_rx) = sync_channel(1);
         let worker = std::thread::spawn(move || {
             let engine = TtsEngine::new(config).unwrap();
@@ -3303,6 +3332,7 @@ mod tests {
             let synthesis = std::thread::spawn(move || {
                 let mut seen = Vec::new();
                 let mut seeds = Vec::new();
+                let mut languages = Vec::new();
                 let mut failure_followup = failure_followup;
                 while let Ok(job) = job_rx.recv() {
                     let failed = failure_followup.take();
@@ -3312,8 +3342,9 @@ mod tests {
                         }
                     }
                     seeds.push(job.effective_seed);
+                    languages.push(job.request.language);
                     seen.push((
-                        job.text,
+                        job.request.text,
                         job.utterance,
                         job.text_ledger.lock().unwrap().requested_tokens(0).unwrap(),
                     ));
@@ -3336,7 +3367,7 @@ mod tests {
                         }
                     }
                 }
-                (seen, seeds)
+                (seen, seeds, languages)
             });
             let voice_calls = std::cell::Cell::new(0_usize);
             let voices = |_voice: &str| {
@@ -3378,10 +3409,10 @@ mod tests {
             .expect("rejected input preserves the session");
             drop(jobs);
             drop(events);
-            let (seen, seeds) = synthesis.join().unwrap();
+            let (seen, seeds, languages) = synthesis.join().unwrap();
             let emitted = event_rx.into_iter().map(Value::Object).collect();
             done_tx
-                .send(((emitted, seen, voice_calls.get()), seeds))
+                .send(((emitted, seen, voice_calls.get()), seeds, languages))
                 .unwrap();
         });
         let result = done_rx
@@ -3392,8 +3423,55 @@ mod tests {
     }
 
     #[test]
+    fn context_language_survives_buffering_invalid_reopens_and_switching_contexts() {
+        use ftts_core::SynthesisLanguage::{Auto, English, Japanese};
+        // Each run drives the actual router and inspects the synthesis request consumed
+        // by either backend. One context has an incomplete ICL prefix at reopen time.
+        for (selection, expected) in [("AUTO", Auto), ("jA", Japanese)] {
+            let ((events, jobs, voice_calls), _, languages) = record_router_script(
+                vec![
+                    json!({"op":"open","context":"a","voice":"test-icl","language":selection}),
+                    json!({"op":"open","context":"b"}),
+                    json!({"op":"say","context":"a","text":"a","continue":true}),
+                    json!({"op":"open","context":"a","voice":"unused","language":"unknown","id":"bad"}),
+                    json!({"op":"say","context":"b","text":"b"}),
+                ],
+                test_config(),
+                Some(vec![
+                    json!({"op":"flush","context":"a"}),
+                    json!({"op":"shutdown"}),
+                ]),
+                Default::default(),
+            );
+            assert_eq!(languages, [English, expected]);
+            assert_eq!(jobs.len(), 2);
+            assert_eq!(jobs[1].0, "a");
+            assert_eq!(voice_calls, 2);
+            let opened: Vec<_> = events
+                .iter()
+                .filter(|e| e["event"] == "context_open")
+                .collect();
+            assert_eq!(opened.len(), 2);
+            assert_eq!(opened[0]["language"], expected.as_str());
+            assert!(opened[1].get("language").is_none());
+            assert!(events.iter().any(|e| {
+                e["kind"] == "input"
+                    && e["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("unsupported synthesis language")
+            }));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e["event"] == "ack" && e["id"] == "bad")
+            );
+        }
+    }
+
+    #[test]
     fn icl_starts_at_the_aligned_prefix_and_accepts_later_target_ids() {
-        let ((events, jobs, _), seeds) = record_router_script(
+        let ((events, jobs, _), seeds, _) = record_router_script(
             vec![
                 json!({"op":"open", "context":"c", "voice":"test-icl"}),
                 json!({"op":"say", "context":"c", "text":"a ", "continue":true, "seed":47}),
@@ -3439,7 +3517,7 @@ mod tests {
 
     #[test]
     fn buffered_icl_flush_preserves_chunks_and_seed_across_refusals() {
-        let ((events, jobs, _), seeds) = record_router_script(
+        let ((events, jobs, _), seeds, _) = record_router_script(
             vec![
                 json!({"op":"open", "context":"c", "voice":"test-icl"}),
                 json!({"op":"say", "context":"c", "text":"a ", "continue":true, "id":"first", "seed":47}),
@@ -3489,7 +3567,7 @@ mod tests {
             if final_seed.is_some() {
                 buffered["seed"] = json!(11);
             }
-            let ((events, jobs, _), seeds) = record_router_script(
+            let ((events, jobs, _), seeds, _) = record_router_script(
                 vec![
                     json!({"op":"open","context":"c","voice":"test-icl","seed":17}),
                     json!({"op":"say","context":"c","text":"a ","continue":true,"seed":99}),
@@ -3516,7 +3594,7 @@ mod tests {
 
     #[test]
     fn another_speaking_context_cannot_modify_or_consume_a_buffered_icl_turn() {
-        let ((events, jobs, _), seeds) = record_router_script(
+        let ((events, jobs, _), seeds, _) = record_router_script(
             vec![
                 json!({"op":"open","context":"c","voice":"test-icl"}),
                 json!({"op":"say","context":"c","text":"b","continue":true,"seed":33}),
