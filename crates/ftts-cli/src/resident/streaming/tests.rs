@@ -630,3 +630,53 @@ fn backend_synthesis_errors_keep_their_code_and_message_at_either_boundary() {
         }
     }
 }
+
+#[test]
+fn non_finite_packets_are_refused_before_wire_headers_and_receiver_delivery() {
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut corrupt = vec![0.5; SAMPLES_PER_FRAME];
+        corrupt[SAMPLES_PER_FRAME - 1] = invalid;
+        for valid_prefix in [false, true] {
+            let mut writer = packet_writer();
+            if valid_prefix {
+                writer.deliver(&vec![0.25; SAMPLES_PER_FRAME], 1).unwrap();
+            }
+            let before = writer.writer.clone();
+            let samples_before = writer.sent_samples;
+            assert!(writer.deliver(&corrupt, 1).is_err());
+            assert_eq!(writer.writer, before, "bad PCM emitted a packet header");
+            assert_eq!(writer.sent_samples, samples_before);
+            assert!(!writer.write_failed, "the refusal preceded any I/O");
+
+            // A malformed peer bypasses PacketWriter. Receipt validation must
+            // defend every caller before its first callback or waveform return.
+            let mut wire = before;
+            writeln!(wire, "{{\"packet_frames\":1}}").unwrap();
+            reply::write_pcm(&mut wire, &corrupt).unwrap();
+            let mut delivered = Vec::new();
+            let error = read(
+                &wire,
+                &mut |samples, _| {
+                    delivered.extend_from_slice(samples);
+                    Ok(())
+                },
+                &|| false,
+            )
+            .err()
+            .expect("numeric failures must not replay inline");
+            assert!(error.to_string().contains("non-finite PCM"));
+            assert_eq!(
+                delivered,
+                if valid_prefix {
+                    vec![0.25; SAMPLES_PER_FRAME]
+                } else {
+                    Vec::new()
+                }
+            );
+            assert!(read_buffered(&wire, &|| false).is_err());
+        }
+        let mut wire = Vec::new();
+        reply::write_pcm(&mut wire, &corrupt).unwrap();
+        assert!(read_cohort(&terminal(1), &wire, &|| false).is_err());
+    }
+}

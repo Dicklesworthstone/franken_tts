@@ -13,7 +13,7 @@ use super::{
     FttsError, WireRequest, language_from_wire, math_mode_matches, reply, synthesis_error,
     termination_from_reply,
 };
-use crate::synth::{AUDIBLE_FLOOR, PcmPacketSink, SynthesizedAudio};
+use crate::synth::{AUDIBLE_FLOOR, PcmPacketSink, SynthesizedAudio, validate_pcm};
 
 pub(crate) type StreamDelivery<'a> = dyn FnMut(&[f32], u8) -> Result<(), FttsError> + 'a;
 
@@ -54,6 +54,7 @@ impl<W: Write + Send> PcmPacketSink for PacketWriter<W> {
         {
             return Err(FttsError::Generic("invalid codec packet dimensions".into()));
         }
+        validate_pcm(samples)?;
         writeln!(self.writer, "{{\"packet_frames\":{frames}}}")
             .and_then(|()| reply::write_pcm(&mut self.writer, samples))
             .map_err(|error| {
@@ -127,6 +128,7 @@ pub(super) fn receive_cohort(
     if tripped() {
         return failed_read();
     }
+    validate_pcm(&pcm)?;
     audio.pcm = pcm;
     Ok(Some(audio))
 }
@@ -190,6 +192,7 @@ fn receive_packets(
             if tripped() {
                 return Err(interrupted());
             }
+            validate_pcm(&pcm)?;
             if let Some(output) = output.as_mut() {
                 // Propagate consumer errors even on the first write: a failed write may
                 // have already put a prefix of the packet on stdout.

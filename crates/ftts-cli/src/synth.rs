@@ -2557,12 +2557,23 @@ pub trait PcmPacketSink: Send {
     }
 }
 
+/// Reject invalid model output before a sink can quantize it into plausible silence.
+pub(crate) fn validate_pcm(samples: &[f32]) -> Result<(), FttsError> {
+    if let Some(index) = samples.iter().position(|sample| !sample.is_finite()) {
+        return Err(FttsError::Generic(format!(
+            "synthesis produced a non-finite PCM sample at index {index}"
+        )));
+    }
+    Ok(())
+}
+
 fn deliver_pcm_packet(
     sink: &mut Option<&mut dyn PcmPacketSink>,
     waveform: &mut Vec<f32>,
     samples: &[f32],
     frames: usize,
 ) -> Result<(), FttsError> {
+    validate_pcm(samples)?;
     if let Some(sink) = sink {
         sink.deliver(samples, frames)?;
         if !sink.retain_pcm() {
@@ -4993,6 +5004,48 @@ mod tests {
                 assert!(waveform.iter().all(|sample| *sample == 0.25));
             } else {
                 assert_eq!(waveform.capacity(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_pcm_never_reaches_sinks_or_replaces_the_accepted_prefix() {
+        #[derive(Default)]
+        struct Sink {
+            samples: Vec<f32>,
+            finished: bool,
+        }
+        impl PcmPacketSink for Sink {
+            fn deliver(&mut self, samples: &[f32], _: usize) -> Result<(), FttsError> {
+                self.samples.extend_from_slice(samples);
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), FttsError> {
+                self.finished = true;
+                Ok(())
+            }
+        }
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for with_sink in [false, true] {
+                let mut sink = Sink::default();
+                let mut target: Option<&mut dyn PcmPacketSink> = with_sink.then_some(&mut sink);
+                let mut waveform = Vec::new();
+                deliver_pcm_packet(&mut target, &mut waveform, &[0.25; 4], 1).unwrap();
+                let outcome =
+                    deliver_pcm_packet(&mut target, &mut waveform, &[0.5, invalid, -0.5], 1);
+                let error = finish_pcm_delivery(outcome, &mut target, &CancellationToken::new())
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("non-finite PCM sample at index 1")
+                );
+                assert_eq!(waveform, [0.25; 4]);
+                assert_eq!(
+                    sink.samples,
+                    if with_sink { vec![0.25; 4] } else { Vec::new() }
+                );
+                assert!(!sink.finished);
             }
         }
     }

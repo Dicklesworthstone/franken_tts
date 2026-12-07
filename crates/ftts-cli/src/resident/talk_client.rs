@@ -443,6 +443,8 @@ fn receive(
                 .map_err(transport_error)?;
             frames += 1;
             if !cancellation.is_cancelled() {
+                crate::synth::validate_pcm(&pcm)
+                    .map_err(|error| FttsError::SessionTransport(error.to_string()))?;
                 match sink.deliver(&pcm, 1) {
                     Ok(()) => {}
                     Err(error)
@@ -626,6 +628,41 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn duplex_client_rejects_non_finite_pcm_before_delivery() {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for prefix in [false, true] {
+                let mut input = Vec::new();
+                write_record(&mut input, handshake(false));
+                if prefix {
+                    packets(&mut input, 0.25);
+                }
+                packets(&mut input, invalid);
+                write_record(&mut input, terminal(if prefix { 2 } else { 1 }, 0));
+                let (wire, _) = wire(input);
+                let mut sink = Audio::default();
+                let result = receive(
+                    wire,
+                    &request(),
+                    &CancellationToken::new(),
+                    &|_| {},
+                    None,
+                    &mut sink,
+                );
+                assert!(matches!(result, Err(FttsError::SessionTransport(message))
+                    if message.contains("non-finite PCM")));
+                assert_eq!(
+                    sink.pcm,
+                    if prefix {
+                        vec![0.25; ftts_core::audio::SAMPLES_PER_FRAME]
+                    } else {
+                        Vec::new()
+                    }
+                );
+            }
+        }
     }
 
     #[test]
