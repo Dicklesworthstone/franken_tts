@@ -77,6 +77,20 @@ impl Document {
         })
     }
 
+    /// The resident protocol prepares supplied text. Plain verbatim preparation
+    /// must preserve every chunk byte before we can reuse it for a prepared document.
+    /// Literal pronunciation replacements can deliberately contain decomposed Unicode.
+    fn resident_preserves_text(&self) -> Result<bool, FttsError> {
+        let options = NormalizationOptions::default();
+        for range in &self.chunks {
+            let chunk = &self.text[range.clone()];
+            if preview_normalized_text(chunk, &options)? != chunk {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn description(&self) -> Value {
         json!({
             "chunks": self.chunks.len(),
@@ -244,13 +258,30 @@ pub(super) fn run(
             })
             .transpose()?;
         checkpoint(output.cancel)?;
-        let loaded = if output.human_progress && !args.robot && !raw {
-            synth::LoadedModel::load_with_human_progress(&bundle)?
-        } else {
-            synth::LoadedModel::load(&bundle)?
+        let mut use_resident = resident::enabled(args.no_resident)
+            && trace.is_none()
+            && bundle.uses_directory_default()
+            && document.resident_preserves_text()?;
+        let load_inline = || {
+            checkpoint(output.cancel)?;
+            let loaded = if output.human_progress && !args.robot && !raw {
+                synth::LoadedModel::load_with_human_progress(&bundle)?
+            } else {
+                synth::LoadedModel::load(&bundle)?
+            };
+            let engine = ftts_core::TtsEngine::from_process_environment()
+                .map_err(|error| FttsError::Generic(format!("cannot start the engine: {error}")))?;
+            Ok::<_, FttsError>((loaded, engine))
         };
-        let engine = ftts_core::TtsEngine::from_process_environment()
-            .map_err(|error| FttsError::Generic(format!("cannot start the engine: {error}")))?;
+        // Once a resident miss requires a local model, keep that owner for all
+        // remaining chunks. A later daemon restart cannot cause another load.
+        let mut inline = if use_resident {
+            None
+        } else {
+            Some(load_inline()?)
+        };
+        let mut resident_served = 0;
+        let mut resident_attempted = 0;
         emit_stage(run, emit, "load", "end", &mut seq)?;
         emit_stage(run, emit, "synthesis", "begin", &mut seq)?;
         let summary = stream_chunks(
@@ -266,9 +297,54 @@ pub(super) fn run(
                         ..NormalizationOptions::default()
                     })
                     .with_normalization_trace(cli.trace.is_some());
+                if use_resident {
+                    resident_attempted += 1;
+                    let mut frames = 0;
+                    let result = resident::try_synthesize_with_reference(
+                        &bundle,
+                        &resident::WireRequest {
+                            language: request.language,
+                            text: &request.text,
+                            normalize: "verbatim",
+                            text_locale: None,
+                            trace: false,
+                            speaker: conditioning.embedding(),
+                            seed: cli.seed.unwrap_or(0),
+                        },
+                        &[],
+                        match &conditioning {
+                            synth::VoiceConditioning::Icl {
+                                transcript,
+                                codec_codes,
+                                ..
+                            } => Some((transcript.as_str(), codec_codes.as_slice())),
+                            synth::VoiceConditioning::XVector(_) => None,
+                        },
+                        Some(resident::StreamOutput {
+                            packet_frames: settings.packet_frames.frames_per_packet(),
+                            deliver: &mut |pcm, count| {
+                                sink.deliver(pcm, usize::from(count))?;
+                                frames += u64::from(count);
+                                observer.on_event(ftts_core::SynthesisEvent::FrameProgress {
+                                    frame: frames,
+                                });
+                                Ok(())
+                            },
+                        }),
+                        &|| output.cancel.was_tripped(),
+                    )?;
+                    checkpoint(output.cancel)?;
+                    if let Some(audio) = result {
+                        resident_served += 1;
+                        return Ok(audio);
+                    }
+                    use_resident = false;
+                    inline = Some(load_inline()?);
+                }
+                let (loaded, engine) = inline.as_ref().expect("an inline route owns its model");
                 synth::synthesize_normalized(
-                    &loaded,
-                    &engine,
+                    loaded,
+                    engine,
                     &request,
                     &conditioning,
                     cli.seed.unwrap_or(0),
@@ -330,6 +406,15 @@ pub(super) fn run(
                 }
             },
         )?;
+        for (observed, name) in [
+            (resident_served > 0, "resident-hit"),
+            (resident_attempted > resident_served, "resident-miss"),
+        ] {
+            if observed {
+                emit_stage(run, emit, name, "begin", &mut seq)?;
+                emit_stage(run, emit, name, "end", &mut seq)?;
+            }
+        }
         checkpoint(output.cancel)?;
         emit_stage(run, emit, "synthesis", "end", &mut seq)?;
         audio.finish_live(AudioDelivery {
@@ -990,6 +1075,13 @@ mod tests {
         let options = pronunciation(&[("X", literal)]);
         let document = Document::prepare("X", &options, 3).unwrap();
         assert_eq!(document.text.as_bytes(), literal.as_bytes());
+        assert!(!document.resident_preserves_text().unwrap());
+        assert!(
+            Document::prepare("Café costs $1.05.", &NormalizationOptions::default(), 32)
+                .unwrap()
+                .resident_preserves_text()
+                .unwrap()
+        );
         let reconstructed: String = document
             .chunks
             .iter()

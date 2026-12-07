@@ -628,8 +628,8 @@ for a later safe space or explicit flush. Literal pronunciation rules still take
 ### Narrating a document
 
 Use `--document` to render a chapter or other long UTF-8 input as a sequence of bounded
-utterances into one audio file. The model loads once in the current process and the voice
-conditioning is reused for every chunk:
+utterances into one audio file. With the directory's default model, narration reuses the
+warm resident model across chunks and commands. Voice conditioning is reused for every chunk:
 
 ```bash
 ftts say --document --file chapter.txt --voice me.ftvoice -o chapter.wav
@@ -650,6 +650,14 @@ nonblank chunks. Pronunciation replacement runs once on the complete document be
 splitting, preserving phrases that cross a proposed boundary and preventing repeated
 replacement. `--check` reports the chunk count and estimated per-chunk admission without
 loading model weights; actual tokenized, voice-conditioned admission remains authoritative.
+
+Prepared chunks reach the resident in verbatim mode without reapplying pronunciation rules.
+If the resident is unavailable before delivering audio, narration switches once to a single
+inline model owner for the remaining chunks. A failure after delivery stops the document
+without replaying speech. `--no-resident`, a nondefault checkpoint, and `--trace` use the inline
+path from the start. Literal pronunciation replacements whose exact bytes would be changed
+by the resident's input normalization also stay inline. Completed runs report
+`resident-hit` and, when an inline fallback occurred, `resident-miss` stages.
 
 WAV output applies the existing tail-noise rule independently at each completed utterance.
 Raw PCM and native G.711 mu-law retain their normal streaming behavior, and compressed

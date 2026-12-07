@@ -252,6 +252,291 @@ fn document_chunk_flags_fail_before_reading_input_or_loading_a_model() {
     }
 }
 
+#[test]
+fn document_reuses_the_resident_for_each_normalized_chunk_in_file_and_raw_modes() {
+    for raw in [false, true] {
+        run_document_case(raw, false);
+    }
+}
+
+#[test]
+fn interrupted_resident_document_keeps_earlier_and_current_chunk_audio_without_replay() {
+    run_document_case(false, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn first_signal_cancels_resident_document_between_chunks_and_preserves_completed_audio() {
+    let Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    } = register_fixture("document-cancel", "fast");
+    let (ready, accepted) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for index in 0..2 {
+            let (mut stream, _) = receive_request(listener.try_clone().unwrap());
+            write_line(
+                &mut stream,
+                json!({
+                    "ok": true, "stream": true, "language": "english", "math_mode": "fast"
+                }),
+            );
+            if index == 1 {
+                ready.send(()).unwrap();
+                assert_eq!(
+                    stream.read(&mut [0]).unwrap(),
+                    0,
+                    "cancel closes the waiting request"
+                );
+                return listener;
+            }
+            write_line(&mut stream, json!({"packet_frames":1}));
+            stream
+                .write_all(&0.5_f32.to_le_bytes().repeat(SAMPLES_PER_FRAME))
+                .unwrap();
+            write_line(
+                &mut stream,
+                json!({
+                    "ok":true, "language":"english", "math_mode":"fast", "frames":1,
+                    "samples":SAMPLES_PER_FRAME, "stop_reason":"end_of_speech",
+                    "frame_limit":32, "prepared_token_count":5, "ttfa_ms":0
+                }),
+            );
+        }
+        unreachable!()
+    });
+    let wav = root.join("cancelled.wav");
+    let errors = root.join("errors.ndjson");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ftts"))
+        .args([
+            "--math-mode",
+            "fast",
+            "say",
+            "--document",
+            "--robot",
+            "--chunk-chars",
+            "32",
+            "--model",
+        ])
+        .arg(model)
+        .arg("--voice")
+        .arg(voice)
+        .arg("--output")
+        .arg(&wav)
+        .arg("First completed sentence. Second waiting sentence. Third untouched sentence.")
+        .env("FTTS_RESIDENT_DIR", state)
+        .env("FTTS_NO_RESIDENT", "0")
+        .env("FTTS_RESIDENT_BATCH_MAX", "1")
+        .env("FTTS_RESIDENT_MAX_STREAMS", "1")
+        .env("FTTS_TRIM_TAIL", "0")
+        .env("FTTS_RESIDENT_CLIENT_TIMEOUT_SECS", "10")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    if accepted.recv_timeout(DEADLINE).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "document never reached second chunk: {}",
+            fs::read_to_string(errors).unwrap()
+        );
+    }
+    cancel_and_reap(&mut child);
+    let listener = server.join().unwrap();
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    let bytes = fs::read(wav).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize,
+        SAMPLES_PER_FRAME * 2
+    );
+    assert_eq!(
+        bytes[44..],
+        16384_i16.to_le_bytes().repeat(SAMPLES_PER_FRAME)
+    );
+    let events: Vec<Value> = fs::read_to_string(errors)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "cancelled");
+}
+
+fn run_document_case(raw: bool, interrupt_second: bool) {
+    let Fixture {
+        root,
+        model,
+        state,
+        voice,
+        listener,
+    } = register_fixture("document-warm", "fast");
+    let source = "GPU costs $1.05. Cafe\u{301}.\n\n".repeat(4);
+    let normalized = "gee pee you costs one dollar and five cents. Café.\n\n".repeat(4);
+    let expected_chunks: Vec<_> = ftts_core::document::chunk_ranges(&normalized, 64)
+        .unwrap()
+        .into_iter()
+        .map(|range| normalized[range].to_owned())
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    assert!(expected_chunks.len() > 2);
+    let count = if interrupt_second {
+        2
+    } else {
+        expected_chunks.len()
+    };
+    let server = thread::spawn(move || {
+        for (index, text) in expected_chunks.iter().enumerate() {
+            let (mut stream, request) = receive_request(listener.try_clone().unwrap());
+            assert_eq!(request["token"], TOKEN);
+            assert_eq!(request["text"], *text);
+            assert_eq!(request["language"], "french");
+            assert_eq!(request["seed"], 37);
+            assert_eq!(request["normalize"], "verbatim");
+            assert!(request.get("pronounce").is_none());
+            assert!(request.get("text_locale").is_none());
+            assert_eq!(request["stream_frames"], 2);
+            write_line(
+                &mut stream,
+                json!({
+                    "ok":true, "stream":true, "language":"french", "math_mode":"fast"
+                }),
+            );
+            write_line(&mut stream, json!({"packet_frames":1}));
+            stream
+                .write_all(&0.5_f32.to_le_bytes().repeat(SAMPLES_PER_FRAME))
+                .unwrap();
+            if interrupt_second && index == 1 {
+                return listener;
+            }
+            write_line(
+                &mut stream,
+                json!({
+                    "ok":true, "language":"french", "math_mode":"fast", "frames":1,
+                    "samples":SAMPLES_PER_FRAME, "stop_reason":"end_of_speech",
+                    "frame_limit":32, "prepared_token_count":5, "ttfa_ms":0
+                }),
+            );
+        }
+        listener
+    });
+    let wav = root.join("document.wav");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ftts"));
+    command
+        .args([
+            "--math-mode",
+            "fast",
+            "--normalize",
+            "locale-aware",
+            "--seed",
+            "37",
+            "say",
+            "--document",
+            "--chunk-chars",
+            "64",
+            "--packet-frames",
+            "2",
+            "--robot",
+            "--language",
+            "french",
+            "--text-locale",
+            "en-US",
+            "--pronounce",
+            "GPU=gee pee you",
+            "--pronounce",
+            "gee pee you=WRONG",
+            "--model",
+        ])
+        .arg(&model)
+        .arg("--voice")
+        .arg(&voice)
+        .arg(source)
+        .env("FTTS_RESIDENT_DIR", state)
+        .env("FTTS_NO_RESIDENT", "0")
+        .env("FTTS_RESIDENT_BATCH_MAX", "1")
+        .env("FTTS_RESIDENT_MAX_STREAMS", "1")
+        .env("FTTS_TRIM_TAIL", "0")
+        .env("FTTS_RESIDENT_SPAWN_WAIT_SECS", "1")
+        .env("FTTS_RESIDENT_CLIENT_TIMEOUT_SECS", "10")
+        .stdin(Stdio::null());
+    if raw {
+        command.args(["--stream", "raw"]);
+    } else {
+        command.arg("--output").arg(&wav);
+    }
+    let output = command.output().unwrap();
+    let listener = server.join().expect("resident document protocol");
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "a failed document must not replay its current chunk or start later chunks"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(if interrupt_second { 1 } else { 0 }),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (pcm, records) = if raw {
+        (output.stdout, String::from_utf8(output.stderr).unwrap())
+    } else {
+        let bytes = fs::read(wav).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize,
+            count * SAMPLES_PER_FRAME * 2
+        );
+        (
+            bytes[44..].to_vec(),
+            String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    assert_eq!(
+        pcm,
+        16384_i16.to_le_bytes().repeat(count * SAMPLES_PER_FRAME)
+    );
+    let events: Vec<Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for event in &events {
+        assert!(ftts_cli::validate_event(event).is_empty(), "{event}");
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event"] == "audio_chunk")
+            .count(),
+        count
+    );
+    let terminal = events.last().unwrap();
+    if interrupt_second {
+        assert_eq!(terminal["event"], "run_error");
+        assert!(events.iter().all(|e| e["event"] != "run_complete"));
+        assert!(events.iter().all(|e| {
+            !(e["event"] == "stage"
+                && e["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("document_chunk_3/")))
+        }));
+    } else {
+        assert_eq!(terminal["event"], "run_complete");
+        assert_eq!(terminal["frames"], count);
+        assert_eq!(terminal["samples"], count * SAMPLES_PER_FRAME);
+        assert_eq!(terminal["prepared_token_count"], count * 5);
+        assert!(
+            events.iter().any(|e| e["event"] == "stage"
+                && e["name"] == "resident-hit"
+                && e["state"] == "end")
+        );
+    }
+}
+
 fn run_case_with_math_mode(
     file: Option<&str>,
     ending: Ending,
