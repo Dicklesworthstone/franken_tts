@@ -277,6 +277,54 @@ async function exerciseModelLayoutContract(workerSource) {
     check(st.stats.opens === st.stats.closes, "handle closed for " + label);
   }
 
+  // Converter layout: section-relative signed Q8 values followed by f32 scales.
+  // Assemble only selected rows, keeping scale lookups at their original token IDs.
+  for (const groups of [1, 32]) {
+    const d = baseDirectory();
+    const weight = d.tensors[0];
+    weight.dtype = "q8";
+    weight.length = 151936 * 2048;
+    weight.scales = weight.name + ".scales";
+    const scale = {
+      name: weight.scales, dtype: "f32", section: weight.section,
+      shape: groups === 1 ? [151936] : [151936, groups],
+      offset: weight.length, length: 151936 * groups * 4,
+    };
+    d.tensors.push(scale);
+    d.sections[1].length = weight.length + scale.length;
+    for (const sync of [true, false]) {
+      const st = makeRoot({ model: artifact(d, 8192 + d.sections[1].length) }, sync);
+      const layout = await api.readColdLayout(st.root, "model");
+      const ids = [4, 139, 151935];
+      const packed = await api.readColdRows(st.root, layout, ids);
+      const scaleBytes = groups * 4;
+      check(packed.length === ids.length * (2048 + scaleBytes), "compact Q8 transfer");
+      for (const [i, id] of ids.entries()) {
+        const valueBase = 8192 + id * 2048;
+        const scaleBase = 8192 + scale.offset + id * scaleBytes;
+        check(packed.subarray(i * 2048, (i + 1) * 2048).every((v, n) => v === (valueBase + n) % 251),
+          "selected Q8 row bytes match file");
+        const start = ids.length * 2048 + i * scaleBytes;
+        check(packed.subarray(start, start + scaleBytes).every((v, n) => v === (scaleBase + n) % 251),
+          "selected Q8 scales match file");
+      }
+      check(st.stats.opens === st.stats.closes, "all Q8 file handles closed");
+    }
+    for (const mutate of [
+      (bad) => { bad.tensors[0].scales = "missing"; },
+      (bad) => { bad.tensors[1].dtype = "bf16"; },
+      (bad) => { bad.tensors[1].section = "hot"; },
+      (bad) => { bad.tensors[1].shape = [151936, 3]; },
+      (bad) => { bad.tensors[1].length--; },
+      (bad) => { bad.tensors[1].offset = 0; },
+    ]) {
+      const bad = copy(d);
+      mutate(bad);
+      const st = makeRoot({ model: artifact(bad, 8192 + d.sections[1].length) }, true);
+      await refuses(() => api.readColdLayout(st.root, "model"), "reject malformed Q8 scales");
+    }
+  }
+
   const badDirectories = [
     (d) => { d.sections = null; },
     (d) => { d.sections = Array.from({ length: 65 }, () => d.sections[0]); },

@@ -806,6 +806,7 @@ pub struct WasmEngine {
     /// talker's widened tensors to reuse.
     int8: Option<Arc<ftts_model_qwen::generate::Int8Route>>,
     speaker_encoder: Option<SpeakerEncoder>,
+    provided_q8_groups: Option<usize>,
     #[cfg(not(unix))]
     denoiser: Option<ftts_kernels::enhance::Enhancer>,
 }
@@ -1161,6 +1162,7 @@ impl WasmEngine {
             tokenizer,
             int8: hydrated.int8.take(),
             speaker_encoder: hydrated.speaker_encoder.take(),
+            provided_q8_groups: hydrated.provided_q8_groups,
             #[cfg(not(unix))]
             denoiser: None,
         })
@@ -1254,6 +1256,7 @@ impl WasmEngine {
             tokenizer,
             int8: hydrated.int8.take(),
             speaker_encoder: hydrated.speaker_encoder.take(),
+            provided_q8_groups: hydrated.provided_q8_groups,
             #[cfg(not(unix))]
             denoiser: None,
         })
@@ -1272,6 +1275,7 @@ struct HydratedArtifact {
     talker: Option<TalkerCheckpoint>,
     int8: Option<Arc<ftts_model_qwen::generate::Int8Route>>,
     speaker_encoder: Option<SpeakerEncoder>,
+    provided_q8_groups: Option<usize>,
 }
 
 #[cfg(not(unix))]
@@ -1314,26 +1318,14 @@ impl HydratedArtifact {
                 }
             }
 
-            // The provided-row path widens bf16, while the mapped path also accepts f32 and q8
-            // cold tables. The directory survives truncation (it sits at the head of the file), so
-            // the stored dtype can be checked here rather than assumed — an f32 or q8 cold table
-            // would otherwise be read at the wrong stride and produce fluent wrong audio.
-            let cold = artifact
-                .reader()
-                .tensor("talker.model.text_embedding.weight")
-                .ok_or_else(|| {
-                    js_error(
-                        "artifact declares no cold text embedding",
-                        "cannot elide what is not there",
-                    )
-                })?;
-            if cold.dtype != ftts_artifacts::fttsq::StoredDtype::Bf16 {
-                return Err(js_error(
-                    "cold text embedding must be bf16 to be supplied row-wise",
-                    format!("{:?}", cold.dtype),
-                ));
-            }
         }
+        // Whole-buffer callers keep the original supplied-BF16 API, including
+        // when they obtained their rows by a separate conversion.
+        let provided_q8_groups = if cold_elided.is_some() {
+            Self::provided_q8_groups(artifact.reader())?
+        } else {
+            None
+        };
 
         let label = Path::new("browser://model.fttsq");
         let talker = TalkerCheckpoint::load_fttsq_mapped(
@@ -1386,7 +1378,43 @@ impl HydratedArtifact {
             talker: Some(talker),
             int8,
             speaker_encoder,
+            provided_q8_groups,
         })
+    }
+
+    fn provided_q8_groups(
+        reader: &ftts_artifacts::fttsq::FttsqReader,
+    ) -> Result<Option<usize>, JsValue> {
+        use ftts_artifacts::fttsq::{AccessClass, StoredDtype};
+        use ftts_model_qwen::checkpoint::{TEXT_EMBED_WIDTH, TEXT_VOCAB};
+
+        let invalid = |detail| js_error("invalid staged cold embedding", detail);
+        let cold = reader.tensor("talker.model.text_embedding.weight")
+            .ok_or_else(|| invalid("missing text weight"))?;
+        let shape = [TEXT_VOCAB as u64, TEXT_EMBED_WIDTH as u64];
+        if cold.shape != shape || !reader.section(&cold.section)
+            .is_some_and(|s| s.access_class == AccessClass::ColdTextEmbedding)
+        {
+            return Err(invalid("invalid shape or section"));
+        }
+        match cold.dtype {
+            StoredDtype::Bf16 => Ok(None),
+            StoredDtype::Q8 => {
+                let scales = cold.scales.as_deref().and_then(|name| reader.tensor(name))
+                    .ok_or_else(|| invalid("missing Q8 scale table"))?;
+                if scales.dtype != StoredDtype::F32 || scales.section != cold.section {
+                    return Err(invalid("Q8 scales must be f32 and share the cold section"));
+                }
+                let groups = match scales.shape.as_slice() {
+                    [rows] if *rows == shape[0] => 1,
+                    [rows, groups] if *rows == shape[0] && *groups > 0
+                        && shape[1].is_multiple_of(*groups) => *groups as usize,
+                    _ => return Err(invalid("invalid Q8 scale table shape")),
+                };
+                Ok(Some(groups))
+            }
+            _ => Err(invalid("only BF16 and Q8 cold embeddings can be supplied row-wise")),
+        }
     }
 }
 
@@ -1522,9 +1550,9 @@ impl WasmEngine {
 
     /// [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
     ///
-    /// `rows_bf16` is one bf16 row per id from [`WasmEngine::text_row_ids`], in that order,
-    /// concatenated. Roughly 4 KB per distinct token, so a long utterance costs a couple of MB of
-    /// reads against 622 MB of permanently resident linear memory saved.
+    /// Supply the distinct rows returned by [`WasmEngine::text_row_ids`], in order.
+    /// A BF16 artifact uses concatenated two-byte elements. An elided Q8 artifact
+    /// uses concatenated signed-byte rows followed by the corresponding f32 scale rows.
     ///
     /// # Errors
     ///
@@ -1539,7 +1567,7 @@ impl WasmEngine {
         speaker: &[f32],
         seed: u64,
         max_frames: u32,
-        rows_bf16: &[u8],
+        text_rows: &[u8],
         packet_frames: u32,
         language: Option<String>,
     ) -> Result<Vec<f32>, JsValue> {
@@ -1548,7 +1576,7 @@ impl WasmEngine {
         self.synthesize_inner(
             text,
             SynthesisVoice::xvector(speaker),
-            Some(rows_bf16),
+            Some(text_rows),
             options,
         )
     }
@@ -1557,7 +1585,7 @@ impl WasmEngine {
     ///
     /// A transcript-backed voice uses the native streaming ICL prompt and primes the codec
     /// with its reference codes. Reference audio is discarded, never included in the result.
-    /// `rows_bf16` must match [`Self::text_row_ids_for_voice`] for this text and voice.
+    /// `text_rows` must match [`Self::text_row_ids_for_voice`] for this text and voice.
     ///
     /// # Errors
     ///
@@ -1569,7 +1597,7 @@ impl WasmEngine {
         voice: &WasmVoice,
         seed: u64,
         max_frames: u32,
-        rows_bf16: &[u8],
+        text_rows: &[u8],
         packet_frames: u32,
         language: Option<String>,
     ) -> Result<Vec<f32>, JsValue> {
@@ -1578,7 +1606,7 @@ impl WasmEngine {
         self.synthesize_inner(
             text,
             SynthesisVoice::imported(voice),
-            Some(rows_bf16),
+            Some(text_rows),
             options,
         )
     }
@@ -1607,7 +1635,7 @@ impl WasmEngine {
         speaker: Vec<f32>,
         seed: u64,
         max_frames: u32,
-        rows_bf16: Vec<u8>,
+        text_rows: Vec<u8>,
         packet_frames: u32,
         language: Option<String>,
         on_frame: js_sys::Function,
@@ -1617,7 +1645,7 @@ impl WasmEngine {
         self.synthesize_into(
             &text,
             SynthesisVoice::xvector(&speaker),
-            Some(&rows_bf16),
+            Some(&text_rows),
             options,
             |samples| {
                 let result =
@@ -1649,7 +1677,7 @@ impl WasmEngine {
         voice: &WasmVoice,
         seed: u64,
         max_frames: u32,
-        rows_bf16: Vec<u8>,
+        text_rows: Vec<u8>,
         packet_frames: u32,
         language: Option<String>,
         on_frame: js_sys::Function,
@@ -1659,7 +1687,7 @@ impl WasmEngine {
         self.synthesize_into(
             &text,
             SynthesisVoice::imported(voice),
-            Some(&rows_bf16),
+            Some(&text_rows),
             options,
             |samples| {
                 let result =
@@ -1748,8 +1776,10 @@ impl WasmEngine {
             row_ids.len(),
         ));
         let table = match provided_rows {
-            Some(rows) => TextEmbeddingTable::from_provided_rows(&row_ids, rows)
-                .map_err(|error| js_error("provided text rows rejected", error))?,
+            Some(rows) => match self.provided_q8_groups {
+                Some(groups) => TextEmbeddingTable::from_provided_q8_rows(&row_ids, rows, groups),
+                None => TextEmbeddingTable::from_provided_rows(&row_ids, rows),
+            }.map_err(|error| js_error("provided text rows rejected", error))?,
             None => self
                 .talker
                 .gather_text_rows(&row_ids)

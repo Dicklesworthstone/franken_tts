@@ -1127,11 +1127,11 @@ struct ConvertArgs {
     #[arg(long, conflicts_with_all = ["codec", "embed_q8", "micro_q8"])]
     codec_only: bool,
 
-    /// EXPERIMENTAL: store the 622 MB cold text embedding as Q8 (per-row scales) instead of
+    /// EXPERIMENTAL: store the 622 MB cold text embedding as Q8 (group-64 scales) instead of
     /// bf16, roughly halving it. The loader already reads both forms; bf16 remains the default
     /// until the artifact-v2 gates pass (teacher-forced logit parity on the conformance corpus
-    /// plus the equivalence-bound listening protocol — frankentts-6ea1). Browser deployments
-    /// stay on bf16 artifacts for now: the playground's provided-rows path is bf16-only.
+    /// plus the equivalence-bound listening protocol — frankentts-6ea1). The browser can read
+    /// the selected Q8 rows and scales directly from a staged artifact.
     #[arg(long)]
     embed_q8: bool,
 

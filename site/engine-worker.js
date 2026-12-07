@@ -464,19 +464,49 @@ async function readColdLayout(root, asset) {
     if (!owner || owner.access_class !== "COLD_TEXT_EMBEDDING") {
       throw new Error("text embedding must belong to a cold section");
     }
-    if (tensor.dtype !== "bf16" || !Array.isArray(tensor.shape) || tensor.shape.length !== 2 ||
-        tensor.shape[0] !== TEXT_EMBEDDING_ROWS || tensor.shape[1] !== TEXT_EMBEDDING_WIDTH) {
-      throw new Error("cold text embedding must be bf16 [151936, 2048]");
+    if (!["bf16", "q8"].includes(tensor.dtype) || !Array.isArray(tensor.shape) ||
+        tensor.shape.length !== 2 || tensor.shape[0] !== TEXT_EMBEDDING_ROWS ||
+        tensor.shape[1] !== TEXT_EMBEDDING_WIDTH) {
+      throw new Error("cold text embedding must be bf16 or q8 [151936, 2048]");
     }
-    const rowBytes = TEXT_EMBEDDING_WIDTH * 2;
-    if (tensor.length !== TEXT_EMBEDDING_ROWS * rowBytes || tensor.offset % 2 !== 0) {
+    const q8 = tensor.dtype === "q8";
+    const itemBytes = q8 ? 1 : 2;
+    const rowBytes = TEXT_EMBEDDING_WIDTH * itemBytes;
+    if (tensor.length !== TEXT_EMBEDDING_ROWS * rowBytes || tensor.offset % itemBytes !== 0) {
       throw new Error("invalid cold text embedding byte length or alignment");
     }
     modelRange(tensor.offset, tensor.length, owner.length, "cold text embedding");
+    let scaleBase = 0;
+    let scaleRowBytes = 0;
+    if (q8) {
+      const matches = directory.tensors.filter((entry) => entry?.name === tensor.scales);
+      if (typeof tensor.scales !== "string" || matches.length !== 1) {
+        throw new Error("Q8 cold embedding must reference exactly one scale table");
+      }
+      const scale = matches[0];
+      if (scale.dtype !== "f32" || scale.section !== tensor.section ||
+          !Array.isArray(scale.shape) || !(scale.shape.length === 1 || scale.shape.length === 2) ||
+          scale.shape[0] !== TEXT_EMBEDDING_ROWS) {
+        throw new Error("invalid Q8 cold scale table");
+      }
+      const groups = scale.shape.length === 1 ? 1 : scale.shape[1];
+      if (!Number.isSafeInteger(groups) || groups < 1 || TEXT_EMBEDDING_WIDTH % groups !== 0) {
+        throw new Error("invalid Q8 cold scale groups");
+      }
+      scaleRowBytes = groups * 4;
+      modelRange(scale.offset, scale.length, owner.length, "Q8 cold scales");
+      if (scale.length !== TEXT_EMBEDDING_ROWS * scaleRowBytes || scale.offset % 4 !== 0 ||
+          (tensor.offset < scale.offset + scale.length && scale.offset < tensor.offset + tensor.length)) {
+        throw new Error("invalid Q8 cold scale byte range");
+      }
+      scaleBase = owner.offset + scale.offset;
+    }
     return {
       hotBytes,
       rowBase: owner.offset + tensor.offset,
       rowBytes,
+      scaleBase,
+      scaleRowBytes,
       rowCount: TEXT_EMBEDDING_ROWS,
       asset,
     };
@@ -485,7 +515,7 @@ async function readColdLayout(root, asset) {
   }
 }
 
-/// Read the tokenizer's ascending, distinct BF16 rows directly into one bounded buffer.
+/// Read distinct rows in ascending order. Q8 carries all selected values followed by all selected scales.
 async function readColdRows(root, layout, ids) {
   modelInteger(layout.rowBase, "cold row base");
   modelInteger(layout.rowBytes, "cold row stride");
@@ -495,7 +525,9 @@ async function readColdRows(root, layout, ids) {
     throw new Error("invalid cold row geometry");
   }
   modelInteger(ids.length, "requested cold row count");
-  const byteLength = ids.length * layout.rowBytes;
+  const scaleRowBytes = modelInteger(layout.scaleRowBytes ?? 0, "cold scale stride");
+  const valueBytes = ids.length * layout.rowBytes;
+  const byteLength = valueBytes + ids.length * scaleRowBytes;
   if (!Number.isSafeInteger(byteLength) || byteLength > COLD_ROW_BUFFER_LIMIT) {
     throw new Error("requested cold rows exceed the Wasm context buffer limit");
   }
@@ -511,10 +543,17 @@ async function readColdRows(root, layout, ids) {
   const file = await openModelFile(root, layout.asset);
   try {
     modelRange(layout.rowBase, layout.rowCount * layout.rowBytes, file.size, "cold embedding");
+    if (scaleRowBytes) {
+      modelRange(layout.scaleBase, layout.rowCount * scaleRowBytes, file.size, "cold embedding scales");
+    }
     const out = new Uint8Array(byteLength);
     for (let index = 0; index < ids.length; index += 1) {
       const at = layout.rowBase + ids[index] * layout.rowBytes;
       await file.readInto(at, out.subarray(index * layout.rowBytes, (index + 1) * layout.rowBytes));
+      if (scaleRowBytes) {
+        const start = valueBytes + index * scaleRowBytes;
+        await file.readInto(layout.scaleBase + ids[index] * scaleRowBytes, out.subarray(start, start + scaleRowBytes));
+      }
     }
     return out;
   } finally {
