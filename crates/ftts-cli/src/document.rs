@@ -29,24 +29,55 @@ struct Passage {
     voice: Option<String>,
 }
 
-type Preset = Option<&'static str>;
+/// Bind user-supplied paths on the command line; passage text can select only a
+/// built-in or an explicitly bound role. No document row performs a path lookup.
+#[derive(Clone, Debug)]
+pub(super) struct CastBinding {
+    name: String,
+    path: PathBuf,
+}
 
-struct DocumentChunk {
+impl std::str::FromStr for CastBinding {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (name, path) = value.split_once('=').ok_or("--cast expects ROLE=FILE")?;
+        if name.is_empty()
+            || name.len() > 64
+            || name == "default"
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err("cast roles accept 1–64 ASCII letters, digits, underscores or hyphens; 'default' is reserved".into());
+        }
+        if path.is_empty() {
+            return Err("--cast requires a voice file after '='".into());
+        }
+        Ok(Self {
+            name: name.into(),
+            path: path.into(),
+        })
+    }
+}
+
+struct DocumentChunk<'a> {
     range: Range<usize>,
-    preset: Preset,
+    voice: Option<&'a str>,
     language: SynthesisLanguage,
 }
 
-struct Document {
+struct Document<'a> {
+    bindings: BTreeMap<&'a str, &'a Path>,
     text: String,
-    chunks: Vec<DocumentChunk>,
+    chunks: Vec<DocumentChunk<'a>>,
     chunk_characters: usize,
     passages: usize,
     format: DocumentFormat,
     normalization: ftts_core::NormalizationTraceSummary,
 }
 
-impl Document {
+impl<'a> Document<'a> {
     #[cfg(test)]
     fn prepare(
         text: &str,
@@ -62,6 +93,7 @@ impl Document {
         )
     }
 
+    #[cfg(test)]
     fn from_input(
         input: &str,
         options: &NormalizationOptions,
@@ -69,6 +101,44 @@ impl Document {
         format: DocumentFormat,
         default_language: SynthesisLanguage,
     ) -> Result<Self, FttsError> {
+        Self::from_input_with_cast(
+            input,
+            options,
+            chunk_characters,
+            format,
+            default_language,
+            &[],
+        )
+    }
+
+    fn from_input_with_cast(
+        input: &str,
+        options: &NormalizationOptions,
+        chunk_characters: usize,
+        format: DocumentFormat,
+        default_language: SynthesisLanguage,
+        cast: &'a [CastBinding],
+    ) -> Result<Self, FttsError> {
+        if !cast.is_empty() && !matches!(format, DocumentFormat::Jsonl) {
+            return Err(FttsError::Usage("--cast requires --document=jsonl".into()));
+        }
+        if cast.len() > 16 {
+            return Err(FttsError::Usage(
+                "document narration accepts at most 16 cast bindings".into(),
+            ));
+        }
+        let mut bindings = BTreeMap::new();
+        for role in cast {
+            if bindings
+                .insert(role.name.as_str(), role.path.as_path())
+                .is_some()
+            {
+                return Err(FttsError::Usage(format!(
+                    "duplicate --cast role {:?}",
+                    role.name
+                )));
+            }
+        }
         if input.len() > MAX_DOCUMENT_BYTES {
             return Err(FttsError::BudgetTimeout(format!(
                 "document exceeds the {MAX_DOCUMENT_BYTES}-byte input limit"
@@ -77,6 +147,7 @@ impl Document {
         ftts_core::document::chunk_ranges("", chunk_characters)
             .map_err(|error| FttsError::Usage(error.to_string()))?;
         let mut document = Self {
+            bindings,
             text: String::new(),
             chunks: Vec::new(),
             chunk_characters,
@@ -114,13 +185,13 @@ impl Document {
                         .transpose()
                         .map_err(|error| FttsError::Input(format!("{location}: {error}")))?
                         .unwrap_or(default_language);
-                    let preset = row.voice.as_deref().map(|name| {
-                        PRESET_VOICES.iter().find(|(key, _, _)| *key == name)
-                            .map(|(key, _, _)| *key)
-                            .ok_or_else(|| FttsError::Input(format!("{location}: unknown passage voice {name:?}; choose a built-in preset from {}", preset_names())))
+                    let voice = row.voice.as_deref().map(|name| {
+                        document.bindings.get_key_value(name).map(|(key, _)| *key)
+                            .or_else(|| PRESET_VOICES.iter().find(|(key, _, _)| *key == name).map(|(key, _, _)| *key))
+                            .ok_or_else(|| FttsError::Input(format!("{location}: unknown passage voice {name:?}; bind it with --cast ROLE=FILE or choose a built-in preset from {}", preset_names())))
                     }).transpose()?;
                     document
-                        .add_passage(&row.text, language, preset, options)
+                        .add_passage(&row.text, language, voice, options)
                         .map_err(|error| error.with_detail(&location))?;
                 }
                 if document.passages == 0 {
@@ -135,7 +206,7 @@ impl Document {
         &mut self,
         input: &str,
         language: SynthesisLanguage,
-        preset: Preset,
+        voice: Option<&'a str>,
         options: &NormalizationOptions,
     ) -> Result<(), FttsError> {
         let normalized = ftts_model_qwen::tokenizer::normalize_text_bounded(
@@ -177,7 +248,7 @@ impl Document {
             self.chunks.push(DocumentChunk {
                 range: offset + range.start..offset + range.end,
                 language,
-                preset,
+                voice,
             });
         }
         if self.passages == 0 {
@@ -208,10 +279,10 @@ impl Document {
         Ok(true)
     }
 
-    fn voice_counts(&self) -> BTreeMap<Preset, usize> {
+    fn voice_counts(&self) -> BTreeMap<Option<&'a str>, usize> {
         let mut counts = BTreeMap::new();
         for chunk in &self.chunks {
-            *counts.entry(chunk.preset).or_default() += 1;
+            *counts.entry(chunk.voice).or_default() += 1;
         }
         counts
     }
@@ -220,12 +291,15 @@ impl Document {
         &self,
         bundle: &synth::ModelBundle,
         default: Option<&str>,
-    ) -> Result<BTreeMap<Preset, (PathBuf, synth::VoiceConditioning)>, FttsError> {
+    ) -> Result<BTreeMap<Option<&'a str>, (PathBuf, synth::VoiceConditioning)>, FttsError> {
         self.voice_counts()
             .into_keys()
             .map(|preset| {
                 let path = match preset {
-                    Some(name) => preset_voice_path(name)?,
+                    Some(name) => match self.bindings.get(name) {
+                        Some(&path) => path.to_owned(),
+                        None => preset_voice_path(name)?,
+                    },
                     None => match default.map(PathBuf::from).or_else(|| {
                         ["default.ftvoice", "default.spk"]
                             .iter()
@@ -335,7 +409,7 @@ pub(super) fn run(
     let mut seq = 0;
     emit_stage(run, emit, "document_prepare", "begin", &mut seq)?;
     let text = read_text(args, stdin)?;
-    let document = Document::from_input(
+    let document = Document::from_input_with_cast(
         &text,
         &normalization,
         args.chunk_characters
@@ -344,11 +418,17 @@ pub(super) fn run(
             }),
         args.document.expect("document mode selected by caller"),
         args.language,
+        &args.cast,
     )?;
     drop(text);
     let admission = document.preflight(&settings)?;
+    for name in document.voice_counts().keys().flatten() {
+        if let Some(path) = document.bindings.get(name) {
+            resolve_existing_file(path, &format!("--cast {name} source"))?;
+        }
+    }
     let model = resolve_model(args.model.as_deref(), environment)?;
-    let voice = if document.chunks.iter().any(|chunk| chunk.preset.is_none()) {
+    let voice = if document.chunks.iter().any(|chunk| chunk.voice.is_none()) {
         resolve_requested_voice(args.voice.as_deref(), environment)?
     } else {
         None
@@ -409,7 +489,7 @@ pub(super) fn run(
             .trace
             .as_deref()
             .map(|directory| {
-                let (path, conditioning) = &voices[&document.chunks[0].preset];
+                let (path, conditioning) = &voices[&document.chunks[0].voice];
                 let mut trace = provenance::GenerationTrace::prepare(
                     directory,
                     run.run_id(),
@@ -427,7 +507,7 @@ pub(super) fn run(
                         document
                             .chunks
                             .iter()
-                            .map(|chunk| chunk.preset.unwrap_or("default")),
+                            .map(|chunk| chunk.voice.unwrap_or("default")),
                     )?;
                 }
                 Ok::<_, FttsError>(trace)
@@ -713,7 +793,7 @@ fn validate_subtitle_path(path: &Path) -> Result<(), FttsError> {
 
 fn publish_subtitles(
     path: &Path,
-    document: &Document,
+    document: &Document<'_>,
     ends: &[u64],
     checkpoint: &dyn Fn() -> Result<(), FttsError>,
 ) -> Result<(), FttsError> {
@@ -728,7 +808,7 @@ fn publish_subtitles(
     })
 }
 
-fn render_subtitles(document: &Document, ends: &[u64]) -> String {
+fn render_subtitles(document: &Document<'_>, ends: &[u64]) -> String {
     use std::fmt::Write;
     fn timestamp(ms: u64) -> String {
         format!(
@@ -795,11 +875,11 @@ fn send(sender: &SyncSender<Message>, message: Message) -> Result<(), FttsError>
     })
 }
 
-fn stream_chunks(
-    document: &Document,
+fn stream_chunks<'a>(
+    document: &Document<'a>,
     cancel: &CancelState,
     mut synthesize: impl FnMut(
-        (&str, SynthesisLanguage, Preset),
+        (&str, SynthesisLanguage, Option<&'a str>),
         &mut dyn synth::PcmPacketSink,
         &dyn ftts_core::SynthesisObserver,
         &dyn Fn() -> bool,
@@ -834,7 +914,7 @@ fn stream_chunks(
                     }
                 };
                 let mut sink = ChannelSink(tx.clone());
-                let audio = synthesize((&document.text[chunk.range.clone()], chunk.language, chunk.preset), &mut sink, &observer, &interrupted)
+                let audio = synthesize((&document.text[chunk.range.clone()], chunk.language, chunk.voice), &mut sink, &observer, &interrupted)
                     .map_err(|error| error.with_detail(&format!("document chunk {} of {}", index + 1, document.chunks.len())))?;
                 checkpoint(cancel)?;
                 if !audio.stop_reason.is_clean_completion() {
@@ -961,7 +1041,7 @@ mod tests {
         value
     }
 
-    fn document() -> Document {
+    fn document() -> Document<'static> {
         Document::prepare("abcdef", &NormalizationOptions::default(), 2).unwrap()
     }
 
@@ -1454,7 +1534,7 @@ mod tests {
                 document
                     .chunks
                     .iter()
-                    .map(|chunk| chunk.preset.unwrap_or("default")),
+                    .map(|chunk| chunk.voice.unwrap_or("default")),
             )
             .unwrap();
         trace
@@ -1473,6 +1553,91 @@ mod tests {
         );
         assert_eq!(receipt["voice"]["voices"]["aria"]["route"], "xvector");
         assert!(receipt["assets"]["voice_source_sha256"].is_null());
+    }
+
+    #[test]
+    fn local_cast_roles_select_distinct_vectors_and_override_a_preset_explicitly() {
+        let root = super::super::tests::voice_writer_test_dir("bound-document-voices");
+        let bundle = synth::ModelBundle {
+            root: root.clone(),
+            main: root.join("unused"),
+            canonical_main: None,
+            codec: root.join("unused"),
+        };
+        let mut cast = Vec::new();
+        for (role, preset) in [("host", "matt"), ("aria", "leo")] {
+            let file = root.join(format!("{role}=local.spk"));
+            let bytes = PRESET_VOICES.iter().find(|v| v.0 == preset).unwrap().2;
+            fs::write(&file, bytes).unwrap();
+            cast.push(
+                format!("{role}={}", file.display())
+                    .parse::<CastBinding>()
+                    .unwrap(),
+            );
+        }
+        let script = r#"{"text":"Hello","voice":"host"}
+{"text":"Bonjour","language":"fr","voice":"aria"}
+{"text":"Again","voice":"host"}"#;
+        let doc = Document::from_input_with_cast(
+            script,
+            &NormalizationOptions::default(),
+            32,
+            DocumentFormat::Jsonl,
+            SynthesisLanguage::English,
+            &cast,
+        )
+        .unwrap();
+        let voices = doc
+            .load_voices(&bundle, Some("unused-default.ftvoice"))
+            .unwrap();
+        assert_eq!(voices.len(), 2);
+        for (name, role) in [("host", &cast[0]), ("aria", &cast[1])] {
+            assert_eq!(voices[&Some(name)].0, role.path);
+            assert_eq!(
+                voices[&Some(name)].1.embedding(),
+                synth::read_speaker_vector(&role.path).unwrap()
+            );
+        }
+        assert_eq!(
+            doc.description()["voice_chunk_counts"],
+            json!({"host": 2, "aria": 1})
+        );
+        assert!(
+            Document::from_input(
+                script,
+                &NormalizationOptions::default(),
+                32,
+                DocumentFormat::Jsonl,
+                SynthesisLanguage::English
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn custom_voice_bindings_reject_ambiguous_and_unbounded_roles() {
+        for invalid in ["default=a", "=a", "host=", "path/role=a", "host"] {
+            assert!(invalid.parse::<CastBinding>().is_err(), "{invalid}");
+        }
+        let role: CastBinding = "host=local.ftvoice".parse().unwrap();
+        let validate = |format, bindings: &[CastBinding]| {
+            Document::from_input_with_cast(
+                "hello",
+                &NormalizationOptions::default(),
+                32,
+                format,
+                SynthesisLanguage::English,
+                bindings,
+            )
+            .err()
+            .unwrap()
+            .to_string()
+        };
+        assert!(validate(DocumentFormat::Text, std::slice::from_ref(&role)).contains("jsonl"));
+        assert!(
+            validate(DocumentFormat::Jsonl, &[role.clone(), role.clone()]).contains("duplicate")
+        );
+        assert!(validate(DocumentFormat::Jsonl, &vec![role; 17]).contains("16"));
     }
 
     #[test]

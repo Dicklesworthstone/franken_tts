@@ -523,9 +523,14 @@ struct PrepareTelephonyArgs {
 #[derive(Debug, clap::Args)]
 struct SayArgs {
     /// Narrate a document as bounded independent utterances through one loaded model.
-    /// Use --document=jsonl for ordered passages with optional target languages.
+    /// Use --document=jsonl for ordered passages with optional target languages and voices.
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "text")]
     document: Option<document::DocumentFormat>,
+
+    /// Bind a JSONL passage voice to a local voice pack, speaker vector, or reference recording.
+    /// Repeat for each role, e.g. --cast host=host.ftvoice --cast guest=guest.ftvoice.
+    #[arg(long, value_name = "ROLE=FILE", requires = "document")]
+    cast: Vec<document::CastBinding>,
 
     /// Write a SubRip subtitle file with the spoken text and actual audio times of document chunks.
     #[arg(long, requires = "document", value_name = "FILE.srt")]
@@ -617,9 +622,14 @@ struct SayArgs {
 #[derive(Debug, clap::Args)]
 struct MakeVideoArgs {
     /// Synthesize a long document as bounded passages through one loaded model.
-    /// Use --document=jsonl to set the spoken language for each passage.
+    /// Use --document=jsonl to set the language and voice for each passage.
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "text", conflicts_with = "audio")]
     document: Option<document::DocumentFormat>,
+
+    /// Bind a JSONL passage voice to a local voice pack, speaker vector, or reference recording.
+    /// Repeat for each role, e.g. --cast host=host.ftvoice --cast guest=guest.ftvoice.
+    #[arg(long, value_name = "ROLE=FILE", requires = "document")]
+    cast: Vec<document::CastBinding>,
 
     /// Write a SubRip subtitle file with the spoken text and actual audio times of document chunks.
     #[arg(long, requires = "document", value_name = "FILE.srt")]
@@ -2750,6 +2760,7 @@ fn run_make_video(
     if let Some(staging_path) = &staging {
         let say_args = SayArgs {
             document: args.document,
+            cast: args.cast.clone(),
             subtitles: args.subtitles.clone(),
             chunk_characters: args.chunk_characters,
             language: args.language,
@@ -5901,6 +5912,7 @@ fn run_voices(
     }
     let say = SayArgs {
         document: None,
+        cast: Vec::new(),
         subtitles: None,
         chunk_characters: None,
         language: SynthesisLanguage::English,
@@ -7392,7 +7404,7 @@ mod tests {
     // updating this snapshot. The snapshot exists to make CLI-surface changes deliberate rather
     // than accidental, so it is re-baselined only alongside a real, intended command — never
     // widened to stop failing.
-    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,batch,prepare-telephony,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=document,subtitles,chunk-chars,language,pronounce,text-locale,file,model,voice,output,stream,format,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
+    const CLAP_SURFACE_SNAPSHOT: &str = "commands=say,batch,prepare-telephony,make-video,enroll,voice,voices,card,convert,pack,pull,talk,robot,doctor,resident-daemon\nrobot=schema,health,backends,selftest\nsay=document,cast,subtitles,chunk-chars,language,pronounce,text-locale,file,model,voice,output,stream,format,check,robot,no-resident\npull=model,force\nglobal=profile,packet-frames,math-mode,voice-pack,normalize,trace,seed\n";
 
     #[test]
     fn clap_surface_matches_snapshot() {
@@ -7445,6 +7457,7 @@ mod tests {
         let from_argument = read_text(
             &SayArgs {
                 document: None,
+                cast: Vec::new(),
                 subtitles: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
@@ -7468,6 +7481,7 @@ mod tests {
         let from_file = read_text(
             &SayArgs {
                 document: None,
+                cast: Vec::new(),
                 subtitles: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
@@ -7491,6 +7505,7 @@ mod tests {
         let from_stdin = read_text(
             &SayArgs {
                 document: None,
+                cast: Vec::new(),
                 subtitles: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
@@ -8454,6 +8469,7 @@ mod tests {
         };
         let args = SayArgs {
             document: None,
+            cast: Vec::new(),
             subtitles: None,
             chunk_characters: None,
             language: SynthesisLanguage::English,

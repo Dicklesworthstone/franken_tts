@@ -702,6 +702,21 @@ ftts say --document=jsonl --file greeting.jsonl --voice aria -o greeting.wav --s
 ftts make-video --document=jsonl --file greeting.jsonl --voice aria -o greeting.mp4
 ```
 
+For a native production with multiple enrolled speakers, bind your script's role names
+to local voice files on the command line. Each role can use a QUICK or QUALITY pack,
+a speaker vector, or reference audio. A QUALITY role keeps its own transcript and codec
+conditioning. The paths are resolved from the working directory. The script contains
+only role names and can be read with a different cast on another machine.
+
+```bash
+ftts say --document=jsonl --file interview.jsonl \
+  --cast host=voices/host.ftvoice --cast guest=voices/guest.ftvoice -o interview.wav
+```
+
+Use `"voice":"host"` and `"voice":"guest"` in those passages. An explicit binding can
+also replace a built-in name for the run. The playground accepts the built-in names
+in JSONL and uses its selected voice for passages that omit `voice`.
+
 The commands narrate the passages in order into one recording. Each passage starts
 a new utterance. Long passages are split after pronunciation rules are applied, and
 every resulting chunk keeps that passage's voice and target language. `--check` on `say`
