@@ -521,10 +521,9 @@ struct PrepareTelephonyArgs {
 #[derive(Debug, clap::Args)]
 struct SayArgs {
     /// Narrate a document as bounded independent utterances through one loaded model.
-    /// Paragraph/sentence boundaries are preferred. Voice and language are reused;
-    /// prosody and generation state restart at each chunk. Runs in this process.
-    #[arg(long)]
-    document: bool,
+    /// Use --document=jsonl for ordered passages with optional target languages.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "text")]
+    document: Option<document::DocumentFormat>,
 
     /// Maximum Unicode characters per document chunk (default 500).
     /// Smaller chunks reduce per-utterance memory and generation time.
@@ -612,8 +611,9 @@ struct SayArgs {
 #[derive(Debug, clap::Args)]
 struct MakeVideoArgs {
     /// Synthesize a long document as bounded passages through one loaded model.
-    #[arg(long, conflicts_with = "audio")]
-    document: bool,
+    /// Use --document=jsonl to set the spoken language for each passage.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "text", conflicts_with = "audio")]
+    document: Option<document::DocumentFormat>,
 
     /// Maximum Unicode characters in each document passage (default 500).
     #[arg(long = "chunk-chars", value_name = "COUNT", requires = "document", value_parser = clap::value_parser!(u32).range(32..=4000))]
@@ -2883,7 +2883,7 @@ fn run_say_events(
     output: SayEventOutput<'_>,
     emit: &mut dyn FnMut(&Value) -> Result<(), FttsError>,
 ) -> Result<(), FttsError> {
-    if args.document {
+    if args.document.is_some() {
         return document::run(cli, args, environment, stdin, run, output, emit);
     }
     let settings = EffectiveSettings::resolve(cli, environment)?;
@@ -4207,7 +4207,7 @@ impl AudioOutput {
 }
 
 fn read_text(args: &SayArgs, stdin: &mut dyn Read) -> Result<String, FttsError> {
-    let limit = if args.document {
+    let limit = if args.document.is_some() {
         document::MAX_DOCUMENT_BYTES
     } else {
         SCAFFOLD_ADMISSION_TEXT_LIMIT_BYTES
@@ -5788,7 +5788,7 @@ fn run_voices(
         )));
     }
     let say = SayArgs {
-        document: false,
+        document: None,
         chunk_characters: None,
         language: SynthesisLanguage::English,
         pronounce: Vec::new(),
@@ -6693,6 +6693,23 @@ mod tests {
     }
 
     #[test]
+    fn multilingual_document_preflight_uses_passage_languages_without_loading_weights() {
+        let cli = Cli::parse_from(["ftts", "say", "--document=jsonl", "--file", "-", "--language", "pt",
+            "--model", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"), "--check"]);
+        let mut events = Vec::new();
+        dispatch(cli, &Environment::default(),
+            &mut Cursor::new(b"{\"text\":\"Bonjour.\",\"language\":\"fr\"}\n{\"text\":\"Ola.\"}"),
+            &mut events, &mut Vec::new(), IoCapabilities::default()).unwrap();
+        let receipt = serde_json::Deserializer::from_slice(&events).into_iter::<Value>()
+            .map(Result::unwrap).find(|v| v["event"] == "check_complete").unwrap();
+        assert_eq!(receipt["admission"]["document"]["language_chunk_counts"],
+            json!({"french": 1, "portuguese": 1}));
+        let cli = Cli::parse_from(["ftts", "make-video", "--document=jsonl", "--file", "-", "-o", "out.y4m"]);
+        assert!(matches!(cli.command, Command::MakeVideo(MakeVideoArgs {
+            document: Some(document::DocumentFormat::Jsonl), .. })));
+    }
+
+    #[test]
     fn language_flags_preserve_default_and_reach_synthesis_and_enrollment_inputs() {
         let cli = Cli::parse_from(["ftts", "say", "Hello."]);
         let Command::Say(args) = cli.command else {
@@ -7252,7 +7269,7 @@ mod tests {
         let expected = fs::read_to_string(&root).expect("checked-in README");
         let from_argument = read_text(
             &SayArgs {
-                document: false,
+                document: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
@@ -7274,7 +7291,7 @@ mod tests {
         .expect("argument text");
         let from_file = read_text(
             &SayArgs {
-                document: false,
+                document: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
@@ -7296,7 +7313,7 @@ mod tests {
         .expect("file text");
         let from_stdin = read_text(
             &SayArgs {
-                document: false,
+                document: None,
                 chunk_characters: None,
                 language: SynthesisLanguage::English,
                 pronounce: Vec::new(),
@@ -8258,7 +8275,7 @@ mod tests {
             }),
         };
         let args = SayArgs {
-            document: false,
+            document: None,
             chunk_characters: None,
             language: SynthesisLanguage::English,
             pronounce: Vec::new(),

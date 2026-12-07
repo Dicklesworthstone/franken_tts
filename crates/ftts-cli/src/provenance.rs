@@ -115,6 +115,12 @@ impl GenerationTrace {
         sample_rate_hz: u32,
     ) -> Result<(), FttsError> {
         self.receipt["effective"] = effective(audio);
+        // A document summary begins with the first chunk. In a multilingual
+        // recording that chunk's prompt language cannot describe the entire output.
+        if self.receipt["document"]["language_chunk_counts"]
+            .as_object().is_some_and(|languages| languages.len() > 1) {
+            self.receipt["effective"]["language"] = Value::Null;
+        }
         self.receipt["state"] = json!(if audio.stop_reason.is_clean_completion() {
             "completed"
         } else {

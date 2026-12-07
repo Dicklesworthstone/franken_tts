@@ -640,6 +640,28 @@ ftts say --document --file chapter.txt --chunk-chars 400 --check
 cat chapter.txt | ftts say --document - --stream raw > chapter.pcm 2> chapter-events.ndjson
 ```
 
+For a multilingual recording, use `--document=jsonl`. Each nonblank line is one passage
+with a required `text` string and an optional `language`. Language names and ISO aliases
+are the same as `--language`. An omitted language inherits the command's target language.
+For example, save these lines as `greeting.jsonl`:
+
+```jsonl
+{"text":"Welcome aboard.","language":"en"}
+{"text":"Bienvenue à bord.","language":"fr"}
+{"text":"ご乗車ありがとうございます。","language":"ja"}
+```
+
+```bash
+ftts say --document=jsonl --file greeting.jsonl --voice aria -o greeting.wav
+ftts make-video --document=jsonl --file greeting.jsonl --voice aria -o greeting.mp4
+```
+
+The commands narrate the passages in order into one recording. Each passage starts
+a new utterance. Long passages are split after pronunciation rules are applied, and
+every resulting chunk keeps that passage's target language. `--check` on `say` reports
+the number of chunks per language before synthesis. The whole script is validated
+before the output is opened.
+
 The default chunk limit is 500 Unicode characters; `--chunk-chars` accepts 32–4,000.
 Splitting prefers paragraph and sentence boundaries, then whitespace, with a hard character
 boundary when needed. Each chunk receives its own token and memory admission check, uses

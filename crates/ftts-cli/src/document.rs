@@ -14,28 +14,105 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DOCUMENT_CHUNKS: usize = 16_384;
 const QUEUED_PACKETS: usize = 8;
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub(super) enum DocumentFormat {
+    Text,
+    Jsonl,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Passage {
+    text: String,
+    language: Option<String>,
+}
+
+struct DocumentChunk {
+    range: Range<usize>,
+    language: SynthesisLanguage,
+}
+
 struct Document {
     text: String,
-    chunks: Vec<Range<usize>>,
+    chunks: Vec<DocumentChunk>,
     chunk_characters: usize,
+    passages: usize,
+    format: DocumentFormat,
     normalization: ftts_core::NormalizationTraceSummary,
 }
 
 impl Document {
+    #[cfg(test)]
     fn prepare(
         text: &str,
         normalization: &NormalizationOptions,
         chunk_characters: usize,
     ) -> Result<Self, FttsError> {
-        if text.len() > MAX_DOCUMENT_BYTES {
+        Self::from_input(text, normalization, chunk_characters, DocumentFormat::Text, SynthesisLanguage::English)
+    }
+
+    fn from_input(
+        input: &str,
+        options: &NormalizationOptions,
+        chunk_characters: usize,
+        format: DocumentFormat,
+        default_language: SynthesisLanguage,
+    ) -> Result<Self, FttsError> {
+        if input.len() > MAX_DOCUMENT_BYTES {
             return Err(FttsError::BudgetTimeout(format!(
                 "document exceeds the {MAX_DOCUMENT_BYTES}-byte input limit"
             )));
         }
+        ftts_core::document::chunk_ranges("", chunk_characters)
+            .map_err(|error| FttsError::Usage(error.to_string()))?;
+        let mut document = Self {
+            text: String::new(),
+            chunks: Vec::new(),
+            chunk_characters,
+            passages: 0,
+            format,
+            normalization: ftts_core::NormalizationTraceSummary {
+                mode: options.mode,
+                unicode_version: ftts_model_qwen::tokenizer::unicode_version().to_owned(),
+                rules: Vec::new(),
+                change_count: 0,
+            },
+        };
+        match format {
+            DocumentFormat::Text => document.add_passage(input, default_language, options)?,
+            DocumentFormat::Jsonl => {
+                for (index, line) in input.lines().enumerate() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let location = format!("document line {}", index + 1);
+                    let row: Passage = serde_json::from_str(line)
+                        .map_err(|error| FttsError::Input(format!("{location}: {error}")))?;
+                    if row.text.contains('\0') {
+                        return Err(FttsError::Input(format!("{location}: text contains NUL")));
+                    }
+                    let language = row.language.as_deref().map(str::parse::<SynthesisLanguage>)
+                        .transpose().map_err(|error| FttsError::Input(format!("{location}: {error}")))?
+                        .unwrap_or(default_language);
+                    document.add_passage(&row.text, language, options)
+                        .map_err(|error| error.with_detail(&location))?;
+                }
+                if document.passages == 0 {
+                    return Err(FttsError::Input("document contains no passages".into()));
+                }
+            }
+        }
+        Ok(document)
+    }
+
+    fn add_passage(
+        &mut self,
+        input: &str,
+        language: SynthesisLanguage,
+        options: &NormalizationOptions,
+    ) -> Result<(), FttsError> {
         let normalized = ftts_model_qwen::tokenizer::normalize_text_bounded(
-            text,
-            normalization,
-            MAX_DOCUMENT_BYTES,
+            input, options, MAX_DOCUMENT_BYTES - self.text.len(),
         )
         .map_err(|error| match error {
             ftts_model_qwen::tokenizer::TokenizerError::NormalizedTextTooLarge { .. } => {
@@ -43,39 +120,43 @@ impl Document {
             }
             _ => FttsError::Input(format!("cannot normalize document: {error}")),
         })?;
-        let normalization = normalized.trace.summary();
         let text = normalized.text;
-        // Refuse a provably excessive chunk count before allocating the range vector.
-        ftts_core::document::chunk_ranges("", chunk_characters)
-            .map_err(|error| FttsError::Usage(error.to_string()))?;
-        if text.chars().count() > MAX_DOCUMENT_CHUNKS * chunk_characters {
-            return Err(FttsError::BudgetTimeout(format!(
-                "document exceeds the {MAX_DOCUMENT_CHUNKS}-chunk limit at --chunk-chars {chunk_characters}; increase the chunk size or split the input"
-            )));
+        if text.trim().is_empty() {
+            return Err(FttsError::Input("document passage has no non-whitespace text after normalization".into()));
         }
-        let chunks: Vec<_> = ftts_core::document::chunk_ranges(&text, chunk_characters)
-            .map_err(|error| FttsError::Usage(error.to_string()))?
-            .into_iter()
-            .filter(|range| !text[range.clone()].trim().is_empty())
-            .take(MAX_DOCUMENT_CHUNKS + 1)
-            .collect();
-        if chunks.is_empty() {
-            return Err(FttsError::Input(
-                "document has no non-whitespace text after normalization".into(),
-            ));
+        let remaining = MAX_DOCUMENT_CHUNKS - self.chunks.len();
+        let too_many_chunks = || FttsError::BudgetTimeout(format!(
+            "document exceeds the {MAX_DOCUMENT_CHUNKS}-chunk limit; increase --chunk-chars or split the input"
+        ));
+        if text.chars().count() > remaining * self.chunk_characters {
+            return Err(too_many_chunks());
         }
-        if chunks.len() > MAX_DOCUMENT_CHUNKS {
-            return Err(FttsError::BudgetTimeout(format!(
-                "document needs {} chunks, above the {MAX_DOCUMENT_CHUNKS} limit; increase --chunk-chars or split the document",
-                chunks.len()
-            )));
+        let offset = self.text.len();
+        for range in ftts_core::document::chunk_ranges(&text, self.chunk_characters)
+            .map_err(|error| FttsError::Usage(error.to_string()))? {
+            if text[range.clone()].trim().is_empty() {
+                continue;
+            }
+            if self.chunks.len() == MAX_DOCUMENT_CHUNKS {
+                return Err(too_many_chunks());
+            }
+            self.chunks.push(DocumentChunk {
+                range: offset + range.start..offset + range.end,
+                language,
+            });
         }
-        Ok(Self {
-            text,
-            chunks,
-            chunk_characters,
-            normalization,
-        })
+        if self.passages == 0 {
+            self.text = text;
+        } else {
+            self.text.push_str(&text);
+        }
+        self.passages += 1;
+        let summary = normalized.trace.summary();
+        self.normalization.change_count += summary.change_count;
+        self.normalization.rules.extend(summary.rules);
+        self.normalization.rules.sort_unstable();
+        self.normalization.rules.dedup();
+        Ok(())
     }
 
     /// The resident protocol prepares supplied text. Plain verbatim preparation
@@ -83,8 +164,8 @@ impl Document {
     /// Literal pronunciation replacements can deliberately contain decomposed Unicode.
     fn resident_preserves_text(&self) -> Result<bool, FttsError> {
         let options = NormalizationOptions::default();
-        for range in &self.chunks {
-            let chunk = &self.text[range.clone()];
+        for part in &self.chunks {
+            let chunk = &self.text[part.range.clone()];
             if preview_normalized_text(chunk, &options)? != chunk {
                 return Ok(false);
             }
@@ -93,7 +174,14 @@ impl Document {
     }
 
     fn description(&self) -> Value {
+        let mut languages = std::collections::BTreeMap::new();
+        for chunk in &self.chunks {
+            *languages.entry(chunk.language.as_str()).or_insert(0usize) += 1;
+        }
         json!({
+            "format": match self.format { DocumentFormat::Text => "text", DocumentFormat::Jsonl => "jsonl" },
+            "passages": self.passages,
+            "language_chunk_counts": languages,
             "chunks": self.chunks.len(),
             "chunk_characters": self.chunk_characters,
             "text_bytes": self.text.len(),
@@ -108,8 +196,8 @@ impl Document {
         let mut largest_peak = 0;
         let mut largest_frames = 0;
         // Keep only maxima, never a document-sized array of admission receipts.
-        for (index, range) in self.chunks.iter().enumerate() {
-            let plan = admission_plan(&self.text[range.clone()], settings)
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            let plan = admission_plan(&self.text[chunk.range.clone()], settings)
                 .map_err(|error| error.with_detail(&format!("document chunk {}", index + 1)))?;
             largest_peak = largest_peak.max(plan["predicted_peak_bytes"].as_u64().unwrap_or(0));
             largest_frames = largest_frames.max(plan["predicted_max_frames"].as_u64().unwrap_or(0));
@@ -166,13 +254,15 @@ pub(super) fn run(
     let mut seq = 0;
     emit_stage(run, emit, "document_prepare", "begin", &mut seq)?;
     let text = read_text(args, stdin)?;
-    let document = Document::prepare(
+    let document = Document::from_input(
         &text,
         &normalization,
         args.chunk_characters
             .map_or(ftts_core::document::DEFAULT_CHUNK_CHARACTERS, |count| {
                 count as usize
             }),
+        args.document.expect("document mode selected by caller"),
+        args.language,
     )?;
     drop(text);
     let admission = document.preflight(&settings)?;
@@ -288,11 +378,11 @@ pub(super) fn run(
         let summary = stream_chunks(
             &document,
             output.cancel,
-            |text, sink, observer, interrupted| {
+            |(text, language), sink, observer, interrupted| {
                 // Lexicon expansion already ran on the complete document. Literal spoken
                 // replacements must bypass even NFC at this already-normalized boundary.
                 let request = SynthesisRequest::new(text)
-                    .with_language(args.language)
+                    .with_language(language)
                     .with_normalization_options(NormalizationOptions {
                         mode: settings.normalize.into(),
                         ..NormalizationOptions::default()
@@ -518,7 +608,7 @@ fn stream_chunks(
     document: &Document,
     cancel: &CancelState,
     mut synthesize: impl FnMut(
-        &str,
+        (&str, SynthesisLanguage),
         &mut dyn synth::PcmPacketSink,
         &dyn ftts_core::SynthesisObserver,
         &dyn Fn() -> bool,
@@ -533,7 +623,7 @@ fn stream_chunks(
         let producer = scope.spawn(move || {
             let interrupted = || cancel.was_tripped() || stopped.load(Ordering::Acquire);
             let mut summary: Option<synth::SynthesizedAudio> = None;
-            for (index, range) in document.chunks.iter().enumerate() {
+            for (index, chunk) in document.chunks.iter().enumerate() {
                 checkpoint(cancel)?;
                 let (accepted, acknowledgement) = mpsc::sync_channel(1);
                 send(&tx, Message::Begin(index, accepted))?;
@@ -553,7 +643,7 @@ fn stream_chunks(
                     }
                 };
                 let mut sink = ChannelSink(tx.clone());
-                let audio = synthesize(&document.text[range.clone()], &mut sink, &observer, &interrupted)
+                let audio = synthesize((&document.text[chunk.range.clone()], chunk.language), &mut sink, &observer, &interrupted)
                     .map_err(|error| error.with_detail(&format!("document chunk {} of {}", index + 1, document.chunks.len())))?;
                 checkpoint(cancel)?;
                 if !audio.stop_reason.is_clean_completion() {
@@ -696,7 +786,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |text, sink, observer, _| {
+                |(text, _), sink, observer, _| {
                     assert!(
                         !sink.retain_pcm(),
                         "the complete document must never be retained"
@@ -823,7 +913,7 @@ mod tests {
                 let result = stream_chunks(
                     &document,
                     &cancel,
-                    |text, sink, _, _| {
+                    |(text, _), sink, _, _| {
                         inputs.push(text.to_owned());
                         sink.deliver(&[0.25; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                         if inputs.len() == 2 && !truncated {
@@ -933,7 +1023,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |text, sink, _, _| {
+                |(text, _), sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
@@ -978,7 +1068,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |text, sink, _, _| {
+                |(text, _), sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
@@ -1020,7 +1110,7 @@ mod tests {
             let result = stream_chunks(
                 &document,
                 &cancel,
-                |text, sink, _, _| {
+                |(text, _), sink, _, _| {
                     inputs.push(text.to_owned());
                     sink.deliver(&[0.5; ftts_core::audio::SAMPLES_PER_FRAME], 1)?;
                     Ok(fake_audio(1, text.len(), StopReason::EndOfSpeech))
@@ -1061,6 +1151,68 @@ mod tests {
     }
 
     #[test]
+    fn jsonl_speaks_chunked_passages_in_order_with_their_target_languages() {
+        let script = r#"{"text":"abcdef","language":"FR"}
+
+{"text":"世界","language":"ja"}
+{"text":"hi"}"#;
+        let document = Document::from_input(script, &NormalizationOptions::default(), 3,
+            DocumentFormat::Jsonl, SynthesisLanguage::German).unwrap();
+        let mut spoken = Vec::new();
+        let summary = stream_chunks(&document, &CancelState::new(),
+            |(text, language), _, _, _| {
+                spoken.push((text.to_owned(), language));
+                Ok(fake_audio(1, 1, StopReason::EndOfSpeech))
+            },
+            |message| {
+                if let Message::Begin(_, ack) | Message::End(_, ack) = message {
+                    ack.send(()).unwrap();
+                }
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(summary.frames, 4);
+        assert_eq!(spoken, [
+            ("abc".into(), SynthesisLanguage::French),
+            ("def".into(), SynthesisLanguage::French),
+            ("世界".into(), SynthesisLanguage::Japanese),
+            ("hi".into(), SynthesisLanguage::German),
+        ]);
+        assert_eq!(document.description()["language_chunk_counts"],
+            json!({"french": 2, "japanese": 1, "german": 1}));
+    }
+
+    #[test]
+    fn jsonl_normalizes_within_passages_before_splitting_and_checks_combined_size() {
+        let options = pronunciation(&[("X Y", "spoken"), ("spoken", "WRONG")]);
+        let document = Document::from_input(
+            "{\"text\":\"X Y\"}\n{\"text\":\"X\"}\n{\"text\":\"Y\"}",
+            &options, 3, DocumentFormat::Jsonl, SynthesisLanguage::English).unwrap();
+        assert_eq!(document.text, "spokenXY");
+        assert_eq!(document.normalization.change_count, 1);
+        let options = pronunciation(&[("X", &"a".repeat(MAX_DOCUMENT_BYTES / 2 + 1))]);
+        let error = Document::from_input("{\"text\":\"X\"}\n{\"text\":\"X\"}",
+            &options, 4_000, DocumentFormat::Jsonl, SynthesisLanguage::English).err().unwrap();
+        assert!(matches!(error, FttsError::BudgetTimeout(_)));
+        assert!(error.to_string().contains("line 2"));
+    }
+
+    #[test]
+    fn jsonl_rejects_invalid_rows_before_synthesis() {
+        for invalid in [
+            r#"{"text":"hello","language":"xx"}"#, r#"{"text":" "}"#, r#"{"language":"fr"}"#,
+            r#"{"text":"ok","lang":"fr"}"#, r#"{"text":42}"#, r#"{"text":"a","text":"b"}"#,
+            r#"{"text":"\u0000"}"#, "[1]", "broken",
+        ] {
+            let script = format!("{{\"text\":\"valid\"}}\n\n{invalid}");
+            let error = Document::from_input(&script, &NormalizationOptions::default(), 32,
+                DocumentFormat::Jsonl, SynthesisLanguage::Auto).err().unwrap();
+            assert!(matches!(error, FttsError::Input(_)), "{invalid}");
+            assert!(error.to_string().contains("line 3"), "{invalid}: {error}");
+        }
+    }
+
+    #[test]
     fn whole_document_normalization_keeps_cross_boundary_pronunciations_non_cascading() {
         let options = pronunciation(&[("X Y", "spoken"), ("spoken", "WRONG")]);
         let document = Document::prepare("A X Y B", &options, 4).unwrap();
@@ -1069,14 +1221,14 @@ mod tests {
         let reconstructed: String = document
             .chunks
             .iter()
-            .map(|range| &document.text[range.clone()])
+            .map(|chunk| &document.text[chunk.range.clone()])
             .collect();
         assert_eq!(reconstructed, "A spoken B");
         assert!(
             document
                 .chunks
                 .iter()
-                .all(|range| document.text[range.clone()].chars().count() <= 4)
+                .all(|chunk| document.text[chunk.range.clone()].chars().count() <= 4)
         );
     }
 
@@ -1096,7 +1248,7 @@ mod tests {
         let reconstructed: String = document
             .chunks
             .iter()
-            .map(|range| &document.text[range.clone()])
+            .map(|chunk| &document.text[chunk.range.clone()])
             .collect();
         assert_eq!(reconstructed.as_bytes(), literal.as_bytes());
         assert_ne!(reconstructed, "Café");

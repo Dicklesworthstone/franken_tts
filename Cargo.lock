@@ -779,6 +779,7 @@ dependencies = [
  "png",
  "rustfft",
  "rustix",
+ "serde",
  "serde_json",
  "symphonia",
  "zune-jpeg",
