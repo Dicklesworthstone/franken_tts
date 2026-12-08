@@ -2929,8 +2929,13 @@ fn render_video_rgb(
 #[allow(unsafe_code)]
 unsafe fn write_bgra_pixels(rgb: &[u8], out: *mut u8, stride: usize) {
     assert_eq!(rgb.len(), ftts_video::WIDTH * ftts_video::HEIGHT * 3);
-    for (row, source) in rgb.chunks_exact(ftts_video::WIDTH * 3).enumerate() {
-        for (column, pixel) in source.chunks_exact(3).enumerate() {
+    for (row, source) in rgb
+        .as_chunks::<{ ftts_video::WIDTH * 3 }>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        for (column, pixel) in source.as_chunks::<3>().0.iter().enumerate() {
             let offset = row * stride + column * 4;
             // SAFETY: the checked stride bounds this four-byte pixel within the
             // caller allocation. [u8; 4] has byte alignment and write reads no old data.

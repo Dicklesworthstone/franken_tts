@@ -1569,7 +1569,7 @@ mod tests {
                     r#"{"text":"Hello."}"#
                 };
                 let cancellation = std::sync::Arc::new(CancelState::new());
-                let error = run(
+                let result = run(
                     &cli,
                     args,
                     &Environment::default(),
@@ -1581,16 +1581,16 @@ mod tests {
                         human_progress: false,
                     },
                     &mut |_| Ok(()),
-                )
-                .unwrap_err();
-                assert!(
-                    matches!(&error, FttsError::Input(message) if message.contains("missing.ftvoice")),
-                    "{error}"
                 );
                 assert_eq!(
                     fs::read(&destination).unwrap(),
                     sentinel,
                     "invalid voice must not replace {extension} output (cast={cast})"
+                );
+                let error = result.expect_err("missing document voice must be refused");
+                assert!(
+                    matches!(&error, FttsError::ModelNotFound(message) if message.contains(missing.to_str().unwrap())),
+                    "{error}"
                 );
             }
         }
@@ -1619,16 +1619,14 @@ mod tests {
 
         let source_error = document
             .load_voices(&bundle, Some(&path), &environment, &cancel)
-            .err()
-            .expect("the missing voice must fail without loading a model");
+            .expect_err("the missing voice must fail without loading a model");
         assert!(!matches!(source_error, FttsError::Cancelled(_)));
         assert!(!cancel.was_tripped());
 
         cancel.token.cancel();
         let cancelled = document
             .load_voices(&bundle, Some(&path), &environment, &cancel)
-            .err()
-            .expect("pre-cancelled narration must not resolve the voice");
+            .expect_err("pre-cancelled narration must not resolve the voice");
         assert!(matches!(cancelled, FttsError::Cancelled(_)));
         assert!(
             cancel.was_tripped(),

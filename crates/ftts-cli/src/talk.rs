@@ -18,6 +18,8 @@
 //!   utterance) and is the only producer of lifecycle decisions. Ops touching the
 //!   active utterance travel through the engine's bounded text feed / the cancel
 //!   token; a `say` starting a new utterance becomes a job for the synthesis thread.
+//! - **voice preparation**: one scoped worker resolves voices with a per-open cancel
+//!   token; only the router installs a matching, still-pending context generation.
 //! - **synthesis thread**: runs each utterance over a private warm [`LoadedModel`]
 //!   by default. With `--resident`, it forwards the same continuation feed and
 //!   packet sink to the daemon's shared model owner; this process loads only the
@@ -28,6 +30,9 @@
 //!
 //! Text-feed backpressure never parks the control router: a full feed refuses the
 //! chunk without changing its tail or token accounting, and the caller can retry.
+//! Voice preparation also leaves the router responsive. Dependent ops wait in a
+//! bounded queue; cancel/close/shutdown discard them and invalidate the pending open.
+//! Checked resolvers must cooperate with the per-open cancellation token.
 //! Finishing an accepted text stream is a pending control, retried while the router
 //! continues receiving cancellation. PCM/event queues and drain fences have a bounded
 //! transport deadline. A stalled output poisons the session, never produces a settled
@@ -40,7 +45,7 @@
 //! lifetime is the process. stdin EOF == `shutdown`. Resident execution is an
 //! explicit opt-in and never falls back to loading private model weights.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -64,6 +69,10 @@ use ftts_core::{
     TtsEngine, text_control_queue,
 };
 use ftts_model_qwen::tokenizer::{QwenTokenizer, TokenizerFiles};
+
+mod voice_preparation;
+
+use voice_preparation::{OpenRequest, VoicePreparations, VoiceResolver, with_voice_preparation};
 
 /// Interactive packet size: the session exists for conversation, so first audio must
 /// not wait for a 4-frame packet (the profile contract, bead frankentts-6xcf).
@@ -473,6 +482,11 @@ pub(crate) enum RouterIn {
     /// ([`crate::TALK_SIGNAL_INBOX`]): cancel in flight, settle its receipt, end the
     /// session with the cancelled exit code. A second strike force-exits in the handler.
     Sigint,
+    VoicePrepared {
+        context: String,
+        generation: u64,
+        result: Result<synth::VoiceConditioning, FttsError>,
+    },
     Done {
         context: String,
         utterance: u64,
@@ -1085,6 +1099,8 @@ fn pcm_writer_loop(
 /// Run the process-owned talk session to completion. Stdio is single-use even on
 /// failure because detached OS reads/writes cannot be safely reassigned. Model-free
 /// tests exercise the same PCM owner and transport helpers used by this entry point.
+/// This convenience callback has no cancellation argument: a custom resolver that
+/// blocks must return before its scope can join. The CLI uses the checked resolver.
 pub fn run_talk(
     bundle: &synth::ModelBundle,
     pcm_out: Option<&PathBuf>,
@@ -1097,7 +1113,7 @@ pub fn run_talk(
     run_talk_with_conditioning(
         bundle,
         pcm_out,
-        &|name| voices(name).map(synth::VoiceConditioning::XVector),
+        &|name, _cancellation| voices(name).map(synth::VoiceConditioning::XVector),
         normalization,
         default_context_seed,
         language,
@@ -1111,7 +1127,7 @@ pub fn run_talk(
 pub(crate) fn run_talk_with_conditioning(
     bundle: &synth::ModelBundle,
     pcm_out: Option<&PathBuf>,
-    voices: &(dyn Fn(&str) -> Result<synth::VoiceConditioning, FttsError> + Sync),
+    voices: &VoiceResolver<'_>,
     normalization: ftts_core::NormalizationOptions,
     default_context_seed: u64,
     language: ftts_core::SynthesisLanguage,
@@ -1341,24 +1357,26 @@ pub(crate) fn run_talk_with_conditioning(
         });
 
         // --- router (this thread) --------------------------------------------------
-        let result = route(
-            &sid,
-            &bundle.root.display().to_string(),
-            &engine,
-            backend.tokenizer(),
-            &normalization,
-            language,
-            report_conditioning,
-            format,
-            voices,
-            default_context_seed,
-            &router_rx,
-            &event_tx,
-            &job_tx,
-            &pcm_tx,
-            &ledger,
-            &next_seq,
-        );
+        let result = with_voice_preparation(voices, &router_tx, &transport, |preparations| {
+            route(
+                &sid,
+                &bundle.root.display().to_string(),
+                &engine,
+                backend.tokenizer(),
+                &normalization,
+                language,
+                report_conditioning,
+                format,
+                preparations,
+                default_context_seed,
+                &router_rx,
+                &event_tx,
+                &job_tx,
+                &pcm_tx,
+                &ledger,
+                &next_seq,
+            )
+        });
         if let Err(error) = &result
             && error.exit_code() != FttsExitCode::Cancelled
         {
@@ -1455,7 +1473,7 @@ fn route(
     language: ftts_core::SynthesisLanguage,
     report_conditioning: bool,
     format: TalkAudioFormat,
-    voices: &dyn Fn(&str) -> Result<synth::VoiceConditioning, FttsError>,
+    preparations: &mut VoicePreparations,
     default_context_seed: u64,
     inbox: &Receiver<RouterIn>,
     events: &EventSender,
@@ -1466,6 +1484,7 @@ fn route(
 ) -> Result<(), FttsError> {
     let mut contexts: HashMap<String, ContextState> = HashMap::new();
     let mut active: Option<ActiveUtterance> = None;
+    let mut replay = VecDeque::new();
 
     // The ready handshake.
     let mut start = SessionEvent::SessionStart.object(sid, next_seq());
@@ -1491,12 +1510,39 @@ fn route(
         object
     };
 
+    let interrupted_open = |request: &OpenRequest, reason: &str| {
+        emit(
+            events,
+            error_event(
+                "voice",
+                format!(
+                    "voice preparation for context {} was {reason}",
+                    request.context
+                ),
+                "open the context again when its voice is needed",
+                next_seq(),
+            ),
+            false,
+        )
+    };
+
     // Set when a SIGINT strike ends the session: the loop exits through the same
     // SessionEnd path as EOF, but the caller must surface exit code 6.
     let mut sigint_exit = false;
-    while let Some(message) =
-        next_router_message(inbox, &mut active, &events.transport, &crate::TALK_STRIKES)?
-    {
+    loop {
+        events.transport.check().map_err(transport_error)?;
+        let message = if crate::TALK_STRIKES.load(Ordering::Acquire) > 0 {
+            RouterIn::Sigint
+        } else if let Some(line) = replay.pop_front() {
+            RouterIn::Line(line)
+        } else {
+            let Some(message) =
+                next_router_message(inbox, &mut active, &events.transport, &crate::TALK_STRIKES)?
+            else {
+                break;
+            };
+            message
+        };
         match message {
             RouterIn::InvalidInput(message) => {
                 emit(
@@ -1525,6 +1571,7 @@ fn route(
                 return Err(FttsError::SessionTransport(message));
             }
             RouterIn::StdinClosed => {
+                preparations.cancel_all();
                 // EOF == shutdown: cancel anything in flight, EMIT ITS RECEIPT, then end.
                 if let Some(state) = active.take() {
                     state.cancellation.cancel();
@@ -1533,6 +1580,7 @@ fn route(
                 break;
             }
             RouterIn::Sigint => {
+                preparations.cancel_all();
                 // Strike one: the `cancel`-op contract plus session end — partial audio
                 // stays delivered, the cancelled utterance gets its speak_cancelled
                 // receipt, and the process exits 6 (strike two never reaches the router;
@@ -1543,6 +1591,81 @@ fn route(
                 }
                 sigint_exit = true;
                 break;
+            }
+            RouterIn::VoicePrepared {
+                context,
+                generation,
+                result,
+            } => {
+                let Some(completed) = preparations.complete(&context, generation, result)? else {
+                    continue;
+                };
+                let request = completed.request;
+                let resolved = completed.result.and_then(|conditioning| {
+                    let reference = ReferenceGeometry::from_voice(&conditioning, tokenizer)?;
+                    if let Some(reference) = reference {
+                        engine
+                            .admit_prompt(reference.prompt_geometry(request.language, 0)?, 0)
+                            .map_err(|error| {
+                                FttsError::Input(format!("ICL reference was not accepted: {error}"))
+                            })?;
+                    }
+                    Ok((Arc::new(conditioning), reference))
+                });
+                match resolved {
+                    Ok((conditioning, reference)) => {
+                        contexts.insert(
+                            request.context.clone(),
+                            ContextState {
+                                language: request.language,
+                                voice: conditioning,
+                                reference,
+                                seed: request.seed,
+                                utterances_started: 0,
+                                tail: String::new(),
+                                pending_icl_seed: None,
+                            },
+                        );
+                        if let Some(id) = request.id.as_ref() {
+                            let mut ack = SessionEvent::Ack.object(sid, next_seq());
+                            ack.insert("id".to_owned(), json!(id));
+                            ack.insert("op".to_owned(), json!("open"));
+                            ack.insert("context".to_owned(), json!(request.context));
+                            emit(events, ack, false)?;
+                        }
+                        let mut object = SessionEvent::ContextOpen.object(sid, next_seq());
+                        object.insert("context".to_owned(), json!(request.context));
+                        object.insert("voice".to_owned(), json!(request.voice));
+                        if let Some(selected) = request.explicit_language {
+                            object.insert("language".to_owned(), json!(selected.as_str()));
+                        }
+                        if report_conditioning {
+                            object.insert(
+                                "conditioning".to_owned(),
+                                json!(if reference.is_some() {
+                                    "icl"
+                                } else {
+                                    "xvector"
+                                }),
+                            );
+                        }
+                        object.insert("seed".to_owned(), json!(request.seed));
+                        emit(events, object, false)?;
+                    }
+                    Err(error) => emit(
+                        events,
+                        error_event(
+                            "voice",
+                            error.to_string(),
+                            "name a preset, a .spk or .ftvoice file, or a voice card image",
+                            next_seq(),
+                        ),
+                        false,
+                    )?,
+                }
+                // Apply dependent commands in their original order after this open
+                // has either installed its voice or failed, retaining the old context.
+                replay.extend(completed.deferred);
             }
             RouterIn::Done {
                 context,
@@ -1614,6 +1737,30 @@ fn route(
                     .unwrap_or_default()
                     .to_owned();
 
+                // Only commands dependent on this open wait for preparation.
+                // Controls for this or another context stay immediately actionable.
+                // A later reopen cannot discard text already waiting for this one.
+                if preparations.contains(&context_name)
+                    && (matches!(op.as_str(), "say" | "flush")
+                        || (op == "open" && preparations.has_deferred(&context_name)))
+                {
+                    if !preparations.defer(&context_name, line) {
+                        emit(
+                            events,
+                            error_event(
+                                "backpressure",
+                                format!(
+                                    "voice preparation input for context {context_name} is full; this operation was not accepted"
+                                ),
+                                "wait for context_open or its error, then retry the unacknowledged operation",
+                                next_seq(),
+                            ),
+                            false,
+                        )?;
+                    }
+                    continue;
+                }
+
                 // The ack is the id-echo mechanism and `ack.id` is REQUIRED by the frozen
                 // schema: an op without a client id gets no ack (its effects are its
                 // acknowledgement). `maybe_ack` returns None in that case.
@@ -1635,6 +1782,7 @@ fn route(
                 );
                 match dispatch {
                     "shutdown" => {
+                        preparations.cancel_all();
                         if let Some(ack) = maybe_ack(&next_seq) {
                             emit(events, ack, false)?;
                         }
@@ -1663,9 +1811,15 @@ fn route(
                             )?;
                             continue;
                         }
+                        let context_count = contexts.len()
+                            + preparations
+                                .contexts()
+                                .filter(|name| !contexts.contains_key(*name))
+                                .count();
                         if let Err(message) = check_session_context_capacity(
-                            contexts.len(),
-                            contexts.contains_key(&context_name),
+                            context_count,
+                            contexts.contains_key(&context_name)
+                                || preparations.contains(&context_name),
                         ) {
                             emit(
                                 events,
@@ -1710,69 +1864,15 @@ fn route(
                             .get("seed")
                             .and_then(Value::as_u64)
                             .unwrap_or(default_context_seed);
-                        let resolved = voices(&voice).and_then(|conditioning| {
-                            let reference =
-                                ReferenceGeometry::from_voice(&conditioning, tokenizer)?;
-                            if let Some(reference) = reference {
-                                engine
-                                    .admit_prompt(
-                                        reference.prompt_geometry(context_language, 0)?,
-                                        0,
-                                    )
-                                    .map_err(|error| {
-                                        FttsError::Input(format!(
-                                            "ICL reference was not accepted: {error}"
-                                        ))
-                                    })?;
-                            }
-                            Ok((Arc::new(conditioning), reference))
-                        });
-                        match resolved {
-                            Ok((conditioning, reference)) => {
-                                contexts.insert(
-                                    context_name.clone(),
-                                    ContextState {
-                                        language: context_language,
-                                        voice: conditioning,
-                                        reference,
-                                        seed,
-                                        utterances_started: 0,
-                                        tail: String::new(),
-                                        pending_icl_seed: None,
-                                    },
-                                );
-                                if let Some(ack) = maybe_ack(&next_seq) {
-                                    emit(events, ack, false)?;
-                                }
-                                let mut object = SessionEvent::ContextOpen.object(sid, next_seq());
-                                object.insert("context".to_owned(), json!(context_name));
-                                object.insert("voice".to_owned(), json!(voice));
-                                if let Some(selected) = language_override {
-                                    object.insert("language".to_owned(), json!(selected.as_str()));
-                                }
-                                if report_conditioning {
-                                    object.insert(
-                                        "conditioning".to_owned(),
-                                        json!(if reference.is_some() {
-                                            "icl"
-                                        } else {
-                                            "xvector"
-                                        }),
-                                    );
-                                }
-                                object.insert("seed".to_owned(), json!(seed));
-                                emit(events, object, false)?;
-                            }
-                            Err(error) => emit(
-                                events,
-                                error_event(
-                                    "voice",
-                                    error.to_string(),
-                                    "name a preset, a .spk or .ftvoice file, or a voice card image",
-                                    next_seq(),
-                                ),
-                                false,
-                            )?,
+                        if let Some(replaced) = preparations.submit(OpenRequest {
+                            context: context_name,
+                            voice,
+                            seed,
+                            language: context_language,
+                            explicit_language: language_override,
+                            id,
+                        })? {
+                            interrupted_open(&replaced, "replaced by a later open")?;
                         }
                     }
                     "close" => {
@@ -1792,6 +1892,9 @@ fn route(
                             )?;
                             continue;
                         }
+                        if let Some(pending) = preparations.cancel(&context_name) {
+                            interrupted_open(&pending, "closed")?;
+                        }
                         contexts.remove(&context_name);
                         if let Some(ack) = maybe_ack(&next_seq) {
                             emit(events, ack, false)?;
@@ -1801,6 +1904,10 @@ fn route(
                         emit(events, object, false)?;
                     }
                     "cancel" => {
+                        let cancelled_preparation = preparations.cancel(&context_name);
+                        if let Some(pending) = &cancelled_preparation {
+                            interrupted_open(pending, "cancelled")?;
+                        }
                         let report_state =
                             value.get("report_state").and_then(Value::as_bool) == Some(true);
                         let state = contexts.get_mut(&context_name);
@@ -1815,6 +1922,7 @@ fn route(
                                 "buffered"
                             }
                             (_, Some(_)) if report_state => "idle",
+                            _ if cancelled_preparation.is_some() => "idle",
                             _ => {
                                 emit(
                                     events,
@@ -3316,16 +3424,42 @@ mod tests {
             let engine = TtsEngine::new(config).unwrap();
             let tokenizer = test_tokenizer();
             let (router_tx, router_rx) = sync_channel(operations.len() + 4);
-            for operation in operations {
-                router_tx
-                    .send(RouterIn::Line(operation.to_string()))
-                    .unwrap();
-            }
             let transport = Transport::new(Duration::from_secs(5));
             let (events, event_rx) = test_events(&transport, EVENT_QUEUE_LINES);
             let (jobs, job_rx) = sync_channel::<SpeakJob>(1);
             let (pcm, _pcm_rx) = sync_channel(PCM_QUEUE_PACKETS);
+            let input = router_tx.clone();
+            let feeder = std::thread::spawn(move || {
+                let mut emitted = Vec::new();
+                for operation in operations {
+                    let opens_context = operation["op"] == "open";
+                    input.send(RouterIn::Line(operation.to_string())).unwrap();
+                    if opens_context {
+                        // These lifecycle fixtures establish each context before
+                        // later work. Their earlier ops have no outstanding errors.
+                        // Separate preparation tests pipeline opens and dependent
+                        // commands without this receipt gate.
+                        loop {
+                            let event = Value::Object(
+                                event_rx
+                                    .recv_timeout(Duration::from_secs(5))
+                                    .expect("open must resolve or report its error"),
+                            );
+                            let resolved = event["event"] == "context_open"
+                                || event["event"] == "session_error";
+                            emitted.push(event);
+                            if resolved {
+                                break;
+                            }
+                        }
+                    }
+                }
+                emitted.extend(event_rx.into_iter().map(Value::Object));
+                emitted
+            });
+            let synthesis_router = router_tx.clone();
             let synthesis = std::thread::spawn(move || {
+                let router_tx = synthesis_router;
                 let mut seen = Vec::new();
                 let mut seeds = Vec::new();
                 let mut languages = Vec::new();
@@ -3365,9 +3499,9 @@ mod tests {
                 }
                 (seen, seeds, languages)
             });
-            let voice_calls = std::cell::Cell::new(0_usize);
-            let voices = |_voice: &str| {
-                voice_calls.set(voice_calls.get() + 1);
+            let voice_calls = std::sync::atomic::AtomicUsize::new(0);
+            let voices = |_voice: &str, _cancellation: &CancellationToken| {
+                voice_calls.fetch_add(1, Ordering::Relaxed);
                 if _voice == "test-icl" {
                     Ok(synth::VoiceConditioning::Icl {
                         transcript: "a".into(),
@@ -3384,31 +3518,37 @@ mod tests {
                 seq.set(current + 1);
                 current
             };
-            route(
-                "test-session",
-                "no-model",
-                &engine,
-                &tokenizer,
-                &normalization,
-                ftts_core::SynthesisLanguage::English,
-                true,
-                TalkAudioFormat::S16le,
-                &voices,
-                0,
-                &router_rx,
-                &events,
-                &jobs,
-                &pcm,
-                &DeliveryLedger::default(),
-                &next_seq,
-            )
+            with_voice_preparation(&voices, &router_tx, &transport, |preparations| {
+                route(
+                    "test-session",
+                    "no-model",
+                    &engine,
+                    &tokenizer,
+                    &normalization,
+                    ftts_core::SynthesisLanguage::English,
+                    true,
+                    TalkAudioFormat::S16le,
+                    preparations,
+                    0,
+                    &router_rx,
+                    &events,
+                    &jobs,
+                    &pcm,
+                    &DeliveryLedger::default(),
+                    &next_seq,
+                )
+            })
             .expect("rejected input preserves the session");
             drop(jobs);
             drop(events);
             let (seen, seeds, languages) = synthesis.join().unwrap();
-            let emitted = event_rx.into_iter().map(Value::Object).collect();
+            let emitted = feeder.join().unwrap();
             done_tx
-                .send(((emitted, seen, voice_calls.get()), seeds, languages))
+                .send((
+                    (emitted, seen, voice_calls.load(Ordering::Relaxed)),
+                    seeds,
+                    languages,
+                ))
                 .unwrap();
         });
         let result = done_rx
@@ -3416,6 +3556,402 @@ mod tests {
             .expect("rejected input must leave cancel and shutdown responsive");
         worker.join().unwrap();
         result
+    }
+
+    /// Drive the real router without waiting between an open and its dependent ops.
+    /// The fake synthesis consumer stays in the script so tests control receipts.
+    fn run_preparing_router(
+        voices: impl Fn(&str, &CancellationToken) -> Result<synth::VoiceConditioning, FttsError>
+        + Sync
+        + Send
+        + 'static,
+        script: impl FnOnce(
+            SyncSender<RouterIn>,
+            Receiver<serde_json::Map<String, Value>>,
+            Receiver<SpeakJob>,
+        ) -> Vec<Value>
+        + Send
+        + 'static,
+    ) -> (Vec<Value>, Result<(), FttsError>) {
+        let (done_tx, done_rx) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let engine = TtsEngine::new(test_config()).unwrap();
+            let tokenizer = test_tokenizer();
+            let (router_tx, router_rx) = sync_channel(ROUTER_QUEUE_MESSAGES);
+            let transport = Transport::new(Duration::from_secs(5));
+            let (events, event_rx) = test_events(&transport, EVENT_QUEUE_LINES);
+            let (jobs, job_rx) = sync_channel(1);
+            let (pcm, _pcm_rx) = sync_channel(PCM_QUEUE_PACKETS);
+            let input = router_tx.clone();
+            let driver = std::thread::spawn(move || script(input, event_rx, job_rx));
+            let seq = std::cell::Cell::new(0);
+            let result = with_voice_preparation(&voices, &router_tx, &transport, |preparations| {
+                route(
+                    "preparation-test",
+                    "no-model",
+                    &engine,
+                    &tokenizer,
+                    &Default::default(),
+                    ftts_core::SynthesisLanguage::English,
+                    true,
+                    TalkAudioFormat::S16le,
+                    preparations,
+                    0,
+                    &router_rx,
+                    &events,
+                    &jobs,
+                    &pcm,
+                    &DeliveryLedger::default(),
+                    &|| {
+                        let current = seq.get();
+                        seq.set(current + 1);
+                        current
+                    },
+                )
+            });
+            drop(jobs);
+            drop(events);
+            let emitted = driver.join().unwrap();
+            done_tx.send((emitted, result)).unwrap();
+        });
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("voice preparation must not strand the router or scoped teardown");
+        worker.join().unwrap();
+        result
+    }
+
+    fn preparation_op(input: &SyncSender<RouterIn>, operation: Value) {
+        input.send(RouterIn::Line(operation.to_string())).unwrap();
+    }
+
+    fn preparation_event(
+        events: &Receiver<serde_json::Map<String, Value>>,
+        seen: &mut Vec<Value>,
+        predicate: impl Fn(&Value) -> bool,
+    ) {
+        loop {
+            let event = Value::Object(
+                events
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("control receipt must not wait for voice preparation"),
+            );
+            let matched = predicate(&event);
+            seen.push(event);
+            if matched {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn voice_preparation_replays_pipelined_say_and_flush_without_losing_text() {
+        let (started_tx, started_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let release_rx = Mutex::new(release_rx);
+        let (events, result) = run_preparing_router(
+            move |_, _| {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                Ok(synth::VoiceConditioning::Icl {
+                    transcript: "a".into(),
+                    codec_codes: vec![0; ftts_model_qwen::codec::CODEC_GROUPS * 2],
+                    embedding: vec![0.0; 1024],
+                })
+            },
+            move |input, events, jobs| {
+                let mut seen = Vec::new();
+                preparation_op(&input, json!({"op":"open","context":"c","id":"open"}));
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                preparation_op(
+                    &input,
+                    json!({"op":"say","context":"c","text":"a ","continue":true,"seed":47,"id":"first"}),
+                );
+                preparation_op(
+                    &input,
+                    json!({"op":"say","context":"c","text":"b","continue":true,"seed":89,"id":"second"}),
+                );
+                preparation_op(&input, json!({"op":"flush","context":"c","id":"flush"}));
+                // A different context's close proves the router has consumed the
+                // whole dependent prefix while preparation remains blocked.
+                preparation_op(&input, json!({"op":"close","context":"probe","id":"probe"}));
+                preparation_event(&events, &mut seen, |event| event["id"] == "probe");
+                assert!(jobs.try_recv().is_err());
+                assert!(!seen.iter().any(|event| event["event"] == "context_open"));
+                release_tx.send(()).unwrap();
+                preparation_event(&events, &mut seen, |event| event["id"] == "flush");
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(job.request.text, "a b");
+                assert_eq!(job.effective_seed, 47);
+                assert!(matches!(&*job.voice, synth::VoiceConditioning::Icl { .. }));
+                input
+                    .send(RouterIn::Done {
+                        context: job.context,
+                        utterance: job.utterance,
+                        outcome: UtteranceOutcome::Complete {
+                            frames: 0,
+                            ttfa_ms: None,
+                            elapsed_ms: 0,
+                        },
+                    })
+                    .unwrap();
+                preparation_event(&events, &mut seen, |event| {
+                    event["event"] == "speak_complete"
+                });
+                preparation_op(&input, json!({"op":"shutdown"}));
+                preparation_event(&events, &mut seen, |event| event["event"] == "session_end");
+                seen
+            },
+        );
+        result.unwrap();
+        let acknowledged: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "ack" && event["id"] != "probe")
+            .map(|event| event["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(acknowledged, ["open", "first", "second", "flush"]);
+        assert!(!events.iter().any(|event| event["event"] == "session_error"));
+    }
+
+    #[test]
+    fn voice_preparation_cancelled_reopen_keeps_the_old_voice_and_rejects_late_result() {
+        let (started_tx, started_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let release_rx = Mutex::new(release_rx);
+        let (events, result) = run_preparing_router(
+            move |voice, _| {
+                let marker = if voice == "blocked" {
+                    started_tx.send(()).unwrap();
+                    // Deliberately return success after cancellation to prove that
+                    // generation fencing, rather than callback good behavior, wins.
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                    2.0
+                } else {
+                    1.0
+                };
+                Ok(synth::VoiceConditioning::XVector(vec![marker; 1024]))
+            },
+            move |input, events, jobs| {
+                let mut seen = Vec::new();
+                preparation_op(
+                    &input,
+                    json!({"op":"open","context":"c","voice":"old","id":"old"}),
+                );
+                preparation_event(&events, &mut seen, |event| event["event"] == "context_open");
+                preparation_op(
+                    &input,
+                    json!({"op":"open","context":"c","voice":"blocked","id":"replacement"}),
+                );
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                preparation_op(
+                    &input,
+                    json!({"op":"say","context":"c","text":"b","id":"discarded"}),
+                );
+                preparation_op(
+                    &input,
+                    json!({"op":"cancel","context":"c","report_state":true,"id":"cancel-open"}),
+                );
+                preparation_event(&events, &mut seen, |event| event["id"] == "cancel-open");
+                assert_eq!(seen.last().unwrap()["cancel_state"], "idle");
+                preparation_op(
+                    &input,
+                    json!({"op":"say","context":"c","text":"a","id":"retained"}),
+                );
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(job.request.text, "a");
+                assert!(
+                    matches!(&*job.voice, synth::VoiceConditioning::XVector(vector) if vector[0] == 1.0)
+                );
+                preparation_op(
+                    &input,
+                    json!({"op":"cancel","context":"c","id":"cancel-speech"}),
+                );
+                preparation_event(&events, &mut seen, |event| event["id"] == "cancel-speech");
+                assert!(job.cancellation.is_cancelled());
+                input
+                    .send(RouterIn::Done {
+                        context: job.context,
+                        utterance: job.utterance,
+                        outcome: UtteranceOutcome::Cancelled,
+                    })
+                    .unwrap();
+                preparation_event(&events, &mut seen, |event| {
+                    event["event"] == "speak_cancelled"
+                });
+                // A newer generation of the same context must survive the stale
+                // completion before its own preparation can run.
+                preparation_op(
+                    &input,
+                    json!({"op":"open","context":"c","voice":"next","id":"next"}),
+                );
+                release_tx.send(()).unwrap();
+                preparation_event(&events, &mut seen, |event| {
+                    event["event"] == "context_open" && event["context"] == "c"
+                });
+                assert!(jobs.try_recv().is_err());
+                preparation_op(&input, json!({"op":"shutdown"}));
+                preparation_event(&events, &mut seen, |event| event["event"] == "session_end");
+                seen
+            },
+        );
+        result.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "context_open" && event["context"] == "c")
+                .count(),
+            2
+        );
+        assert!(!events.iter().any(|event| event["event"] == "ack"
+            && matches!(event["id"].as_str(), Some("replacement" | "discarded"))));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "speak_cancelled")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn voice_preparation_backpressure_preserves_control_and_shutdown_cancels_the_worker() {
+        let (started_tx, started_rx) = sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (events, result) = run_preparing_router(
+            move |_, cancellation| {
+                started_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !cancellation.is_cancelled() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "shutdown never cancelled preparation"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                worker_cancelled.store(true, Ordering::Release);
+                Ok(synth::VoiceConditioning::XVector(vec![0.0; 1024]))
+            },
+            move |input, events, jobs| {
+                let mut seen = Vec::new();
+                preparation_op(&input, json!({"op":"open","context":"c"}));
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                for index in 0..17 {
+                    preparation_op(
+                        &input,
+                        json!({"op":"say","context":"c","text":"a","continue":true,"id":format!("chunk-{index}")}),
+                    );
+                }
+                preparation_event(&events, &mut seen, |event| event["kind"] == "backpressure");
+                preparation_op(&input, json!({"op":"shutdown","id":"stop"}));
+                preparation_event(&events, &mut seen, |event| event["event"] == "session_end");
+                assert!(jobs.try_recv().is_err());
+                seen
+            },
+        );
+        result.unwrap();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "backpressure")
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|event| event["event"] == "context_open"));
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["op"] == "say")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "ack" && event["id"] == "stop")
+        );
+    }
+
+    #[test]
+    fn voice_preparation_does_not_delay_other_context_cancellation_or_close() {
+        let (started_tx, started_rx) = sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (events, result) = run_preparing_router(
+            move |voice, cancellation| {
+                if voice == "blocked" {
+                    started_tx.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !cancellation.is_cancelled() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "close never cancelled preparation"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    worker_cancelled.store(true, Ordering::Release);
+                }
+                Ok(synth::VoiceConditioning::XVector(vec![0.0; 1024]))
+            },
+            move |input, events, jobs| {
+                let mut seen = Vec::new();
+                preparation_op(&input, json!({"op":"open","context":"b","voice":"ready"}));
+                preparation_event(&events, &mut seen, |event| event["event"] == "context_open");
+                preparation_op(&input, json!({"op":"say","context":"b","text":"a"}));
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                preparation_op(&input, json!({"op":"open","context":"a","voice":"blocked"}));
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                preparation_op(
+                    &input,
+                    json!({"op":"cancel","context":"b","report_state":true,"id":"barge-in"}),
+                );
+                preparation_event(&events, &mut seen, |event| event["id"] == "barge-in");
+                assert_eq!(seen.last().unwrap()["cancel_state"], "active");
+                assert!(job.cancellation.is_cancelled());
+                input
+                    .send(RouterIn::Done {
+                        context: job.context,
+                        utterance: job.utterance,
+                        outcome: UtteranceOutcome::Cancelled,
+                    })
+                    .unwrap();
+                preparation_event(&events, &mut seen, |event| {
+                    event["event"] == "speak_cancelled"
+                });
+                preparation_op(
+                    &input,
+                    json!({"op":"close","context":"a","id":"close-pending"}),
+                );
+                preparation_event(&events, &mut seen, |event| {
+                    event["event"] == "context_closed" && event["context"] == "a"
+                });
+                preparation_op(&input, json!({"op":"shutdown"}));
+                preparation_event(&events, &mut seen, |event| event["event"] == "session_end");
+                assert!(jobs.try_recv().is_err());
+                seen
+            },
+        );
+        result.unwrap();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["event"] == "context_open" && event["context"] == "a")
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "speak_cancelled")
+                .count(),
+            1
+        );
     }
 
     #[test]

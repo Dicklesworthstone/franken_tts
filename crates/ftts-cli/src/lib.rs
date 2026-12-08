@@ -1799,8 +1799,13 @@ fn run_talk_command(
     install_talk_signal_handler();
     let model = resolve_model(args.model.as_deref(), environment)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
-    let voices = |name: &str| -> Result<synth::VoiceConditioning, FttsError> {
-        let cancelled = || TALK_STRIKES.load(std::sync::atomic::Ordering::Acquire) > 0;
+    let voices = |name: &str,
+                  cancellation: &ftts_core::CancellationToken|
+     -> Result<synth::VoiceConditioning, FttsError> {
+        let cancelled = || {
+            cancellation.is_cancelled()
+                || TALK_STRIKES.load(std::sync::atomic::Ordering::Acquire) > 0
+        };
         let budget = enrollment_budget::EnrollmentBudget::with_cancellation_check(
             enrollment_budget::configured(environment),
             &cancelled,
@@ -8349,17 +8354,21 @@ mod tests {
                     },
                     &mut |_| Ok(()),
                 );
-                if pre_cancelled {
-                    assert!(matches!(result, Err(FttsError::Cancelled(_))));
-                } else {
-                    assert!(matches!(result, Err(FttsError::Input(message))
-                        if message.contains("absent.ftvoice")));
-                }
                 assert_eq!(
                     fs::read(&destination).unwrap(),
                     b"previous complete recording",
                     "{extension}: voice refusal must precede opening the output",
                 );
+                let error = result.expect_err("missing or cancelled voice must be refused");
+                if pre_cancelled {
+                    assert!(matches!(&error, FttsError::Cancelled(_)), "{error}");
+                } else {
+                    assert!(
+                        matches!(&error, FttsError::ModelNotFound(message)
+                            if message.contains(missing.to_str().unwrap())),
+                        "{error}"
+                    );
+                }
             }
         }
     }
