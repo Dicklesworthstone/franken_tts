@@ -591,46 +591,29 @@ fn talker_norm_and_head(
     hidden: &mut [f32],
     seq: usize,
     logits: &mut [f32],
+    normalized: &mut Vec<f32>,
 ) {
     let hidden_size = config.hidden_size;
-    if logits.len() == PRIMARY_CODE_VOCAB_SIZE {
-        let last = &mut hidden[(seq - 1) * hidden_size..];
-        let mut normalized = vec![0.0f32; hidden_size];
-        f32ref::rms_norm(
-            last,
-            weights.final_norm,
-            config.rms_norm_eps,
-            1,
-            hidden_size,
-            &mut normalized,
-        );
-        last.copy_from_slice(&normalized);
-        f32ref::linear(
-            last,
-            weights.codec_head,
-            None,
-            1,
-            hidden_size,
-            PRIMARY_CODE_VOCAB_SIZE,
-            logits,
-        );
-        return;
-    }
-    let mut normalized = vec![0.0f32; hidden.len()];
+    let (hidden, rows) = if logits.len() == PRIMARY_CODE_VOCAB_SIZE {
+        (&mut hidden[(seq - 1) * hidden_size..], 1)
+    } else {
+        (hidden, seq)
+    };
+    normalized.resize(hidden.len(), 0.0);
     f32ref::rms_norm(
         hidden,
         weights.final_norm,
         config.rms_norm_eps,
-        seq,
+        rows,
         hidden_size,
-        &mut normalized,
+        normalized,
     );
-    hidden.copy_from_slice(&normalized);
+    hidden.copy_from_slice(normalized);
     f32ref::linear(
         hidden,
         weights.codec_head,
         None,
-        seq,
+        rows,
         hidden_size,
         PRIMARY_CODE_VOCAB_SIZE,
         logits,
@@ -758,7 +741,7 @@ pub(crate) fn forward_talker_masked_with_checkpoint<E>(
 
     checkpoint()?;
     if let Some(logits) = logits {
-        talker_norm_and_head(config, weights, hidden, seq, logits);
+        talker_norm_and_head(config, weights, hidden, seq, logits, &mut Vec::new());
     }
     checkpoint()
 }
@@ -781,6 +764,36 @@ pub struct TalkerLayerQuant {
     pub gate_up: QuantizedMatrix,
     /// SwiGLU down projection, `[hidden, intermediate]`.
     pub down_proj: QuantizedMatrix,
+}
+
+/// Layer activations only. Independent KV history stays with the stream and model
+/// weights stay shared. A generator keeps a single-row workspace across frames and
+/// uses a separate, temporary workspace for the much larger prompt blocks.
+#[derive(Debug, Default)]
+pub(crate) struct TalkerQ8Scratch {
+    normed: Vec<f32>,
+    qkv: Vec<f32>,
+    queries: Vec<f32>,
+    head_norm: Vec<f32>,
+    context: Vec<f32>,
+    projected: Vec<f32>,
+    gate_up: Vec<f32>,
+}
+
+impl TalkerQ8Scratch {
+    fn resize(&mut self, config: &TalkerConfig, seq: usize) {
+        let query_width = config.query_width();
+        self.normed.resize(seq * config.hidden_size, 0.0);
+        self.qkv
+            .resize(seq * (query_width + 2 * config.kv_width()), 0.0);
+        if seq > 1 {
+            self.queries.resize(seq * query_width, 0.0);
+        }
+        self.head_norm.resize(config.head_dim, 0.0);
+        self.context.resize(seq * query_width, 0.0);
+        self.projected.resize(seq * config.hidden_size, 0.0);
+        self.gate_up.resize(seq * 2 * config.intermediate_size, 0.0);
+    }
 }
 
 impl TalkerLayerQuant {
@@ -826,6 +839,8 @@ pub fn forward_layer_q8(
     cache: &mut KvCache,
     mode: QuantLinearMode,
 ) {
+    let mut scratch = TalkerQ8Scratch::default();
+    scratch.resize(config, seq);
     forward_layer_q8_masked(
         layer,
         config,
@@ -837,6 +852,7 @@ pub fn forward_layer_q8(
         seq,
         cache,
         mode,
+        &mut scratch,
     );
 }
 
@@ -852,6 +868,7 @@ fn forward_layer_q8_masked(
     seq: usize,
     cache: &mut KvCache,
     mode: QuantLinearMode,
+    scratch: &mut TalkerQ8Scratch,
 ) {
     // DISC-006 stage taps (frankentts-p16p): one FNV hash per operator boundary, emitted once
     // at layer end so a native/wasm diff names the first divergent (layer, stage) pair
@@ -882,87 +899,80 @@ fn forward_layer_q8_masked(
     mask.validate(seq, total);
 
     // ── Attention block ─────────────────────────────────────────────────────────────────────
-    let mut normed = vec![0.0f32; seq * hidden_size];
     f32ref::rms_norm(
         hidden,
         weights.input_layernorm,
         config.rms_norm_eps,
         seq,
         hidden_size,
-        &mut normed,
+        &mut scratch.normed,
     );
     if tap {
-        t[0] = crate::taps::tap_hash_f32(&normed);
+        t[0] = crate::taps::tap_hash_f32(&scratch.normed);
     }
-    // One fused Q‖K‖V dispatch, then split into the per-role buffers the norm/rope steps
-    // mutate. Row r of the fused output holds [queries | keys | values] contiguously.
+    // Row r of the fused projection holds [queries | keys | values] contiguously.
     let fused_width = query_width + 2 * kv_width;
-    let mut qkv = vec![0.0f32; seq * fused_width];
-    quant_linear(mode, &normed, &quant.qkv, None, seq, &mut qkv);
+    quant_linear(
+        mode,
+        &scratch.normed,
+        &quant.qkv,
+        None,
+        seq,
+        &mut scratch.qkv,
+    );
     if tap {
-        t[1] = crate::taps::tap_hash_f32(&qkv);
+        t[1] = crate::taps::tap_hash_f32(&scratch.qkv);
     }
-    let mut queries = vec![0.0f32; seq * query_width];
-    let mut keys = vec![0.0f32; seq * kv_width];
-    let mut values = vec![0.0f32; seq * kv_width];
-    for row in 0..seq {
-        let fused = &qkv[row * fused_width..(row + 1) * fused_width];
-        queries[row * query_width..(row + 1) * query_width].copy_from_slice(&fused[..query_width]);
-        keys[row * kv_width..(row + 1) * kv_width]
-            .copy_from_slice(&fused[query_width..query_width + kv_width]);
-        values[row * kv_width..(row + 1) * kv_width]
-            .copy_from_slice(&fused[query_width + kv_width..]);
-    }
-
-    // QK-Norm over head_dim, then rotary — identical to the f32 reference.
-    let mut scratch = vec![0.0f32; head_dim];
-    for position in 0..seq {
+    // QK-Norm and rotate directly in the fused projection. Append each K/V row
+    // immediately; only a multi-position attention call needs to gather its Q rows.
+    for (position, fused) in scratch.qkv.chunks_exact_mut(fused_width).enumerate() {
+        let (query, kv) = fused.split_at_mut(query_width);
+        let (key, value) = kv.split_at_mut(kv_width);
         let cos = &rotary.cos[position * head_dim..position * head_dim + head_dim];
         let sin = &rotary.sin[position * head_dim..position * head_dim + head_dim];
-        for head in 0..config.num_attention_heads {
-            let offset = position * query_width + head * head_dim;
-            let row = &mut queries[offset..offset + head_dim];
+        for row in query.chunks_exact_mut(head_dim) {
             f32ref::rms_norm(
                 row,
                 weights.q_norm,
                 config.qk_norm_eps,
                 1,
                 head_dim,
-                &mut scratch,
+                &mut scratch.head_norm,
             );
-            row.copy_from_slice(&scratch);
+            row.copy_from_slice(&scratch.head_norm);
             f32ref::apply_rope_in_place(row, cos, sin);
         }
-        for head in 0..config.num_key_value_heads {
-            let offset = position * kv_width + head * head_dim;
-            let row = &mut keys[offset..offset + head_dim];
+        for row in key.chunks_exact_mut(head_dim) {
             f32ref::rms_norm(
                 row,
                 weights.k_norm,
                 config.qk_norm_eps,
                 1,
                 head_dim,
-                &mut scratch,
+                &mut scratch.head_norm,
             );
-            row.copy_from_slice(&scratch);
+            row.copy_from_slice(&scratch.head_norm);
             f32ref::apply_rope_in_place(row, cos, sin);
+        }
+        cache.append(key, value);
+        if seq > 1 {
+            scratch.queries[position * query_width..(position + 1) * query_width]
+                .copy_from_slice(query);
         }
     }
 
+    let queries = if seq == 1 {
+        &scratch.qkv[..query_width]
+    } else {
+        &scratch.queries[..seq * query_width]
+    };
     if tap {
-        t[2] = crate::taps::tap_hash_f32(&queries);
-        t[3] = crate::taps::tap_hash_f32(&keys);
-    }
-    for position in 0..seq {
-        cache.append(
-            &keys[position * kv_width..position * kv_width + kv_width],
-            &values[position * kv_width..position * kv_width + kv_width],
-        );
+        t[2] = crate::taps::tap_hash_f32(queries);
+        t[3] = crate::taps::tap_hash_f32(&cache.keys[past * kv_width..]);
     }
 
-    let mut context = vec![0.0f32; seq * query_width];
     f32ref::gqa_attention_masked(
-        &queries,
+        queries,
         &cache.keys,
         &cache.values,
         mask,
@@ -971,15 +981,21 @@ fn forward_layer_q8_masked(
         config.num_attention_heads,
         config.num_key_value_heads,
         head_dim,
-        &mut context,
+        &mut scratch.context,
     );
     if tap {
-        t[4] = crate::taps::tap_hash_f32(&context);
+        t[4] = crate::taps::tap_hash_f32(&scratch.context);
     }
 
-    let mut attention = vec![0.0f32; seq * hidden_size];
-    quant_linear(mode, &context, &quant.o_proj, None, seq, &mut attention);
-    for (state, delta) in hidden.iter_mut().zip(&attention) {
+    quant_linear(
+        mode,
+        &scratch.context,
+        &quant.o_proj,
+        None,
+        seq,
+        &mut scratch.projected,
+    );
+    for (state, delta) in hidden.iter_mut().zip(&scratch.projected) {
         *state += *delta;
     }
     if tap {
@@ -992,38 +1008,51 @@ fn forward_layer_q8_masked(
         config.rms_norm_eps,
         seq,
         hidden_size,
-        &mut normed,
+        &mut scratch.normed,
     );
     if tap {
-        t[6] = crate::taps::tap_hash_f32(&normed);
+        t[6] = crate::taps::tap_hash_f32(&scratch.normed);
     }
 
     let intermediate = config.intermediate_size;
-    let mut gate_up = vec![0.0f32; seq * 2 * intermediate];
-    quant_linear(mode, &normed, &quant.gate_up, None, seq, &mut gate_up);
-    if tap {
-        t[7] = crate::taps::tap_hash_f32(&gate_up);
-    }
-    let mut gate = vec![0.0f32; seq * intermediate];
-    let mut up = vec![0.0f32; seq * intermediate];
-    for row in 0..seq {
-        let fused = &gate_up[row * 2 * intermediate..(row + 1) * 2 * intermediate];
-        gate[row * intermediate..(row + 1) * intermediate].copy_from_slice(&fused[..intermediate]);
-        up[row * intermediate..(row + 1) * intermediate].copy_from_slice(&fused[intermediate..]);
-    }
-    f32ref::silu_mul_in_place_with_arithmetic(
-        &mut gate,
-        &up,
-        if f32ref::canonical_norm_requested() {
-            F32SiluArithmetic::Canonical
-        } else {
-            F32SiluArithmetic::Divide
-        },
+    quant_linear(
+        mode,
+        &scratch.normed,
+        &quant.gate_up,
+        None,
+        seq,
+        &mut scratch.gate_up,
     );
-
-    let mut down = vec![0.0f32; seq * hidden_size];
-    quant_linear(mode, &gate, &quant.down_proj, None, seq, &mut down);
-    for (state, delta) in hidden.iter_mut().zip(&down) {
+    if tap {
+        t[7] = crate::taps::tap_hash_f32(&scratch.gate_up);
+    }
+    let arithmetic = if f32ref::canonical_norm_requested() {
+        F32SiluArithmetic::Canonical
+    } else {
+        F32SiluArithmetic::Divide
+    };
+    for fused in scratch.gate_up.chunks_exact_mut(2 * intermediate) {
+        let (gate, up) = fused.split_at_mut(intermediate);
+        f32ref::silu_mul_in_place_with_arithmetic(gate, up, arithmetic);
+    }
+    // Compact left to right: each destination ends before the next unread row.
+    // For single-position decode the live gate is already contiguous.
+    for row in 1..seq {
+        let src = row * 2 * intermediate;
+        scratch
+            .gate_up
+            .copy_within(src..src + intermediate, row * intermediate);
+    }
+    let gate = &scratch.gate_up[..seq * intermediate];
+    quant_linear(
+        mode,
+        gate,
+        &quant.down_proj,
+        None,
+        seq,
+        &mut scratch.projected,
+    );
+    for (state, delta) in hidden.iter_mut().zip(&scratch.projected) {
         *state += *delta;
     }
     if tap {
@@ -1103,6 +1132,7 @@ pub(crate) fn forward_talker_q8_masked(
         cache,
         Some(logits),
         mode,
+        &mut TalkerQ8Scratch::default(),
         &|| Ok::<(), std::convert::Infallible>(()),
     )
     .unwrap_or_else(|never| match never {})
@@ -1120,6 +1150,7 @@ pub(crate) fn forward_talker_q8_masked_with_checkpoint<E>(
     cache: &mut TalkerKvCache,
     logits: Option<&mut [f32]>,
     mode: QuantLinearMode,
+    scratch: &mut TalkerQ8Scratch,
     checkpoint: &dyn Fn() -> Result<(), E>,
 ) -> Result<(), E> {
     checkpoint()?;
@@ -1156,6 +1187,7 @@ pub(crate) fn forward_talker_q8_masked_with_checkpoint<E>(
                 || out.len() == PRIMARY_CODE_VOCAB_SIZE),
         "logits are [seq, 3072] for the teacher-forced full head or [3072] for last-row-only",
     );
+    scratch.resize(config, seq);
     for (index, ((layer, layer_quant), layer_cache)) in weights
         .layers
         .iter()
@@ -1175,12 +1207,13 @@ pub(crate) fn forward_talker_q8_masked_with_checkpoint<E>(
             seq,
             layer_cache,
             mode,
+            scratch,
         );
     }
 
     checkpoint()?;
     if let Some(logits) = logits {
-        talker_norm_and_head(config, weights, hidden, seq, logits);
+        talker_norm_and_head(config, weights, hidden, seq, logits, &mut scratch.normed);
     }
     checkpoint()
 }
@@ -1505,7 +1538,14 @@ pub fn forward_talker_batch_q8(
         .zip(rows.iter_mut())
     {
         row.hidden.copy_from_slice(hidden);
-        talker_norm_and_head(config, weights, row.hidden, 1, row.logits);
+        talker_norm_and_head(
+            config,
+            weights,
+            row.hidden,
+            1,
+            row.logits,
+            &mut scratch.normed,
+        );
     }
 }
 
@@ -1998,6 +2038,75 @@ mod tests {
                 .collect::<Vec<_>>(),
             "{context}",
         );
+    }
+
+    #[test]
+    fn warm_q8_talker_stack_and_head_need_no_layer_allocations() {
+        use ftts_kernels::int8::{Int8Tier, KernelPlanV0};
+        use ftts_kernels::test_alloc::CountingAlloc;
+
+        let config = TalkerConfig {
+            hidden_size: 17,
+            intermediate_size: 23,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 6,
+            rms_norm_eps: 1e-6,
+            qk_norm_eps: 1e-6,
+        };
+        let probe = QuantProbe::new(&config);
+        let head = probe_values(PRIMARY_CODE_VOCAB_SIZE * config.hidden_size, 181);
+        let weights = TalkerWeights {
+            layers: vec![probe.borrow(); TALKER_LAYER_COUNT],
+            final_norm: &probe.norm,
+            codec_head: &head,
+        };
+        let quant = vec![TalkerLayerQuant::quantize(&config, &probe.borrow()); TALKER_LAYER_COUNT];
+        for mode in [
+            QuantLinearMode::W8A8(KernelPlanV0::pinned(Int8Tier::Scalar)),
+            QuantLinearMode::W8A16,
+        ] {
+            let mut scratch = TalkerQ8Scratch::default();
+            let mut cache = TalkerKvCache::new();
+            // The first pass warms activation, KV and per-thread kernel storage.
+            // The next three calls reuse it for a singleton, a partial prefill
+            // after that singleton, and a decode against the combined history.
+            for (round, seq) in [5, 1, 3, 1].into_iter().enumerate() {
+                let past = cache.len();
+                let positions: Vec<_> = (past..past + seq).map(|p| p as i64).collect();
+                let (cos, sin) = mrope_rows(&positions, config.head_dim, 1.0e6);
+                let mask = AttentionMask::causal_storage(past, seq);
+                let mut hidden = probe_values(seq * config.hidden_size, 17 + round as u32);
+                let mut logits = vec![0.0; PRIMARY_CODE_VOCAB_SIZE * seq];
+                let (_, allocations) = CountingAlloc::with_counting(|| {
+                    forward_talker_q8_masked_with_checkpoint(
+                        &config,
+                        &weights,
+                        &quant,
+                        RotaryRows {
+                            cos: &cos,
+                            sin: &sin,
+                        },
+                        AttentionMask::Causal(&mask),
+                        &mut hidden,
+                        seq,
+                        &mut cache,
+                        Some(&mut logits),
+                        mode,
+                        &mut scratch,
+                        &|| Ok::<(), std::convert::Infallible>(()),
+                    )
+                    .unwrap();
+                });
+                assert_eq!(cache.len(), past + seq);
+                if round == 0 {
+                    cache.clear();
+                } else if !crate::taps::taps_active() {
+                    // Diagnostic tap formatting intentionally allocates.
+                    assert_eq!(allocations, 0, "mode={mode:?}, past={past}, rows={seq}");
+                }
+            }
+        }
     }
 
     #[test]

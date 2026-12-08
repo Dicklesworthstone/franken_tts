@@ -859,6 +859,8 @@ pub struct QwenGenerator<'a> {
     sampler: QwenSampler,
     sampling_mode: SamplingMode,
     kv: TalkerKvCache,
+    /// Holds only single-position activations between frames.
+    talker_decode_scratch: talker::TalkerQ8Scratch,
     /// Reusable storage for the 16-position residual-code walk. The old shipping
     /// path allocated a hidden vector per layer and fresh norm/logit vectors per
     /// residual depth; these outer-loop buffers stay resident for the generator's
@@ -1072,6 +1074,7 @@ impl<'a> QwenGenerator<'a> {
             sampler: QwenSampler::seeded(config.seed),
             sampling_mode: config.sampling_mode,
             kv: TalkerKvCache::new(),
+            talker_decode_scratch: talker::TalkerQ8Scratch::default(),
             microdecoder_scratch,
             microdecoder_codes: Vec::with_capacity(microdecoder::RESIDUAL_DEPTHS),
             mtp_drafter: FrankenMtpDrafter::new(),
@@ -1313,12 +1316,15 @@ impl<'a> QwenGenerator<'a> {
         debug_assert_eq!(hidden.len(), seq * hidden_size, "prefill segment shape");
         let mut logits = vec![0.0_f32; PRIMARY_CODE_VOCAB_SIZE];
         let block_width = PREFILL_BLOCK_ROWS * hidden_size;
+        // Share activations across layers and blocks, then release prompt-sized
+        // buffers before entering the much smaller single-position frame loop.
+        let mut scratch = talker::TalkerQ8Scratch::default();
         let mut blocks = hidden.chunks_mut(block_width).peekable();
         while let Some(block) = blocks.next() {
             // Earlier blocks contribute only KV. The next block consumes its own
             // prompt rows, so normalizing/projecting the previous output is wasted.
             let head = blocks.peek().is_none().then_some(logits.as_mut_slice());
-            self.run_prefill_block(block, head, checkpoint)?;
+            self.run_prefill_block(block, head, &mut scratch, checkpoint)?;
         }
         Ok((hidden, logits))
     }
@@ -1327,6 +1333,7 @@ impl<'a> QwenGenerator<'a> {
         &mut self,
         hidden: &mut [f32],
         logits: Option<&mut [f32]>,
+        scratch: &mut talker::TalkerQ8Scratch,
         checkpoint: &dyn Fn() -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         checkpoint()?;
@@ -1352,6 +1359,7 @@ impl<'a> QwenGenerator<'a> {
                 &mut self.kv,
                 logits,
                 route.mode,
+                scratch,
                 checkpoint,
             ),
             None => talker::forward_talker_masked_with_checkpoint(
@@ -2424,6 +2432,7 @@ impl QwenGenerator<'_> {
                 &mut self.kv,
                 Some(&mut logits),
                 route.mode,
+                &mut self.talker_decode_scratch,
                 checkpoint,
             )?,
             None => talker::forward_talker_masked_with_checkpoint(
@@ -3050,7 +3059,12 @@ mod tests {
             let mut reference = prompt.clone();
             let mut logits = vec![0.0; PRIMARY_CODE_VOCAB_SIZE];
             whole
-                .run_prefill_block(&mut reference, Some(&mut logits), &|| Ok(()))
+                .run_prefill_block(
+                    &mut reference,
+                    Some(&mut logits),
+                    &mut talker::TalkerQ8Scratch::default(),
+                    &|| Ok(()),
+                )
                 .unwrap();
             whole.park_prefill(&reference, logits, Vec::new(), rows);
             blocked
