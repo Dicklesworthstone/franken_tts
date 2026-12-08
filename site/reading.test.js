@@ -1169,3 +1169,134 @@ test("the replay transcript follows the player, seeks at sample boundaries, down
   ui.downloadSrt.click();
   assert.equal(link, null);
 });
+
+test("MP3 export yields bounded tasks for Stop while preserving exact real LAME bytes", async () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const vendor = readFileSync(new URL("./vendor/lame.min.js", import.meta.url), "utf8");
+  const lamejs = new Function(vendor + "\nreturn lamejs;")();
+  const samples = Float32Array.from({ length: 24000 * 2 + 131 }, (_, i) =>
+    [-2, -1, -0.5, -1 / 32767, 0, 1 / 32767, 0.25, 0.5, 1, 2][i % 10]);
+  // The previous whole-recording conversion is the independent encoding baseline.
+  const reference = new lamejs.Mp3Encoder(1, 24000, 128);
+  const pcm = Int16Array.from(samples, value => Math.max(-32768, Math.min(32767, Math.round(value * 32767))));
+  const expected = [];
+  for (let i = 0; i < pcm.length; i += 1152) expected.push(reference.encodeBuffer(pcm.subarray(i, i + 1152)));
+  expected.push(reference.flush());
+
+  let packets = 0;
+  const turns = [];
+  const stop = new AbortController();
+  const start = app.indexOf("async function encodeMp3(");
+  const end = app.indexOf('ui.downloadMp3.addEventListener(', start);
+  assert.ok(start >= 0 && end > start);
+  const encode = new Function("globalThis", "setTimeout", app.slice(start, end) + "\nreturn encodeMp3;")({
+    lamejs: { Mp3Encoder: function (...args) {
+      const encoder = new lamejs.Mp3Encoder(...args);
+      return {
+        encodeBuffer(block) { packets++; return encoder.encodeBuffer(block); },
+        flush: () => encoder.flush(),
+      };
+    } },
+  }, (resume, delay) => setTimeout(() => {
+    turns.push(packets);
+    if (packets > 0) stop.abort(new DOMException("Stop dispatched during export", "AbortError"));
+    resume();
+  }, delay));
+  const blob = await encode(samples, 24000);
+  assert.equal(blob.type, "audio/mpeg");
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()),
+    new Uint8Array(await new Blob(expected).arrayBuffer()));
+  assert.ok(stop.signal.aborted, "an actual task must run between encoding blocks");
+  assert.ok(turns.length > 2, "yielding only before encoding does not keep Stop responsive");
+  turns.push(packets);
+  assert.ok(turns.every((count, i) => count - (turns[i - 1] ?? 0) <= 8));
+  assert.equal(packets, Math.ceil(samples.length / 1152), "the final partial block is preserved");
+});
+
+function mp3DownloadFixture(samples, { load = async () => {}, encode } = {}) {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const stateStart = app.indexOf("let lastSamples =");
+  const stateEnd = app.indexOf("let supportedLanguages =", stateStart);
+  const start = app.indexOf('ui.downloadMp3.addEventListener(');
+  const end = app.indexOf("// Share =", start);
+  const button = { disabled: false, textContent: "Download MP3", addEventListener(type, handler) { this[type] = handler; } };
+  const downloads = [], errors = [], blobs = new Map();
+  const state = new Function("ui", "loadLame", "encodeMp3", "URL", "document", "setTimeout", "showError", "samples",
+    app.slice(stateStart, stateEnd) + app.slice(start, end) + `
+      lastSamples = samples;
+      return {
+        replace(samples, rate) { lastSamples = samples; lastSampleRate = rate; lastMp3Blob = null; },
+        cached: () => lastMp3Blob,
+        exporting: () => mp3Exporting,
+      };`)(
+    { downloadMp3: button }, load, encode,
+    { createObjectURL(blob) { const url = `blob:mp3-${blobs.size}`; blobs.set(url, blob); return url; } },
+    { createElement() { return { click() { downloads.push({ blob: blobs.get(this.href), name: this.download }); } }; } },
+    noop, error => errors.push(error), samples,
+  );
+  return { ...state, button, downloads, errors, click: () => button.click() };
+}
+
+for (const phase of ["loading", "encoding"]) {
+  test(`MP3 download keeps its recording across replacement during ${phase} and refuses concurrent exports`, async () => {
+    const waiting = deferred();
+    const original = Float32Array.of(0.25), replacement = Float32Array.of(-0.5);
+    const oldBlob = new Blob(["original MP3"]), newBlob = new Blob(["replacement MP3"]);
+    const calls = [];
+    const fixture = mp3DownloadFixture(original, {
+      load: () => phase === "loading" ? waiting.promise : Promise.resolve(),
+      encode: (samples, rate) => {
+        calls.push({ samples, rate });
+        return samples === original
+          ? phase === "encoding" ? waiting.promise : Promise.resolve(oldBlob)
+          : Promise.resolve(newBlob);
+      },
+    });
+    const pending = fixture.click();
+    await Promise.resolve();
+    fixture.replace(replacement, 48000);
+    assert.ok(fixture.button.disabled && fixture.exporting());
+    await fixture.click(); // Also guard programmatic clicks while the button is disabled.
+    assert.equal(calls.length, phase === "encoding" ? 1 : 0);
+    assert.equal(fixture.downloads.length, 0);
+    waiting.resolve(oldBlob);
+    await pending;
+    assert.deepEqual(calls[0], { samples: original, rate: 24000 });
+    assert.deepEqual(fixture.downloads, [{ blob: oldBlob, name: "franken_tts.mp3" }]);
+    assert.equal(fixture.cached(), null, "an old export cannot populate a newer recording's cache");
+    assert.equal(fixture.button.disabled, false);
+    assert.equal(fixture.button.textContent, "Download MP3");
+    assert.equal(fixture.exporting(), false);
+    await fixture.click();
+    assert.deepEqual(calls[1], { samples: replacement, rate: 48000 });
+    assert.equal(fixture.cached(), newBlob);
+    await fixture.click();
+    assert.equal(calls.length, 2, "the current recording reuses its completed encoding");
+    assert.equal(fixture.downloads.at(-1).blob, newBlob);
+    assert.deepEqual(fixture.errors, []);
+  });
+}
+
+test("failed MP3 loading or encoding releases export ownership and can be retried", async () => {
+  for (const phase of ["loading", "encoding"]) {
+    const failure = new Error(`MP3 ${phase} failed`);
+    const blob = new Blob(["retry MP3"]);
+    let failed = false;
+    const attempt = step => {
+      if (step === phase && !failed) { failed = true; return Promise.reject(failure); }
+      return Promise.resolve(blob);
+    };
+    const fixture = mp3DownloadFixture(Float32Array.of(0.25), {
+      load: () => attempt("loading"), encode: () => attempt("encoding"),
+    });
+    await fixture.click();
+    assert.deepEqual(fixture.errors, [failure]);
+    assert.equal(fixture.downloads.length, 0);
+    assert.equal(fixture.cached(), null);
+    assert.equal(fixture.exporting(), false);
+    assert.equal(fixture.button.disabled, false);
+    assert.equal(fixture.button.textContent, "Download MP3");
+    await fixture.click();
+    assert.deepEqual(fixture.downloads, [{ blob, name: "franken_tts.mp3" }]);
+  }
+});

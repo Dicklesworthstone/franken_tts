@@ -606,6 +606,7 @@ let lastWavUrl = null;
 let lastSamples = null; // Float32Array of the latest synthesis, for MP3 encoding
 let lastSampleRate = 24000;
 let lastMp3Blob = null; // encoded lazily, once per synthesis
+let mp3Exporting = false;
 let supportedLanguages = [DEFAULT_SYNTHESIS_LANGUAGE];
 
 for (const language of SYNTHESIS_LANGUAGES) {
@@ -2048,16 +2049,20 @@ function loadLame() {
   return lameLoading;
 }
 
-function encodeMp3(samples, sampleRate) {
+async function encodeMp3(samples, sampleRate) {
   const encoder = new globalThis.lamejs.Mp3Encoder(1, sampleRate, 128);
-  const pcm = new Int16Array(samples.length);
-  for (let i = 0; i < samples.length; i += 1) {
-    pcm[i] = Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32767)));
-  }
   const parts = [];
   const BLOCK = 1152; // one MPEG frame of samples
-  for (let i = 0; i < pcm.length; i += BLOCK) {
-    const chunk = encoder.encodeBuffer(pcm.subarray(i, Math.min(i + BLOCK, pcm.length)));
+  const pcm = new Int16Array(BLOCK);
+  for (let i = 0; i < samples.length; i += BLOCK) {
+    // Yield a task, not only a microtask, so Stop and playback can keep running.
+    // Convert one block at a time too: a long recording needs no second full PCM copy.
+    if (i % (BLOCK * 8) === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    const count = Math.min(BLOCK, samples.length - i);
+    for (let j = 0; j < count; j++) {
+      pcm[j] = Math.max(-32768, Math.min(32767, Math.round(samples[i + j] * 32767)));
+    }
+    const chunk = encoder.encodeBuffer(pcm.subarray(0, count));
     if (chunk.length) parts.push(chunk);
   }
   const tail = encoder.flush();
@@ -2066,14 +2071,20 @@ function encodeMp3(samples, sampleRate) {
 }
 
 ui.downloadMp3.addEventListener("click", async () => {
-  if (!lastSamples) return;
+  if (!lastSamples || mp3Exporting) return;
+  mp3Exporting = true;
+  // The click owns this recording even if another synthesis finishes while we yield.
+  const samples = lastSamples;
+  const sampleRate = lastSampleRate;
+  const cached = lastMp3Blob;
   ui.downloadMp3.disabled = true;
   const originalLabel = ui.downloadMp3.textContent;
   ui.downloadMp3.textContent = "Encoding…";
   try {
     await loadLame();
-    lastMp3Blob ??= encodeMp3(lastSamples, lastSampleRate);
-    const url = URL.createObjectURL(lastMp3Blob);
+    const blob = cached ?? await encodeMp3(samples, sampleRate);
+    if (lastSamples === samples && lastSampleRate === sampleRate) lastMp3Blob = blob;
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
     link.download = "franken_tts.mp3";
@@ -2082,6 +2093,7 @@ ui.downloadMp3.addEventListener("click", async () => {
   } catch (error) {
     showError(error);
   } finally {
+    mp3Exporting = false;
     ui.downloadMp3.disabled = false;
     ui.downloadMp3.textContent = originalLabel;
   }
