@@ -63,7 +63,7 @@ function rejectsVoice(bindings, bytes, expected) {
 }
 
 for (const [variant, sharedMemory] of [["pkg", true], ["pkg-serial", false]]) {
-  test(`${variant} ships language, streaming, and portable-voice Wasm contracts`, async () => {
+  test(`${variant} ships language, streaming, cancellation, and portable-voice Wasm contracts`, async () => {
     const directory = new URL(`./${variant}/`, import.meta.url);
     const bindings = await import(new URL("ftts_wasm.js", directory));
     const bytes = await readFile(new URL("ftts_wasm_bg.wasm", directory));
@@ -78,6 +78,9 @@ for (const [variant, sharedMemory] of [["pkg", true], ["pkg-serial", false]]) {
     assert.equal(bindings.WasmEngine.prototype.synthesize_with_text_rows.length, 7);
     assert.equal(bindings.WasmEngine.prototype.synthesize_stream.length, 8);
     assert.equal(typeof wasm.wasmengine_synthesize_stream, "function", "rebuild the streaming Wasm binary");
+    assert.equal(typeof bindings.WasmEngine.prototype.set_cancellation_probe, "function", "rebuild the cancellable Wasm bindings");
+    assert.equal(bindings.WasmEngine.prototype.set_cancellation_probe.length, 1);
+    assert.equal(typeof wasm.wasmengine_set_cancellation_probe, "function", "rebuild the cancellable Wasm binary");
     assert.equal(typeof bindings.WasmVoice, "function", "rebuild the portable-voice bindings");
     assert.equal(typeof wasm.wasmvoice_new, "function", "rebuild the portable-voice Wasm binary");
     assert.equal(bindings.WasmEngine.prototype.text_row_ids_for_voice.length, 4);
@@ -152,6 +155,7 @@ for (const [variant, sharedMemory] of [["pkg", true], ["pkg-serial", false]]) {
       );
     }
     assert.match(declarations, /synthesize_stream\([^;]+on_frame: Function\): Promise<void>/);
+    assert.match(declarations, /set_cancellation_probe\(should_cancel\?: Function \| null\): void/);
     assert.match(declarations, /export class WasmVoice\s*\{/);
     assert.match(declarations, /constructor\(bytes: Uint8Array(?: \| number\[\])?\)/);
     assert.match(declarations, /speaker_vector\(\): Float32Array/);

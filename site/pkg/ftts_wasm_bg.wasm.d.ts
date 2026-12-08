@@ -27,6 +27,7 @@ export const wasmengine_enroll: (a: number, b: number, c: number) => [number, nu
 export const wasmengine_enroll_raw: (a: number, b: number, c: number) => [number, number, number, number];
 export const wasmengine_from_staging: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
 export const wasmengine_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
+export const wasmengine_set_cancellation_probe: (a: number, b: number) => void;
 export const wasmengine_set_canonical_norm: (a: number, b: number) => void;
 export const wasmengine_set_debug_taps: (a: number, b: number) => void;
 export const wasmengine_synthesize: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number) => [number, number, number, number];
@@ -46,13 +47,13 @@ export const wasm_bindgen_92e00c1c3928e405___convert__closures_____invoke___wasm
 export const wasm_bindgen_92e00c1c3928e405___convert__closures_____invoke___js_sys_6c1975a4848afead___futures__task__wait_async_polyfill__MessageEvent______true_: (a: number, b: number, c: any) => void;
 export const wasm_bindgen_92e00c1c3928e405___convert__closures_____invoke___wasm_bindgen_92e00c1c3928e405___JsValue______true_: (a: number, b: number, c: any) => void;
 export const memory: WebAssembly.Memory;
+export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __wbindgen_exn_store: (a: number) => void;
 export const __externref_table_alloc: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_destroy_closure: (a: number, b: number) => void;
-export const __wbindgen_malloc: (a: number, b: number) => number;
-export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __externref_table_dealloc: (a: number) => void;
 export const __wbindgen_thread_destroy: (a?: number, b?: number, c?: number) => void;
 export const __wbindgen_start: (a: number) => void;

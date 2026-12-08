@@ -195,7 +195,8 @@ export class WasmEngine {
      *
      * # Errors
      *
-     * Throws when the PCM is too short for the mel front end or hydration fails.
+     * Throws before cleanup if PCM is too short, exceeds sixty seconds at 24 kHz,
+     * or contains a non-finite sample; also propagates hydration failures.
      */
     enroll(pcm: Float32Array | number[]): Float32Array;
     /**
@@ -203,7 +204,8 @@ export class WasmEngine {
      *
      * # Errors
      *
-     * Throws when the PCM is too short for the mel front end or hydration fails.
+     * Throws before encoder work if PCM is too short, exceeds sixty seconds at
+     * 24 kHz, or contains a non-finite sample; also propagates hydration failures.
      */
     enroll_raw(pcm: Float32Array | number[]): Float32Array;
     /**
@@ -230,6 +232,20 @@ export class WasmEngine {
      * tokenizer construction.
      */
     constructor(fttsq: Uint8Array | number[], codec: Uint8Array | number[], vocab_json: string, merges_txt: string, tokenizer_config_json: string);
+    /**
+     * Install a synchronous cancellation probe for the next synthesis call.
+     *
+     * The probe must return a boolean: `true` interrupts preparation, prefill, or
+     * generation at the next checkpoint. A thrown exception or non-boolean result
+     * also stops synthesis. Individual kernels are not preempted.
+     *
+     * A browser can read a request-owned `SharedArrayBuffer` flag here even while
+     * the worker's event loop is occupied by Wasm. The flag is separate from the
+     * engine's linear memory, so the serial engine can keep its unshared memory.
+     * Install immediately before synthesis and clear with `undefined` after its
+     * Promise settles. The probe must not call back into the borrowed engine.
+     */
+    set_cancellation_probe(should_cancel?: Function | null): void;
     /**
      * Enables canonical cross-target RMSNorm arithmetic (frankentts-p16p / DISC-006): the
      * norm scale computes through f64 so arm64 FMA contraction cannot shift bits relative
@@ -265,8 +281,8 @@ export class WasmEngine {
     /**
      * Stream mono 24 kHz PCM while retaining the loaded engine for later calls.
      *
-     * `on_frame` runs after each generated frame. Its `Float32Array` is empty
-     * until a codec packet is ready. Awaiting its returned Promise lets a worker
+     * `on_frame` runs before preparation and after each generated frame. Its
+     * `Float32Array` is empty until a codec packet is ready. Awaiting its Promise lets a worker
      * process cancellation and apply playback backpressure on serial builds too.
      * Reject the Promise to stop generation. Each nonempty array is an owned
      * copy that JavaScript may transfer without retaining Wasm memory.
@@ -281,7 +297,7 @@ export class WasmEngine {
      * [`WasmEngine::synthesize_with_text_rows`]. A callback rejection or engine
      * error rejects the utterance, even when earlier packets were delivered.
      */
-    synthesize_stream(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language: string | null | undefined, on_frame: Function): Promise<void>;
+    synthesize_stream(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, text_rows: Uint8Array | number[], packet_frames: number, language: string | null | undefined, on_frame: Function): Promise<void>;
     /**
      * Stream speech with an imported voice while retaining its full ICL conditioning.
      *
@@ -294,32 +310,32 @@ export class WasmEngine {
      * Uses the same checks as [`Self::synthesize_voice_with_text_rows`]. Callback rejection
      * drops the utterance's private generator and codec state, leaving the engine reusable.
      */
-    synthesize_voice_stream(text: string, voice: WasmVoice, seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language: string | null | undefined, on_frame: Function): Promise<void>;
+    synthesize_voice_stream(text: string, voice: WasmVoice, seed: bigint, max_frames: number, text_rows: Uint8Array | number[], packet_frames: number, language: string | null | undefined, on_frame: Function): Promise<void>;
     /**
      * Buffered synthesis with all conditioning from an imported `.ftvoice` or `.spk`.
      *
      * A transcript-backed voice uses the native streaming ICL prompt and primes the codec
      * with its reference codes. Reference audio is discarded, never included in the result.
-     * `rows_bf16` must match [`Self::text_row_ids_for_voice`] for this text and voice.
+     * `text_rows` must match [`Self::text_row_ids_for_voice`] for this text and voice.
      *
      * # Errors
      *
      * Uses the same request, admission, and completion checks as vector synthesis.
      */
-    synthesize_voice_with_text_rows(text: string, voice: WasmVoice, seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language?: string | null): Float32Array;
+    synthesize_voice_with_text_rows(text: string, voice: WasmVoice, seed: bigint, max_frames: number, text_rows: Uint8Array | number[], packet_frames: number, language?: string | null): Float32Array;
     /**
      * [`WasmEngine::synthesize`] for an engine whose artifact omits the cold text embedding.
      *
-     * `rows_bf16` is one bf16 row per id from [`WasmEngine::text_row_ids`], in that order,
-     * concatenated. Roughly 4 KB per distinct token, so a long utterance costs a couple of MB of
-     * reads against 622 MB of permanently resident linear memory saved.
+     * Supply the distinct rows returned by [`WasmEngine::text_row_ids`], in order.
+     * A BF16 artifact uses concatenated two-byte elements. An elided Q8 artifact
+     * uses concatenated signed-byte rows followed by the corresponding f32 scale rows.
      *
      * # Errors
      *
      * As [`WasmEngine::synthesize`], plus a refusal when the rows do not match the ids or
      * `packet_frames` exceeds the shared native/browser codec packet ceiling.
      */
-    synthesize_with_text_rows(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, rows_bf16: Uint8Array | number[], packet_frames: number, language?: string | null): Float32Array;
+    synthesize_with_text_rows(text: string, speaker: Float32Array | number[], seed: bigint, max_frames: number, text_rows: Uint8Array | number[], packet_frames: number, language?: string | null): Float32Array;
     /**
      * The cold-text-embedding ids this exact text will need, in the order the rows must arrive.
      *
@@ -530,6 +546,7 @@ export interface InitOutput {
     readonly wasmengine_enroll_raw: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_from_staging: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmengine_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
+    readonly wasmengine_set_cancellation_probe: (a: number, b: number) => void;
     readonly wasmengine_set_canonical_norm: (a: number, b: number) => void;
     readonly wasmengine_set_debug_taps: (a: number, b: number) => void;
     readonly wasmengine_synthesize: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number) => [number, number, number, number];
@@ -549,13 +566,13 @@ export interface InitOutput {
     readonly wasm_bindgen_92e00c1c3928e405___convert__closures_____invoke___js_sys_6c1975a4848afead___futures__task__wait_async_polyfill__MessageEvent______true_: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen_92e00c1c3928e405___convert__closures_____invoke___wasm_bindgen_92e00c1c3928e405___JsValue______true_: (a: number, b: number, c: any) => void;
     readonly memory: WebAssembly.Memory;
+    readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
-    readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_thread_destroy: (a?: number, b?: number, c?: number) => void;
     readonly __wbindgen_start: (a: number) => void;
