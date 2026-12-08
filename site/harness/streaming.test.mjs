@@ -13,9 +13,25 @@ const bindings = `} = {
   presets: () => "[]", preset_vector: () => new Float32Array(1024),
   int8_route: () => "test", synthesis_languages: () => '["english"]',
   WasmEngine: class {
+    set_cancellation_probe(probe) { this.shouldCancel = probe; }
     text_row_ids() { return [0]; }
     async synthesize_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
       stage("fixture-start-" + text);
+      if (text === "blocked-prefill" || text === "blocked-frame") {
+        if (typeof this.shouldCancel !== "function") throw new Error("shared cancellation probe was not installed");
+        if (text === "blocked-frame") await emit(new Float32Array(1920).fill(0.25));
+        const parked = new Int32Array(new SharedArrayBuffer(4));
+        const deadline = performance.now() + 8000;
+        stage("fixture-blocked-" + text);
+        // No task turn or Promise await here: cancelSynthesis cannot be
+        // dispatched until the page's atomic flag interrupts this operation.
+        while (!this.shouldCancel()) {
+          if (performance.now() > deadline) throw new Error("synchronous Stop was not observed");
+          Atomics.wait(parked, 0, 0, 1);
+        }
+        stage("fixture-stopped-" + text);
+        throw new Error("guarded generation interrupted");
+      }
       const cancelledByTest = text.startsWith("cancel");
       for (let i = 0; i < (cancelledByTest ? 2 : 3); i++) {
         await emit(new Float32Array());
@@ -30,7 +46,8 @@ const bindings = `} = {
     }
   }
 };`;
-const modelBoundary = `async function handleMessage({ data }) {
+const messageHandler = "async function handleMessage({ data }, speechSignal) {";
+const modelBoundary = `${messageHandler}
   if (data.type === "download") {
     reply("download", {ok: true, requestId: data.requestId, files: {fttsq: {bytes: 32}, codec: {bytes: 4}}});
     return;
@@ -48,9 +65,9 @@ const modelBoundary = `async function handleMessage({ data }) {
   }
 `;
 assert.equal(original.split("} = await import(PKG);").length, 2);
-assert.equal(original.split("async function handleMessage({ data }) {").length, 2);
+assert.equal(original.split(messageHandler).length, 2);
 const workerBody = original.replace("} = await import(PKG);", bindings)
-  .replace("async function handleMessage({ data }) {", modelBoundary);
+  .replace(messageHandler, modelBoundary);
 
 const { server, port } = await serve({ siteDir, modelFiles: {} });
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
@@ -107,6 +124,23 @@ try {
     const previous = await page.locator("#player").getAttribute("src");
     assert.equal(await page.evaluate(() => window.__testPlayback.length), 0,
       "default playback waits for the completed recording");
+    for (const text of ["blocked-prefill", "blocked-frame"]) {
+      const before = await page.locator("#player").getAttribute("src");
+      await speak(text);
+      await page.waitForFunction(text => window.__fttsStages.includes("fixture-blocked-" + text), text);
+      await page.locator("#stop-synthesis").click();
+      await page.waitForFunction(() => !document.getElementById("speak").disabled &&
+        document.getElementById("stop-synthesis").classList.contains("hidden"), undefined, { timeout: 5000 });
+      assert.equal(await page.evaluate(text => window.__fttsStages.includes("fixture-stopped-" + text), text), true);
+      assert.equal(await page.locator("#load-model").isVisible(), false);
+      assert.equal(workers, 1, "synchronous Stop must retain the initialized worker");
+      if (text === "blocked-prefill") {
+        assert.equal(await page.locator("#player").getAttribute("src"), before);
+      } else {
+        assert.equal(await page.evaluate(() => window.__fttsLastPcm.length), 1920);
+        assert.equal(await page.evaluate(() => window.__fttsLastRecordingComplete), false);
+      }
+    }
     await speak("cancel-buffered");
     await page.waitForFunction(() => window.__fttsStages.includes("fixture-ready-cancel-buffered"));
     assert.equal(await page.evaluate(() => window.__testPlayback.length), 0);
@@ -192,7 +226,7 @@ try {
     assert.deepEqual(errors, []);
     await context.close();
   }
-  console.log("ok: recoverable buffered/live Stop and failure, partial current reading sections, honest completion and warm engine reuse through desktop and serial browser routes");
+  console.log("ok: synchronous prefill/frame Stop, recoverable buffered/live Stop and failure, partial current reading sections, honest completion and warm engine reuse through desktop and serial browser routes");
 } finally {
   await browser.close();
   server.close();

@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { Worker as ThreadWorker } from "node:worker_threads";
 import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js";
 import { joinSpeech } from "./reading.js";
 
@@ -18,9 +19,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function workerFixture(generate, locks, { voicePacks = true, encodeVoice, onCheck } = {}) {
+async function workerFixture(generate, locks, { voicePacks = true, cancellationProbe = true, encodeVoice, onCheck } = {}) {
   const replies = [], waiting = [], timers = [];
-  const voices = [];
+  const voices = [], probes = [];
   let calls = 0;
   const self = {
     crossOriginIsolated: false,
@@ -44,6 +45,11 @@ async function workerFixture(generate, locks, { voicePacks = true, encodeVoice, 
     free() { assert.equal(this.freed, false); this.freed = true; }
   }
   class Engine {
+    set_cancellation_probe(probe) {
+      assert.ok(probe === undefined || typeof probe === "function");
+      this.shouldCancel = probe;
+      probes.push(probe);
+    }
     enroll(pcm) { return encodeVoice(pcm); }
     text_row_ids() { return [7]; }
     text_row_ids_for_voice(text, voice, language, maxFrames) {
@@ -59,7 +65,7 @@ async function workerFixture(generate, locks, { voicePacks = true, encodeVoice, 
       calls++;
       assert.equal(rows.length, 4);
       assert.equal(language, "english");
-      return generate(text, emit);
+      return generate(text, emit, this);
     }
     async synthesize_voice_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
       calls++;
@@ -67,7 +73,7 @@ async function workerFixture(generate, locks, { voicePacks = true, encodeVoice, 
       assert.equal(rows.length, 8, "reference and target cold rows must both be fetched");
       assert.equal(language, "english");
       assert.equal(voice.freed, false);
-      try { await generate(text, emit); }
+      try { await generate(text, emit, this); }
       finally { assert.equal(voice.freed, false, "the voice must outlive the pending synthesis"); }
     }
     synthesize_voice_with_text_rows(text, voice, seed, cap, rows) {
@@ -78,6 +84,7 @@ async function workerFixture(generate, locks, { voicePacks = true, encodeVoice, 
       return Float32Array.of(0.125, -0.25);
     }
   }
+  if (!cancellationProbe) delete Engine.prototype.set_cancellation_probe;
   const navigator = {
     userAgent: "serial-worker-test",
     locks,
@@ -120,7 +127,7 @@ async function workerFixture(generate, locks, { voicePacks = true, encodeVoice, 
   await worker.request({ type: "init", requestId: 0 });
   assert.equal(replies.find((reply) => reply.type === "init").streaming, true);
   return {
-    ...worker, replies, timers, voices, get calls() { return calls; },
+    ...worker, replies, timers, voices, probes, get calls() { return calls; },
     waitFor(matches) {
       const received = replies.find(matches);
       if (received) return Promise.resolve(received);
@@ -199,6 +206,154 @@ test("an empty frame update yields a task so serial builds cancel before the fir
   assert.equal(continued, false);
   assert.equal(resultFor(worker, 1).cancelled, true);
   assert.equal(worker.replies.some((reply) => reply.type === "synthesisChunk"), false);
+});
+
+test("a shared Stop flag interrupts synchronous generation before its message and preserves warm reuse", async () => {
+  const firstFlag = new Int32Array(new SharedArrayBuffer(4));
+  const secondFlag = new Int32Array(new SharedArrayBuffer(4));
+  const worker = await workerFixture(async (text, emit, engine) => {
+    assert.equal(engine.shouldCancel(), false);
+    if (text === "synchronous") {
+      Atomics.store(firstFlag, 0, 1);
+      assert.equal(engine.shouldCancel(), true, "no worker message has been dispatched");
+      throw new Error("guarded generation interrupted");
+    }
+    await emit(Float32Array.of(0.25));
+  });
+  await worker.request({ ...request(1, "synchronous"), cancelBuffer: firstFlag.buffer });
+  assert.equal(resultFor(worker, 1).cancelled, true);
+  assert.equal(resultFor(worker, 1).ok, false);
+  assert.equal(worker.probes.length, 2);
+  assert.equal(worker.probes[1], undefined, "interrupted generation clears the Wasm probe");
+
+  const next = worker.request({ ...request(2, "next"), cancelBuffer: secondFlag.buffer });
+  await worker.waitFor(packetFor(2, 0));
+  Atomics.store(firstFlag, 0, 1);
+  worker.send({ type: "cancelSynthesis", requestId: 1 });
+  assert.equal(worker.probes[2](), false, "a stale Stop cannot affect the next request");
+  worker.send(ack(2, 0));
+  await next;
+  assert.equal(resultFor(worker, 2).ok, true);
+  assert.equal(worker.probes.length, 4);
+  assert.equal(worker.probes[3], undefined, "successful generation also clears the probe");
+});
+
+test("an atomic Stop crosses a synchronously blocked real worker and keeps its engine reusable", { timeout: 8000 }, async t => {
+  const firstFlag = new Int32Array(new SharedArrayBuffer(4));
+  const nextFlag = new SharedArrayBuffer(4);
+  const thread = new ThreadWorker(`
+    const assert = require("node:assert/strict");
+    const { parentPort, workerData } = require("node:worker_threads");
+    const workerSource = workerData.source;
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    (async () => {
+      const { engineSynthesisLanguages, requireSynthesisLanguage } = await import(workerData.languages);
+      const workerFixture = ${workerFixture.toString()};
+      const worker = await workerFixture(async (text, emit, engine) => {
+        assert.equal(engine.shouldCancel(), false);
+        if (text === "blocked") {
+          const parked = new Int32Array(new SharedArrayBuffer(4));
+          const deadline = performance.now() + 5000;
+          parentPort.postMessage({ blocked: true });
+          // This loop never dispatches a worker message or awaits a Promise.
+          while (!engine.shouldCancel()) {
+            if (performance.now() > deadline) throw new Error("atomic Stop was not observed");
+            Atomics.wait(parked, 0, 0, 1);
+          }
+          throw new Error("guarded synchronous work interrupted");
+        }
+        await emit(Float32Array.of(0.25));
+      });
+      await worker.request({ type: "synthesize", requestId: 1, text: "blocked", stream: true,
+        cancelBuffer: workerData.firstFlag });
+      const stopped = worker.replies.find(reply => reply.type === "synthesize" && reply.requestId === 1);
+      assert.equal(stopped.cancelled, true, "synchronous work must observe the parent flag");
+      const next = worker.request({ type: "synthesize", requestId: 2, text: "next", stream: true,
+        cancelBuffer: workerData.nextFlag });
+      await worker.waitFor(reply => reply.type === "synthesisChunk" && reply.requestId === 2);
+      worker.send({ type: "synthesisAck", requestId: 2, packetIndex: 0, ok: true });
+      await next;
+      const completed = worker.replies.find(reply => reply.type === "synthesize" && reply.requestId === 2);
+      parentPort.postMessage({ stopped, completed, calls: worker.calls,
+        firstCleared: worker.probes[1] === undefined, nextCleared: worker.probes[3] === undefined });
+    })();
+  `, { eval: true, workerData: {
+    source: workerSource,
+    languages: new URL("./languages.js", import.meta.url).href,
+    firstFlag: firstFlag.buffer, nextFlag,
+  } });
+  t.after(() => thread.terminate());
+  const result = await new Promise((resolve, reject) => {
+    thread.on("message", message => {
+      if (message.blocked) Atomics.store(firstFlag, 0, 1);
+      else resolve(message);
+    });
+    thread.once("error", reject);
+    thread.once("exit", code => { if (code) reject(new Error(`worker exited with ${code}`)); });
+  });
+  assert.equal(result.stopped.cancelled, true);
+  assert.equal(result.stopped.ok, false);
+  assert.equal(result.completed.ok, true);
+  assert.equal(result.calls, 2);
+  assert.equal(result.firstCleared, true);
+  assert.equal(result.nextCleared, true);
+  assert.equal(Atomics.load(new Int32Array(nextFlag), 0), 0);
+});
+
+test("shared cancellation refuses queued work before voice import and clears probes on early errors", async () => {
+  const flag = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.store(flag, 0, 1);
+  const worker = await workerFixture(() => assert.fail("must not generate"));
+  await worker.request({ ...request(1), voicePack: Uint8Array.of(1), cancelBuffer: flag.buffer });
+  assert.equal(resultFor(worker, 1).cancelled, true);
+  assert.equal(worker.voices.length, 0, "already-stopped work cannot allocate an imported voice");
+  assert.equal(worker.calls, 0);
+  assert.equal(worker.probes[1], undefined);
+
+  const healthyFlag = new SharedArrayBuffer(4);
+  await worker.request({ ...request(2, "oversized reference"), voicePack: Uint8Array.of(1), cancelBuffer: healthyFlag });
+  assert.equal(resultFor(worker, 2).ok, false);
+  assert.equal(resultFor(worker, 2).cancelled, false);
+  assert.match(resultFor(worker, 2).error, /memory budget/);
+  assert.equal(worker.voices[0].freed, true);
+  assert.equal(worker.probes.length, 4);
+  assert.equal(worker.probes[3], undefined, "admission failure cannot retain a request callback");
+});
+
+test("a Stop racing a synchronous failure remains cancellation without another engine checkpoint", async () => {
+  for (const failed of [false, true]) {
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    const worker = await workerFixture((_text, _emit, engine) => {
+      assert.equal(engine.shouldCancel(), false);
+      Atomics.store(flag, 0, 1);
+      if (failed) throw new Error("injected codec failure before the next checkpoint");
+    });
+    await worker.request({ ...request(1), cancelBuffer: flag.buffer });
+    assert.equal(resultFor(worker, 1).cancelled, true);
+    assert.equal(resultFor(worker, 1).ok, false);
+    assert.equal(worker.probes.at(-1), undefined);
+  }
+});
+
+test("old engines and invalid shared flags retain message cancellation without installing a probe", async () => {
+  for (const [cancellationProbe, cancelBuffer] of [
+    [false, new SharedArrayBuffer(4)],
+    [true, undefined],
+    [true, new ArrayBuffer(4)],
+    [true, new SharedArrayBuffer(0)],
+    [true, new SharedArrayBuffer(8)],
+  ]) {
+    const worker = await workerFixture(async (_text, emit) => {
+      await emit(Float32Array.of(0.25));
+      assert.fail("a cancelled packet must not resume generation");
+    }, undefined, { cancellationProbe });
+    const stopped = worker.request({ ...request(1), cancelBuffer });
+    await worker.waitFor(packetFor(1, 0));
+    worker.send({ type: "cancelSynthesis", requestId: 1 });
+    await stopped;
+    assert.equal(resultFor(worker, 1).cancelled, true);
+    assert.deepEqual(worker.probes, []);
+  }
 });
 
 test("Stop aborts a cold-row cache lock wait without discarding the warm engine", async () => {
@@ -380,10 +535,16 @@ function section(begin, end) {
   return appSource.slice(first, last);
 }
 
-function pageFixture(onPacket, sampleLimit = 16) {
-  const messages = [], retired = [];
-  const worker = { postMessage: (message) => messages.push(message) };
-  const evaluate = new Function("worker", "SPEECH_SAMPLE_LIMIT", "joinSpeech", "onPacket", "retired", `
+function pageFixture(onPacket, sampleLimit = 16, { isolated = false, shared = true } = {}) {
+  const messages = [], retired = [], cancelledFlags = [];
+  const worker = { postMessage(message) {
+    if (message.type === "cancelSynthesis") {
+      const buffer = messages.find(item => item.type === "synthesize" && item.requestId === message.requestId)?.cancelBuffer;
+      if (buffer) cancelledFlags.push(Atomics.load(new Int32Array(buffer), 0));
+    }
+    messages.push(message);
+  } };
+  const evaluate = new Function("worker", "SPEECH_SAMPLE_LIMIT", "joinSpeech", "onPacket", "retired", "globalThis", "SharedArrayBuffer", `
     const pending = new Map(), CALL_CEILINGS_MS = {}, engineStreaming = true;
     let requestCounter = 0, readingController = null;
     const ui = { synthBar: { style: {} }, synthStatus: {}, dlStatus: {} };
@@ -397,7 +558,8 @@ function pageFixture(onPacket, sampleLimit = 16) {
       receive: receiveSynthesisChunk, reply: data => handleWorkerMessage({data}),
       stop: stopSynthesis, pending,
     };`);
-  return { ...evaluate(worker, sampleLimit, joinSpeech, onPacket, retired), messages, retired };
+  return { ...evaluate(worker, sampleLimit, joinSpeech, onPacket, retired,
+    { crossOriginIsolated: isolated }, shared ? SharedArrayBuffer : undefined), messages, retired, cancelledFlags };
 }
 
 const chunk = (id, index, samples) => ({
@@ -464,6 +626,44 @@ test("the page cancels cast preflight and keeps its worker after a racing succes
   await assert.rejects(pending, { name: "AbortError" });
   assert.equal(page.pending.size, 0);
   assert.equal(page.retired.length, 0);
+});
+
+test("the page gives each utterance its own shared flag and stores Stop before posting it", async () => {
+  const page = pageFixture(undefined, 16, { isolated: true });
+  const first = page.speak();
+  const firstFlag = new Int32Array(page.messages[0].cancelBuffer);
+  assert.ok(firstFlag.buffer instanceof SharedArrayBuffer);
+  assert.equal(firstFlag.byteLength, 4);
+  assert.equal(Atomics.load(firstFlag, 0), 0);
+  page.stop();
+  assert.equal(Atomics.load(firstFlag, 0), 1);
+  assert.deepEqual(page.cancelledFlags, [1], "Stop is visible before its message is dispatched");
+  page.reply({ type: "synthesize", requestId: 1, ok: false, cancelled: true });
+  await assert.rejects(first, { name: "AbortError" });
+
+  const second = page.speak();
+  const secondFlag = new Int32Array(page.messages.at(-1).cancelBuffer);
+  assert.notEqual(secondFlag.buffer, firstFlag.buffer);
+  assert.equal(Atomics.load(secondFlag, 0), 0);
+  Atomics.store(firstFlag, 0, 1);
+  assert.equal(Atomics.load(secondFlag, 0), 0, "an old flag cannot stop a later utterance");
+  await page.receive(chunk(2, 0, [0.25]));
+  page.reply(complete(2, 1));
+  assert.deepEqual([...new Float32Array((await second).pcm)], [0.25]);
+  assert.equal(page.retired.length, 0);
+});
+
+test("pages without cross-origin isolation or shared storage keep the existing Stop protocol", async () => {
+  for (const capabilities of [{ isolated: false }, { isolated: true, shared: false }]) {
+    const page = pageFixture(undefined, 16, capabilities);
+    const pending = page.speak();
+    assert.equal(Object.hasOwn(page.messages[0], "cancelBuffer"), false);
+    page.stop();
+    assert.deepEqual(page.messages.at(-1), { type: "cancelSynthesis", requestId: 1 });
+    page.reply({ type: "synthesize", requestId: 1, ok: false, cancelled: true });
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.equal(page.retired.length, 0);
+  }
 });
 
 test("enrollment rejects unusable audio and validates encoder output before returning a clone", async () => {

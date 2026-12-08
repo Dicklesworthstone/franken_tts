@@ -449,14 +449,18 @@ fn next_bounded_frame(
     generator: &mut dyn ftts_core::FrameGenerator,
     emitted: usize,
     limit: usize,
-) -> Result<ftts_core::FrameStep, ftts_core::GenerationError> {
+    checkpoint: &dyn Fn() -> Result<(), ftts_core::EngineError>,
+) -> Result<ftts_core::FrameStep, ftts_core::EngineError> {
+    checkpoint()?;
     if emitted >= limit {
-        return Err(ftts_core::GenerationError::new(format!(
-            "frame_cap_reached: speech did not finish within {limit} frames; \
+        return Err(ftts_core::EngineError::Generation(
+            ftts_core::GenerationError::new(format!(
+                "frame_cap_reached: speech did not finish within {limit} frames; \
              shorten the text or increase the frame limit"
-        )));
+            )),
+        ));
     }
-    generator.next_frame()
+    generator.next_frame_with_checkpoint(checkpoint)
 }
 
 /// Validate a whole decoded packet before counting it or exposing it to JavaScript.
@@ -829,6 +833,9 @@ pub struct WasmEngine {
     int8: Option<Arc<ftts_model_qwen::generate::Int8Route>>,
     speaker_encoder: Option<SpeakerEncoder>,
     provided_q8_groups: Option<usize>,
+    /// A synchronous, caller-owned cancellation signal. The host installs it immediately
+    /// before synthesis and clears it after the call settles; no Wasm-memory sharing is needed.
+    cancellation_probe: Option<js_sys::Function>,
     #[cfg(not(unix))]
     denoiser: Option<ftts_kernels::enhance::Enhancer>,
 }
@@ -1185,6 +1192,7 @@ impl WasmEngine {
             int8: hydrated.int8.take(),
             speaker_encoder: hydrated.speaker_encoder.take(),
             provided_q8_groups: hydrated.provided_q8_groups,
+            cancellation_probe: None,
             #[cfg(not(unix))]
             denoiser: None,
         })
@@ -1279,6 +1287,7 @@ impl WasmEngine {
             int8: hydrated.int8.take(),
             speaker_encoder: hydrated.speaker_encoder.take(),
             provided_q8_groups: hydrated.provided_q8_groups,
+            cancellation_probe: None,
             #[cfg(not(unix))]
             denoiser: None,
         })
@@ -1523,6 +1532,39 @@ impl WasmEngine {
         ftts_kernels::f32ref::set_canonical_norm_enabled(enabled);
     }
 
+    /// Install a synchronous cancellation probe for the next synthesis call.
+    ///
+    /// The probe must return a boolean: `true` interrupts preparation, prefill, or
+    /// generation at the next checkpoint. A thrown exception or non-boolean result
+    /// also stops synthesis. Individual kernels are not preempted.
+    ///
+    /// A browser can read a request-owned `SharedArrayBuffer` flag here even while
+    /// the worker's event loop is occupied by Wasm. The flag is separate from the
+    /// engine's linear memory, so the serial engine can keep its unshared memory.
+    /// Install immediately before synthesis and clear with `undefined` after its
+    /// Promise settles. The probe must not call back into the borrowed engine.
+    pub fn set_cancellation_probe(&mut self, should_cancel: Option<js_sys::Function>) {
+        self.cancellation_probe = should_cancel;
+    }
+
+    fn cancellation_checkpoint(&self) -> Result<(), ftts_core::EngineError> {
+        let Some(probe) = &self.cancellation_probe else {
+            return Ok(());
+        };
+        let result = probe.call0(&JsValue::UNDEFINED).map_err(|error| {
+            ftts_core::EngineError::Generation(ftts_core::GenerationError::new(format!(
+                "cancellation probe failed: {error:?}"
+            )))
+        })?;
+        match result.as_bool() {
+            Some(false) => Ok(()),
+            Some(true) => Err(ftts_core::EngineError::Cancelled),
+            None => Err(ftts_core::EngineError::Generation(
+                ftts_core::GenerationError::new("cancellation probe must return a boolean"),
+            )),
+        }
+    }
+
     /// The cold-text-embedding ids this exact text will need, in the order the rows must arrive.
     ///
     /// The caller reads these rows out of the artifact itself (in the browser: out of OPFS) and
@@ -1645,8 +1687,8 @@ impl WasmEngine {
 
     /// Stream mono 24 kHz PCM while retaining the loaded engine for later calls.
     ///
-    /// `on_frame` runs after each generated frame. Its `Float32Array` is empty
-    /// until a codec packet is ready. Awaiting its returned Promise lets a worker
+    /// `on_frame` runs before preparation and after each generated frame. Its
+    /// `Float32Array` is empty until a codec packet is ready. Awaiting its Promise lets a worker
     /// process cancellation and apply playback backpressure on serial builds too.
     /// Reject the Promise to stop generation. Each nonempty array is an owned
     /// copy that JavaScript may transfer without retaining Wasm memory.
@@ -1777,16 +1819,24 @@ impl WasmEngine {
         F: FnMut(&[f32]) -> R,
         R: std::future::Future<Output = Result<(), JsValue>>,
     {
+        let checkpoint = || self.cancellation_checkpoint();
+        let check = || checkpoint().map_err(|error| js_error("synthesis interrupted", error));
+        check()?;
         // Validate the packet dial before tokenization, cold-row expansion, or model work.
         let packet_target = options
             .packet_target()
             .map_err(|error| js_error("synthesis request rejected", error))?;
+        // Give message-based cancellation a task turn before synchronous preparation;
+        // the probe also observes a shared flag throughout the model work that follows.
+        on_frame(&[]).await?;
+        check()?;
         let mem_at_entry = linear_memory_bytes();
         // Include the reference's true prompt positions before materializing its projected
         // codec/text embeddings, cold rows, or KV. Target text still controls the EOS backstop.
         let (voice_text, admission) =
             VoiceText::prepare_admitted(&self.tokenizer, text, voice, &options)
                 .map_err(|error| js_error("voice text rejected", error))?;
+        check()?;
         let VoiceText {
             prepared,
             wrapped_reference,
@@ -1818,6 +1868,7 @@ impl WasmEngine {
                 .gather_text_rows(&row_ids)
                 .map_err(|error| js_error("text embedding gather failed", error))?,
         };
+        check()?;
         // The native and browser paths share the exact header and reference builders.
         // ICL keeps the full wrapped transcript; the model slices its asymmetric wrapper.
         let (header, reference) = if let Some(reference) = voice.reference {
@@ -1825,6 +1876,7 @@ impl WasmEngine {
                 .talker
                 .icl_header(&table, voice.speaker, options.language)
                 .map_err(|error| js_error("ICL header derivation failed", error))?;
+            check()?;
             let codec = self
                 .talker
                 .icl_reference_codec_frames(&reference.codec_codes)
@@ -1844,6 +1896,7 @@ impl WasmEngine {
                 None,
             )
         };
+        check()?;
         let tts_eos = self.talker.tts_eos(&table);
 
         let talker_layers = self.talker.talker_layer_weights();
@@ -1878,8 +1931,9 @@ impl WasmEngine {
         let mem_after_generator = linear_memory_bytes();
         let prefill_started = clock();
         generator
-            .begin_utterance(&prepared, UtteranceStart::Fresh)
+            .begin_utterance_with_checkpoint(&prepared, UtteranceStart::Fresh, &checkpoint)
             .map_err(|error| js_error("prefill failed", error))?;
+        check()?;
         let prefill_ms = clock() - prefill_started;
         let mem_after_prefill = linear_memory_bytes();
         let mut frames_ms = 0.0f64;
@@ -1895,13 +1949,14 @@ impl WasmEngine {
             prime_reference_frames(
                 reference,
                 |codes, frames_remaining, pcm| {
+                    check()?;
                     let started = clock();
                     let result = self
                         .codec
                         .stream_prime_reference_frame(&mut state, codes, frames_remaining, pcm)
                         .map_err(|error| js_error("ICL codec priming failed", error));
                     codec_ms += clock() - started;
-                    result
+                    check().and(result)
                 },
                 &mut on_frame,
             )
@@ -1916,13 +1971,17 @@ impl WasmEngine {
                          frames: &mut usize,
                          pcm: &mut Vec<f32>|
          -> Result<(), JsValue> {
+            check()?;
             if *frames == 0 {
                 return Ok(());
             }
             let codec_started = js_sys::Date::now();
-            self.codec
+            let decoded = self
+                .codec
                 .stream_push(state, packet, *frames, pcm)
-                .map_err(|error| js_error("codec decode failed", error))?;
+                .map_err(|error| js_error("codec decode failed", error));
+            check()?;
+            decoded?;
             validate_codec_packet(pcm, *frames)
                 .map_err(|error| js_error("codec decode failed", error))?;
             codec_ms += js_sys::Date::now() - codec_started;
@@ -1935,7 +1994,7 @@ impl WasmEngine {
         let mut emitted = 0usize;
         loop {
             let frame_started = clock();
-            let step = next_bounded_frame(&mut generator, emitted, cap)
+            let step = next_bounded_frame(&mut generator, emitted, cap, &checkpoint)
                 .map_err(|error| js_error("generation failed", error))?;
             frames_ms += clock() - frame_started;
             match step {
@@ -1967,6 +2026,7 @@ impl WasmEngine {
                         // responsive even when callers choose larger packets.
                         on_frame(&[]).await?;
                     }
+                    check()?;
                 }
                 FrameStep::Finished => break,
                 // `AwaitingText` is legal only for continuation utterances, and this path always
@@ -1990,6 +2050,7 @@ impl WasmEngine {
             )?;
             on_frame(&packet_pcm).await?;
         }
+        check()?;
         // Stage split to the console: the number that says WHERE wasm time goes.
         console_error(&format!(
             "ftts-wasm timing: prefill {prefill_ms:.0}ms, talker+micro {frames_ms:.0}ms, codec {codec_ms:.0}ms, {} samples",
@@ -2572,12 +2633,12 @@ mod tests {
         };
         for emitted in 0..3 {
             assert!(matches!(
-                next_bounded_frame(&mut generator, emitted, 4).unwrap(),
+                next_bounded_frame(&mut generator, emitted, 4, &|| Ok(())).unwrap(),
                 ftts_core::FrameStep::Frame(_)
             ));
         }
         assert_eq!(
-            next_bounded_frame(&mut generator, 3, 4).unwrap(),
+            next_bounded_frame(&mut generator, 3, 4, &|| Ok(())).unwrap(),
             ftts_core::FrameStep::Finished
         );
         assert_eq!(generator.calls, 4);
@@ -2590,12 +2651,114 @@ mod tests {
             calls: 0,
         };
         for emitted in 0..3 {
-            next_bounded_frame(&mut generator, emitted, 3).unwrap();
+            next_bounded_frame(&mut generator, emitted, 3, &|| Ok(())).unwrap();
         }
-        let error = next_bounded_frame(&mut generator, 3, 3).unwrap_err();
+        let error = next_bounded_frame(&mut generator, 3, 3, &|| Ok(())).unwrap_err();
         assert!(error.to_string().contains("frame_cap_reached"));
         assert_eq!(generator.calls, 3);
         assert_eq!(generator.remaining, 7);
+    }
+
+    #[test]
+    fn browser_cancelled_frame_and_frame_limit_do_not_advance_the_generator() {
+        for emitted in [0, 3] {
+            let mut generator = FiniteGenerator {
+                remaining: 10,
+                calls: 0,
+            };
+            assert_eq!(
+                next_bounded_frame(&mut generator, emitted, 3, &|| {
+                    Err(ftts_core::EngineError::Cancelled)
+                }),
+                Err(ftts_core::EngineError::Cancelled),
+            );
+            assert_eq!(generator.calls, 0);
+            assert_eq!(generator.remaining, 10);
+        }
+    }
+
+    #[test]
+    fn browser_frame_generation_forwards_the_probe_between_model_stages() {
+        use ftts_core::{EngineError, EngineStage, FrameGenerator, FrameStep, GenerationError};
+        use std::cell::Cell;
+
+        struct LayeredGenerator {
+            inner: FiniteGenerator,
+            stages: usize,
+        }
+
+        impl FrameGenerator for LayeredGenerator {
+            fn begin_utterance(
+                &mut self,
+                prepared: &PreparedText,
+                mode: ftts_core::UtteranceStart,
+            ) -> Result<(), GenerationError> {
+                self.inner.begin_utterance(prepared, mode)
+            }
+
+            fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+                self.inner.append_text(prepared)
+            }
+
+            fn finish_text(&mut self) -> Result<(), GenerationError> {
+                self.inner.finish_text()
+            }
+
+            fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+                panic!("browser generation bypassed the guarded model entrypoint")
+            }
+
+            fn next_frame_with_checkpoint(
+                &mut self,
+                checkpoint: &dyn Fn() -> Result<(), EngineError>,
+            ) -> Result<FrameStep, EngineError> {
+                for _ in 0..4 {
+                    checkpoint()?;
+                    self.stages += 1;
+                }
+                checkpoint()?;
+                self.inner.next_frame().map_err(EngineError::Generation)
+            }
+        }
+
+        for reason in [
+            EngineError::Cancelled,
+            EngineError::BudgetExceeded(EngineStage::Synthesis),
+            EngineError::Generation(GenerationError::new("probe failed")),
+        ] {
+            // One boundary check, four model stages, then the publication check.
+            for stop_at in 0_usize..=5 {
+                let mut generator = LayeredGenerator {
+                    inner: FiniteGenerator {
+                        remaining: 2,
+                        calls: 0,
+                    },
+                    stages: 0,
+                };
+                let calls = Cell::new(0);
+                let checkpoint = || {
+                    let index = calls.replace(calls.get() + 1);
+                    if index == stop_at {
+                        Err(reason.clone())
+                    } else {
+                        Ok(())
+                    }
+                };
+                assert_eq!(
+                    next_bounded_frame(&mut generator, 0, 3, &checkpoint),
+                    Err(reason.clone()),
+                    "checkpoint {stop_at}",
+                );
+                assert_eq!(calls.get(), stop_at + 1);
+                assert_eq!(generator.stages, stop_at.saturating_sub(1).min(4));
+                assert_eq!(generator.inner.calls, 0, "no interrupted frame escapes");
+                assert!(matches!(
+                    next_bounded_frame(&mut generator, 0, 3, &|| Ok(())),
+                    Ok(FrameStep::Frame(_)),
+                ));
+                assert_eq!(generator.inner.calls, 1);
+            }
+        }
     }
 
     #[test]

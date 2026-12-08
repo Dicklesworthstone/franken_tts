@@ -799,6 +799,8 @@ async function handleMessage({ data }, speechSignal) {
   // actually received and in what order — the fact that no amount of reasoning could supply.
   stage(`msg:${data.type}`);
   let importedVoice = null;
+  let cancellationProbeEngine = null;
+  let synthesisCancellationProbe = null;
   let replacingEngine = false;
   let retrySerialQ8 = false;
   const modelController = modelRequestTypes.has(data.type)
@@ -1194,6 +1196,23 @@ async function handleMessage({ data }, speechSignal) {
           requestId: data.requestId, packetIndex: 0, ack: null, signal: speechSignal,
         };
         activeSynthesis = current;
+        const controller = speechRequests.get(data.requestId)?.controller;
+        if (data.stream && controller && typeof engine.set_cancellation_probe === "function" &&
+            typeof SharedArrayBuffer !== "undefined" && data.cancelBuffer instanceof SharedArrayBuffer &&
+            data.cancelBuffer.byteLength === Int32Array.BYTES_PER_ELEMENT) {
+          const flag = new Int32Array(data.cancelBuffer);
+          const shouldCancel = () => {
+            if (Atomics.load(flag, 0) !== 0 && !controller.signal.aborted) {
+              controller.abort(new DOMException("Synthesis stopped.", "AbortError"));
+            }
+            return controller.signal.aborted;
+          };
+          synthesisCancellationProbe = shouldCancel;
+          cancellationProbeEngine = engine;
+          engine.set_cancellation_probe(shouldCancel);
+          shouldCancel();
+          controller.signal.throwIfAborted();
+        }
         const hasPack = data.voicePack !== undefined && data.voicePack !== null;
         const voice = hasPack ? importVoice(data.voicePack) :
           data.voiceVector ?? Float32Array.from(preset_vector(data.voiceName ?? "matt"));
@@ -1257,6 +1276,8 @@ async function handleMessage({ data }, speechSignal) {
           pcm = hasPack ? engine.synthesize_voice_with_text_rows(...args) :
             engine.synthesize_with_text_rows(...args);
         }
+        synthesisCancellationProbe?.();
+        speechSignal?.throwIfAborted();
         // Playback backpressure is user pacing, so exclude it from the same
         // generation-time metric reported by the buffered path.
         const elapsedMs = performance.now() - started - consumerMs;
@@ -1295,6 +1316,9 @@ async function handleMessage({ data }, speechSignal) {
         throw new Error(`unknown message type ${data.type}`);
     }
   } catch (error) {
+    // Stop may arrive while a synchronous operation is failing, before Rust
+    // reaches another checkpoint or this worker can dispatch its control message.
+    synthesisCancellationProbe?.();
     // Free an abandoned load's staging buffers before inviting a retry (see `loadStaging`).
     if (loadStaging) {
       try {
@@ -1319,6 +1343,7 @@ async function handleMessage({ data }, speechSignal) {
     });
   } finally {
     if (modelRequests.get(data.requestId) === modelController) modelRequests.delete(data.requestId);
-    importedVoice?.free();
+    try { cancellationProbeEngine?.set_cancellation_probe(undefined); }
+    finally { importedVoice?.free(); }
   }
 }

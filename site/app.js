@@ -184,6 +184,15 @@ function call(type, payload = {}, transfer = [], onProgress) {
   return new Promise((resolve, reject) => {
     const requestId = ++requestCounter;
     const key = `${type}:${requestId}`;
+    // A separate four-byte flag lets Stop reach synchronous Wasm checkpoints
+    // while the worker cannot dispatch messages. This never shares Wasm memory,
+    // so serial engines retain their existing memory-growth behavior.
+    let cancelFlag = null;
+    if (type === "synthesize" && engineStreaming && globalThis.crossOriginIsolated &&
+        typeof SharedArrayBuffer !== "undefined") {
+      try { cancelFlag = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)); }
+      catch { /* Keep message-based cancellation when shared storage is unavailable. */ }
+    }
     const ceiling = CALL_CEILINGS_MS[type];
     const timer = ceiling
       ? setTimeout(() => {
@@ -199,6 +208,7 @@ function call(type, payload = {}, transfer = [], onProgress) {
       packetCount: 0,
       sampleCount: 0,
       chunks: onProgress ? null : [],
+      cancelFlag,
       cancelTimer: null,
       resolve: (value) => {
         if (timer) clearTimeout(timer);
@@ -213,7 +223,9 @@ function call(type, payload = {}, transfer = [], onProgress) {
     };
     pending.set(key, entry);
     try {
-      worker.postMessage({ type, requestId, ...payload, stream: entry.streaming }, transfer);
+      worker.postMessage({ type, requestId, ...payload, stream: entry.streaming,
+        ...(cancelFlag ? { cancelBuffer: cancelFlag.buffer } : {}),
+      }, transfer);
     } catch (error) {
       const entry = pending.get(key);
       pending.delete(key);
@@ -507,6 +519,7 @@ function stopSynthesis() {
       break;
     }
     entry.abortReason = reason;
+    if (entry.cancelFlag) Atomics.store(entry.cancelFlag, 0, 1);
     worker.postMessage({ type: "cancelSynthesis", requestId: entry.requestId });
     // A dead kernel worker can still wedge synchronous frame computation.
     // Preserve the original hard-stop escape after a bounded cooperative wait.
