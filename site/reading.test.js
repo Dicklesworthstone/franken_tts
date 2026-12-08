@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { readSections, readingSections, SPEECH_SAMPLE_LIMIT } from "./reading.js";
+import { readSections, readingSections, readingSrt, SPEECH_SAMPLE_LIMIT } from "./reading.js";
 import { preparePronunciation } from "./pronunciation.js";
 import { preparePassageScript, loadPassageVoices, assignCastRole } from "./passage-script.js";
 
 // Exercise the production click handlers with their actual text preparer.
 function synthesisHandler(...parameters) {
-  return new Function("preparePronunciation", "preparePassageScript", "loadPassageVoices", ...parameters)
-    .bind(null, preparePronunciation, preparePassageScript, loadPassageVoices);
+  return new Function("preparePronunciation", "preparePassageScript", "loadPassageVoices", "setReadingCaptions", ...parameters)
+    .bind(null, preparePronunciation, preparePassageScript, loadPassageVoices, () => {});
 }
 
 function deferred() {
@@ -1063,4 +1063,95 @@ test("script roles are explicit and bounded, and only assignments used by a pass
   assert.throws(() => preparePassageScript(source, "", "en"), /line 1: Unknown passage voice/);
   const script = preparePassageScript(source, "", "en", undefined, cast);
   assert.deepEqual(script.sections.map(s => s.savedVoiceId), ["first-voice", undefined]);
+});
+
+for (const streamed of [true, false]) {
+test(`timed subtitles retain only complete sections and regenerate the abandoned tail (${streamed ? "stream" : "buffered"})`, async () => {
+  const section = (length) => ({ pcm: new Float32Array(length).buffer, sampleRate: 24000, elapsedMs: 1 });
+  const source = '{"text":"R&D GPU.","voice":"aria"}\n{"text":"はい。","language":"ja","voice":"Ann"}\n{"text":"3 < 5."}';
+  const prepared = preparePassageScript(source, "GPU=gee pee you", "en", undefined, new Map([["Ann", "private-id"]]));
+  const options = { text: source, passageSections: prepared.sections, streamPackets: streamed, onProgress: noop,
+    signal: new AbortController().signal, createContext: silentPlayback };
+  let interrupted;
+  await assert.rejects(readSections({ ...options, onInterrupted: recording => { interrupted = recording; },
+    synthesize: async (text, emit) => {
+      if (text.startsWith("R&D")) return section(24001);
+      if (emit) await emit(section(12001));
+      throw new Error("stopped mid-section");
+    },
+  }), /stopped mid-section/);
+  assert.equal(interrupted.pcm.byteLength / 4, streamed ? 36002 : 24001);
+  assert.deepEqual(interrupted.cues, [{ text: "R&D gee pee you.", voice: "aria", language: "english", startSample: 0, endSample: 24001 }]);
+  const prefix = "1\n00:00:00,000 --> 00:00:01,000\nR&amp;D gee pee you.\n\n";
+  assert.equal(readingSrt(interrupted.cues, 24000), prefix);
+  const result = await readSections({ ...options, resumeFrom: interrupted.resumeFrom, synthesize: async (text, emit) => {
+    const audio = section(text === "はい。" ? 24023 : 48000);
+    if (!emit) return audio;
+    await emit(audio);
+    return { elapsedMs: 1 };
+  } });
+  assert.deepEqual(result.cues.map(cue => [cue.startSample, cue.endSample]), [[0, 24001], [24001, 48024], [48024, 96024]]);
+  assert.equal(result.pcm.byteLength / 4, result.cues.at(-1).endSample);
+  assert.equal(readingSrt(result.cues, 24000), prefix +
+    "2\n00:00:01,000 --> 00:00:02,001\nはい。\n\n3\n00:00:02,001 --> 00:00:04,001\n3 &lt; 5.\n\n");
+  for (const sectionEnds of [[], [-1], [24000]]) {
+    await assert.rejects(readSections({ ...options, resumeFrom: { ...interrupted.resumeFrom, sectionEnds },
+      synthesize: assert.fail }), /invalid section timings/);
+  }
+});
+}
+
+test("the replay transcript follows the player, seeks at sample boundaries, downloads literal SRT, and clears on replacement", async () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf("let captionCues =");
+  const end = app.indexOf('ui.playAgain.addEventListener(', start);
+  const element = () => ({
+    children: [], attrs: {}, hidden: false,
+    get firstElementChild() { return this.children[0]; },
+    classList: { toggle(name, hidden) { this.hidden = hidden; } },
+    addEventListener(type, fn) { this[type] = fn; }, appendChild(child) { this.children.push(child); },
+    setAttribute(key, value) { this.attrs[key] = value; }, removeAttribute(key) { delete this.attrs[key]; },
+    replaceChildren() { this.children = []; },
+  });
+  let link, blob, played = 0;
+  const document = { createElement(name) {
+    const node = element();
+    if (name === "a") { link = node; node.click = () => { node.clicked = true; }; }
+    return node;
+  } };
+  const ui = { player: element(), transcriptCues: element(), readingTranscript: element(), downloadSrt: element() };
+  ui.player.currentTime = 0;
+  ui.player.play = async () => { played++; };
+  const setCaptions = new Function("ui", "document", "readingSrt", "URL", "setTimeout", "showError",
+    app.slice(start, end) + "\nreturn setReadingCaptions;")(ui, document, readingSrt,
+    { createObjectURL(value) { blob = value; return "blob:subtitles"; } }, noop, assert.fail);
+  const rate = 24000;
+  const first = { text: "Wait.\n\nEncore!", startSample: 0, endSample: 24001, voice: "A" };
+  const second = { text: "<b>終わり &amp;.</b>", startSample: 24001, endSample: 48000 };
+  setCaptions([first, second], rate);
+  const [a, b] = ui.transcriptCues.children.map(row => row.firstElementChild);
+  assert.equal(a.attrs["aria-current"], "time");
+  assert.match(b.textContent, /<b>終わり/);
+  b.click();
+  assert.equal(played, 1);
+  assert.equal(ui.player.currentTime, 24001 / rate);
+  ui.player.seeked();
+  assert.equal(b.attrs["aria-current"], "time");
+  assert.equal(a.attrs["aria-current"], undefined);
+  ui.player.currentTime = 2;
+  ui.player.timeupdate();
+  assert.equal(b.attrs["aria-current"], undefined, "an unfinished tail has no matching subtitle");
+  ui.downloadSrt.click();
+  assert.ok(link.clicked);
+  assert.equal(link.download, "franken_tts.srt");
+  assert.equal(link.href, "blob:subtitles");
+  assert.equal(await blob.text(), "1\n00:00:00,000 --> 00:00:01,000\nWait. Encore!\n\n" +
+    "2\n00:00:01,000 --> 00:00:02,000\n&lt;b&gt;終わり &amp;amp;.&lt;/b&gt;\n\n");
+  setCaptions([], rate);
+  assert.equal(ui.transcriptCues.children.length, 0);
+  assert.ok(ui.downloadSrt.classList.hidden);
+  assert.ok(ui.readingTranscript.classList.hidden);
+  link = null;
+  ui.downloadSrt.click();
+  assert.equal(link, null);
 });

@@ -167,6 +167,7 @@
       flex: 0 0 5.5rem; color: #cbd5e1; font-size: 0.85rem;
       font-family: "JetBrains Mono", monospace; font-weight: 700;
     }
+    #transcript-cues [aria-current="time"] { border-color: #34d399; color: #6ee7b7; }
   </style>
 </head>
 <body class="min-h-screen">
@@ -443,9 +444,15 @@
           <div class="pg-progress"><div id="synth-bar"></div></div>
           <canvas id="wave-canvas" class="hidden" height="72" aria-label="Waveform of the generated audio"></canvas>
           <audio id="player" controls class="hidden"></audio>
+          <details id="reading-transcript" class="hidden">
+            <summary class="pg-status" style="cursor: pointer">Timed transcript</summary>
+            <p class="pg-note">Select a section to play from that point. The transcript covers completed sections.</p>
+            <ol id="transcript-cues" class="grid gap-1 mt-2 max-h-64 overflow-y-auto"></ol>
+          </details>
           <div class="flex flex-wrap gap-2">
             <button id="play-again" class="pg-btn hidden">▶ Play again</button>
             <button id="download" class="pg-btn hidden">Download WAV</button>
+            <button type="button" id="download-srt" class="pg-btn hidden">Download subtitles (.srt)</button>
             <button id="download-mp3" class="pg-btn hidden" title="Encoded in your browser with the LAME MP3 encoder">Download MP3</button>
             <button id="share" class="pg-btn" title="Copies a link that carries the text, seed, language, and voice (including a cloned voice's vector and name). Nothing is sent to a server; it all rides in the URL fragment.">🔗 Copy share link</button>
           </div>

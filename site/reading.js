@@ -39,6 +39,26 @@ export function readingSections(text) {
   return sections;
 }
 
+// Use the same millisecond floor and literal-text escaping as native --subtitles.
+export function readingSrt(cues, sampleRate) {
+  const timestamp = (ms) => {
+    const hours = String(Math.floor(ms / 3600000)).padStart(2, "0");
+    const minutes = String(Math.floor(ms / 60000) % 60).padStart(2, "0");
+    const seconds = String(Math.floor(ms / 1000) % 60).padStart(2, "0");
+    return `${hours}:${minutes}:${seconds},${String(ms % 1000).padStart(3, "0")}`;
+  };
+  const blocks = [];
+  for (const { text, startSample, endSample } of cues) {
+    const start = Math.floor(startSample * 1000 / sampleRate);
+    const end = Math.floor(endSample * 1000 / sampleRate);
+    if (end <= start) continue;
+    const literal = text.trim().replace(/\p{White_Space}+/gu, " ")
+      .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    blocks.push(`${blocks.length + 1}\n${timestamp(start)} --> ${timestamp(end)}\n${literal}\n\n`);
+  }
+  return blocks.join("");
+}
+
 export async function readSections({
   text, signal, synthesize, onProgress, split = true, playWhileGenerating = false, onAudio = () => {},
   streamPackets = playWhileGenerating, onInterrupted = () => {}, resumeFrom = null,
@@ -58,6 +78,11 @@ export async function readSections({
   }
   const firstSection = resumeFrom?.sections ?? 0;
   const prefixLength = resumeFrom?.prefix.length ?? 0;
+  const sectionEnds = resumeFrom?.sectionEnds?.slice() ?? [];
+  if (sectionEnds.length !== firstSection || (firstSection && sectionEnds.at(-1) !== prefixLength) ||
+      sectionEnds.some((end, i) => !Number.isSafeInteger(end) || end <= (sectionEnds[i - 1] ?? 0))) {
+    throw new Error("This saved reading has invalid section timings.");
+  }
   let context;
   let live = true;
   let scheduled = false;
@@ -67,17 +92,20 @@ export async function readSections({
   const chunks = resumeFrom ? [resumeFrom.prefix] : [];
   let total = prefixLength;
   let elapsedMs = resumeFrom?.elapsedMs ?? 0;
-  let completedSections = firstSection;
-  let completedSamples = prefixLength;
   let accepting = true;
   function recording(interrupted) {
     const pcm = joinSpeech(chunks, total);
+    const completedSections = sectionEnds.length;
+    const cues = sectionEnds.map((endSample, i) => ({
+      text: sections[i].text, voice: sections[i].voice, language: sections[i].language,
+      startSample: sectionEnds[i - 1] ?? 0, endSample,
+    }));
     return {
-      pcm, sampleRate: SAMPLE_RATE, elapsedMs,
+      pcm, sampleRate: SAMPLE_RATE, elapsedMs, cues,
       // The download includes the partial section. The retry view shares its
       // buffer and ends exactly at the last confirmed section boundary.
       resumeFrom: interrupted && split && completedSections > 0 && completedSections < sections.length
-        ? { text, passageKey, sections: completedSections, prefix: new Float32Array(pcm, 0, completedSamples), elapsedMs }
+        ? { text, passageKey, sections: completedSections, sectionEnds, prefix: new Float32Array(pcm, 0, sectionEnds.at(-1)), elapsedMs }
         : null,
       played: playedSamples === total,
       resumeSample: (scheduled || prefixLength > 0) && playedSamples < total ? playedSamples : null,
@@ -105,10 +133,7 @@ export async function readSections({
     total += pcm.length;
     // A finished section counts when its validated PCM arrives, even if Stop
     // interrupts playback or scheduling of the buffer we have already received.
-    if (completesSection) {
-      completedSections++;
-      completedSamples = total;
-    }
+    if (completesSection) sectionEnds.push(total);
     onAudio(total / SAMPLE_RATE);
     signal.throwIfAborted();
     // Collection stays live even when playback is deferred. A failed current
@@ -202,8 +227,7 @@ export async function readSections({
         await receive(result, false, true);
       } else {
         if (total === firstSample) throw new Error("The speech stream ended without a complete recording.");
-        completedSections++;
-        completedSamples = total;
+        sectionEnds.push(total);
         if (split && !playWhileGenerating) {
           if (context?.state !== "running") live = false;
           if (live) {

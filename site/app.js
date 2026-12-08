@@ -3,7 +3,7 @@
 import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { selectLocalModelFiles, readLocalModel } from "./local-model.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
-import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readSections } from "./reading.js?v=@SITEV@";
+import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readingSrt, readSections } from "./reading.js?v=@SITEV@";
 import { PASSAGE_SOURCE_LIMIT, assignCastRole, loadPassageVoices, preparePassageScript } from "./passage-script.js?v=@SITEV@";
 import { preparePronunciation } from "./pronunciation.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
@@ -100,6 +100,9 @@ const ui = Object.fromEntries(
     "voice-cards",
     "play-again",
     "download-mp3",
+    "reading-transcript",
+    "transcript-cues",
+    "download-srt",
   ].map((id) => [id.replace(/-([a-z])/g, (_, c) => c.toUpperCase()), document.getElementById(id)]),
 );
 
@@ -1705,6 +1708,7 @@ async function synthesizeReading(retry = null) {
     lastMp3Blob = null;
     drawWaveform(samples);
     ui.player.src = wavObjectUrl();
+    setReadingCaptions(reading ? result.cues : [], sampleRate);
     ui.player.classList.remove("hidden");
     ui.playAgain.classList.remove("hidden");
     ui.download.classList.remove("hidden");
@@ -1949,6 +1953,59 @@ ui.download.addEventListener("click", () => {
   link.href = wavObjectUrl();
   link.download = "franken_tts.wav";
   link.click();
+});
+
+let captionCues = [];
+let captionSampleRate = 24000;
+let activeCaption = -1;
+let latestSrt = "";
+
+function setReadingCaptions(cues, sampleRate) {
+  captionCues = cues;
+  captionSampleRate = sampleRate;
+  activeCaption = -1;
+  latestSrt = readingSrt(cues, sampleRate);
+  ui.downloadSrt.classList.toggle("hidden", !latestSrt);
+  ui.readingTranscript.classList.toggle("hidden", !cues.length);
+  ui.transcriptCues.replaceChildren();
+  for (const cue of cues) {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "pg-chip w-full text-left";
+    const seconds = Math.floor(cue.startSample / sampleRate);
+    const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    button.textContent = [clock, cue.voice, cue.text].filter(Boolean).join(" · ");
+    button.addEventListener("click", () => {
+      ui.player.currentTime = cue.startSample / sampleRate;
+      ui.player.play().catch(showError);
+    });
+    row.appendChild(button);
+    ui.transcriptCues.appendChild(row);
+  }
+  updateActiveCaption();
+}
+
+function updateActiveCaption() {
+  const sample = ui.player.currentTime * captionSampleRate;
+  const current = captionCues.findIndex(cue => sample >= cue.startSample && sample < cue.endSample);
+  if (current === activeCaption) return;
+  const rows = ui.transcriptCues.children;
+  if (activeCaption >= 0) rows[activeCaption].firstElementChild.removeAttribute("aria-current");
+  if (current >= 0) rows[current].firstElementChild.setAttribute("aria-current", "time");
+  activeCaption = current;
+}
+
+ui.player.addEventListener("timeupdate", updateActiveCaption);
+ui.player.addEventListener("seeked", updateActiveCaption);
+ui.downloadSrt.addEventListener("click", () => {
+  if (!latestSrt) return;
+  const url = URL.createObjectURL(new Blob([latestSrt], { type: "application/x-subrip;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "franken_tts.srt";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 });
 
 ui.playAgain.addEventListener("click", () => {
