@@ -241,7 +241,10 @@ mod tests {
             Ok(())
         });
         assert!(matches!(result, Err(FttsError::Cancelled(_))));
-        assert!(!entered.get(), "pre-cancelled work must not open or encode a source");
+        assert!(
+            !entered.get(),
+            "pre-cancelled work must not open or encode a source"
+        );
     }
 
     #[test]

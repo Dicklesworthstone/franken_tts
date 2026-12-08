@@ -488,7 +488,8 @@ pub(super) fn run(
     checkpoint(output.cancel)?;
     emit_stage(run, emit, "load", "begin", &mut seq)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
-    let voices = document.load_voices(&bundle, args.voice.as_deref(), environment, output.cancel)?;
+    let voices =
+        document.load_voices(&bundle, args.voice.as_deref(), environment, output.cancel)?;
     checkpoint(output.cancel)?;
 
     let mut audio = match (&plan, raw, format) {
@@ -1629,7 +1630,10 @@ mod tests {
             .err()
             .expect("pre-cancelled narration must not resolve the voice");
         assert!(matches!(cancelled, FttsError::Cancelled(_)));
-        assert!(cancel.was_tripped(), "voice loading must preserve cancellation");
+        assert!(
+            cancel.was_tripped(),
+            "voice loading must preserve cancellation"
+        );
     }
 
     #[test]

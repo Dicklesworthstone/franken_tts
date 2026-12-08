@@ -1800,7 +1800,7 @@ fn run_talk_command(
     let model = resolve_model(args.model.as_deref(), environment)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
     let voices = |name: &str| -> Result<synth::VoiceConditioning, FttsError> {
-        let cancelled = || TALK_STRIKES.load(Ordering::Acquire) > 0;
+        let cancelled = || TALK_STRIKES.load(std::sync::atomic::Ordering::Acquire) > 0;
         let budget = enrollment_budget::EnrollmentBudget::with_cancellation_check(
             enrollment_budget::configured(environment),
             &cancelled,
@@ -3028,9 +3028,7 @@ fn run_say_events(
         enrollment_budget::configured(environment),
         output.cancel,
     );
-    let voice = voice_budget.run(|| {
-        resolve_requested_voice(args.voice.as_deref(), environment)
-    })?;
+    let voice = voice_budget.run(|| resolve_requested_voice(args.voice.as_deref(), environment))?;
     emit_stage(run, emit, "resolve", "end", &mut seq)?;
 
     let request = SynthesisRequest::new(text)
