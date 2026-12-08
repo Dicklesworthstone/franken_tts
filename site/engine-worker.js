@@ -637,6 +637,7 @@ async function readColdRows(root, layout, ids, signal) {
 let queue = Promise.resolve();
 const modelRequestTypes = new Set(["cachedModel", "download", "load"]);
 const modelRequests = new Map();
+const speechRequests = new Map();
 deliver = (event) => {
   if (event.data.type === "cancelModel") {
     modelRequests.get(event.data.requestId)?.abort(new DOMException("Model loading stopped.", "AbortError"));
@@ -644,15 +645,28 @@ deliver = (event) => {
   }
   // Control replies must reach the suspended synthesis directly. Putting an
   // acknowledgement behind its producer in the request queue deadlocks it.
-  if (event.data.type === "synthesisAck" || event.data.type === "cancelSynthesis") {
+  if (event.data.type === "cancelSynthesis") {
+    const requestId = event.data.requestId;
+    const request = speechRequests.get(requestId);
+    if (!request) return;
+    const reason = new DOMException("Synthesis stopped.", "AbortError");
+    request.controller.abort(reason);
+    if (request.queued) {
+      // Retire the page watchdog immediately, even if a different utterance
+      // is parked on playback. Drop the queued voice pack at the same time.
+      const type = request.queued.data.type;
+      request.queued = null;
+      speechRequests.delete(requestId);
+      reply(type, { ok: false, cancelled: true, requestId, error: reason.message });
+    } else if (activeSynthesis && activeSynthesis.requestId === requestId) {
+      activeSynthesis.ack?.reject(reason);
+    }
+    return;
+  }
+  if (event.data.type === "synthesisAck") {
     const current = activeSynthesis;
     if (!current || event.data.requestId !== current.requestId) return;
-    if (event.data.type === "cancelSynthesis") {
-      current.cancelled = true;
-      const reason = new DOMException("Synthesis stopped.", "AbortError");
-      current.cacheWait?.abort(reason);
-      current.ack?.reject(reason);
-    } else if (event.data.packetIndex === current.packetIndex) {
+    if (event.data.packetIndex === current.packetIndex) {
       if (event.data.ok) current.ack?.resolve();
       else current.ack?.reject(new Error(event.data.error || "Audio consumer stopped."));
     }
@@ -661,7 +675,20 @@ deliver = (event) => {
   // Register before enqueueing: cancellation can arrive while this request is
   // still behind initialization or another operation, before its handler runs.
   if (modelRequestTypes.has(event.data.type)) modelRequests.set(event.data.requestId, new AbortController());
-  queue = queue.then(() => handleMessage(event)).catch(() => {});
+  const { type, requestId, stream } = event.data;
+  if ((type === "synthesize" && stream) || type === "checkPassageVoice") {
+    const request = { queued: event, controller: new AbortController() };
+    speechRequests.set(requestId, request);
+    queue = queue.then(async () => {
+      const pending = request.queued;
+      if (!pending) return;
+      request.queued = null;
+      try { await handleMessage(pending, request.controller.signal); }
+      finally { speechRequests.delete(requestId); }
+    }).catch(() => {});
+  } else {
+    queue = queue.then(() => handleMessage(event)).catch(() => {});
+  }
 };
 // Drain whatever arrived while the module was still evaluating, in the order it arrived.
 for (const event of inbox.splice(0)) deliver(event);
@@ -736,15 +763,12 @@ function enrollmentWarnings(pcm) {
 }
 
 async function emitSynthesisFrame(current, pcm) {
-  const checkCancellation = () => {
-    if (current.cancelled) throw new DOMException("Synthesis stopped.", "AbortError");
-  };
-  checkCancellation();
+  current.signal?.throwIfAborted();
   if (pcm.length === 0) {
     // Promise.resolve alone yields only microtasks. A task turn is necessary
     // for worker messages, including Stop, on unshared-memory iOS builds.
     await new Promise((resolve) => setTimeout(resolve, 0));
-    checkCancellation();
+    current.signal?.throwIfAborted();
     return;
   }
   let timer;
@@ -767,10 +791,10 @@ async function emitSynthesisFrame(current, pcm) {
     current.ack = null;
   }
   current.packetIndex++;
-  checkCancellation();
+  current.signal?.throwIfAborted();
 }
 
-async function handleMessage({ data }) {
+async function handleMessage({ data }, speechSignal) {
   // Announced before anything is dispatched, so the page can see WHICH messages the worker
   // actually received and in what order — the fact that no amount of reasoning could supply.
   stage(`msg:${data.type}`);
@@ -792,6 +816,7 @@ async function handleMessage({ data }) {
     return importedVoice;
   };
   try {
+    speechSignal?.throwIfAborted();
     modelSignal?.throwIfAborted();
     switch (data.type) {
       case "init": {
@@ -1146,7 +1171,8 @@ async function handleMessage({ data }) {
           throw new Error("Expected 1–100 reading sections.");
         }
         const voice = importVoice(data.voicePack);
-        for (const { text, language } of data.sections) {
+        for (const [index, { text, language }] of data.sections.entries()) {
+          if (index && speechSignal) await modelLoadCheckpoint(speechSignal);
           if (typeof text !== "string" || !text.length || text.length > 600) throw new Error("Invalid reading section text.");
           engine.text_row_ids_for_voice(text, voice, requireSynthesisLanguage(language, supportedLanguages), 0);
         }
@@ -1165,8 +1191,7 @@ async function handleMessage({ data }) {
           throw new Error("This engine does not support streaming. Reload the page to update it.");
         }
         const current = {
-          requestId: data.requestId, packetIndex: 0, ack: null, cancelled: false,
-          cacheWait: data.stream ? new AbortController() : null,
+          requestId: data.requestId, packetIndex: 0, ack: null, signal: speechSignal,
         };
         activeSynthesis = current;
         const hasPack = data.voicePack !== undefined && data.voicePack !== null;
@@ -1186,13 +1211,12 @@ async function handleMessage({ data }) {
         // Release the cache lock as soon as the selected rows are copied.
         // CPU synthesis owns no OPFS handles and must not block another tab's
         // download, hydration, or explicit cache removal.
-        const rowSignal = current.cacheWait?.signal;
         const rows = localColdRoot
-          ? await readColdRows(localColdRoot, coldLayout, rowIds, rowSignal)
+          ? await readColdRows(localColdRoot, coldLayout, rowIds, speechSignal)
           : await withModelCacheLock(async () => readColdRows(
-              await navigator.storage.getDirectory(), coldLayout, rowIds, rowSignal,
-            ), rowSignal);
-        if (current.cancelled) throw new DOMException("Synthesis stopped.", "AbortError");
+              await navigator.storage.getDirectory(), coldLayout, rowIds, speechSignal,
+            ), speechSignal);
+        speechSignal?.throwIfAborted();
         // Synthesis has its own high-water mark, separate from hydration's, and it is now the one
         // that matters: a phone that reaches "ready to speak" and dies on the first press is being
         // killed by what THIS allocates, not by the model. Recorded before and after so a crash
@@ -1280,8 +1304,7 @@ async function handleMessage({ data }) {
       }
       loadStaging = null;
     }
-    const cancelled = (modelSignal?.aborted && error?.name === "AbortError") || (data.type === "synthesize" &&
-      activeSynthesis?.requestId === data.requestId && activeSynthesis.cancelled);
+    const cancelled = (modelSignal?.aborted && error?.name === "AbortError") || speechSignal?.aborted;
     if (data.type === "load" && replacingEngine) {
       const abandoned = engine;
       engine = null;

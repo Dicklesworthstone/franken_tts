@@ -435,7 +435,8 @@ function handleWorkerMessage({ data }) {
       entry.resolve(data);
     } catch (error) { entry.reject(error); }
   } else entry.reject(data.cancelled
-    ? new DOMException(data.type === "synthesize" ? "Synthesis stopped." : "Model loading stopped.", "AbortError")
+    ? new DOMException(data.type === "synthesize" || data.type === "checkPassageVoice"
+      ? "Synthesis stopped." : "Model loading stopped.", "AbortError")
     : new Error(data.error));
 }
 
@@ -492,14 +493,15 @@ function initializeWorker(forceSerial = false) {
 }
 
 function stopSynthesis() {
-  const requests = [...pending.entries()].filter(([key]) => key.startsWith("synthesize:"));
+  const requests = [...pending.entries()].filter(([key]) =>
+    key.startsWith("synthesize:") || key.startsWith("checkPassageVoice:"));
   const generating = requests.length > 0;
   if (!readingController && !generating) return;
   const reason = new DOMException("Synthesis stopped.", "AbortError");
   readingController?.abort(reason);
   let retired = false;
   for (const [key, entry] of requests) {
-    if (!entry.streaming) {
+    if (!entry.streaming && key.startsWith("synthesize:")) {
       retireWorker(reason);
       retired = true;
       break;

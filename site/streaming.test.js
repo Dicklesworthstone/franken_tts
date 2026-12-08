@@ -18,7 +18,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function workerFixture(generate, locks, { voicePacks = true, encodeVoice } = {}) {
+async function workerFixture(generate, locks, { voicePacks = true, encodeVoice, onCheck } = {}) {
   const replies = [], waiting = [], timers = [];
   const voices = [];
   let calls = 0;
@@ -47,6 +47,7 @@ async function workerFixture(generate, locks, { voicePacks = true, encodeVoice }
     enroll(pcm) { return encodeVoice(pcm); }
     text_row_ids() { return [7]; }
     text_row_ids_for_voice(text, voice, language, maxFrames) {
+      onCheck?.(text);
       assert.ok(voice instanceof Voice);
       assert.equal(voice.freed, false);
       assert.equal(language, "english");
@@ -251,6 +252,46 @@ test("consumer refusal and abandoned-consumer timeout fail the utterance and rel
   assert.equal(resultFor(worker, 3).ok, true);
 });
 
+test("Stop can withdraw a queued utterance without cancelling the active speaker", async () => {
+  const worker = await workerFixture(async (text, emit) => {
+    if (text === "first") await emit(Float32Array.of(0.25));
+  });
+  const first = worker.request(request(1, "first"));
+  await worker.waitFor(packetFor(1, 0));
+  const queued = worker.request({ ...request(2, "withdrawn"), voicePack: Uint8Array.of(1) });
+  worker.send({ type: "cancelSynthesis", requestId: 2 });
+  assert.equal(resultFor(worker, 2)?.cancelled, true, "withdrawal settles before the active utterance releases the queue");
+  worker.send({ type: "cancelSynthesis", requestId: 2 });
+  worker.send(ack(1, 0));
+  await Promise.all([first, queued]);
+  assert.equal(resultFor(worker, 1).ok, true);
+  assert.equal(resultFor(worker, 2).cancelled, true);
+  assert.equal(worker.voices.length, 0, "the withdrawn voice never entered Wasm");
+  assert.equal(worker.calls, 1);
+  assert.equal(worker.replies.filter(reply => reply.type === "synthesize" && reply.requestId === 2).length, 1);
+});
+
+test("Stop during cast preflight releases the voice before checking the rest of a reading", async () => {
+  const first = deferred();
+  const checked = [];
+  const worker = await workerFixture(assert.fail, undefined, { onCheck(text) {
+    checked.push(text);
+    first.resolve();
+  } });
+  const preflight = id => worker.request({ type: "checkPassageVoice", requestId: id, voicePack: Uint8Array.of(1),
+    sections: ["first", "second", "third"].map(text => ({ text, language: "english" })) });
+  const stopped = preflight(1);
+  await first.promise;
+  worker.send({ type: "cancelSynthesis", requestId: 1 });
+  await stopped;
+  assert.deepEqual(checked, ["first"]);
+  assert.equal(worker.replies.find(r => r.type === "checkPassageVoice" && r.requestId === 1).cancelled, true);
+  assert.equal(worker.voices[0].freed, true);
+  await preflight(2);
+  assert.deepEqual(checked.slice(1), ["first", "second", "third"]);
+  assert.equal(worker.voices[1].freed, true);
+});
+
 test("voice inspection validates without model inference and frees only its own handle", async () => {
   const worker = await workerFixture(() => assert.fail("inspection is not synthesis"));
   await worker.request({ type: "inspectVoice", requestId: 1, voicePack: Uint8Array.of(1, 2) });
@@ -352,6 +393,7 @@ function pageFixture(onPacket, sampleLimit = 16) {
     ${section("function stopSynthesis()", "ui.stopSynthesis.addEventListener")}
     return {
       speak: () => call("synthesize", {}, [], onPacket),
+      preflight: () => call("checkPassageVoice"),
       receive: receiveSynthesisChunk, reply: data => handleWorkerMessage({data}),
       stop: stopSynthesis, pending,
     };`);
@@ -411,6 +453,17 @@ test("page cancellation stops playback immediately and rejects a racing success 
   await assert.rejects(output, { name: "AbortError" });
   assert.equal(page.retired.length, 0);
   assert.equal(page.pending.size, 0);
+});
+
+test("the page cancels cast preflight and keeps its worker after a racing success", async () => {
+  const page = pageFixture();
+  const pending = page.preflight();
+  page.stop();
+  assert.deepEqual(page.messages.at(-1), { type: "cancelSynthesis", requestId: 1 });
+  page.reply({ type: "checkPassageVoice", ok: true, requestId: 1 });
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(page.pending.size, 0);
+  assert.equal(page.retired.length, 0);
 });
 
 test("enrollment rejects unusable audio and validates encoder output before returning a clone", async () => {
