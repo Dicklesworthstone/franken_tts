@@ -277,7 +277,7 @@ pub struct BatchedStream<G: FrameGenerator> {
     id: StreamId,
     generator: G,
     status: StreamStatus,
-    failure: Option<GenerationError>,
+    failure: Option<EngineError>,
     admission: Option<BatchAdmission>,
     generated_frames: usize,
     code_frames: Vec<CodeFrame>,
@@ -319,6 +319,15 @@ impl<G: FrameGenerator> BatchedStream<G> {
     /// Original frame-generation error, if the stream failed.
     #[must_use]
     pub fn error(&self) -> Option<&GenerationError> {
+        match self.failure.as_ref() {
+            Some(EngineError::Generation(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Original model or checkpoint error, including cancellation and expiry.
+    #[must_use]
+    pub fn engine_error(&self) -> Option<&EngineError> {
         self.failure.as_ref()
     }
 
@@ -772,11 +781,14 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             .streams
             .get_mut(&id)
             .ok_or_else(|| EngineError::Generation(GenerationError::new("unknown stream id")))?;
+        if let Some(error) = &stream.failure {
+            return Err(error.clone());
+        }
         let was_stalled = stream.status == StreamStatus::AwaitingText;
         update.apply(
             &mut stream.generator,
             &mut stream.status,
-            stream.failure.as_ref(),
+            None,
             &mut stream.admission,
             stream.generated_frames,
             id,
@@ -813,6 +825,12 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     #[must_use]
     pub fn stream_error(&self, id: StreamId) -> Option<&GenerationError> {
         self.streams.get(&id).and_then(BatchedStream::error)
+    }
+
+    /// Retrieves an exact model or checkpoint error until the stream is retired.
+    #[must_use]
+    pub fn stream_engine_error(&self, id: StreamId) -> Option<&EngineError> {
+        self.streams.get(&id).and_then(BatchedStream::engine_error)
     }
 
     /// Returns the accepted plan for a managed stream, including continuation extensions.
@@ -897,6 +915,26 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     /// order. Each failed stream's error remains available through [`Self::stream_error`].
     /// Healthy streams may therefore emit frames even when this call returns an error.
     pub fn step_quantum(&mut self) -> Result<QuantumOutcome, EngineError> {
+        self.step_quantum_inner(None)
+    }
+
+    /// Advances ready streams with per-request cancellation and deadline checks.
+    ///
+    /// The callback is keyed by the stable stream ID, even after queue rotation or
+    /// late admission. Checkpoints reach the model's bounded work seams. Every row's
+    /// outcome is retained before the first error is returned; errors are local to
+    /// their row and remain available through [`Self::stream_engine_error`].
+    pub fn step_quantum_with_checkpoints(
+        &mut self,
+        checkpoint: &dyn Fn(StreamId) -> Result<(), EngineError>,
+    ) -> Result<QuantumOutcome, EngineError> {
+        self.step_quantum_inner(Some(checkpoint))
+    }
+
+    fn step_quantum_inner(
+        &mut self,
+        checkpoint: Option<&dyn Fn(StreamId) -> Result<(), EngineError>>,
+    ) -> Result<QuantumOutcome, EngineError> {
         self.metrics.total_quanta += 1;
         self.first_ready_at = None;
 
@@ -931,9 +969,9 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         // An incomplete backend response must terminate the omitted row explicitly,
         // rather than silently finish it or retry state that may already have advanced.
         let mut outputs = vec![
-            Err(GenerationError::new(
+            Err(EngineError::Generation(GenerationError::new(
                 "batch generator did not report a result"
-            ));
+            )));
             cohort_size
         ];
         {
@@ -941,7 +979,35 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
                 .iter_mut()
                 .map(|(_, stream)| &mut stream.generator)
                 .collect();
-            G::next_frames(&mut generators, &mut outputs);
+            if let Some(checkpoint) = checkpoint {
+                let checks: Vec<_> = cohort.iter().map(|&id| move || checkpoint(id)).collect();
+                let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = checks
+                    .iter()
+                    .map(|check| check as &dyn Fn() -> Result<(), EngineError>)
+                    .collect();
+                G::next_frames_with_checkpoints(&mut generators, &checkpoints, &mut outputs);
+                // Later peer work may cancel or expire an earlier successful row.
+                // No output crosses the scheduler boundary until all rows return.
+                // Preserve the first error for rows already interrupted or failed.
+                for (&id, output) in cohort.iter().zip(&mut outputs) {
+                    if output.is_ok()
+                        && let Err(error) = checkpoint(id)
+                    {
+                        *output = Err(error);
+                    }
+                }
+            } else {
+                let mut unguarded = vec![
+                    Err(GenerationError::new(
+                        "batch generator did not report a result"
+                    ));
+                    cohort_size
+                ];
+                G::next_frames(&mut generators, &mut unguarded);
+                for (output, result) in outputs.iter_mut().zip(unguarded) {
+                    *output = result.map_err(EngineError::Generation);
+                }
+            }
         }
         self.metrics.total_stream_steps_evaluated += cohort_size as u64;
 
@@ -974,9 +1040,13 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
                     // Awaiting text streams leave the ready queue until appended
                 }
                 Err(error) => {
-                    stream.status = StreamStatus::Failed;
+                    stream.status = if error == EngineError::Cancelled {
+                        StreamStatus::Cancelled
+                    } else {
+                        self.metrics.total_streams_failed += 1;
+                        StreamStatus::Failed
+                    };
                     stream.completion_time = Some(Instant::now());
-                    self.metrics.total_streams_failed += 1;
                     if first_error.is_none() {
                         first_error = Some(error.clone());
                     }
@@ -986,7 +1056,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
         }
 
         if let Some(error) = first_error {
-            return Err(EngineError::Generation(error));
+            return Err(error);
         }
 
         let active_remaining = self.active_stream_count();
@@ -1207,10 +1277,17 @@ impl TtsEngine {
             if live.iter().all(Option::is_none) {
                 break;
             }
-            let quantum_error = match scheduler.step_quantum() {
-                // The scheduler retained every row failure and still advanced peers.
-                Err(EngineError::Generation(_)) | Ok(QuantumOutcome::Stepped { .. }) => None,
-                Err(error) => Some(error),
+            let quantum_error = match scheduler.step_quantum_with_checkpoints(&|id| {
+                live.iter()
+                    .flatten()
+                    .find(|(progress, _)| progress.id == id)
+                    .expect("scheduled batch row has progress")
+                    .0
+                    .checkpoint(self)
+            }) {
+                // Model and checkpoint errors are retained per row. Healthy peers
+                // still advance even when the quantum returns the first failure.
+                Err(_) | Ok(QuantumOutcome::Stepped { .. }) => None,
                 Ok(QuantumOutcome::Idle) => Some(EngineError::Generation(GenerationError::new(
                     "fresh batch requests have no runnable scheduling work",
                 ))),
@@ -1221,12 +1298,12 @@ impl TtsEngine {
                     continue;
                 };
                 let outcome = (|| {
+                    if let Some(error) = scheduler.stream_engine_error(progress.id) {
+                        return Err(error.clone());
+                    }
                     progress.checkpoint(self)?;
                     if let Some(error) = &quantum_error {
                         return Err(error.clone());
-                    }
-                    if let Some(error) = scheduler.stream_error(progress.id) {
-                        return Err(EngineError::Generation(error.clone()));
                     }
                     let frames = scheduler.take_frames(progress.id).ok_or_else(|| {
                         EngineError::Generation(GenerationError::new("batch stream disappeared"))
@@ -1538,6 +1615,24 @@ mod tests {
             for (generator, output) in generators.iter_mut().zip(outputs) {
                 if generator.report_result {
                     *output = generator.inner.next_frame();
+                }
+            }
+        }
+
+        fn next_frames_with_checkpoints(
+            generators: &mut [&mut Self],
+            checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+            outputs: &mut [Result<FrameStep, EngineError>],
+        ) {
+            assert_eq!(generators.len(), outputs.len());
+            assert_eq!(generators.len(), checkpoints.len());
+            let ids = generators.iter().map(|g| g.inner.id).collect();
+            generators[0].calls.borrow_mut().push(ids);
+            for ((generator, checkpoint), output) in
+                generators.iter_mut().zip(checkpoints).zip(outputs)
+            {
+                if generator.report_result {
+                    *output = generator.inner.next_frame_with_checkpoint(*checkpoint);
                 }
             }
         }
@@ -2006,6 +2101,150 @@ mod tests {
         assert!(completed[1].load(Ordering::Acquire));
     }
 
+    #[test]
+    fn guarded_quantum_keeps_rotated_stream_identity_and_exact_deadline_errors() {
+        use crate::tests::FrameCheckpointGenerator;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let mut scheduler = ContinuousBatchScheduler::new(facade_config(2, 3));
+        let mut ids = Vec::new();
+        let mut finished_work = Vec::new();
+        for index in 0..3 {
+            let completed = Arc::new(AtomicBool::new(false));
+            ids.push(
+                scheduler
+                    .admit(
+                        FrameCheckpointGenerator {
+                            inner: MockGenerator::new(index + 1, 3),
+                            cancel: None,
+                            completed: Arc::clone(&completed),
+                        },
+                        &dummy_prepared(),
+                        UtteranceStart::Fresh,
+                    )
+                    .unwrap(),
+            );
+            finished_work.push(completed);
+        }
+        scheduler
+            .step_quantum_with_checkpoints(&|_| Ok(()))
+            .unwrap();
+        // The next cohort is [third, first], rather than map order. Fail the
+        // third row at its second internal check, before its fake model advances.
+        let checks = Cell::new(0);
+        let expired = EngineError::BudgetExceeded(EngineStage::Synthesis);
+        let result = scheduler.step_quantum_with_checkpoints(&|id| {
+            if id == ids[2] {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    return Err(expired.clone());
+                }
+                if checks.get() > 2 {
+                    return Err(EngineError::Cancelled);
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(result, Err(expired.clone()));
+        // A later cancellation must not replace the recorded deadline failure.
+        assert_eq!(checks.get(), 2);
+        assert_eq!(scheduler.stream_engine_error(ids[2]), Some(&expired));
+        assert_eq!(scheduler.stream_error(ids[2]), None);
+        assert_eq!(scheduler.stream_status(ids[2]), Some(StreamStatus::Failed));
+        assert_eq!(
+            scheduler.append_text(ids[2], &dummy_prepared()),
+            Err(expired.clone())
+        );
+        assert_eq!(scheduler.finish_text(ids[2]), Err(expired.clone()));
+        assert!(scheduler.take_frames(ids[2]).unwrap().is_empty());
+        assert!(!finished_work[2].load(Ordering::Acquire));
+        assert_eq!(
+            scheduler.take_frames(ids[0]).unwrap(),
+            singleton_frames(1, 2)
+        );
+        assert_eq!(
+            scheduler.take_frames(ids[1]).unwrap(),
+            singleton_frames(2, 1)
+        );
+        let retired = scheduler.retire(ids[2]).unwrap();
+        assert_eq!(retired.engine_error(), Some(&expired));
+        assert_eq!(retired.error(), None);
+        assert_eq!(scheduler.stream_engine_error(ids[2]), None);
+        scheduler
+            .step_quantum_with_checkpoints(&|_| Ok(()))
+            .unwrap();
+        assert_eq!(scheduler.metrics().total_streams_failed, 1);
+    }
+
+    #[test]
+    fn prepared_batch_interrupts_one_frame_without_delivering_it_or_stopping_peers() {
+        use crate::tests::FrameCheckpointGenerator;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let engine = facade_engine(4);
+        let cancelled = CancellationToken::new();
+        let interrupted_work = Arc::new(AtomicBool::new(false));
+        let healthy_work = Arc::new(AtomicBool::new(false));
+        let requests = vec![
+            PreparedBatchRequest {
+                prepared: dummy_prepared(),
+                generator: FrameCheckpointGenerator {
+                    inner: MockGenerator::new(1, 2),
+                    cancel: Some(cancelled.clone()),
+                    completed: Arc::clone(&interrupted_work),
+                },
+                cancellation: cancelled,
+            },
+            PreparedBatchRequest {
+                prepared: dummy_prepared(),
+                generator: FrameCheckpointGenerator {
+                    inner: MockGenerator::new(2, 2),
+                    cancel: None,
+                    completed: Arc::clone(&healthy_work),
+                },
+                cancellation: CancellationToken::new(),
+            },
+        ];
+        let mut delivered = Vec::new();
+        let results = engine
+            .synthesize_prepared_batch_to(requests, facade_config(2, 2), |index, frame| {
+                delivered.push((index, frame));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(results[0], Err(EngineError::Cancelled));
+        assert_eq!(
+            results[1].as_ref().unwrap().stop_reason,
+            StopReason::EndOfSpeech
+        );
+        assert_eq!(results[1].as_ref().unwrap().generated_frames, 2);
+        assert_eq!(
+            delivered,
+            singleton_frames(2, 2)
+                .into_iter()
+                .map(|frame| (1, frame))
+                .collect::<Vec<_>>()
+        );
+        assert!(!interrupted_work.load(Ordering::Acquire));
+        assert!(healthy_work.load(Ordering::Acquire));
+        assert!(
+            engine
+                .synthesize_prepared_batch_to::<FrameCheckpointGenerator<MockGenerator>>(
+                    Vec::new(),
+                    facade_config(1, 1),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     fn facade_request(
         inner: MockGenerator,
         calls: &CohortCalls,
@@ -2093,6 +2332,24 @@ mod tests {
             {
                 let mut inner: Vec<_> = generators.iter_mut().map(|row| &mut row.inner).collect();
                 CohortGenerator::next_frames(&mut inner, outputs);
+            }
+            for row in generators {
+                if !row.step_delay.is_zero() {
+                    std::thread::sleep(row.step_delay);
+                }
+                if let Some(token) = row.cancel_after_step.take() {
+                    token.cancel();
+                }
+            }
+        }
+        fn next_frames_with_checkpoints(
+            generators: &mut [&mut Self],
+            checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+            outputs: &mut [Result<FrameStep, EngineError>],
+        ) {
+            {
+                let mut inner: Vec<_> = generators.iter_mut().map(|row| &mut row.inner).collect();
+                CohortGenerator::next_frames_with_checkpoints(&mut inner, checkpoints, outputs);
             }
             for row in generators {
                 if !row.step_delay.is_zero() {

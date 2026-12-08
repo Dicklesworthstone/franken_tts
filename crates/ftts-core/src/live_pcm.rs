@@ -26,7 +26,7 @@ use crate::{
     audio::SAMPLES_PER_FRAME,
     batching::{
         BatchAdmission, BatchSchedulerConfig, BatchSchedulerMetrics, BatchingPolicy,
-        ContinuousBatchScheduler, QuantumOutcome, StreamId, StreamStatus,
+        ContinuousBatchScheduler, StreamId, StreamStatus,
     },
     pcm::PacketLayout,
 };
@@ -472,22 +472,24 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         if self.rows.is_empty() {
             return completed;
         }
-        let quantum_error = match self.scheduler.step_quantum() {
-            Ok(QuantumOutcome::Idle | QuantumOutcome::Stepped { .. })
-            | Err(EngineError::Generation(_)) => None,
-            Err(error) => Some(error),
-        };
+        // The scheduler records model and checkpoint failures per row before
+        // returning. A failed or cancelled request cannot terminate healthy peers.
+        let rows = &self.rows;
+        let config = &self.engine.config;
+        let _ = self.scheduler.step_quantum_with_checkpoints(&|id| {
+            rows.get(&id)
+                .ok_or_else(unknown_stream)?
+                .progress
+                .checkpoint(config)
+        });
         for (&id, row) in &mut self.rows {
             row.pending_credit = 0;
             row.flush = false;
             row.pending_error = (|| {
-                row.progress.checkpoint(&self.engine.config)?;
-                if let Some(error) = &quantum_error {
+                if let Some(error) = self.scheduler.stream_engine_error(id) {
                     return Err(error.clone());
                 }
-                if let Some(error) = self.scheduler.stream_error(id) {
-                    return Err(EngineError::Generation(error.clone()));
-                }
+                row.progress.checkpoint(&self.engine.config)?;
                 let frames = self.scheduler.take_frames(id).ok_or_else(unknown_stream)?;
                 for frame in frames {
                     row.packet.buffer(frame)?;
@@ -993,6 +995,26 @@ mod tests {
                 *output = generator.next_frame();
             }
         }
+
+        fn next_frames_with_checkpoints(
+            generators: &mut [&mut Self],
+            checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+            outputs: &mut [Result<FrameStep, EngineError>],
+        ) {
+            if let Some(first) = generators.first() {
+                first
+                    .trace
+                    .generation_cohorts
+                    .lock()
+                    .unwrap()
+                    .push(generators.len());
+            }
+            for ((generator, checkpoint), output) in
+                generators.iter_mut().zip(checkpoints).zip(outputs)
+            {
+                *output = generator.next_frame_with_checkpoint(*checkpoint);
+            }
+        }
     }
 
     impl Drop for Generator {
@@ -1259,6 +1281,108 @@ mod tests {
         assert_eq!(audio, expected(50, 1));
         assert_eq!(trace.decoder_begins.load(Ordering::Relaxed), 1);
         assert!(completed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn live_frame_cancellation_retires_only_its_row_and_releases_capacity() {
+        use crate::tests::FrameCheckpointGenerator;
+        use std::sync::atomic::AtomicBool;
+
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let interrupted_work = Arc::new(AtomicBool::new(false));
+        let healthy_work = Arc::new(AtomicBool::new(false));
+        let wrap = |row: LivePcmRequest<Generator, Decoder>, cancel, completed| LivePcmRequest {
+            prepared: row.prepared,
+            generator: FrameCheckpointGenerator {
+                inner: row.generator,
+                cancel,
+                completed,
+            },
+            decoder: row.decoder,
+            cancellation: row.cancellation,
+            packet_frames: row.packet_frames,
+            start_mode: row.start_mode,
+        };
+        let bad = request(10, 3, 1, UtteranceStart::Fresh, &trace);
+        let cancellation = bad.cancellation.clone();
+        let bad_id = session
+            .admit(wrap(bad, Some(cancellation), Arc::clone(&interrupted_work)))
+            .unwrap();
+        let good_id = session
+            .admit(wrap(
+                request(50, 2, 1, UtteranceStart::Fresh, &trace),
+                None,
+                Arc::clone(&healthy_work),
+            ))
+            .unwrap();
+        let before = session.reserved_memory_bytes();
+        let mut samples = Vec::new();
+        let completed = session
+            .step(|id, pcm, _| {
+                assert_eq!(id, good_id);
+                samples.extend_from_slice(pcm);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].stream_id, bad_id);
+        assert_eq!(completed[0].result, Err(EngineError::Cancelled));
+        assert_eq!(completed[0].packet_count, 0);
+        assert_eq!(completed[0].sample_count, 0);
+        assert!(!interrupted_work.load(Ordering::Acquire));
+        assert!(healthy_work.load(Ordering::Acquire));
+        assert_eq!(session.stream_count(), 1);
+        assert!(session.reserved_memory_bytes() < before);
+        assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 1);
+        let mut done = Vec::new();
+        for _ in 0..3 {
+            done.extend(
+                session
+                    .step(|id, pcm, _| {
+                        assert_eq!(id, good_id);
+                        samples.extend_from_slice(pcm);
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+            if session.is_empty() {
+                break;
+            }
+        }
+        assert!(session.is_empty());
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            done[0].result.as_ref().unwrap().synthesis.generated_frames,
+            2
+        );
+        assert_eq!(samples, expected(50, 2));
+        assert_eq!(trace.decoder_ends.load(Ordering::Relaxed), 2);
+        assert_eq!(session.reserved_memory_bytes(), 0);
+
+        // The same held session may admit fresh speech after the interruption.
+        session
+            .admit(wrap(
+                request(90, 1, 1, UtteranceStart::Fresh, &trace),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            ))
+            .unwrap();
+        let mut fresh = Vec::new();
+        for _ in 0..3 {
+            session
+                .step(|_, pcm, _| {
+                    fresh.extend_from_slice(pcm);
+                    Ok(())
+                })
+                .unwrap();
+            if session.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(fresh, expected(90, 1));
+        assert!(session.is_empty());
     }
 
     #[test]

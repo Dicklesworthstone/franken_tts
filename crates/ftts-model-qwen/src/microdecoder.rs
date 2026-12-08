@@ -2317,6 +2317,26 @@ pub struct ResidualBatchRow<'a> {
     pub codes_out: &'a mut Vec<usize>,
 }
 
+fn retain_live_residual_rows<E>(
+    rows: &mut Vec<ResidualBatchRow<'_>>,
+    indices: &mut Vec<usize>,
+    outcomes: &mut [Result<(), E>],
+    checkpoint: &mut impl FnMut(usize) -> Result<(), E>,
+) {
+    let mut position = 0;
+    while position < rows.len() {
+        match checkpoint(indices[position]) {
+            Ok(()) => position += 1,
+            Err(error) => {
+                outcomes[indices.remove(position)] = Err(error);
+                let row = rows.remove(position);
+                row.scratch.reset_frame();
+                row.codes_out.clear();
+            }
+        }
+    }
+}
+
 /// Reusable matrix storage for depth-synchronized residual-code decoding.
 ///
 /// Each projection consumes one activation row per stream in a single shared
@@ -2366,10 +2386,35 @@ impl ResidualBatchScratch {
         weights: &MicrodecoderWeights<'_>,
         quant: &MicroQuantRoute<'_>,
         rows: &mut [ResidualBatchRow<'_>],
-        mut select: impl FnMut(usize, &[f32]) -> usize,
+        select: impl FnMut(usize, &[f32]) -> usize,
     ) {
+        self.decode_frames_q8_into_with_checkpoints(
+            config,
+            rope,
+            weights,
+            quant,
+            rows,
+            select,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        );
+    }
+
+    /// Shared projections with independent checkpoints between every residual
+    /// layer, head and depth. Failed rows leave the cohort and discard partial
+    /// codes and KV. Selector indices and outcomes retain the original order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_frames_q8_into_with_checkpoints<E>(
+        &mut self,
+        config: &MicrodecoderConfig,
+        rope: &RopeTable,
+        weights: &MicrodecoderWeights<'_>,
+        quant: &MicroQuantRoute<'_>,
+        rows: &mut [ResidualBatchRow<'_>],
+        mut select: impl FnMut(usize, &[f32]) -> usize,
+        mut checkpoint: impl FnMut(usize) -> Result<(), E>,
+    ) -> Vec<Result<(), E>> {
         if rows.is_empty() {
-            return;
+            return Vec::new();
         }
         assert_eq!(
             quant.layers.len(),
@@ -2412,12 +2457,29 @@ impl ResidualBatchScratch {
                 "batch scratch KV geometry mismatch"
             );
         }
+        let mut outcomes = (0..rows.len()).map(|_| Ok(())).collect::<Vec<_>>();
+        let mut indices: Vec<_> = (0..rows.len()).collect();
+        let mut active: Vec<_> = rows
+            .iter_mut()
+            .map(|row| ResidualBatchRow {
+                scratch: &mut *row.scratch,
+                talker_hidden: row.talker_hidden,
+                primary_code: row.primary_code,
+                codes_out: &mut *row.codes_out,
+            })
+            .collect();
+        let rows = &mut active;
+        retain_live_residual_rows(rows, &mut indices, &mut outcomes, &mut checkpoint);
         for row in rows.iter_mut() {
             row.scratch.state.reset();
             row.codes_out.clear();
         }
 
         for position in 0..FRAME_POSITIONS {
+            retain_live_residual_rows(rows, &mut indices, &mut outcomes, &mut checkpoint);
+            if rows.is_empty() {
+                return outcomes;
+            }
             let role = position_role(position);
             for row in rows.iter_mut() {
                 match role {
@@ -2444,6 +2506,10 @@ impl ResidualBatchScratch {
                 }
             }
             for (index, layer) in weights.layers.iter().enumerate() {
+                retain_live_residual_rows(rows, &mut indices, &mut outcomes, &mut checkpoint);
+                if rows.is_empty() {
+                    return outcomes;
+                }
                 self.step_layer_q8(
                     config,
                     layer,
@@ -2453,6 +2519,10 @@ impl ResidualBatchScratch {
                     rows,
                     quant.mode,
                 );
+            }
+            retain_live_residual_rows(rows, &mut indices, &mut outcomes, &mut checkpoint);
+            if rows.is_empty() {
+                return outcomes;
             }
             let head = match role {
                 PositionRole::Conditioning => continue,
@@ -2487,8 +2557,9 @@ impl ResidualBatchScratch {
                     );
                 }
             }
+            retain_live_residual_rows(rows, &mut indices, &mut outcomes, &mut checkpoint);
             for (index, row) in rows.iter_mut().enumerate() {
-                let code = select(index, &row.scratch.logits_buf);
+                let code = select(indices[index], &row.scratch.logits_buf);
                 assert!(
                     code < RESIDUAL_VOCAB,
                     "selector returned {code}, outside the residual vocab"
@@ -2496,6 +2567,8 @@ impl ResidualBatchScratch {
                 row.codes_out.push(code);
             }
         }
+        retain_live_residual_rows(rows, &mut indices, &mut outcomes, &mut checkpoint);
+        outcomes
     }
 
     /// A depth has one [2048, hidden] head shared by all streams. Project the

@@ -145,6 +145,24 @@ impl FrameGenerator for Generator {
             *output = generator.next_frame();
         }
     }
+
+    fn next_frames_with_checkpoints(
+        generators: &mut [&mut Self],
+        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        outputs: &mut [Result<FrameStep, EngineError>],
+    ) {
+        if let Some(first) = generators.first() {
+            first
+                .trace
+                .generation_cohorts
+                .borrow_mut()
+                .push(generators.len());
+        }
+        for ((generator, checkpoint), output) in generators.iter_mut().zip(checkpoints).zip(outputs)
+        {
+            *output = generator.next_frame_with_checkpoint(*checkpoint);
+        }
+    }
 }
 
 struct Decoder(Rc<Trace>);

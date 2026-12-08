@@ -1867,12 +1867,7 @@ impl FrameGenerator for QwenGenerator<'_> {
             }
         })();
         if interrupted.get() {
-            self.utterance = None;
-            self.kv.clear();
-            self.microdecoder_scratch.reset_frame();
-            self.microdecoder_codes.clear();
-            self.mtp_drafter = FrankenMtpDrafter::new();
-            self.mtp_monitor.reset();
+            self.discard_interrupted_frame();
         }
         result
     }
@@ -1881,12 +1876,68 @@ impl FrameGenerator for QwenGenerator<'_> {
         generators: &mut [&mut Self],
         outputs: &mut [Result<FrameStep, GenerationError>],
     ) {
+        let ready = || Ok(());
+        let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = vec![&ready; generators.len()];
+        let mut guarded = (0..outputs.len())
+            .map(|_| {
+                Err(EngineError::Generation(GenerationError::new(
+                    "batch generator did not report a result",
+                )))
+            })
+            .collect::<Vec<_>>();
+        Self::next_frames_with_checkpoints(generators, &checkpoints, &mut guarded);
+        for (output, result) in outputs.iter_mut().zip(guarded) {
+            *output = result.map_err(initialization_error);
+        }
+    }
+
+    fn next_frames_with_checkpoints(
+        generators: &mut [&mut Self],
+        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        outputs: &mut [Result<FrameStep, EngineError>],
+    ) {
         assert_eq!(generators.len(), outputs.len());
+        assert_eq!(generators.len(), checkpoints.len());
+        // Preserve the singleton policy for ordinary model errors. Only a
+        // checkpoint interruption invalidates the utterance, regardless of the
+        // EngineError variant returned by that caller-owned checkpoint.
+        let interrupted: Vec<_> = generators
+            .iter()
+            .map(|_| std::cell::Cell::new(false))
+            .collect();
+        let checks: Vec<_> = checkpoints
+            .iter()
+            .zip(&interrupted)
+            .map(|(checkpoint, interrupted)| {
+                move || checkpoint().inspect_err(|_| interrupted.set(true))
+            })
+            .collect();
+        let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = checks
+            .iter()
+            .map(|check| check as &dyn Fn() -> Result<(), EngineError>)
+            .collect();
+        Self::advance_checked_batch(generators, &checkpoints, outputs);
+        for (generator, interrupted) in generators.iter_mut().zip(&interrupted) {
+            if interrupted.get() {
+                generator.discard_interrupted_frame();
+            }
+        }
+    }
+}
+
+impl QwenGenerator<'_> {
+    fn advance_checked_batch(
+        generators: &mut [&mut Self],
+        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        outputs: &mut [Result<FrameStep, EngineError>],
+    ) {
         // Diagnostic lines and the shadow drafter have singleton ordering and
         // no stream identifier. Keep their existing behavior when enabled.
         if generators.len() < 2 || taps_active() || microdecoder::spec_probe_enabled() {
-            for (generator, output) in generators.iter_mut().zip(outputs) {
-                *output = generator.next_frame();
+            for ((generator, output), checkpoint) in
+                generators.iter_mut().zip(outputs).zip(checkpoints)
+            {
+                *output = generator.next_frame_with_checkpoint(*checkpoint);
             }
             return;
         }
@@ -1899,7 +1950,7 @@ impl FrameGenerator for QwenGenerator<'_> {
         while !remaining.is_empty() {
             let first = remaining.remove(0);
             if !first.1.micro_batch_eligible() {
-                outputs[first.0] = first.1.next_frame();
+                outputs[first.0] = first.1.next_frame_with_checkpoint(checkpoints[first.0]);
                 continue;
             }
             let mut cohort = vec![first];
@@ -1913,12 +1964,21 @@ impl FrameGenerator for QwenGenerator<'_> {
                     index += 1;
                 }
             }
-            Self::next_compatible_frames(cohort, outputs);
+            Self::next_compatible_frames(cohort, checkpoints, outputs);
         }
     }
 }
 
 impl QwenGenerator<'_> {
+    fn discard_interrupted_frame(&mut self) {
+        self.utterance = None;
+        self.kv.clear();
+        self.microdecoder_scratch.reset_frame();
+        self.microdecoder_codes.clear();
+        self.mtp_drafter = FrankenMtpDrafter::new();
+        self.mtp_monitor.reset();
+    }
+
     fn micro_batch_eligible(&self) -> bool {
         self.int8
             .as_ref()
@@ -2001,11 +2061,18 @@ impl QwenGenerator<'_> {
 
     fn next_compatible_frames(
         cohort: Vec<(usize, &mut Self)>,
-        outputs: &mut [Result<FrameStep, GenerationError>],
+        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        outputs: &mut [Result<FrameStep, EngineError>],
     ) {
         let mut selected = Vec::with_capacity(cohort.len());
         for (index, generator) in cohort {
-            match generator.prepare_next_frame() {
+            let prepared = checkpoints[index]().and_then(|()| {
+                let prepared = generator
+                    .prepare_next_frame()
+                    .map_err(EngineError::Generation);
+                checkpoints[index]().and(prepared)
+            });
+            match prepared {
                 Ok(FrameStart::Ready(frame)) => selected.push((index, generator, frame)),
                 Ok(FrameStart::Step(step)) => outputs[index] = Ok(step),
                 Err(error) => outputs[index] = Err(error),
@@ -2015,14 +2082,18 @@ impl QwenGenerator<'_> {
             for (index, generator, frame) in selected {
                 // Primary selection already happened; never draw it a second time
                 // when EOS or a text stall shrinks a cohort to one active row.
-                outputs[index] = generator.decode_selected_frame(frame);
+                match generator.decode_selected_frame_with_checkpoint(frame, checkpoints[index]) {
+                    Ok(step) => outputs[index] = Ok(step),
+                    Err(error) => outputs[index] = Err(error),
+                }
             }
             return;
         }
 
         let count = selected.len();
         let started = StageTimer::start();
-        let failures = {
+        let indices: Vec<_> = selected.iter().map(|(index, _, _)| *index).collect();
+        let (failures, outcomes) = {
             let (first, peers) = selected.split_first_mut().expect("nonempty active cohort");
             let first_generator = &mut *first.1;
             let config = &first_generator.microdecoder_config;
@@ -2064,8 +2135,8 @@ impl QwenGenerator<'_> {
                 });
                 samplers.push((&mut generator.sampler, generator.sampling_mode, None));
             }
-            RESIDUAL_BATCH_SCRATCH.with_borrow_mut(|scratch| {
-                scratch.decode_frames_q8_into(
+            let outcomes = RESIDUAL_BATCH_SCRATCH.with_borrow_mut(|scratch| {
+                scratch.decode_frames_q8_into_with_checkpoints(
                     config,
                     rope,
                     weights,
@@ -2081,30 +2152,41 @@ impl QwenGenerator<'_> {
                             }
                         }
                     },
-                );
+                    |index| checkpoints[indices[index]](),
+                )
             });
-            samplers
+            let failures = samplers
                 .into_iter()
                 .map(|(_, _, failure)| failure)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (failures, outcomes)
         };
         let elapsed = started.elapsed();
         let mut healthy = Vec::with_capacity(count);
-        for ((index, generator, frame), failure) in selected.into_iter().zip(failures) {
-            if let Some(error) = failure {
-                outputs[index] = Err(generation_error(error));
-            } else {
-                generator.timings.microdecoder += elapsed;
-                generator.timings.batched_microdecoder_frames += 1;
-                healthy.push((index, generator, frame));
+        for (((index, generator, frame), failure), outcome) in
+            selected.into_iter().zip(failures).zip(outcomes)
+        {
+            let result = outcome.and_then(|()| checkpoints[index]()).and_then(|()| {
+                failure.map_or(Ok(()), |error| {
+                    Err(EngineError::Generation(generation_error(error)))
+                })
+            });
+            match result {
+                Err(error) => outputs[index] = Err(error),
+                Ok(()) => {
+                    generator.timings.microdecoder += elapsed;
+                    generator.timings.batched_microdecoder_frames += 1;
+                    healthy.push((index, generator, frame));
+                }
             }
         }
-        Self::finish_compatible_frames(healthy, outputs);
+        Self::finish_compatible_frames(healthy, checkpoints, outputs);
     }
 
     fn finish_compatible_frames(
         selected: Vec<(usize, &mut Self, SelectedFrame)>,
-        outputs: &mut [Result<FrameStep, GenerationError>],
+        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        outputs: &mut [Result<FrameStep, EngineError>],
     ) {
         if selected.len() < 2
             || selected[0]
@@ -2116,23 +2198,34 @@ impl QwenGenerator<'_> {
             for (index, generator, frame) in selected {
                 // Residual codes have already been selected. A failed neighbour
                 // must never cause this survivor to draw any token a second time.
-                outputs[index] = Ok(generator.finish_generated_frame(frame));
+                match generator.finish_generated_frame_with_checkpoint(frame, checkpoints[index]) {
+                    Ok(step) => outputs[index] = Ok(step),
+                    Err(error) => outputs[index] = Err(error),
+                }
             }
             return;
         }
 
-        let mut prepared: Vec<_> = selected
-            .into_iter()
-            .map(|(index, generator, frame)| {
+        let mut prepared = Vec::with_capacity(selected.len());
+        for (index, generator, frame) in selected {
+            let feedback = checkpoints[index]().and_then(|()| {
                 let feedback = generator.prepare_frame_feedback(frame);
-                (index, generator, feedback)
-            })
-            .collect();
+                checkpoints[index]().map(|()| feedback)
+            });
+            match feedback {
+                Ok(feedback) => prepared.push((index, generator, feedback)),
+                Err(error) => outputs[index] = Err(error),
+            }
+        }
+        if prepared.is_empty() {
+            return;
+        }
+        let indices: Vec<_> = prepared.iter().map(|(index, _, _)| *index).collect();
         let started = StageTimer::start();
         for (_, generator, _) in &mut prepared {
             generator.prepare_decode_rotary();
         }
-        {
+        let outcomes = {
             let count = prepared.len();
             let (first, peers) = prepared.split_first_mut().expect("nonempty talker cohort");
             let generator = &mut *first.1;
@@ -2163,21 +2256,27 @@ impl QwenGenerator<'_> {
                 });
             }
             TALKER_BATCH_SCRATCH.with_borrow_mut(|scratch| {
-                talker::forward_talker_batch_q8(
+                talker::forward_talker_batch_q8_with_checkpoints(
                     config,
                     weights,
                     &route.talker,
                     &mut rows,
                     route.mode,
                     scratch,
-                );
-            });
-        }
+                    |index| checkpoints[indices[index]](),
+                )
+            })
+        };
         let elapsed = started.elapsed();
-        for (index, generator, feedback) in prepared {
-            generator.timings.talker += elapsed;
-            generator.timings.batched_talker_frames += 1;
-            outputs[index] = Ok(generator.publish_generated_frame(feedback));
+        for ((index, generator, feedback), outcome) in prepared.into_iter().zip(outcomes) {
+            match outcome.and_then(|()| checkpoints[index]()) {
+                Ok(()) => {
+                    generator.timings.talker += elapsed;
+                    generator.timings.batched_talker_frames += 1;
+                    outputs[index] = Ok(generator.publish_generated_frame(feedback));
+                }
+                Err(error) => outputs[index] = Err(error),
+            }
         }
     }
 
@@ -2323,13 +2422,19 @@ impl QwenGenerator<'_> {
         Ok(self.publish_generated_frame(feedback))
     }
 
-    fn finish_generated_frame(&mut self, selected: SelectedFrame) -> FrameStep {
+    fn finish_generated_frame_with_checkpoint(
+        &mut self,
+        selected: SelectedFrame,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<FrameStep, EngineError> {
+        checkpoint()?;
         let feedback = self.prepare_frame_feedback(selected);
+        checkpoint()?;
         let started = StageTimer::start();
-        self.step_talker_feedback_with_checkpoint(&|| Ok::<(), std::convert::Infallible>(()))
-            .unwrap_or_else(|never| match never {});
+        self.step_talker_feedback_with_checkpoint(checkpoint)?;
         self.timings.talker += started.elapsed();
-        self.publish_generated_frame(feedback)
+        checkpoint()?;
+        Ok(self.publish_generated_frame(feedback))
     }
 
     fn prepare_frame_feedback(&mut self, selected: SelectedFrame) -> PreparedFrameFeedback {
@@ -2955,6 +3060,21 @@ mod tests {
         outputs
     }
 
+    fn drive_shared_batch_with_checkpoints(
+        generators: &mut [QwenGenerator<'_>],
+        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+    ) -> Vec<Result<FrameStep, EngineError>> {
+        let mut outputs = vec![
+            Err(EngineError::Generation(GenerationError::new(
+                "test row was not replaced",
+            )));
+            generators.len()
+        ];
+        let mut rows: Vec<_> = generators.iter_mut().collect();
+        QwenGenerator::next_frames_with_checkpoints(&mut rows, checkpoints, &mut outputs);
+        outputs
+    }
+
     fn assert_shared_batch_state(
         actual: &QwenGenerator<'_>,
         expected: &QwenGenerator<'_>,
@@ -3372,6 +3492,227 @@ mod tests {
                         &expected,
                         "shared prefix retry frames",
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checked_shared_batch_interruptions_preserve_peer_tokens_state_and_rng() {
+        microdecoder::set_spec_mtp_override(Some(false));
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let route = shared_batch_route(&weights);
+        let other_route = shared_batch_route(&weights);
+
+        for interleaved in [false, true] {
+            let count = if interleaved { 5 } else { 3 };
+            let make = || {
+                (0..count)
+                    .map(|row| {
+                        // Interleaving two weight packs tests the mapping from
+                        // compacted layer rows through cohort indices to callers.
+                        let row_route = if interleaved && row % 2 == 1 {
+                            &other_route
+                        } else {
+                            &route
+                        };
+                        let mut generator = shared_batch_generator(
+                            &weights,
+                            &layers,
+                            &residual,
+                            &heads,
+                            row_route,
+                            100 + row as u64,
+                            SamplingMode::Production,
+                        );
+                        let positions = row + 1;
+                        generator
+                            .begin_with_prefill(
+                                &vec![0.25 + row as f32 * 0.03; positions * HIDDEN],
+                                positions,
+                                vec![vec![0.5; HIDDEN]; 4],
+                            )
+                            .unwrap();
+                        generator.utterance.as_mut().unwrap().pending_logits
+                            [CODEC_EOS_TOKEN_ID as usize] = f32::NEG_INFINITY;
+                        generator
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let calls: Vec<_> = (0..count).map(|_| std::cell::Cell::new(0_usize)).collect();
+            let counters: Vec<_> = calls
+                .iter()
+                .map(|calls| {
+                    move || {
+                        calls.set(calls.get() + 1);
+                        Ok(())
+                    }
+                })
+                .collect();
+            let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = counters
+                .iter()
+                .map(|check| check as &dyn Fn() -> Result<(), EngineError>)
+                .collect();
+            assert!(
+                drive_shared_batch_with_checkpoints(&mut make(), &checkpoints)
+                    .iter()
+                    .all(|result| matches!(result, Ok(FrameStep::Frame(_))))
+            );
+            let cancelled_rows = if interleaved { [0, 2, 4] } else { [0, 1, 2] };
+            for cancelled_row in cancelled_rows {
+                let total = calls[cancelled_row].get();
+                assert!(total > TALKER_LAYER_COUNT + 10);
+                // Cover admission, residual layers, later residual depths,
+                // partially appended talker KV, the final head, and publication.
+                for stop_at in [
+                    1,
+                    5,
+                    total / 2,
+                    total - TALKER_LAYER_COUNT / 2,
+                    total - 2,
+                    total,
+                ] {
+                    for error in [
+                        EngineError::Cancelled,
+                        EngineError::BudgetExceeded(ftts_core::EngineStage::Synthesis),
+                        EngineError::Generation(GenerationError::new("caller checkpoint stopped")),
+                    ] {
+                        let mut actual = make();
+                        let mut expected = make();
+                        let calls: Vec<_> =
+                            (0..count).map(|_| std::cell::Cell::new(0_usize)).collect();
+                        let controls: Vec<_> = calls
+                            .iter()
+                            .enumerate()
+                            .map(|(row, calls)| {
+                                let error = error.clone();
+                                move || {
+                                    calls.set(calls.get() + 1);
+                                    if row == cancelled_row && calls.get() == stop_at {
+                                        Err(error.clone())
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                            })
+                            .collect();
+                        let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = controls
+                            .iter()
+                            .map(|check| check as &dyn Fn() -> Result<(), EngineError>)
+                            .collect();
+                        let expected_steps: Vec<_> = expected
+                            .iter_mut()
+                            .map(|generator| {
+                                generator.next_frame().map_err(EngineError::Generation)
+                            })
+                            .collect();
+                        let outputs =
+                            drive_shared_batch_with_checkpoints(&mut actual, &checkpoints);
+                        assert_eq!(outputs[cancelled_row], Err(error));
+                        assert_eq!(calls[cancelled_row].get(), stop_at);
+                        let interrupted = &actual[cancelled_row];
+                        assert!(interrupted.utterance.is_none());
+                        assert!(interrupted.kv.is_empty());
+                        assert!(interrupted.microdecoder_codes.is_empty());
+                        assert_eq!(
+                            interrupted.timings.frames, 0,
+                            "no partial frame publication"
+                        );
+
+                        for row in 0..count {
+                            if row == cancelled_row {
+                                continue;
+                            }
+                            assert_eq!(outputs[row], expected_steps[row]);
+                            assert_shared_batch_state(
+                                &actual[row],
+                                &expected[row],
+                                "surviving row",
+                            );
+                            assert!(actual[row].timings.batched_microdecoder_frames > 0);
+                            assert!(actual[row].timings.batched_talker_frames > 0);
+                            // Subsequent tokens expose an accidental extra primary
+                            // draw or a sampler reassigned by row compaction.
+                            for _ in 0..2 {
+                                assert_eq!(actual[row].next_frame(), expected[row].next_frame());
+                                assert_shared_batch_state(
+                                    &actual[row],
+                                    &expected[row],
+                                    "surviving continuation",
+                                );
+                            }
+                        }
+                        actual[cancelled_row]
+                            .begin_utterance(&prepared(&[1, 2]), UtteranceStart::Fresh)
+                            .unwrap();
+                        assert!(actual[cancelled_row].next_frame().is_ok());
+                    }
+                }
+            }
+
+            // Removing consecutive active rows in one residual-layer sweep must
+            // leave the final survivor on its own sampler and selected primary.
+            let mut actual = make();
+            let mut expected = make();
+            let calls: Vec<_> = (0..count).map(|_| std::cell::Cell::new(0_usize)).collect();
+            let controls: Vec<_> = calls
+                .iter()
+                .enumerate()
+                .map(|(row, calls)| {
+                    move || {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 5 && row == cancelled_rows[0] {
+                            Err(EngineError::Cancelled)
+                        } else if calls.get() == 5 && row == cancelled_rows[1] {
+                            Err(EngineError::BudgetExceeded(
+                                ftts_core::EngineStage::Synthesis,
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                })
+                .collect();
+            let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = controls
+                .iter()
+                .map(|check| check as &dyn Fn() -> Result<(), EngineError>)
+                .collect();
+            let outputs = drive_shared_batch_with_checkpoints(&mut actual, &checkpoints);
+            assert_eq!(outputs[cancelled_rows[0]], Err(EngineError::Cancelled));
+            assert_eq!(
+                outputs[cancelled_rows[1]],
+                Err(EngineError::BudgetExceeded(
+                    ftts_core::EngineStage::Synthesis
+                ))
+            );
+            for row in 0..count {
+                if cancelled_rows[..2].contains(&row) {
+                    assert!(actual[row].utterance.is_none());
+                    assert!(actual[row].kv.is_empty());
+                    assert!(actual[row].microdecoder_codes.is_empty());
+                    assert_eq!(calls[row].get(), 5);
+                } else {
+                    assert_eq!(
+                        outputs[row],
+                        expected[row].next_frame().map_err(EngineError::Generation)
+                    );
+                    assert_shared_batch_state(&actual[row], &expected[row], "last survivor");
+                    for _ in 0..2 {
+                        assert_eq!(actual[row].next_frame(), expected[row].next_frame());
+                        assert_shared_batch_state(
+                            &actual[row],
+                            &expected[row],
+                            "last survivor continuation",
+                        );
+                    }
                 }
             }
         }
@@ -3817,7 +4158,7 @@ mod tests {
         let FrameStart::Ready(selected) = actual.prepare_next_frame().unwrap() else {
             panic!("the first frame must select a primary code");
         };
-        let singleton = expected.next_frame();
+        let singleton = expected.next_frame().map_err(EngineError::Generation);
         assert!(matches!(singleton, Ok(FrameStep::Frame(_))));
         // Model the boundary after a residual cohort has decoded this survivor
         // but its neighbours failed. The saved sampler includes every residual
@@ -3826,8 +4167,14 @@ mod tests {
             .microdecoder_codes
             .clone_from(&expected.microdecoder_codes);
         actual.sampler = expected.sampler.clone();
-        let mut outputs = vec![Err(GenerationError::new("unreported survivor"))];
-        QwenGenerator::finish_compatible_frames(vec![(0, &mut actual, selected)], &mut outputs);
+        let mut outputs = vec![Err(EngineError::Generation(GenerationError::new(
+            "unreported survivor",
+        )))];
+        QwenGenerator::finish_compatible_frames(
+            vec![(0, &mut actual, selected)],
+            &[&|| Ok(())],
+            &mut outputs,
+        );
         assert_eq!(outputs, vec![singleton]);
         assert_shared_batch_state(&actual, &expected, "already decoded survivor");
         assert_eq!(actual.timings.batched_talker_frames, 0);
@@ -4120,6 +4467,15 @@ mod tests {
         ) {
             let mut rows: Vec<_> = generators.iter_mut().map(|row| &mut *row.0).collect();
             QwenGenerator::next_frames(&mut rows, outputs);
+        }
+
+        fn next_frames_with_checkpoints(
+            generators: &mut [&mut Self],
+            checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+            outputs: &mut [Result<FrameStep, EngineError>],
+        ) {
+            let mut rows: Vec<_> = generators.iter_mut().map(|row| &mut *row.0).collect();
+            QwenGenerator::next_frames_with_checkpoints(&mut rows, checkpoints, outputs);
         }
     }
 

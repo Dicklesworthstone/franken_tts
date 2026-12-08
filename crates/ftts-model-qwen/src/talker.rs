@@ -1255,6 +1255,24 @@ pub struct TalkerBatchScratch {
 }
 
 impl TalkerBatchScratch {
+    fn resize_rows(&mut self, config: &TalkerConfig, count: usize) {
+        let hidden = config.hidden_size;
+        let query = config.query_width();
+        let kv = config.kv_width();
+        let intermediate = config.intermediate_size;
+        self.hidden.resize(count * hidden, 0.0);
+        self.normed.resize(count * hidden, 0.0);
+        self.qkv.resize(count * (query + 2 * kv), 0.0);
+        self.query.resize(query, 0.0);
+        self.key.resize(kv, 0.0);
+        self.head_norm.resize(config.head_dim, 0.0);
+        self.context.resize(count * query, 0.0);
+        self.projected.resize(count * hidden, 0.0);
+        self.gate_up.resize(count * 2 * intermediate, 0.0);
+        self.gate.resize(count * intermediate, 0.0);
+        self.up.resize(count * intermediate, 0.0);
+    }
+
     fn step_layer(
         &mut self,
         layer_index: usize,
@@ -1423,8 +1441,25 @@ pub fn forward_talker_batch_q8(
     mode: QuantLinearMode,
     scratch: &mut TalkerBatchScratch,
 ) {
+    forward_talker_batch_q8_with_checkpoints(config, weights, quant, rows, mode, scratch, |_| {
+        Ok::<(), std::convert::Infallible>(())
+    });
+}
+
+/// Shared talker decode with independent checkpoints between layers and around
+/// final norm/heads. Interrupted rows leave the next shared projection and
+/// discard their partial KV. Outcomes keep the original row order.
+pub fn forward_talker_batch_q8_with_checkpoints<E>(
+    config: &TalkerConfig,
+    weights: &TalkerWeights<'_>,
+    quant: &[TalkerLayerQuant],
+    rows: &mut [TalkerBatchRow<'_>],
+    mode: QuantLinearMode,
+    scratch: &mut TalkerBatchScratch,
+    mut checkpoint: impl FnMut(usize) -> Result<(), E>,
+) -> Vec<Result<(), E>> {
     if rows.is_empty() {
-        return;
+        return Vec::new();
     }
     let hidden_size = config.hidden_size;
     let head_dim = config.head_dim;
@@ -1508,35 +1543,56 @@ pub fn forward_talker_batch_q8(
         }
     }
 
-    let count = rows.len();
-    scratch.hidden.resize(count * hidden_size, 0.0);
-    scratch.normed.resize(count * hidden_size, 0.0);
-    scratch
-        .qkv
-        .resize(count * (query_width + 2 * kv_width), 0.0);
-    scratch.query.resize(query_width, 0.0);
-    scratch.key.resize(kv_width, 0.0);
-    scratch.head_norm.resize(head_dim, 0.0);
-    scratch.context.resize(count * query_width, 0.0);
-    scratch.projected.resize(count * hidden_size, 0.0);
-    scratch.gate_up.resize(count * 2 * intermediate, 0.0);
-    scratch.gate.resize(count * intermediate, 0.0);
-    scratch.up.resize(count * intermediate, 0.0);
+    let mut outcomes = (0..rows.len()).map(|_| Ok(())).collect::<Vec<_>>();
+    let mut indices: Vec<_> = (0..rows.len()).collect();
+    let mut active: Vec<_> = rows
+        .iter_mut()
+        .map(|row| TalkerBatchRow {
+            rotary: row.rotary,
+            hidden: &mut *row.hidden,
+            cache: &mut *row.cache,
+            logits: &mut *row.logits,
+        })
+        .collect();
+    scratch.resize_rows(config, active.len());
     for (hidden, row) in scratch
         .hidden
         .chunks_exact_mut(hidden_size)
-        .zip(rows.iter())
+        .zip(active.iter())
     {
         hidden.copy_from_slice(row.hidden);
     }
     for (index, (layer, layer_quant)) in weights.layers.iter().zip(quant).enumerate() {
-        scratch.step_layer(index, config, layer, layer_quant, rows, mode);
+        let mut position = 0;
+        while position < active.len() {
+            match checkpoint(indices[position]) {
+                Ok(()) => position += 1,
+                Err(error) => {
+                    outcomes[indices.remove(position)] = Err(error);
+                    active.remove(position).cache.clear();
+                    scratch
+                        .hidden
+                        .copy_within((position + 1) * hidden_size.., position * hidden_size);
+                    scratch.resize_rows(config, active.len());
+                }
+            }
+        }
+        if active.is_empty() {
+            return outcomes;
+        }
+        scratch.step_layer(index, config, layer, layer_quant, &mut active, mode);
     }
-    for (hidden, row) in scratch
+    for ((hidden, row), index) in scratch
         .hidden
         .chunks_exact(hidden_size)
-        .zip(rows.iter_mut())
+        .zip(active.iter_mut())
+        .zip(indices)
     {
+        if let Err(error) = checkpoint(index) {
+            outcomes[index] = Err(error);
+            row.cache.clear();
+            continue;
+        }
         row.hidden.copy_from_slice(hidden);
         talker_norm_and_head(
             config,
@@ -1546,7 +1602,12 @@ pub fn forward_talker_batch_q8(
             row.logits,
             &mut scratch.normed,
         );
+        if let Err(error) = checkpoint(index) {
+            outcomes[index] = Err(error);
+            row.cache.clear();
+        }
     }
+    outcomes
 }
 
 /// The resolved OQ-4 left-padding position rule for one prompt.

@@ -930,6 +930,36 @@ pub trait FrameGenerator {
             *output = generator.next_frame();
         }
     }
+
+    /// Advances a cohort with each request's independent cancellation and deadline.
+    ///
+    /// All three slices have the same order and length. Replace every output,
+    /// preserving the exact checkpoint error for an interrupted row. Check before
+    /// model work, between bounded layers or residual depths, and before publishing
+    /// a frame. A failed row must not stop healthy peers. An interrupted row must
+    /// discard its partial frame and require a fresh utterance before reuse.
+    ///
+    /// The default uses each generator's interruptible singleton method. Backends
+    /// may override this hook to retain shared matrix execution across healthy rows.
+    /// [`Self::next_frames`] remains available to callers that own their work limits
+    /// outside the model; the engine's finite and live facades use this method.
+    ///
+    /// # Panics
+    /// The default implementation panics if the slices have different lengths.
+    fn next_frames_with_checkpoints(
+        generators: &mut [&mut Self],
+        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        outputs: &mut [Result<FrameStep, EngineError>],
+    ) where
+        Self: Sized,
+    {
+        assert_eq!(generators.len(), checkpoints.len());
+        assert_eq!(generators.len(), outputs.len());
+        for ((generator, checkpoint), output) in generators.iter_mut().zip(checkpoints).zip(outputs)
+        {
+            *output = generator.next_frame_with_checkpoint(*checkpoint);
+        }
+    }
 }
 
 /// A synchronous synthesis request.
@@ -2757,6 +2787,57 @@ mod tests {
             }
             self.remaining -= 1;
             Ok(FrameStep::Frame(CodeFrame { codes: vec![0; 16] }))
+        }
+    }
+
+    /// A model that observes cancellation inside a frame, before producing output.
+    /// Unguarded execution is forbidden so cohort tests prove the actual dispatch.
+    pub(crate) struct FrameCheckpointGenerator<G> {
+        pub(crate) inner: G,
+        pub(crate) cancel: Option<CancellationToken>,
+        pub(crate) completed: Arc<AtomicBool>,
+    }
+
+    impl<G: FrameGenerator> FrameGenerator for FrameCheckpointGenerator<G> {
+        fn prompt_geometry(
+            &self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<PromptGeometry, GenerationError> {
+            self.inner.prompt_geometry(prepared, mode)
+        }
+
+        fn begin_utterance(
+            &mut self,
+            prepared: &PreparedText,
+            mode: UtteranceStart,
+        ) -> Result<(), GenerationError> {
+            self.inner.begin_utterance(prepared, mode)
+        }
+
+        fn append_text(&mut self, prepared: &PreparedText) -> Result<(), GenerationError> {
+            self.inner.append_text(prepared)
+        }
+
+        fn finish_text(&mut self) -> Result<(), GenerationError> {
+            self.inner.finish_text()
+        }
+
+        fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            panic!("cohort bypassed the cooperative frame hook")
+        }
+
+        fn next_frame_with_checkpoint(
+            &mut self,
+            checkpoint: &dyn Fn() -> Result<(), EngineError>,
+        ) -> Result<FrameStep, EngineError> {
+            checkpoint()?;
+            if let Some(token) = &self.cancel {
+                token.cancel();
+            }
+            checkpoint()?;
+            self.completed.store(true, Ordering::Release);
+            self.inner.next_frame().map_err(EngineError::Generation)
         }
     }
 
