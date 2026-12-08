@@ -16,6 +16,7 @@ mod error;
 mod micro_pack;
 mod pronunciation;
 mod provenance;
+mod pull;
 #[cfg(unix)]
 mod raw_output;
 mod reference_source;
@@ -5490,178 +5491,6 @@ fn pull_decision(dest: &Path, file: &ModelManifestFile, force: bool) -> PullDeci
     }
 }
 
-/// Downloads `url` to `staging` with the system `curl`.
-///
-/// Shelling out is deliberate: inference never touches the network, so the binary links no HTTP
-/// stack. Only `pull` needs one, and `curl` is the same system-tool seam the audio encoders and
-/// decoders already use.
-fn download_with_curl(url: &str, staging: &Path, pinned_bytes: u64) -> Result<(), FttsError> {
-    // Hardening beyond the happy path: HTTPS only through every redirect (a release URL should
-    // never bounce through http), a connect timeout and a stall detector instead of hanging a
-    // silent `-sS` transfer forever, and the pinned size as a hard transfer cap so a
-    // misbehaving endpoint cannot fill the disk before the post-download size check runs.
-    let outcome = std::process::Command::new("curl")
-        .args([
-            "-L",
-            "--fail",
-            "--retry",
-            "3",
-            "-sS",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "30",
-            "--speed-limit",
-            "1024",
-            "--speed-time",
-            "60",
-            "--max-filesize",
-        ])
-        .arg(pinned_bytes.to_string())
-        .arg("-o")
-        .arg(staging)
-        .arg(url)
-        .status();
-    match outcome {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(FttsError::Generic(
-            "`ftts pull` downloads with the system `curl`, which was not found on PATH; \
-             install curl and retry, or download the release assets by hand"
-                .to_owned(),
-        )),
-        Err(error) => Err(FttsError::Generic(format!("cannot run curl: {error}"))),
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(FttsError::Generic(format!(
-            "curl failed downloading {url} ({status}); check network access and retry `ftts pull`"
-        ))),
-    }
-}
-
-/// Size first, digest second, both against the embedded pins.
-fn verify_pulled_file(path: &Path, file: &ModelManifestFile) -> Result<(), FttsError> {
-    let metadata = fs::metadata(path).map_err(|error| {
-        FttsError::Generic(format!(
-            "cannot stat downloaded {}: {error}",
-            path.display()
-        ))
-    })?;
-    if metadata.len() != file.bytes {
-        return Err(FttsError::ArtifactFormat(format!(
-            "downloaded {} is {} bytes, expected {}; the incomplete download was discarded, retry `ftts pull`",
-            file.asset,
-            metadata.len(),
-            file.bytes
-        )));
-    }
-    let digest = ftts_artifacts::sha256::hex_digest_file(path).map_err(|error| {
-        FttsError::Generic(format!(
-            "cannot hash downloaded {}: {error}",
-            path.display()
-        ))
-    })?;
-    if digest != file.sha256 {
-        return Err(FttsError::ArtifactFormat(format!(
-            "downloaded {} carries sha256 {digest}, expected {}; the corrupt download was discarded, retry `ftts pull`",
-            file.asset, file.sha256
-        )));
-    }
-    Ok(())
-}
-
-/// `<dest>.part`, in the destination directory so the final rename never crosses a filesystem.
-fn pull_staging_path(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().map(OsString::from).unwrap_or_default();
-    name.push(".part");
-    dest.with_file_name(name)
-}
-
-/// Downloads one asset to `<dest>.part`, verifies it against the pins, and atomically publishes.
-///
-/// A staging file that fails verification is removed. This is the opposite of `convert`'s
-/// retained staging, on purpose: a failed local conversion is diagnosable evidence, while a
-/// corrupt download says nothing beyond "the network truncated it", and a multi-gigabyte corpse
-/// in the cache directory helps no one.
-fn pull_one_file(
-    manifest: &ModelManifest,
-    file: &ModelManifestFile,
-    dest: &Path,
-) -> Result<(), FttsError> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            FttsError::Generic(format!(
-                "cannot create model directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-    }
-    let staging = pull_staging_path(dest);
-    // The staging name is predictable, and `curl -o` opens it with a plain create-or-truncate
-    // that follows symlinks. A pre-planted entry (stale crash debris, or a symlink in a shared
-    // model directory) must be cleared first, checked via symlink_metadata so a link is seen as
-    // itself rather than its target.
-    match fs::symlink_metadata(&staging) {
-        Ok(_) => fs::remove_file(&staging).map_err(|error| {
-            FttsError::Generic(format!(
-                "cannot clear stale staging file {}: {error}",
-                staging.display()
-            ))
-        })?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(FttsError::Generic(format!(
-                "cannot stat staging path {}: {error}",
-                staging.display()
-            )));
-        }
-    }
-    // Try each mirror in order; a failure (transport, HTTP, or digest) clears the staging
-    // debris and moves on, and only the LAST mirror's error surfaces — by then it is the
-    // honest answer to "why did the pull fail everywhere".
-    let urls = manifest.download_urls(file);
-    let mut last_error = None;
-    let mut verified = false;
-    for url in &urls {
-        match download_with_curl(url, &staging, file.bytes)
-            .and_then(|()| verify_pulled_file(&staging, file))
-        {
-            Ok(()) => {
-                verified = true;
-                break;
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&staging);
-                last_error = Some(error);
-            }
-        }
-    }
-    if !verified {
-        return Err(last_error.expect("at least one mirror was attempted"));
-    }
-    // Durability before publish: rename orders the directory entry, not the data. Without the
-    // fsync a crash can leave a truncated file at the verified name — and the tokenizer/codec
-    // sidecars, unlike the .fttsq, carry no load-time digest to catch that. Same contract as
-    // FttsqWriter::write_to_path. The handle must be writable: Windows refuses to flush a
-    // read-only handle (ERROR_ACCESS_DENIED), while Unix fsync accepts one.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&staging)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| {
-            FttsError::Generic(format!(
-                "cannot fsync downloaded {}: {error}",
-                staging.display()
-            ))
-        })?;
-    fs::rename(&staging, dest).map_err(|error| {
-        FttsError::Generic(format!(
-            "downloaded {} verified but could not be published to {}: {error}",
-            file.asset,
-            dest.display()
-        ))
-    })
-}
-
 fn run_pull(
     args: &PullArgs,
     environment: &Environment,
@@ -5686,9 +5515,17 @@ fn run_pull(
         destination.display()
     )
     .map_err(output_error)?;
+    let mut download_lock = None;
     for file in &manifest.files {
         let dest = destination.join(&file.dest);
-        match pull_decision(&dest, file, args.force) {
+        let mut decision = pull_decision(&dest, file, args.force);
+        if decision == PullDecision::Download && download_lock.is_none() {
+            // A verified read-only installation needs no writer lock. If another
+            // pull held the lock, it may have completed this asset while we waited.
+            download_lock = Some(pull::lock_directory(&destination)?);
+            decision = pull_decision(&dest, file, args.force);
+        }
+        match decision {
             PullDecision::Skip => writeln!(
                 stdout,
                 "{} ({} bytes): already present, verified",
@@ -5698,7 +5535,13 @@ fn run_pull(
             PullDecision::Download => {
                 writeln!(stdout, "{} ({} bytes): downloading", file.dest, file.bytes)
                     .map_err(output_error)?;
-                pull_one_file(&manifest, file, &dest)?;
+                pull::download(
+                    file,
+                    &dest,
+                    &manifest.download_urls(file),
+                    args.force,
+                    stdout,
+                )?;
                 writeln!(stdout, "{} ({} bytes): verified", file.dest, file.bytes)
                     .map_err(output_error)?;
             }
