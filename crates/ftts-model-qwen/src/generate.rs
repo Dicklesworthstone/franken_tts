@@ -611,7 +611,6 @@ struct SelectedFrame {
 struct PreparedFrameFeedback {
     selected: SelectedFrame,
     codes: Vec<u32>,
-    next_input: Vec<f32>,
 }
 
 enum FrameStart {
@@ -861,6 +860,9 @@ pub struct QwenGenerator<'a> {
     kv: TalkerKvCache,
     /// Holds only single-position activations between frames.
     talker_decode_scratch: talker::TalkerQ8Scratch,
+    decode_cos: Vec<f32>,
+    decode_sin: Vec<f32>,
+    decode_mask: Vec<f32>,
     /// Reusable storage for the 16-position residual-code walk. The old shipping
     /// path allocated a hidden vector per layer and fresh norm/logit vectors per
     /// residual depth; these outer-loop buffers stay resident for the generator's
@@ -1075,6 +1077,9 @@ impl<'a> QwenGenerator<'a> {
             sampling_mode: config.sampling_mode,
             kv: TalkerKvCache::new(),
             talker_decode_scratch: talker::TalkerQ8Scratch::default(),
+            decode_cos: vec![0.0; config.talker_config.head_dim],
+            decode_sin: vec![0.0; config.talker_config.head_dim],
+            decode_mask: Vec::new(),
             microdecoder_scratch,
             microdecoder_codes: Vec::with_capacity(microdecoder::RESIDUAL_DEPTHS),
             mtp_drafter: FrankenMtpDrafter::new(),
@@ -2124,22 +2129,9 @@ impl QwenGenerator<'_> {
             })
             .collect();
         let started = StageTimer::start();
-        let rotary_rows: Vec<_> = prepared
-            .iter()
-            .map(|(_, generator, _)| {
-                let position = generator
-                    .utterance
-                    .as_ref()
-                    .expect("selected frame has an utterance")
-                    .next_position;
-                talker::mrope_rows(
-                    &[position as i64],
-                    generator.talker_config.head_dim,
-                    MROPE_THETA,
-                )
-            })
-            .collect();
-        let mut logits = vec![vec![0.0_f32; PRIMARY_CODE_VOCAB_SIZE]; prepared.len()];
+        for (_, generator, _) in &mut prepared {
+            generator.prepare_decode_rotary();
+        }
         {
             let count = prepared.len();
             let (first, peers) = prepared.split_first_mut().expect("nonempty talker cohort");
@@ -2147,28 +2139,27 @@ impl QwenGenerator<'_> {
             let config = &generator.talker_config;
             let weights = &generator.talker_weights;
             let route = generator.int8.as_ref().expect("eligible Q8 route");
-            let (first_logits, peer_logits) =
-                logits.split_first_mut().expect("one output per stream");
-            let (first_rotary, peer_rotary) =
-                rotary_rows.split_first().expect("one position per stream");
             let mut rows = Vec::with_capacity(count);
+            let utterance = generator.utterance.as_mut().expect("selected utterance");
             rows.push(TalkerBatchRow {
                 rotary: RotaryRows {
-                    cos: &first_rotary.0,
-                    sin: &first_rotary.1,
+                    cos: &generator.decode_cos,
+                    sin: &generator.decode_sin,
                 },
-                hidden: &mut first.2.next_input,
+                hidden: &mut utterance.pending_hidden,
                 cache: &mut generator.kv,
-                logits: first_logits,
+                logits: &mut utterance.pending_logits,
             });
-            for (((_, generator, feedback), logits), (cos, sin)) in
-                peers.iter_mut().zip(peer_logits).zip(peer_rotary)
-            {
+            for (_, generator, _) in peers {
+                let utterance = generator.utterance.as_mut().expect("selected utterance");
                 rows.push(TalkerBatchRow {
-                    rotary: RotaryRows { cos, sin },
-                    hidden: &mut feedback.next_input,
+                    rotary: RotaryRows {
+                        cos: &generator.decode_cos,
+                        sin: &generator.decode_sin,
+                    },
+                    hidden: &mut utterance.pending_hidden,
                     cache: &mut generator.kv,
-                    logits,
+                    logits: &mut utterance.pending_logits,
                 });
             }
             TALKER_BATCH_SCRATCH.with_borrow_mut(|scratch| {
@@ -2183,10 +2174,10 @@ impl QwenGenerator<'_> {
             });
         }
         let elapsed = started.elapsed();
-        for ((index, generator, feedback), logits) in prepared.into_iter().zip(logits) {
+        for (index, generator, feedback) in prepared {
             generator.timings.talker += elapsed;
             generator.timings.batched_talker_frames += 1;
-            outputs[index] = Ok(generator.publish_generated_frame(feedback, logits));
+            outputs[index] = Ok(generator.publish_generated_frame(feedback));
         }
     }
 
@@ -2323,29 +2314,29 @@ impl QwenGenerator<'_> {
         }
         self.timings.microdecoder += microdecoder_started.elapsed();
         checkpoint()?;
-        let mut feedback = self.prepare_frame_feedback(selected);
+        let feedback = self.prepare_frame_feedback(selected);
         checkpoint()?;
         let started = StageTimer::start();
-        let logits =
-            self.step_talker_feedback_with_checkpoint(&mut feedback.next_input, checkpoint)?;
+        self.step_talker_feedback_with_checkpoint(checkpoint)?;
         self.timings.talker += started.elapsed();
         checkpoint()?;
-        Ok(self.publish_generated_frame(feedback, logits))
+        Ok(self.publish_generated_frame(feedback))
     }
 
     fn finish_generated_frame(&mut self, selected: SelectedFrame) -> FrameStep {
-        let mut feedback = self.prepare_frame_feedback(selected);
+        let feedback = self.prepare_frame_feedback(selected);
         let started = StageTimer::start();
-        let logits = self.step_talker_feedback(&mut feedback.next_input);
+        self.step_talker_feedback_with_checkpoint(&|| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|never| match never {});
         self.timings.talker += started.elapsed();
-        self.publish_generated_frame(feedback, logits)
+        self.publish_generated_frame(feedback)
     }
 
     fn prepare_frame_feedback(&mut self, selected: SelectedFrame) -> PreparedFrameFeedback {
         let primary = selected.primary;
         let utterance = self
             .utterance
-            .as_ref()
+            .as_mut()
             .expect("selected frame has an utterance");
         let feedback_started = StageTimer::start();
         let mut codes = Vec::with_capacity(CODE_GROUP_COUNT);
@@ -2356,17 +2347,15 @@ impl QwenGenerator<'_> {
             .trailing_text_hidden
             .get(utterance.frames_emitted)
             .map(Vec::as_slice);
-        let mut next_input = text_row.unwrap_or(&self.header.tts_pad).to_vec();
-        assert_eq!(
-            next_input.len(),
-            self.talker_config.hidden_size,
-            "frame-input width"
-        );
+        // The residual decoder has consumed the previous hidden row. Rebuild
+        // its replacement directly in the utterance's retained allocation.
+        let next_input = &mut utterance.pending_hidden;
+        next_input.copy_from_slice(text_row.unwrap_or(&self.header.tts_pad));
         let mut tapped_rows =
             taps_active().then(|| Vec::with_capacity(CODE_GROUP_COUNT * next_input.len()));
         self.feedback.add_to_frame(
             &codes,
-            &mut next_input,
+            next_input,
             &mut self.feedback_q8_row,
             tapped_rows.as_mut(),
         );
@@ -2382,43 +2371,41 @@ impl QwenGenerator<'_> {
             tap_emit(&format!(
                 "ftts-tapI fi={} h={:016x}",
                 utterance.frames_emitted,
-                tap_hash_f32(&next_input),
+                tap_hash_f32(next_input),
             ));
         }
 
         self.timings.feedback += feedback_started.elapsed();
-        PreparedFrameFeedback {
-            selected,
-            codes,
-            next_input,
-        }
+        PreparedFrameFeedback { selected, codes }
     }
 
-    fn step_talker_feedback(&mut self, next_input: &mut [f32]) -> Vec<f32> {
-        self.step_talker_feedback_with_checkpoint(next_input, &|| {
-            Ok::<(), std::convert::Infallible>(())
-        })
-        .unwrap_or_else(|never| match never {})
+    fn prepare_decode_rotary(&mut self) {
+        let position = self
+            .utterance
+            .as_ref()
+            .expect("selected utterance")
+            .next_position;
+        talker::mrope_rows_into(
+            &[position as i64],
+            self.talker_config.head_dim,
+            MROPE_THETA,
+            &mut self.decode_cos,
+            &mut self.decode_sin,
+        );
     }
 
     fn step_talker_feedback_with_checkpoint<E>(
         &mut self,
-        next_input: &mut [f32],
         checkpoint: &dyn Fn() -> Result<(), E>,
-    ) -> Result<Vec<f32>, E> {
+    ) -> Result<(), E> {
         checkpoint()?;
-        let position = self
-            .utterance
-            .as_ref()
-            .expect("selected frame has an utterance")
-            .next_position;
-        let (cos, sin) =
-            talker::mrope_rows(&[position as i64], self.talker_config.head_dim, MROPE_THETA);
-        let mask = vec![0.0_f32; self.kv.len() + 1];
-        let mut logits = vec![0.0_f32; PRIMARY_CODE_VOCAB_SIZE];
+        self.prepare_decode_rotary();
+        self.decode_mask.resize(self.kv.len() + 1, 0.0);
+        let mask = AttentionMask::Dense(&self.decode_mask);
+        let utterance = self.utterance.as_mut().expect("selected utterance");
         let rotary = RotaryRows {
-            cos: &cos,
-            sin: &sin,
+            cos: &self.decode_cos,
+            sin: &self.decode_sin,
         };
         match self.int8.as_ref().filter(|route| !route.talker.is_empty()) {
             Some(route) => talker::forward_talker_q8_masked_with_checkpoint(
@@ -2426,36 +2413,30 @@ impl QwenGenerator<'_> {
                 &self.talker_weights,
                 &route.talker,
                 rotary,
-                AttentionMask::Dense(&mask),
-                next_input,
+                mask,
+                &mut utterance.pending_hidden,
                 1,
                 &mut self.kv,
-                Some(&mut logits),
+                Some(&mut utterance.pending_logits),
                 route.mode,
                 &mut self.talker_decode_scratch,
                 checkpoint,
-            )?,
+            ),
             None => talker::forward_talker_masked_with_checkpoint(
                 &self.talker_config,
                 &self.talker_weights,
                 rotary,
-                AttentionMask::Dense(&mask),
-                next_input,
+                mask,
+                &mut utterance.pending_hidden,
                 1,
                 &mut self.kv,
-                Some(&mut logits),
+                Some(&mut utterance.pending_logits),
                 checkpoint,
-            )?,
+            ),
         }
-
-        Ok(logits)
     }
 
-    fn publish_generated_frame(
-        &mut self,
-        feedback: PreparedFrameFeedback,
-        logits: Vec<f32>,
-    ) -> FrameStep {
+    fn publish_generated_frame(&mut self, feedback: PreparedFrameFeedback) -> FrameStep {
         let SelectedFrame {
             primary,
             frame_index,
@@ -2468,8 +2449,6 @@ impl QwenGenerator<'_> {
             .expect("selected frame has an utterance");
         self.timings.frames += 1;
 
-        utterance.pending_hidden = feedback.next_input;
-        utterance.pending_logits = logits;
         utterance.next_position += 1;
         utterance.frames_emitted += 1;
         utterance.group_zero_history.push(primary);
@@ -3016,6 +2995,55 @@ mod tests {
                 assert_eq!(actual.icl_append_budget, expected.icl_append_budget);
             }
             _ => panic!("{label}: utterance presence differs"),
+        }
+    }
+
+    #[test]
+    fn warmed_production_q8_frame_allocates_only_its_returned_codes() {
+        let weights = shared_batch_weights();
+        let layers = vec![weights.micro_layer(); 2];
+        let residual: Vec<_> = weights
+            .micro_residual_embeddings
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let heads: Vec<_> = weights.micro_heads.iter().map(Vec::as_slice).collect();
+        let mut route = shared_batch_route(&weights);
+        for mode in [route.mode, QuantLinearMode::W8A16] {
+            std::sync::Arc::get_mut(&mut route).unwrap().mode = mode;
+            let mut generator = shared_batch_generator(
+                &weights,
+                &layers,
+                &residual,
+                &heads,
+                &route,
+                42,
+                SamplingMode::Production,
+            );
+            generator
+                .begin_with_prefill(&[0.25; HIDDEN], 1, Vec::new())
+                .unwrap();
+            // Five frames warm the kernels and leave room in the growing KV
+            // caches, mask, and group-zero history for the next two frames.
+            for _ in 0..5 {
+                assert!(matches!(
+                    generator.next_frame().unwrap(),
+                    FrameStep::Frame(_)
+                ));
+            }
+            for _ in 0..2 {
+                let (step, allocations) =
+                    ftts_kernels::test_alloc::CountingAlloc::with_counting(|| {
+                        generator.next_frame_with_checkpoint(&|| Ok(())).unwrap()
+                    });
+                let FrameStep::Frame(frame) = step else {
+                    panic!("expected a generated frame")
+                };
+                assert_eq!(frame.codes.len(), CODE_GROUP_COUNT);
+                if !taps_active() && !microdecoder::spec_probe_enabled() {
+                    assert_eq!(allocations, 1, "{mode:?}: the caller owns the code vector");
+                }
+            }
         }
     }
 

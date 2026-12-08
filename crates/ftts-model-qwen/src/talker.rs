@@ -1582,10 +1582,23 @@ pub fn rope_delta_for_left_padding(attention_mask: &[bool]) -> i64 {
 /// The returned rows therefore match the source's doubled-half `cos`/`sin` representation exactly.
 #[must_use]
 pub fn mrope_rows(positions: &[i64], head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
-    assert!(head_dim.is_multiple_of(2), "head_dim must be even");
-    let half = head_dim / 2;
     let mut cos = vec![0.0f32; positions.len() * head_dim];
     let mut sin = vec![0.0f32; positions.len() * head_dim];
+    mrope_rows_into(positions, head_dim, theta, &mut cos, &mut sin);
+    (cos, sin)
+}
+
+pub(crate) fn mrope_rows_into(
+    positions: &[i64],
+    head_dim: usize,
+    theta: f32,
+    cos: &mut [f32],
+    sin: &mut [f32],
+) {
+    assert!(head_dim.is_multiple_of(2), "head_dim must be even");
+    assert_eq!(cos.len(), positions.len() * head_dim);
+    assert_eq!(sin.len(), cos.len());
+    let half = head_dim / 2;
     for (row, position) in positions.iter().enumerate() {
         for pair in 0..half {
             let angle = if f32ref::canonical_norm_requested() {
@@ -1607,7 +1620,6 @@ pub fn mrope_rows(positions: &[i64], head_dim: usize, theta: f32) -> (Vec<f32>, 
             sin[offset + half] = s;
         }
     }
-    (cos, sin)
 }
 
 /// Applies the learned biased `2048 -> 2048 -> 1024` SiLU text projection.
