@@ -233,6 +233,20 @@ export class WasmEngine {
      */
     constructor(fttsq: Uint8Array | number[], codec: Uint8Array | number[], vocab_json: string, merges_txt: string, tokenizer_config_json: string);
     /**
+     * Install a synchronous cancellation probe for the next synthesis call.
+     *
+     * The probe must return a boolean: `true` interrupts preparation, prefill, or
+     * generation at the next checkpoint. A thrown exception or non-boolean result
+     * also stops synthesis. Individual kernels are not preempted.
+     *
+     * A browser can read a request-owned `SharedArrayBuffer` flag here even while
+     * the worker's event loop is occupied by Wasm. The flag is separate from the
+     * engine's linear memory, so the serial engine can keep its unshared memory.
+     * Install immediately before synthesis and clear with `undefined` after its
+     * Promise settles. The probe must not call back into the borrowed engine.
+     */
+    set_cancellation_probe(should_cancel?: Function | null): void;
+    /**
      * Enables canonical cross-target RMSNorm arithmetic (frankentts-p16p / DISC-006): the
      * norm scale computes through f64 so arm64 FMA contraction cannot shift bits relative
      * to wasm. Off by default — default-route numerics are untouched.
@@ -267,8 +281,8 @@ export class WasmEngine {
     /**
      * Stream mono 24 kHz PCM while retaining the loaded engine for later calls.
      *
-     * `on_frame` runs after each generated frame. Its `Float32Array` is empty
-     * until a codec packet is ready. Awaiting its returned Promise lets a worker
+     * `on_frame` runs before preparation and after each generated frame. Its
+     * `Float32Array` is empty until a codec packet is ready. Awaiting its Promise lets a worker
      * process cancellation and apply playback backpressure on serial builds too.
      * Reject the Promise to stop generation. Each nonempty array is an owned
      * copy that JavaScript may transfer without retaining Wasm memory.
@@ -533,6 +547,7 @@ export interface InitOutput {
     readonly wasmengine_enroll_raw: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_from_staging: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmengine_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
+    readonly wasmengine_set_cancellation_probe: (a: number, b: number) => void;
     readonly wasmengine_set_canonical_norm: (a: number, b: number) => void;
     readonly wasmengine_set_debug_taps: (a: number, b: number) => void;
     readonly wasmengine_synthesize: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number) => [number, number, number, number];
@@ -547,16 +562,16 @@ export interface InitOutput {
     readonly wasmvoice_uses_reference: (a: number) => number;
     readonly worker_loop_entry: (a: number) => [number, number];
     readonly worker_team_width: () => number;
-    readonly wasm_bindgen_40e4b2b1e02e38fd___convert__closures_____invoke___js_sys_9bcfb607b5c0ffbc___Function_fn_wasm_bindgen_40e4b2b1e02e38fd___JsValue_____wasm_bindgen_40e4b2b1e02e38fd___sys__Undefined___js_sys_9bcfb607b5c0ffbc___Function_fn_wasm_bindgen_40e4b2b1e02e38fd___JsValue_____wasm_bindgen_40e4b2b1e02e38fd___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_40e4b2b1e02e38fd___convert__closures_____invoke___wasm_bindgen_40e4b2b1e02e38fd___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_40e4b2b1e02e38fd___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_27db72da844407d6___convert__closures_____invoke___js_sys_37c4837ac1544fe1___Function_fn_wasm_bindgen_27db72da844407d6___JsValue_____wasm_bindgen_27db72da844407d6___sys__Undefined___js_sys_37c4837ac1544fe1___Function_fn_wasm_bindgen_27db72da844407d6___JsValue_____wasm_bindgen_27db72da844407d6___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_27db72da844407d6___convert__closures_____invoke___wasm_bindgen_27db72da844407d6___JsValue__core_81debeaeb5370b0a___result__Result_____wasm_bindgen_27db72da844407d6___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
-    readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_start: () => void;
 }
 
