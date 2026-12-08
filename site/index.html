@@ -328,7 +328,7 @@
               <button id="cancel-model-load" class="pg-btn danger hidden">Cancel download / load</button>
               <button id="clear-cache" class="pg-btn danger" title="Remove the downloaded model from this browser's storage">Clear model cache</button>
             </div>
-            <p id="local-folder-note" class="pg-note mt-2">For a CLI model, choose a folder containing one .fttsq artifact, vocab.json, merges.txt, tokenizer_config.json and speech_tokenizer/model.safetensors (or speech_tokenizer_model.safetensors). BF16 and Q8 text embeddings are supported. Local files stay on your device for this session.</p>
+            <p id="local-folder-note" class="pg-note mt-2">Choose a folder containing one .fttsq artifact, vocab.json, merges.txt and tokenizer_config.json. Combined artifacts made with the current ftts convert --codec include the decoder; other artifacts also need speech_tokenizer/model.safetensors (or speech_tokenizer_model.safetensors). BF16 and Q8 text embeddings are supported. Local files stay on your device for this session.</p>
             <p id="local-model-status" class="pg-status mt-2" role="status"></p>
           </div>
 

@@ -1,4 +1,4 @@
-// User-selected files stay in this session. Only the five files the engine
+// User-selected files stay in this session. Only the files the engine
 // consumes are retained, even when the CLI model directory has other assets.
 import { MODEL_FILES } from "./model-manifest.js?v=@SITEV@";
 import { digestBlob } from "./sha256.js?v=@SITEV@";
@@ -32,15 +32,15 @@ export function selectLocalModelFiles(files, manifest = MODEL_FILES, fullCodec =
     }
     selected[key] = file;
   }
-  for (const key of ["fttsq", "codec", ...TEXT_KEYS]) {
-    if (!selected[key]) throw new Error(`Missing ${key === "fttsq" ? "a top-level .fttsq artifact" : key === "codec" ? "speech_tokenizer/model.safetensors (or " + pins.codec.asset + ")" : pins[key].asset} in the selected model folder.`);
+  for (const key of ["fttsq", ...TEXT_KEYS]) {
+    if (!selected[key]) throw new Error(`Missing ${key === "fttsq" ? "a top-level .fttsq artifact" : pins[key].asset} in the selected model folder.`);
   }
-  const codecPin = [pins.codec, fullCodec].find(pin => pin.bytes === selected.codec.size);
-  if (!codecPin) throw new Error("The codec size does not match the pinned CLI codec or the browser decoder prefix.");
+  const codecPin = selected.codec && [pins.codec, fullCodec].find(pin => pin.bytes === selected.codec.size);
+  if (selected.codec && !codecPin) throw new Error("The codec size does not match the pinned CLI codec or the browser decoder prefix.");
   for (const key of TEXT_KEYS) {
     if (selected[key].size !== pins[key].bytes) throw new Error(`Unexpected size for ${selected[key].name}; use the pinned tokenizer files.`);
   }
-  return { name: selected.fttsq.name, files: selected, pins: { ...pins, codec: codecPin } };
+  return { name: selected.fttsq.name, files: selected, pins: { ...pins, codec: codecPin ?? pins.codec } };
 }
 
 export async function readLocalModel(selection, signal, onProgress = () => {}) {
@@ -56,12 +56,24 @@ export async function readLocalModel(selection, signal, onProgress = () => {}) {
   if (!directoryBytes || directoryBytes > 64n * 1024n * 1024n || directoryBytes > BigInt(files.fttsq.size - 20)) {
     throw new Error("Invalid .fttsq directory length.");
   }
-  const keys = [...TEXT_KEYS, "codec"];
+  const directoryData = await files.fttsq.slice(20, 20 + Number(directoryBytes)).arrayBuffer();
+  signal.throwIfAborted();
+  if (directoryData.byteLength !== Number(directoryBytes)) throw new Error("Short .fttsq directory read.");
+  const directory = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(directoryData));
+  // This only selects a source. The worker checks the full decoder inventory,
+  // geometry, layout and section digests before retiring the previous engine.
+  const embedded = Array.isArray(directory?.sections) && directory.sections.some(
+    section => section?.access_class === "HOT_CODEC_DECODER",
+  );
+  if (!embedded && !files.codec) {
+    throw new Error("Missing speech_tokenizer/model.safetensors: this artifact has no embedded codec. Select its sidecar or reconvert with ftts convert --codec.");
+  }
+  const keys = [...TEXT_KEYS, ...(embedded ? [] : ["codec"])];
   const bytesTotal = keys.reduce((sum, key) => sum + files[key].size, 0);
   const result = {
     fttsq: { asset: "local-model.fttsq", bytes: files.fttsq.size, file: files.fttsq },
-    codec: { asset: "local-codec.safetensors", bytes: files.codec.size, file: files.codec },
   };
+  if (!embedded) result.codec = { asset: "local-codec.safetensors", bytes: files.codec.size, file: files.codec };
   let verified = 0;
   for (const key of keys) {
     signal.throwIfAborted();

@@ -1037,7 +1037,7 @@ async function getModelFiles(requestType, onProgress) {
 
 async function hydrateModel(files, local = null) {
   ui.dlStatus.textContent = local ? `Loading local model · ${local.name}…` : "Hydrating the engine (this takes a minute at wasm speed)…";
-  hydrateTotalBytes = files.codec.bytes + files.fttsq.bytes;
+  hydrateTotalBytes = (files.codec?.bytes ?? 0) + files.fttsq.bytes;
   const loaded = await call("load", {
     fttsq: files.fttsq, codec: files.codec, vocab: files.vocab, merges: files.merges, tokenizerConfig: files.tokenizerConfig,
   });

@@ -8,6 +8,7 @@ import { joinSpeech } from "./reading.js";
 
 const workerSource = readFileSync(new URL("./engine-worker.js", import.meta.url), "utf8")
   .replace('import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";', "")
+  .replace('import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";', "")
   .replace("} = await import(PKG);", "} = dependencies;")
   .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;

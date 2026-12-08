@@ -3,6 +3,7 @@
 // {type, ...}; replies mirror the request type with `ok` or `error`.
 
 import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";
+import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";
 
 /// Whether this engine may use the THREADED build, whose memory is shared and imported.
 ///
@@ -309,19 +310,53 @@ function selectedModelFiles(...entries) {
   };
 }
 
-async function verifySelectedCold(file, sections, signal) {
+async function verifyArtifactSections(file, sections, signal) {
   const { digestBlob } = await import("./sha256.js?v=@SITEV@");
   for (const section of sections) {
     await modelLoadCheckpoint(signal);
     if (!/^[0-9a-fA-F]{64}$/.test(section.sha256 ?? "")) {
-      throw new Error("Missing or invalid SHA-256 for cold section " + section.name);
+      throw new Error("Missing or invalid SHA-256 for artifact section " + section.name);
     }
     const bytes = file.slice(section.offset, section.offset + section.length);
     const actual = await digestBlob(bytes, INGEST_SLICE, () => modelLoadCheckpoint(signal));
     if (actual !== section.sha256.toLowerCase()) {
-      throw new Error("Cold section digest mismatch: " + section.name);
+      throw new Error("Artifact section digest mismatch: " + section.name);
     }
   }
+}
+
+// Unlike the pinned safetensors sidecar, a local canonical artifact has no fixed
+// whole-file digest. Validate the complete decoder geometry before any Wasm model
+// allocation; section hashes are checked separately before these ranges are used.
+function planArtifactCodec(directory, sections, asset) {
+  const decoderSections = [...sections.values()].filter(section => section.access_class === "HOT_CODEC_DECODER");
+  const hasCodec = decoderSections.length > 0 || [...sections.values()].some(
+    section => section.access_class === "ENROLLMENT_CODEC_ENCODER",
+  ) || directory.tensors.some(tensor => tensor.name.startsWith("decoder."));
+  if (!hasCodec) return null;
+  const tensors = [];
+  const found = new Set();
+  for (const entry of directory.tensors) {
+    const owner = sections.get(entry.section);
+    if (!entry.name.startsWith("decoder.") && owner.access_class !== "HOT_CODEC_DECODER") continue;
+    const shape = CODEC_DECODER_SHAPES.get(entry.name);
+    if (!shape || owner.access_class !== "HOT_CODEC_DECODER" || entry.dtype !== "f32" ||
+        !Array.isArray(entry.shape) || entry.shape.length !== shape.length ||
+        shape.some((dimension, index) => dimension !== entry.shape[index]) || entry.scales != null) {
+      throw new Error("Invalid pinned F32 decoder tensor: " + entry.name);
+    }
+    const length = shape.reduce((elements, dimension) => elements * dimension, 4);
+    if (entry.length !== length || entry.offset % 4 !== 0 || length > CODEC_TENSOR_LIMIT) {
+      throw new Error("Invalid decoder tensor byte range: " + entry.name);
+    }
+    found.add(entry.name);
+    tensors.push({ name: entry.name, at: owner.offset + entry.offset, length });
+  }
+  for (const name of CODEC_DECODER_SHAPES.keys()) {
+    if (!found.has(name)) throw new Error("Combined artifact is missing decoder tensor: " + name);
+  }
+  tensors.sort((a, b) => a.at - b.at);
+  return { asset, tensors, totalBytes: tensors.reduce((sum, tensor) => sum + tensor.length, 0), sections: decoderSections };
 }
 
 async function openModelFile(root, asset) {
@@ -487,11 +522,44 @@ async function readColdLayout(root, asset, verifyCold) {
       }
       previousEnd = Math.max(previousEnd, section.offset + section.length);
     }
+    const tensorNames = new Set();
+    const ranges = new Map();
+    for (const value of directory.tensors) {
+      const tensor = modelObject(value, ".fttsq tensor");
+      if (typeof tensor.name !== "string" || !tensor.name || tensorNames.has(tensor.name)) {
+        throw new Error("invalid or duplicate .fttsq tensor name");
+      }
+      tensorNames.add(tensor.name);
+      const owner = sections.get(tensor.section);
+      if (!owner) throw new Error("tensor has no declared section: " + tensor.name);
+      modelRange(tensor.offset, tensor.length, owner.length, "tensor " + tensor.name);
+      if (!ranges.has(owner.name)) ranges.set(owner.name, []);
+      ranges.get(owner.name).push(tensor);
+    }
+    for (const tensors of ranges.values()) {
+      tensors.sort((a, b) => a.offset - b.offset);
+      let end = 0;
+      for (const tensor of tensors) {
+        if (tensor.length && tensor.offset < end) throw new Error("overlapping .fttsq tensor " + tensor.name);
+        end = Math.max(end, tensor.offset + tensor.length);
+      }
+    }
     const cold = sorted.filter((section) => section.access_class === "COLD_TEXT_EMBEDDING");
     if (cold.length === 0) throw new Error("artifact declares no COLD_TEXT_EMBEDDING section");
+    const codecPlan = planArtifactCodec(directory, sections, asset);
     const hotBytes = cold[0].offset;
     if (hotBytes > 0x7fff_ffff) throw new Error("Hot prefix exceeds the Wasm32 byte-vector limit");
-    if (sorted.some((section) => section.access_class !== "COLD_TEXT_EMBEDDING" &&
+    const deferred = new Set(["COLD_TEXT_EMBEDDING"]);
+    if (codecPlan) {
+      deferred.add("HOT_CODEC_DECODER");
+      deferred.add("ENROLLMENT_CODEC_ENCODER");
+      const coldEnd = Math.max(...cold.map(section => section.offset + section.length));
+      if (sorted.some(section => ["HOT_CODEC_DECODER", "ENROLLMENT_CODEC_ENCODER"].includes(section.access_class) &&
+          section.offset < coldEnd)) {
+        throw new Error("Legacy codec-first bundle cannot be staged safely. Reconvert with the current ftts convert --codec.");
+      }
+    }
+    if (sorted.some((section) => !deferred.has(section.access_class) &&
         (section.offset >= hotBytes || section.offset + section.length > hotBytes))) {
       throw new Error("a retained section sits after the cold prefix boundary; cannot elide");
     }
@@ -541,7 +609,7 @@ async function readColdLayout(root, asset, verifyCold) {
       }
       scaleBase = owner.offset + scale.offset;
     }
-    if (verifyCold) await verifyCold(cold);
+    if (verifyCold) await verifyCold([...cold, ...(codecPlan?.sections ?? [])]);
     return {
       hotBytes,
       rowBase: owner.offset + tensor.offset,
@@ -550,6 +618,7 @@ async function readColdLayout(root, asset, verifyCold) {
       scaleRowBytes,
       rowCount: TEXT_EMBEDDING_ROWS,
       asset,
+      codecPlan,
     };
   } finally {
     file.close();
@@ -892,18 +961,30 @@ async function handleMessage({ data }, speechSignal) {
         break;
       }
       case "load": {
-        const selected = selectedModelFiles(data.fttsq, data.codec);
+        const selected = selectedModelFiles(data.fttsq, ...(data.codec ? [data.codec] : []));
         // Local snapshots never compete with another tab's cache repair or download.
         const withSource = selected ? operation => operation() : withModelCacheLock;
         await withSource(async () => {
           await modelLoadCheckpoint(modelSignal);
           // Check a local selection while the old engine can still serve requests.
           // The old and new Wasm model allocations must never overlap.
-          const selectedLayout = selected && await readColdLayout(selected, data.fttsq.asset, sections => {
-            stage("verify-local-cold");
-            return verifySelectedCold(data.fttsq.file, sections, modelSignal);
-          });
-          const selectedCodec = selected && await planCodecDecoderOnly(selected, data.codec.asset);
+          const root = selected ?? await navigator.storage.getDirectory();
+          const nextLayout = await readColdLayout(root, data.fttsq.asset, selected ? sections => {
+            stage("verify-local-sections");
+            return verifyArtifactSections(data.fttsq.file, sections, modelSignal);
+          } : undefined);
+          if (nextLayout.codecPlan && !selected) {
+            const file = await (await root.getFileHandle(data.fttsq.asset)).getFile();
+            await verifyArtifactSections(file, nextLayout.codecPlan.sections, modelSignal);
+          }
+          if (!nextLayout.codecPlan && !data.codec) {
+            throw new Error("This artifact has no embedded decoder. Select its pinned speech_tokenizer/model.safetensors sidecar too.");
+          }
+          if (nextLayout.codecPlan && typeof ModelStaging.prototype.reserve_fttsq_bundle_prefix !== "function") {
+            throw new Error("This engine package predates combined model support. Reload the page to update it.");
+          }
+          const codecPlan = nextLayout.codecPlan ?? await planCodecDecoderOnly(root, data.codec.asset);
+          const codecMeta = nextLayout.codecPlan ? data.fttsq : data.codec;
           await modelLoadCheckpoint(modelSignal);
           replacingEngine = true;
           // A superseded engine's wasm-side buffers (~2 GB) must not wait for the
@@ -924,22 +1005,14 @@ async function handleMessage({ data }, speechSignal) {
           // The engine still re-verifies the artifact's own digests in wasm before reading a tensor.
           localColdRoot = null;
           coldLayout = null;
-          const root = selected ?? await navigator.storage.getDirectory();
 
-          // CODEC FIRST, and hydrated before the artifact is even reserved.
-          //
-          // The order is load-bearing, not stylistic. `CodecCheckpoint` widens every BF16 tensor
-          // into owned f32, so hydrating it while the 1.31 GB artifact is also resident puts three
-          // large allocations in flight at once (~3.35 GB) — past what iOS Safari grants a tab, and
-          // the reason the page died the moment it reported "hydrating". Draining the codec's source
-          // bytes first drops the high-water mark to ~2.67 GB with nothing read twice. See the
-          // ModelStaging docs in crates/ftts-wasm/src/lib.rs for the arithmetic.
+          // The talker prefix is hydrated and released before any codec tensor is staged.
+          // Combined bundles retain their codec tail in the same source file until that point.
           stage("staging-new", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
           // Freed explicitly on ANY failure below: the handle owns up to ~2 GB of wasm-side
           // staging buffers, and leaving it to the FinalizationRegistry means the retry the
           // error message invites allocates a second 2 GB alongside the orphan → tab death.
           // (`from_staging` consumes the handle on success, making the later free a no-op.)
-          const codecPlan = selectedCodec ?? await planCodecDecoderOnly(root, data.codec.asset);
           await modelLoadCheckpoint(modelSignal);
           const staging = new ModelStaging();
           loadStaging = staging;
@@ -1086,14 +1159,18 @@ async function handleMessage({ data }, speechSignal) {
           // Both of these run on EVERY browser rather than only the small ones. A path that runs
           // exclusively on phones is a path nothing tests, and this session already paid for that
           // lesson when a Chromium-only harness hid a WebKit-only failure (NE-007).
-          coldLayout = selectedLayout ?? await readColdLayout(root, data.fttsq.asset);
+          coldLayout = nextLayout;
           await modelLoadCheckpoint(modelSignal);
           stage("reserve-artifact", `${(coldLayout.hotBytes / 1e9).toFixed(2)} GB hot prefix`);
           // The full length rides along with the prefix length: the directory's declared ranges are
           // validated against the REAL artifact, since the section left behind necessarily runs past
           // what is staged. Passing the prefix as if it were the whole file is what made the first
           // attempt reject its own artifact.
-          staging.reserve_fttsq_hot_prefix(coldLayout.hotBytes, BigInt(data.fttsq.bytes));
+          if (coldLayout.codecPlan) {
+            staging.reserve_fttsq_bundle_prefix(coldLayout.hotBytes, BigInt(data.fttsq.bytes));
+          } else {
+            staging.reserve_fttsq_hot_prefix(coldLayout.hotBytes, BigInt(data.fttsq.bytes));
+          }
           stage("stream-artifact");
           await drain(data.fttsq, (chunk) => staging.push_fttsq(chunk), coldLayout.hotBytes);
           await modelLoadCheckpoint(modelSignal);
@@ -1118,9 +1195,9 @@ async function handleMessage({ data }, speechSignal) {
 
           stage(
             "stream-codec",
-            `${(codecPlan.totalBytes / 1e9).toFixed(2)} GB decoder of ${(data.codec.bytes / 1e9).toFixed(2)} GB`,
+            `${(codecPlan.totalBytes / 1e9).toFixed(2)} GB decoder of ${(codecMeta.bytes / 1e9).toFixed(2)} GB`,
           );
-          await pushCodecTensors(data.codec.asset, codecPlan.tensors, staging);
+          await pushCodecTensors(codecPlan.asset, codecPlan.tensors, staging);
           await modelLoadCheckpoint(modelSignal);
           stage("widen-codec", `mem ${(memoryBytes() / 1e9).toFixed(2)} GB`);
           staging.finish_codec();

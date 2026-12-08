@@ -57,6 +57,7 @@ async function exerciseLanguageContract(api, workerSource, coreSource) {
   check(workerSource.split("} = await import(PKG);").length === 2, "one generated-Wasm import");
   const executable = workerSource
     .replace(importLine, "")
+    .replace('import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";', "")
     .replace("} = await import(PKG);", "} = dependencies;")
     .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;

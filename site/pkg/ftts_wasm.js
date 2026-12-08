@@ -140,8 +140,8 @@ export class ModelStaging {
      *
      * # Errors
      *
-     * Throws once the codec is hydrated, or when the byte count is not a whole number of f32 —
-     * a truncated push, which must not be rounded down into a silently short tensor.
+     * Throws once the codec is hydrated, for duplicate tensor names, non-finite values,
+     * or when the byte count is not a whole number of f32.
      * @param {string} name
      * @param {Uint8Array | number[]} bytes
      */
@@ -207,6 +207,24 @@ export class ModelStaging {
      */
     reserve_fttsq(fttsq_bytes) {
         const ret = wasm.modelstaging_reserve_fttsq(this.__wbg_ptr, fttsq_bytes);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Reserve the talker/speaker prefix of a combined artifact. The cold text table and
+     * both codec classes must form a trailing suffix; legacy codec-first bundles are refused.
+     * The caller verifies deferred sections and streams the exact F32 decoder tensors only
+     * after [`ModelStaging::finish_artifact`] has released this prefix.
+     *
+     * # Errors
+     *
+     * As [`ModelStaging::reserve_fttsq_hot_prefix`]. The directory is rechecked by hydration.
+     * @param {number} hot_bytes
+     * @param {bigint} full_bytes
+     */
+    reserve_fttsq_bundle_prefix(hot_bytes, full_bytes) {
+        const ret = wasm.modelstaging_reserve_fttsq_bundle_prefix(this.__wbg_ptr, hot_bytes, full_bytes);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }

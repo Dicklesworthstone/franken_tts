@@ -184,8 +184,9 @@ entry points remain available.
 
 **Open local model folder** lets you use an existing CLI installation or a locally converted
 `.fttsq` for this session. Select a folder containing one top-level `.fttsq`, the pinned
-`vocab.json`, `merges.txt` and `tokenizer_config.json`, and `speech_tokenizer/model.safetensors`
-or the release codec file. The browser checks the files, reads the selected model in slices,
+`vocab.json`, `merges.txt` and `tokenizer_config.json`. Combined artifacts made with the current
+`ftts convert --codec` include their decoder. Other artifacts also need
+`speech_tokenizer/model.safetensors` or the release codec file. The browser checks the files, reads the selected model in slices,
 and leaves its download cache available for other sessions. If an older threaded engine
 cannot load a Q8 embedding, the playground retries on the serial engine. Add `?serial=1`
 to the playground URL to select that engine explicitly, including for v2 mean QUICK voice packs.
@@ -798,6 +799,13 @@ for synthesis. The codec decoder and reference-audio encoder occupy separate acc
 sections. Every codec weight and acoustic codebook keeps its original F32 bytes; this option
 does not change the codec's precision. Both source checkpoints must match the pinned
 revision, tensor inventory, and SHA-256 before conversion writes any payload.
+
+The browser's **Open local model folder** also accepts this combined artifact with the three
+tokenizer files, without a safetensors sidecar. New conversions put codec sections after the
+cold embedding so the browser can hydrate and release the talker prefix before streaming the
+decoder tensors. It verifies the decoder inventory and section digests and preserves the F32
+values. Older combined artifacts with codec sections first need reconversion for browser use;
+native loading still accepts them. This changes loading and packaging, not codec precision.
 
 To convert only the codec in an existing model directory:
 

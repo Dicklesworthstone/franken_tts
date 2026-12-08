@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { selectLocalModelFiles, readLocalModel, CLI_CODEC } from "./local-model.js";
 import { MODEL_FILES } from "./model-manifest.js";
+import { CODEC_DECODER_SHAPES } from "./codec-layout.js";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 function local(path, data) {
@@ -43,6 +44,16 @@ test("local model sidecars use the same release pins as the CLI and browser down
   }
 });
 
+test("embedded decoder geometry matches every F32 tensor in the pinned conversion inventory", () => {
+  const inventory = JSON.parse(readFileSync(new URL("../crates/ftts-cli/pinned/TENSOR_INVENTORY.json", import.meta.url)));
+  const pinned = inventory.tensors.filter(tensor => tensor.source === "speech_tokenizer/model.safetensors" && tensor.name.startsWith("decoder."));
+  assert.equal(pinned.length, 271);
+  assert.ok(pinned.every(tensor => tensor.dtype === "F32"));
+  assert.deepEqual([...CODEC_DECODER_SHAPES].sort(([a], [b]) => a.localeCompare(b)),
+    pinned.map(tensor => [tensor.name, tensor.shape]).sort(([a], [b]) => a.localeCompare(b)));
+  assert.equal([...CODEC_DECODER_SHAPES.values()].reduce((sum, shape) => sum + shape.reduce((size, n) => size * n, 4), 0), 457292548);
+});
+
 for (const full of [false, true]) {
   test("reads " + (full ? "installed full codec" : "flat browser decoder prefix") + " in bounded slices and retains File snapshots", async () => {
     const f = folder(full);
@@ -73,11 +84,35 @@ test("selecting a model refuses missing, duplicate, wrongly sized or ambiguous s
   assert.throws(() => f.select([...f.files, local("speech_tokenizer/model.safetensors", "x")]), /more than one codec/);
   assert.throws(() => f.select([...f.files, local("vocab.json", "x")]), /more than one vocab/);
   const noCodec = f.files.filter(file => file !== f.codec);
-  assert.throws(() => f.select([...noCodec, local("model.safetensors", "x")]), /Missing speech_tokenizer/);
+  assert.equal(f.select([...noCodec, local("model.safetensors", "x")]).files.codec, undefined);
   assert.throws(() => f.select([...noCodec, local("speech_tokenizer/model.safetensors", "bad")]), /codec size/);
   assert.throws(() => f.select(f.files.map(file => file.name === "merges.txt" ? local("merges.txt", "x".repeat(10000)) : file)), /Unexpected size/);
   assert.throws(() => f.select([...f.files, { name: "a", webkitRelativePath: "another/a", size: 1 }]), /one model folder/);
 });
+
+test("artifact-only selection requires an embedded decoder before preparing a load", async () => {
+  const f = folder(false);
+  const noCodec = f.files.filter(file => file !== f.codec);
+  await assert.rejects(readLocalModel(f.select(noCodec), new AbortController().signal), /Missing speech_tokenizer/);
+});
+
+for (const keepSidecar of [false, true]) {
+  test("combined artifact uses its decoder without " + (keepSidecar ? "rehashing an unused sidecar" : "a raw checkpoint"), async () => {
+    const f = folder(false);
+    const directory = new TextEncoder().encode(JSON.stringify({ sections: [{ name: "decoder", access_class: "HOT_CODEC_DECODER" }] }));
+    const bytes = new Uint8Array(20 + directory.length + 4);
+    bytes.set(f.head.subarray(0, 20));
+    new DataView(bytes.buffer).setBigUint64(12, BigInt(directory.length), true);
+    bytes.set(directory, 20);
+    const model = local("combined.fttsq", bytes);
+    const files = [model, ...f.files.filter(file => file !== f.model && (keepSidecar || file !== f.codec))];
+    f.codec.slice = () => assert.fail("an unused codec sidecar must not be read");
+    const result = await readLocalModel(f.select(files), new AbortController().signal);
+    assert.equal(result.fttsq.file, model);
+    assert.equal(result.codec, undefined);
+    assert.equal(result.vocab, '{"é":42}');
+  });
+}
 
 test("corruption, unsupported artifacts and cancellation stop preparation before hydration", async () => {
   const f = folder(false), signal = new AbortController().signal;

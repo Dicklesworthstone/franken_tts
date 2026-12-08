@@ -114,8 +114,8 @@ export class ModelStaging {
      *
      * # Errors
      *
-     * Throws once the codec is hydrated, or when the byte count is not a whole number of f32 —
-     * a truncated push, which must not be rounded down into a silently short tensor.
+     * Throws once the codec is hydrated, for duplicate tensor names, non-finite values,
+     * or when the byte count is not a whole number of f32.
      */
     push_codec_tensor(name: string, bytes: Uint8Array | number[]): void;
     /**
@@ -153,6 +153,17 @@ export class ModelStaging {
      * When the reservation fails.
      */
     reserve_fttsq(fttsq_bytes: number): void;
+    /**
+     * Reserve the talker/speaker prefix of a combined artifact. The cold text table and
+     * both codec classes must form a trailing suffix; legacy codec-first bundles are refused.
+     * The caller verifies deferred sections and streams the exact F32 decoder tensors only
+     * after [`ModelStaging::finish_artifact`] has released this prefix.
+     *
+     * # Errors
+     *
+     * As [`ModelStaging::reserve_fttsq_hot_prefix`]. The directory is rechecked by hydration.
+     */
+    reserve_fttsq_bundle_prefix(hot_bytes: number, full_bytes: bigint): void;
     /**
      * Reserve room for the artifact's HOT PREFIX only, leaving the cold text embedding on disk.
      *
@@ -536,6 +547,7 @@ export interface InitOutput {
     readonly modelstaging_push_codec_tensor: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly modelstaging_push_fttsq: (a: number, b: number, c: number) => [number, number];
     readonly modelstaging_reserve_fttsq: (a: number, b: number) => [number, number];
+    readonly modelstaging_reserve_fttsq_bundle_prefix: (a: number, b: number, c: bigint) => [number, number];
     readonly modelstaging_reserve_fttsq_hot_prefix: (a: number, b: number, c: bigint) => [number, number];
     readonly preset_vector: (a: number, b: number) => [number, number, number, number];
     readonly presets: () => [number, number];
