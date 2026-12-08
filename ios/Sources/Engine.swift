@@ -159,6 +159,12 @@ struct SynthesisOutput: Sendable {
 struct MultiVoiceSynthesisInput: Sendable {
     let speaker: [Float]
     var voicePack: PackedVoice? = nil
+
+    /// Retain reference conditioning verbatim; only vector-only rows need a new handle.
+    func batchVoice() throws -> PackedVoice {
+        if let voicePack { return voicePack }
+        return try PackedVoice(speaker: speaker)
+    }
 }
 
 /// Immutable native conditioning stays alive for the entire async synthesis run.
@@ -185,6 +191,18 @@ final class PackedVoice: @unchecked Sendable {
         handle = opened
         self.vector = vector
         usesReference = kind == 1
+    }
+
+    convenience init(speaker: [Float]) throws {
+        guard speaker.count == Engine.speakerWidth, speaker.allSatisfy(\.isFinite) else {
+            throw EngineError.native("a comparison voice has a damaged speaker vector")
+        }
+        var bytes = Data(capacity: speaker.count * MemoryLayout<UInt32>.size)
+        for value in speaker {
+            var bits = value.bitPattern.littleEndian
+            withUnsafeBytes(of: &bits) { bytes.append(contentsOf: $0) }
+        }
+        try self.init(data: bytes)
     }
 
     deinit { ftts_voice_close(handle) }
@@ -844,6 +862,7 @@ struct EngineWarmRetentionFence {
 /// serialization is the whole safety argument, so no engine call may leave this type.
 actor Engine {
     static let speakerWidth = Int(FTTS_SPEAKER_WIDTH)
+    static let maximumVoiceBatchSize = Int(FTTS_MAX_VOICE_BATCH_SIZE)
     private var handle: OpaquePointer?
     private var lifecycleFence = EngineLifecycleFence()
     nonisolated private let cancellationController = EngineCancellationController()
@@ -1148,7 +1167,8 @@ actor Engine {
     /// comparisons share one native text preparation; imported reference-conditioned
     /// voices retain their individual transcript and codec prefix for each decode.
     /// An explicit batchSize of 2–6 shares generator/codec work within bounded
-    /// cohorts. Results arrive when the cohort settles; memory use and latency
+    /// cohorts, including mixed vector and reference-conditioned voices.
+    /// Results arrive when the cohort settles; memory use and latency
     /// differ from the default serial path, without a guaranteed speed improvement.
     func synthesizeMany(
         text: String,
@@ -1161,7 +1181,7 @@ actor Engine {
         onVoice: @escaping @Sendable (Int, SynthesisOutput) -> Void
     ) throws {
         guard !Task.isCancelled else { throw EngineError.cancelled }
-        guard (1...Int(FTTS_MAX_VOICE_BATCH_SIZE)).contains(batchSize) else {
+        guard (1...Self.maximumVoiceBatchSize).contains(batchSize) else {
             throw EngineError.native("comparison group size must be between 1 and \(FTTS_MAX_VOICE_BATCH_SIZE)")
         }
         guard !text.utf8.contains(0) else {
@@ -1178,6 +1198,14 @@ actor Engine {
         }
         guard ftts_engine_set_language(handle, language.rawValue) == 0 else {
             throw EngineError.lastFromNative()
+        }
+
+        if batchSize > 1 {
+            try synthesizeManyBatched(
+                handle: handle, text: text, voices: voices, seed: seed, batchSize: batchSize,
+                onProgress: onProgress, onFailure: onFailure, onVoice: onVoice
+            )
+            return
         }
 
         if voices.contains(where: { $0.voicePack != nil }) {
@@ -1199,14 +1227,6 @@ actor Engine {
                     onFailure(index, error.localizedDescription)
                 }
             }
-            return
-        }
-
-        if batchSize > 1 {
-            try synthesizeManyBatched(
-                handle: handle, text: text, voices: voices, seed: seed, batchSize: batchSize,
-                onProgress: onProgress, onFailure: onFailure, onVoice: onVoice
-            )
             return
         }
 
@@ -1258,7 +1278,9 @@ actor Engine {
             try Task.checkCancellation()
             let end = min(voices.count, first + callLimit)
             let count = end - first
-            let flatSpeakers = voices[first..<end].flatMap(\.speaker)
+            let inputs = voices[first..<end]
+            let retainedVoices = inputs.contains(where: { $0.voicePack != nil })
+                ? try inputs.map { try $0.batchVoice() } : nil
             let callback = try BatchedVoiceCallbackBox(
                 expectedRows: count,
                 publishProgress: { onProgress(first + $0, $1) },
@@ -1268,12 +1290,27 @@ actor Engine {
             try cancellationController.begin(callback)
             defer { cancellationController.end(callback) }
             let context = Unmanaged.passUnretained(callback).toOpaque()
-            let code = flatSpeakers.withUnsafeBufferPointer { speakers in
-                ftts_synthesize_many_batched_with_progress(
-                    handle, text, speakers.baseAddress, speakers.count, count, seed, batchSize,
-                    nativeBatchedVoiceProgressCallback, nativeBatchedVoiceResultCallback,
-                    nativeBatchedVoiceFailureCallback, context, callback.cancellation
-                )
+            let code: Int32
+            if let retainedVoices {
+                let handles: [OpaquePointer?] = retainedVoices.map { $0.handle }
+                code = withExtendedLifetime(retainedVoices) {
+                    handles.withUnsafeBufferPointer { handles in
+                        ftts_synthesize_voices_batched_with_progress(
+                            handle, text, handles.baseAddress, count, seed, batchSize,
+                            nativeBatchedVoiceProgressCallback, nativeBatchedVoiceResultCallback,
+                            nativeBatchedVoiceFailureCallback, context, callback.cancellation
+                        )
+                    }
+                }
+            } else {
+                let flatSpeakers = inputs.flatMap(\.speaker)
+                code = flatSpeakers.withUnsafeBufferPointer { speakers in
+                    ftts_synthesize_many_batched_with_progress(
+                        handle, text, speakers.baseAddress, speakers.count, count, seed, batchSize,
+                        nativeBatchedVoiceProgressCallback, nativeBatchedVoiceResultCallback,
+                        nativeBatchedVoiceFailureCallback, context, callback.cancellation
+                    )
+                }
             }
             if let failure = callback.failureDescription { throw EngineError.native(failure) }
             if code == FTTS_SYNTH_CANCELLED { throw EngineError.cancelled }

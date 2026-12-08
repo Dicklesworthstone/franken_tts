@@ -202,6 +202,26 @@ int32_t ftts_synthesize_many_batched_with_progress(
     FttsVoiceProgressFn on_progress, FttsVoiceResultFn on_voice,
     FttsVoiceFailureFn on_failure, void *ctx, const FttsCancellation *handle);
 
+/* Portable-voice comparison with the same cohort limits, callbacks, cancellation,
+ * retained-PCM budget and result semantics as the x-vector batch function above.
+ * Each entry may be QUICK or QUALITY; QUALITY keeps its own transcript and codec
+ * reference and is never reduced to its embedding. Engine admission reserves all
+ * valid rows in each cohort together before preparing their model state.
+ *
+ * `voices` contains voice_count initialized pointers to live immutable FttsVoice
+ * handles. Repeated handles are allowed. The caller retains the pointer array and
+ * every handle, unchanged, until return; callbacks must not close any borrowed
+ * voice. No ownership is transferred. NULL arrays/entries are global validation
+ * errors before engine work. Valid handles whose conditioning cannot be prepared
+ * or synthesized fail through on_failure with their original zero-based index;
+ * healthy voices remain deliverable. Text, seed and engine language are shared.
+ * Copy any PCM, profile JSON or error message retained after its callback. */
+int32_t ftts_synthesize_voices_batched_with_progress(
+    FttsEngine *engine, const char *text, const FttsVoice *const *voices,
+    size_t voice_count, uint64_t seed, size_t batch_size,
+    FttsVoiceProgressFn on_progress, FttsVoiceResultFn on_voice,
+    FttsVoiceFailureFn on_failure, void *ctx, const FttsCancellation *handle);
+
 /* JSON attribution for the most recent successful synthesis. The pointer remains valid
  * until the next successful synthesis or engine close. Durations are milliseconds;
  * codec_active_ms overlaps generation_ms because codec decode runs concurrently.

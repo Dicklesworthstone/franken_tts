@@ -83,6 +83,41 @@ final class VoiceLibraryTests: XCTestCase {
         XCTAssertNil(library.voice(id: voice.id))
     }
 
+    func testMixedComparisonRetainsReferenceIdentityAndOwnsQuickHandles() throws {
+        let quality = try PackedVoice(data: Self.privateReferenceFixture())
+        var vector = (0..<Engine.speakerWidth).map { Float($0 - 512) / 1024 }
+        vector[0] = -Float.zero
+        vector[1] = Float.leastNonzeroMagnitude
+        let inputs = [
+            MultiVoiceSynthesisInput(speaker: vector),
+            MultiVoiceSynthesisInput(speaker: quality.vector, voicePack: quality),
+            MultiVoiceSynthesisInput(speaker: quality.vector, voicePack: quality),
+            MultiVoiceSynthesisInput(speaker: vector),
+        ]
+        let retained = try inputs.map { try $0.batchVoice() }
+        XCTAssertFalse(retained[0].usesReference)
+        XCTAssertFalse(retained[3].usesReference)
+        XCTAssertTrue(retained[1] === quality)
+        XCTAssertTrue(retained[2] === quality)
+        XCTAssertTrue(retained[1].usesReference)
+        XCTAssertFalse(retained[0] === retained[3])
+        XCTAssertEqual(retained[0].vector.map(\.bitPattern), vector.map(\.bitPattern))
+        XCTAssertEqual(retained[3].vector.map(\.bitPattern), vector.map(\.bitPattern))
+        // Temporary source arrays are not needed after the native handle has copied them.
+        vector[2] = 99
+        XCTAssertNotEqual(retained[0].vector[2], vector[2])
+    }
+
+    func testComparisonQuickHandleRejectsMalformedVectorsWithoutSubstitutingAReference() {
+        for vector in [
+            [Float](repeating: 0, count: Engine.speakerWidth - 1),
+            [Float](repeating: .nan, count: Engine.speakerWidth),
+            [Float](repeating: .infinity, count: Engine.speakerWidth),
+        ] {
+            XCTAssertThrowsError(try MultiVoiceSynthesisInput(speaker: vector).batchVoice())
+        }
+    }
+
     func testVoiceLabContinuesPastUnreadablePacksWithoutUsingTheirStoredVectors() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -145,6 +180,78 @@ final class VoiceLibraryTests: XCTestCase {
                 XCTFail("expected cancellation")
             } catch is CancellationError {
                 // The next reference was never opened or sent to the engine.
+            } catch {
+                XCTFail("unexpected failure: \(error)")
+            }
+        }
+        await task.value
+    }
+
+    func testVoiceLabGroupsMixedReferencesWithinTheRequestedBoundAndKeepsFailureIndices() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("reference.ftvoice")
+        try Self.privateReferenceFixture().write(to: source)
+        let library = VoiceLibrary(directory: directory)
+        let saved = try library.savePack(name: "Reference", artifact: ImportedVoiceArtifact.read(from: source))
+        func candidate(_ index: Int, reference: Bool = false, missing: Bool = false) -> VoiceComparisonCandidate {
+            VoiceComparisonCandidate(
+                id: "voice-\(index)", selectionID: "voice-\(index)", name: "Voice \(index)",
+                character: "", speaker: saved.vector, personal: reference,
+                voicePackID: reference ? (missing ? UUID() : saved.id) : nil,
+                usesReference: reference)
+        }
+        let candidates = [
+            candidate(0), candidate(1, reference: true), candidate(2, reference: true, missing: true),
+            candidate(3, reference: true), candidate(4), candidate(5), candidate(6), candidate(7),
+        ]
+        var groups = [[Int]]()
+        var failures = [Int]()
+        try await VoiceComparisonCandidate.render(
+            candidates, library: library, batchSize: 3,
+            failed: { index, _ in failures.append(index) }
+        ) { indices, inputs in
+            groups.append(indices)
+            XCTAssertLessThanOrEqual(inputs.count, 3)
+            XCTAssertEqual(inputs.count, indices.count)
+            for (index, input) in zip(indices, inputs) {
+                XCTAssertEqual(input.voicePack?.usesReference ?? false, candidates[index].usesReference)
+            }
+        }
+        XCTAssertEqual(groups, [[0, 1], [3, 4, 5], [6, 7]])
+        XCTAssertEqual(failures, [2])
+        // A long vector-only run still prepares one shared native text plan.
+        groups.removeAll()
+        try await VoiceComparisonCandidate.render(
+            (0..<5).map { candidate($0) }, library: library, batchSize: 3,
+            failed: { _, error in XCTFail(error.localizedDescription) }
+        ) { indices, _ in groups.append(indices) }
+        XCTAssertEqual(groups, [[0, 1, 2, 3, 4]])
+    }
+
+    func testStoppingMixedVoiceLabAfterOneGroupDoesNotOpenTheNextReference() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let library = VoiceLibrary(directory: directory)
+        let vector = fixture(name: "Preset").vector
+        let candidates = [
+            VoiceComparisonCandidate(id: "a", selectionID: "a", name: "A", character: "", speaker: vector, personal: false),
+            VoiceComparisonCandidate(id: "b", selectionID: "b", name: "B", character: "", speaker: vector, personal: false),
+            VoiceComparisonCandidate(id: "c", selectionID: "c", name: "C", character: "", speaker: vector,
+                                     personal: true, voicePackID: UUID(), usesReference: true),
+        ]
+        let task = Task { @MainActor in
+            do {
+                try await VoiceComparisonCandidate.render(
+                    candidates, library: library, batchSize: 2,
+                    failed: { _, _ in XCTFail("opened the next reference after Stop") }
+                ) { indices, _ in
+                    XCTAssertEqual(indices, [0, 1])
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                XCTFail("expected cancellation")
+            } catch is CancellationError {
+                // No conditioning for the next cohort was loaded.
             } catch {
                 XCTFail("unexpected failure: \(error)")
             }

@@ -1294,7 +1294,7 @@ pub unsafe extern "C" fn ftts_synthesize_many_with_progress(
 
 /// Maximum number of independent voices admitted by one native comparison cohort.
 pub const FTTS_MAX_VOICE_BATCH_SIZE: usize = 6;
-/// Maximum number of x-vectors in one batched comparison call.
+/// Maximum number of voices in one batched comparison call.
 pub const FTTS_MAX_COMPARISON_VOICES: usize = 64;
 /// Retained PCM sample-payload ceiling for a cohort, divided equally between voices.
 /// Allocator overhead is excluded; the engine separately admits model and KV state.
@@ -1342,9 +1342,9 @@ impl VoiceBatchRecording {
         Ok(())
     }
 
-    fn complete(
+    fn complete<E: std::fmt::Display>(
         self,
-        outcome: Result<ftts_core::PcmSynthesisResult, ftts_core::EngineError>,
+        outcome: Result<ftts_core::PcmSynthesisResult, E>,
     ) -> Result<(Vec<f32>, u64), String> {
         use ftts_core::admission::StopReason;
 
@@ -1408,10 +1408,10 @@ impl VoiceBatchCallbacks {
 
 /// Settle every row independently. Failed or truncated rows never reach on_voice;
 /// healthy peers remain usable, with their original indices and exact samples.
-fn deliver_voice_cohort(
+fn deliver_voice_cohort<E: std::fmt::Display>(
     first_index: usize,
     recordings: Vec<VoiceBatchRecording>,
-    outcomes: Vec<Result<ftts_core::PcmSynthesisResult, ftts_core::EngineError>>,
+    outcomes: Vec<Result<ftts_core::PcmSynthesisResult, E>>,
     elapsed: std::time::Duration,
     callbacks: &VoiceBatchCallbacks,
     last_profile: &mut CString,
@@ -1483,6 +1483,207 @@ fn deliver_voice_cohort(
         }
     }
     Ok(first_error)
+}
+
+type VoiceCohortPcm<'a> =
+    dyn FnMut(usize, &[f32], usize) -> Result<(), ftts_core::GenerationError> + 'a;
+type VoiceCohortOutcomes<E> =
+    Result<Vec<Result<ftts_core::PcmSynthesisResult, E>>, ftts_cli::FttsError>;
+
+/// Keep borrowed inputs intact while bounded cohorts own only their PCM.
+/// Both native input forms share delivery, cancellation and per-row failure rules.
+fn compare_voice_cohorts<T, E: std::fmt::Display>(
+    voices: &[T],
+    batch_size: usize,
+    callbacks: &VoiceBatchCallbacks,
+    last_profile: &mut CString,
+    mut render: impl FnMut(&[T], &mut VoiceCohortPcm<'_>) -> VoiceCohortOutcomes<E>,
+) -> Result<(), ftts_cli::FttsError> {
+    let mut first_error = None;
+    for (cohort_index, cohort) in voices.chunks(batch_size).enumerate() {
+        callbacks.check_cancelled()?;
+        let first_index = cohort_index * batch_size;
+        let sample_limit = FTTS_VOICE_BATCH_PCM_BYTES / size_of::<f32>() / cohort.len();
+        let mut recordings = (0..cohort.len())
+            .map(|_| VoiceBatchRecording::default())
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        for offset in 0..cohort.len() {
+            callbacks.progress(
+                first_index + offset,
+                FttsProgressEvent::new(
+                    FTTS_PROGRESS_KIND_STAGE_STARTED,
+                    FTTS_PROGRESS_STAGE_SYNTHESIS,
+                ),
+            );
+            callbacks.check_cancelled()?;
+        }
+        let outcomes = render(cohort, &mut |row, samples, frames| {
+            if callbacks.cancellation.is_cancelled() {
+                return Err(ftts_core::GenerationError::new(
+                    "voice comparison cancelled",
+                ));
+            }
+            let recording = recordings.get_mut(row).ok_or_else(|| {
+                ftts_core::GenerationError::new("voice comparison returned an invalid row index")
+            })?;
+            recording.append(samples, frames, sample_limit)?;
+            let mut event =
+                FttsProgressEvent::new(FTTS_PROGRESS_KIND_UNIT, FTTS_PROGRESS_STAGE_CODEC);
+            event.current = recording.frames;
+            event.detail = samples.len() as u64;
+            event.elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            callbacks.progress(first_index + row, event);
+            if callbacks.cancellation.is_cancelled() {
+                return Err(ftts_core::GenerationError::new(
+                    "voice comparison cancelled",
+                ));
+            }
+            Ok(())
+        });
+        callbacks.check_cancelled()?;
+        if let Some(error) = deliver_voice_cohort(
+            first_index,
+            recordings,
+            outcomes?,
+            started.elapsed(),
+            callbacks,
+            last_profile,
+        )? {
+            first_error.get_or_insert(error);
+        }
+    }
+    callbacks.check_cancelled()?;
+    first_error.map_or(Ok(()), |error| Err(ftts_cli::FttsError::Generic(error)))
+}
+
+/// Compare portable QUICK and QUALITY voices through shared native cohorts.
+///
+/// Each voice retains its own embedding, transcript and reference codec sequence.
+/// Limits, callbacks, PCM ownership and cancellation match
+/// [`ftts_synthesize_many_batched_with_progress`]. Repeated handles are permitted.
+/// Null handles are rejected before any engine work; preparation or synthesis
+/// failures for a valid handle settle that row without discarding healthy peers.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// The engine is live and exclusively borrowed. Text is NUL-terminated UTF-8.
+/// `voices` addresses `voice_count` initialized pointers to live immutable voices.
+/// The array and all handles remain alive and unchanged until this call returns;
+/// callbacks must not close a borrowed voice, unwind, or re-enter this engine.
+/// Callback contexts and the optional cancellation handle also remain live.
+/// PCM, profile and failure-message pointers are borrowed only during callbacks.
+pub unsafe extern "C" fn ftts_synthesize_voices_batched_with_progress(
+    engine: *mut FttsEngine,
+    text: *const c_char,
+    voices: *const *const FttsVoice,
+    voice_count: usize,
+    seed: u64,
+    batch_size: usize,
+    on_progress: Option<FttsVoiceProgressFn>,
+    on_voice: Option<FttsVoiceResultFn>,
+    on_failure: Option<FttsVoiceFailureFn>,
+    ctx: *mut c_void,
+    handle: *const FttsCancellation,
+) -> i32 {
+    guarded(1, || {
+        let (Some(on_voice), Some(on_failure)) = (on_voice, on_failure) else {
+            set_error("batched comparison requires result and failure callbacks");
+            return 1;
+        };
+        if !(1..=FTTS_MAX_VOICE_BATCH_SIZE).contains(&batch_size) {
+            set_error(format!(
+                "batch_size must be between 1 and {FTTS_MAX_VOICE_BATCH_SIZE}"
+            ));
+            return 1;
+        }
+        if !(1..=FTTS_MAX_COMPARISON_VOICES).contains(&voice_count) {
+            set_error(format!(
+                "comparison needs 1–{FTTS_MAX_COMPARISON_VOICES} voices"
+            ));
+            return 1;
+        }
+        if engine.is_null() || text.is_null() || voices.is_null() {
+            set_error("null pointer to ftts_synthesize_voices_batched_with_progress");
+            return 1;
+        }
+        // SAFETY: the caller keeps the optional handle alive until return.
+        let cancellation = unsafe { handle.as_ref() }
+            .map(|handle| handle.token.clone())
+            .unwrap_or_default();
+        if cancellation.is_cancelled() {
+            return FTTS_SYNTH_CANCELLED;
+        }
+        // SAFETY: the array is non-null, bounded to 64 initialized pointers, and
+        // borrowed immutably for the documented synchronous call.
+        let voices = unsafe { std::slice::from_raw_parts(voices, voice_count) };
+        if let Some(index) = voices.iter().position(|voice| voice.is_null()) {
+            set_error(format!("voice {} has a null handle", index + 1));
+            return 1;
+        }
+        // SAFETY: all handles were checked non-null and the caller keeps each
+        // immutable allocation alive; repeated handles create only shared borrows.
+        let voices = voices
+            .iter()
+            .map(|voice| unsafe { &(**voice).conditioning })
+            .collect::<Vec<_>>();
+        // SAFETY: non-null live inputs per the header contract; no voice handle
+        // aliases the exclusively borrowed engine or its mutable profile storage.
+        let (engine, text) = unsafe { (&mut *engine, CStr::from_ptr(text)) };
+        let Ok(text) = text.to_str() else {
+            set_error("text is not UTF-8");
+            return 1;
+        };
+        let request = SynthesisRequest::new(text).with_language(engine.language);
+        let callbacks = VoiceBatchCallbacks {
+            progress: on_progress,
+            voice: on_voice,
+            failure: on_failure,
+            ctx,
+            cancellation,
+        };
+        let result = compare_voice_cohorts(
+            &voices,
+            batch_size,
+            &callbacks,
+            &mut engine.last_profile_json,
+            |cohort, consume| {
+                let rows = cohort
+                    .iter()
+                    .map(|voice| ftts_cli::synth::BatchSynthesisRequest {
+                        request: &request,
+                        voice,
+                        seed,
+                        cancellation: callbacks.cancellation.clone(),
+                        packet_frames: 4,
+                    })
+                    .collect::<Vec<_>>();
+                ftts_cli::synth::synthesize_batch_to(
+                    &engine.loaded,
+                    &engine.engine,
+                    &rows,
+                    ftts_core::batching::BatchSchedulerConfig {
+                        max_admitted_streams: batch_size,
+                        policy: ftts_core::batching::BatchingPolicy::Throughput {
+                            max_batch_size: batch_size,
+                            queue_delay: std::time::Duration::ZERO,
+                        },
+                        ..ftts_core::batching::BatchSchedulerConfig::default()
+                    },
+                    consume,
+                )
+            },
+        );
+        match result {
+            _ if callbacks.cancellation.is_cancelled() => FTTS_SYNTH_CANCELLED,
+            Ok(()) => 0,
+            Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
+            Err(error) => {
+                set_error(error.to_string());
+                1
+            }
+        }
+    })
 }
 
 /// Opt-in native comparison using bounded, shared generator and codec cohorts.
@@ -1587,101 +1788,38 @@ pub unsafe extern "C" fn ftts_synthesize_many_batched_with_progress(
             ctx,
             cancellation,
         };
-        let mut first_error = None;
-        for (cohort_index, cohort) in speakers.chunks(batch_size * SPEAKER_WIDTH).enumerate() {
-            if callbacks.check_cancelled().is_err() {
-                return FTTS_SYNTH_CANCELLED;
+        let rows = speakers
+            .as_chunks::<SPEAKER_WIDTH>()
+            .0
+            .iter()
+            .map(|row| row.as_slice())
+            .collect::<Vec<_>>();
+        let result = compare_voice_cohorts(
+            &rows,
+            batch_size,
+            &callbacks,
+            &mut engine.last_profile_json,
+            |cohort, consume| {
+                ftts_cli::synth::synthesize_prepared_xvectors_to(
+                    &engine.loaded,
+                    &engine.engine,
+                    &plan,
+                    cohort,
+                    seed,
+                    &callbacks.cancellation,
+                    4,
+                    consume,
+                )
+            },
+        );
+        match result {
+            _ if callbacks.cancellation.is_cancelled() => FTTS_SYNTH_CANCELLED,
+            Ok(()) => 0,
+            Err(ftts_cli::FttsError::Cancelled(_)) => FTTS_SYNTH_CANCELLED,
+            Err(error) => {
+                set_error(error.to_string());
+                1
             }
-            let first_index = cohort_index * batch_size;
-            let rows = cohort
-                .as_chunks::<SPEAKER_WIDTH>()
-                .0
-                .iter()
-                .map(|row| row.as_slice())
-                .collect::<Vec<_>>();
-            let sample_limit = FTTS_VOICE_BATCH_PCM_BYTES / std::mem::size_of::<f32>() / rows.len();
-            let mut recordings = (0..rows.len())
-                .map(|_| VoiceBatchRecording::default())
-                .collect::<Vec<_>>();
-            let started = std::time::Instant::now();
-            for offset in 0..rows.len() {
-                callbacks.progress(
-                    first_index + offset,
-                    FttsProgressEvent::new(
-                        FTTS_PROGRESS_KIND_STAGE_STARTED,
-                        FTTS_PROGRESS_STAGE_SYNTHESIS,
-                    ),
-                );
-                if callbacks.check_cancelled().is_err() {
-                    return FTTS_SYNTH_CANCELLED;
-                }
-            }
-            let outcomes = ftts_cli::synth::synthesize_prepared_xvectors_to(
-                &engine.loaded,
-                &engine.engine,
-                &plan,
-                &rows,
-                seed,
-                &callbacks.cancellation,
-                4,
-                |row, samples, frames| {
-                    if callbacks.cancellation.is_cancelled() {
-                        return Err(ftts_core::GenerationError::new(
-                            "voice comparison cancelled",
-                        ));
-                    }
-                    recordings[row].append(samples, frames, sample_limit)?;
-                    let mut event =
-                        FttsProgressEvent::new(FTTS_PROGRESS_KIND_UNIT, FTTS_PROGRESS_STAGE_CODEC);
-                    event.current = recordings[row].frames;
-                    event.detail = samples.len() as u64;
-                    event.elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-                    callbacks.progress(first_index + row, event);
-                    if callbacks.cancellation.is_cancelled() {
-                        return Err(ftts_core::GenerationError::new(
-                            "voice comparison cancelled",
-                        ));
-                    }
-                    Ok(())
-                },
-            );
-            if callbacks.cancellation.is_cancelled() {
-                return FTTS_SYNTH_CANCELLED;
-            }
-            let outcomes = match outcomes {
-                Ok(outcomes) => outcomes,
-                Err(error) => {
-                    set_error(error.to_string());
-                    return 1;
-                }
-            };
-            match deliver_voice_cohort(
-                first_index,
-                recordings,
-                outcomes,
-                started.elapsed(),
-                &callbacks,
-                &mut engine.last_profile_json,
-            ) {
-                Ok(Some(error)) => {
-                    first_error.get_or_insert(error);
-                }
-                Ok(None) => {}
-                Err(_) if callbacks.cancellation.is_cancelled() => return FTTS_SYNTH_CANCELLED,
-                Err(error) => {
-                    set_error(error.to_string());
-                    return 1;
-                }
-            }
-        }
-        if callbacks.check_cancelled().is_err() {
-            return FTTS_SYNTH_CANCELLED;
-        }
-        if let Some(error) = first_error {
-            set_error(error);
-            1
-        } else {
-            0
         }
     })
 }
@@ -2910,6 +3048,17 @@ mod tests {
             outputs: Mutex<Vec<(usize, Vec<f32>, String)>>,
             failures: Mutex<Vec<(usize, String)>>,
             cancel_on_output: bool,
+            cancel_on_progress: Option<(u32, u32)>,
+        }
+
+        unsafe extern "C" fn progress(
+            ctx: *mut c_void,
+            _index: usize,
+            event: *const FttsProgressEvent,
+        ) -> i32 {
+            // SAFETY: the test keeps its receipt and the callback event live.
+            let (receipt, event) = unsafe { (&*ctx.cast::<Receipt>(), &*event) };
+            i32::from(receipt.cancel_on_progress == Some((event.kind, event.stage)))
         }
 
         unsafe extern "C" fn output(
@@ -3110,6 +3259,408 @@ mod tests {
                     .complete(outcome(StopReason::EndOfSpeech))
                     .is_err()
             );
+        }
+
+        #[test]
+        fn portable_cohorts_preserve_icl_repeated_handles_and_errors_across_groups() {
+            let open = |quality| {
+                let bytes =
+                    ftts_artifacts::voice::serialize_voice_pack(&portable_voice_fixture(quality))
+                        .unwrap();
+                FttsVoice::from_bytes(&bytes).unwrap()
+            };
+            let quick = open(false);
+            let quality = open(true);
+            let voices = [
+                &quick.conditioning,
+                &quality.conditioning,
+                &quick.conditioning,
+                &quality.conditioning,
+                &quick.conditioning,
+            ];
+            let receipt = Receipt::default();
+            let callbacks = callbacks(&receipt, CancellationToken::new());
+            let mut profile = CString::new("{}").unwrap();
+            let mut groups = 0;
+            let result =
+                compare_voice_cohorts(&voices, 3, &callbacks, &mut profile, |cohort, consume| {
+                    let first = groups * 3;
+                    groups += 1;
+                    assert_eq!(cohort.len(), if first == 0 { 3 } else { 2 });
+                    let mut outcomes = Vec::new();
+                    for (offset, voice) in cohort.iter().enumerate() {
+                        let index = first + offset;
+                        assert!(std::ptr::eq(*voice, voices[index]));
+                        if index == 1 || index == 3 {
+                            let VoiceConditioning::Icl {
+                                transcript,
+                                codec_codes,
+                                embedding,
+                            } = voice
+                            else {
+                                panic!("QUALITY conditioning was reduced to its embedding");
+                            };
+                            assert_eq!(transcript, "  A reference — exactly as spoken.\n");
+                            assert_eq!(codec_codes.len(), 32);
+                            assert_eq!(codec_codes[1], 67);
+                            assert_eq!(embedding.len(), SPEAKER_WIDTH);
+                        } else {
+                            assert!(voice.is_xvector());
+                        }
+                        consume(offset, &vec![index as f32 / 10.0; 1920], 1).unwrap();
+                        outcomes.push(if index == 1 {
+                            Err(ftts_cli::FttsError::Input("reference refused".into()))
+                        } else {
+                            outcome(if index == 3 {
+                                StopReason::FrameCapReached
+                            } else {
+                                StopReason::EndOfSpeech
+                            })
+                            .map_err(|error| ftts_cli::FttsError::Generic(error.to_string()))
+                        });
+                    }
+                    Ok(outcomes)
+                });
+            assert!(result.unwrap_err().to_string().contains("voice 2 failed"));
+            assert_eq!(groups, 2, "a failed voice cannot prevent the next cohort");
+            let outputs = receipt.outputs.lock().unwrap();
+            assert_eq!(
+                outputs.iter().map(|row| row.0).collect::<Vec<_>>(),
+                [0, 2, 4]
+            );
+            for (index, pcm, _) in outputs.iter() {
+                assert_eq!(pcm, &vec![*index as f32 / 10.0; 1920]);
+            }
+            let failures = receipt.failures.lock().unwrap();
+            assert_eq!(failures.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 3]);
+            assert!(failures[0].1.contains("reference refused"));
+            assert!(failures[1].1.contains("frame_cap_reached"));
+            let profile: serde_json::Value = serde_json::from_slice(profile.to_bytes()).unwrap();
+            assert_eq!(profile["cohort_first_voice"], 3);
+            assert_eq!(profile["cohort_voice_count"], 2);
+            assert!(matches!(
+                quality.conditioning,
+                VoiceConditioning::Icl { .. }
+            ));
+        }
+
+        #[test]
+        fn portable_cohort_cancellation_stops_preparation_packets_and_later_groups() {
+            let voice = VoiceConditioning::XVector(vec![0.25; SPEAKER_WIDTH]);
+            let voices = [&voice, &voice, &voice];
+            for stage in [
+                Some((
+                    FTTS_PROGRESS_KIND_STAGE_STARTED,
+                    FTTS_PROGRESS_STAGE_SYNTHESIS,
+                )),
+                Some((FTTS_PROGRESS_KIND_UNIT, FTTS_PROGRESS_STAGE_CODEC)),
+                None,
+            ] {
+                let receipt = Receipt {
+                    cancel_on_progress: stage,
+                    cancel_on_output: stage.is_none(),
+                    ..Receipt::default()
+                };
+                let token = CancellationToken::new();
+                let mut callbacks = callbacks(&receipt, token.clone());
+                callbacks.progress = Some(progress);
+                let mut profile = CString::new("{}").unwrap();
+                let mut calls = 0;
+                let result = compare_voice_cohorts(
+                    &voices,
+                    2,
+                    &callbacks,
+                    &mut profile,
+                    |cohort, consume| {
+                        calls += 1;
+                        let mut outcomes = Vec::new();
+                        for offset in 0..cohort.len() {
+                            consume(offset, &vec![0.25; 1920], 1)
+                                .map_err(|error| ftts_cli::FttsError::Generic(error.to_string()))?;
+                            outcomes.push(
+                                outcome(StopReason::EndOfSpeech).map_err(|error| {
+                                    ftts_cli::FttsError::Generic(error.to_string())
+                                }),
+                            );
+                        }
+                        Ok(outcomes)
+                    },
+                );
+                assert!(matches!(result, Err(ftts_cli::FttsError::Cancelled(_))));
+                assert!(token.is_cancelled());
+                assert_eq!(
+                    calls,
+                    usize::from(
+                        stage.map(|value| value.0) != Some(FTTS_PROGRESS_KIND_STAGE_STARTED)
+                    )
+                );
+                assert_eq!(
+                    receipt.outputs.lock().unwrap().len(),
+                    usize::from(stage.is_none())
+                );
+                assert!(receipt.failures.lock().unwrap().is_empty());
+            }
+        }
+
+        #[test]
+        fn portable_cohort_global_refusal_does_not_publish_results_or_start_later_groups() {
+            let voice = VoiceConditioning::XVector(vec![0.25; SPEAKER_WIDTH]);
+            let receipt = Receipt::default();
+            let callbacks = callbacks(&receipt, CancellationToken::new());
+            let mut profile = CString::new("previous successful profile").unwrap();
+            let mut calls = 0;
+            let result = compare_voice_cohorts(
+                &[&voice, &voice, &voice],
+                2,
+                &callbacks,
+                &mut profile,
+                |_, _| -> VoiceCohortOutcomes<ftts_cli::FttsError> {
+                    calls += 1;
+                    Err(ftts_cli::FttsError::BudgetTimeout(
+                        "cohort exceeds memory budget".into(),
+                    ))
+                },
+            );
+            assert!(matches!(result, Err(ftts_cli::FttsError::BudgetTimeout(_))));
+            assert_eq!(calls, 1);
+            assert!(receipt.outputs.lock().unwrap().is_empty());
+            assert!(receipt.failures.lock().unwrap().is_empty());
+            assert_eq!(profile.to_bytes(), b"previous successful profile");
+        }
+
+        #[test]
+        fn portable_batch_validates_counts_null_slots_and_cancellation_before_engine_access() {
+            for (voices, batch) in [
+                (0, 1),
+                (FTTS_MAX_COMPARISON_VOICES + 1, 1),
+                (1, 0),
+                (1, FTTS_MAX_VOICE_BATCH_SIZE + 1),
+            ] {
+                // SAFETY: invalid scalar bounds must return before dereferencing
+                // any input or invoking callbacks; the dangling pointers prove it.
+                assert_eq!(
+                    unsafe {
+                        ftts_synthesize_voices_batched_with_progress(
+                            std::ptr::dangling_mut(),
+                            std::ptr::dangling(),
+                            std::ptr::dangling(),
+                            voices,
+                            0,
+                            batch,
+                            None,
+                            Some(output),
+                            Some(failure),
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                        )
+                    },
+                    1
+                );
+            }
+            for (on_voice, on_failure) in [
+                (None, Some(failure as FttsVoiceFailureFn)),
+                (Some(output as FttsVoiceResultFn), None),
+            ] {
+                // SAFETY: missing mandatory callbacks reject before inputs are read.
+                assert_eq!(
+                    unsafe {
+                        ftts_synthesize_voices_batched_with_progress(
+                            std::ptr::dangling_mut(),
+                            std::ptr::dangling(),
+                            std::ptr::dangling(),
+                            1,
+                            0,
+                            1,
+                            None,
+                            on_voice,
+                            on_failure,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                        )
+                    },
+                    1
+                );
+            }
+            let voices = [std::ptr::dangling::<FttsVoice>(), std::ptr::null()];
+            // SAFETY: the initialized array is live; its null second slot rejects
+            // the complete call before even the first handle or engine is borrowed.
+            assert_eq!(
+                unsafe {
+                    ftts_synthesize_voices_batched_with_progress(
+                        std::ptr::dangling_mut(),
+                        std::ptr::dangling(),
+                        voices.as_ptr(),
+                        voices.len(),
+                        0,
+                        2,
+                        None,
+                        Some(output),
+                        Some(failure),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                },
+                1
+            );
+            assert!(last_error().contains("voice 2 has a null handle"));
+            let token = FttsCancellation {
+                token: CancellationToken::new(),
+            };
+            token.token.cancel();
+            // SAFETY: the cancelled token is real and live; cancellation must
+            // precede reading the pointer array, text, handles or engine.
+            assert_eq!(
+                unsafe {
+                    ftts_synthesize_voices_batched_with_progress(
+                        std::ptr::dangling_mut(),
+                        std::ptr::dangling(),
+                        std::ptr::dangling(),
+                        1,
+                        0,
+                        1,
+                        None,
+                        Some(output),
+                        Some(failure),
+                        std::ptr::null_mut(),
+                        &token,
+                    )
+                },
+                FTTS_SYNTH_CANCELLED
+            );
+        }
+
+        #[cfg(feature = "ultra-tests")]
+        #[test]
+        fn portable_native_cohorts_match_singletons_for_mixed_and_repeated_voices() {
+            let dir = std::env::var_os("FTTS_MODEL_DIR")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    #[allow(deprecated)]
+                    std::env::home_dir().map(|home| home.join(".cache/franken_tts/model"))
+                });
+            let Some(dir) = dir.filter(|dir| dir.join("vocab.json").is_file()) else {
+                eprintln!(
+                    "receipt: {{\"test\":\"ffi_portable_voice_cohorts\",\"outcome\":\"skipped\",\"reason\":\"model directory unavailable\"}}"
+                );
+                return;
+            };
+            let configured = std::env::var_os("FTTS_BATCH_ICL_VOICE");
+            let path = configured
+                .as_ref()
+                .map_or_else(|| dir.join("default.ftvoice"), std::path::PathBuf::from);
+            if configured.is_none() && !path.is_file() {
+                eprintln!(
+                    "receipt: {{\"test\":\"ffi_portable_voice_cohorts\",\"outcome\":\"skipped\",\"reason\":\"set FTTS_BATCH_ICL_VOICE to a QUALITY voice\"}}"
+                );
+                return;
+            }
+            let quality = FttsVoice::open(&path).unwrap();
+            if quality.conditioning.is_xvector() {
+                assert!(configured.is_none(), "FTTS_BATCH_ICL_VOICE must be QUALITY");
+                eprintln!(
+                    "receipt: {{\"test\":\"ffi_portable_voice_cohorts\",\"outcome\":\"skipped\",\"reason\":\"default.ftvoice has no ICL reference\"}}"
+                );
+                return;
+            }
+            let directory = CString::new(dir.to_str().unwrap()).unwrap();
+            // SAFETY: the model path is live; this test serializes every engine call.
+            let engine = unsafe { ftts_engine_open(directory.as_ptr()) };
+            assert!(!engine.is_null(), "{}", last_error());
+            let mut speaker = vec![0.0_f32; SPEAKER_WIDTH];
+            // SAFETY: the preset name and exact-width output remain live.
+            assert_eq!(
+                unsafe { ftts_preset_vector(c"matt".as_ptr(), speaker.as_mut_ptr()) },
+                0
+            );
+            let quick = FttsVoice::from_bytes(
+                &speaker
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            // An imported, structurally valid pack can exceed the model's ICL
+            // reference bound. That row must fail without dropping its peers.
+            let mut rejected = portable_voice_fixture(true);
+            let reference_frames = ftts_model_qwen::streaming::MAX_REFERENCE_FRAMES + 1;
+            rejected.codec_codes = Some(vec![0; reference_frames * 16]);
+            rejected.provenance.source_frames = Some(reference_frames as u64 * 1920);
+            rejected.speech_regions = vec![(0, reference_frames as u64 * 1920)];
+            let rejected = FttsVoice::from_bytes(
+                &ftts_artifacts::voice::serialize_voice_pack(&rejected).unwrap(),
+            )
+            .unwrap();
+            let run = |voices: &[*const FttsVoice], batch_size| {
+                let receipt = Receipt::default();
+                // SAFETY: the engine is exclusive; the pointer array and all
+                // immutable handles outlive the call. Callbacks copy borrowed data.
+                let status = unsafe {
+                    ftts_synthesize_voices_batched_with_progress(
+                        engine,
+                        c"Hello.".as_ptr(),
+                        voices.as_ptr(),
+                        voices.len(),
+                        42,
+                        batch_size,
+                        None,
+                        Some(output),
+                        Some(failure),
+                        std::ptr::from_ref(&receipt).cast_mut().cast(),
+                        std::ptr::null(),
+                    )
+                };
+                (status, receipt)
+            };
+            let mut expected = Vec::new();
+            for voice in [&quick, &quality] {
+                let mut pcm = std::ptr::null_mut();
+                let mut len = 0;
+                // SAFETY: the engine and voice are live, and these disjoint
+                // output slots remain writable through the existing singleton ABI.
+                let status = unsafe {
+                    ftts_synthesize_voice_with_progress(
+                        engine,
+                        c"Hello.".as_ptr(),
+                        voice,
+                        42,
+                        None,
+                        std::ptr::null_mut(),
+                        &raw mut pcm,
+                        &raw mut len,
+                    )
+                };
+                assert_eq!(status, 0, "{}", last_error());
+                // SAFETY: success transferred exactly this initialized buffer;
+                // copy its samples before returning the allocation once.
+                expected.push(unsafe { std::slice::from_raw_parts(pcm, len) }.to_vec());
+                unsafe { ftts_pcm_free(pcm, len) };
+            }
+            let voices = [&quick, &rejected, &quality, &quick, &quality].map(std::ptr::from_ref);
+            let (status, receipt) = run(&voices, 3);
+            assert_eq!(status, 1, "one oversized reference is a partial failure");
+            let actual = receipt.outputs.lock().unwrap();
+            assert_eq!(
+                actual.iter().map(|row| row.0).collect::<Vec<_>>(),
+                [0, 2, 3, 4]
+            );
+            for (index, pcm, _) in actual.iter() {
+                let expected = &expected[usize::from(*index == 2 || *index == 4)];
+                assert_eq!(pcm.len(), expected.len(), "voice {index}: sample count");
+                assert_eq!(
+                    pcm.iter()
+                        .zip(expected)
+                        .position(|(a, b)| a.to_bits() != b.to_bits()),
+                    None,
+                    "voice {index}: first divergent sample",
+                );
+            }
+            let failures = receipt.failures.lock().unwrap();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].0, 1);
+            assert!(failures[0].1.contains("ICL reference"));
+            // SAFETY: synthesis and callbacks have returned; only the engine is
+            // released here. The caller still owns all three reusable voice values.
+            unsafe { ftts_engine_close(engine) };
         }
 
         #[cfg(feature = "ultra-tests")]

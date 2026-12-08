@@ -17,19 +17,26 @@ struct VoiceComparisonCandidate: Identifiable, Sendable {
     var voicePackID: UUID? = nil
     var usesReference = false
 
-    /// Keep adjacent vector voices on one native text plan. An ICL voice needs
-    /// its own prefix; release its pack before opening the next reference.
+    /// Keep adjacent vector voices on one native text plan. Reference voices
+    /// join bounded mixed groups when requested; serial mode releases each pack.
     @MainActor
     static func render(
         _ candidates: [Self], library: VoiceLibrary,
+        batchSize: Int = 1,
         failed: @MainActor (Int, Error) -> Void,
         group: @MainActor ([Int], [MultiVoiceSynthesisInput]) async throws -> Void
     ) async throws {
+        guard (1...Engine.maximumVoiceBatchSize).contains(batchSize) else {
+            throw EngineError.native("comparison group size is outside the native limits")
+        }
         var start = 0
         while start < candidates.count {
             var end = start + 1
             if !candidates[start].usesReference {
                 while end < candidates.count, !candidates[end].usesReference { end += 1 }
+            }
+            if end - start < batchSize {
+                end = start + min(batchSize, candidates.count - start)
             }
             var indices = [Int]()
             var inputs = [MultiVoiceSynthesisInput]()
@@ -304,6 +311,7 @@ final class VoiceComparisonSession {
                 try Task.checkCancellation()
                 try await VoiceComparisonCandidate.render(
                     self.candidates, library: self.model.library,
+                    batchSize: batchSize,
                     failed: { index, error in
                         self.receiveFailure(index: index, message: error.localizedDescription, runID: thisRun)
                     }
@@ -750,7 +758,7 @@ struct VoiceComparisonView: View {
                     .disabled(session.isRunning)
                     .accessibilityIdentifier("voiceLabBatchSize")
                     Text(
-                        "One voice uses less memory. Groups hold their previews until the group finishes. Reference voices still run individually."
+                        "Groups compare preset and reference voices together. Previews appear when the group finishes; one voice uses less memory."
                     )
                     .font(.caption)
                     .foregroundStyle(Lab.textSecondary)
