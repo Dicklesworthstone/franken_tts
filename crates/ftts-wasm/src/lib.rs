@@ -459,6 +459,28 @@ fn next_bounded_frame(
     generator.next_frame()
 }
 
+/// Validate a whole decoded packet before counting it or exposing it to JavaScript.
+/// Final partial packets use their actual frame count. Finite samples remain untouched,
+/// including overshoots; clipping here would change the native/browser PCM contract.
+#[cfg(any(not(unix), test))]
+fn validate_codec_packet(pcm: &[f32], frames: usize) -> Result<(), String> {
+    let expected = frames
+        .checked_mul(ftts_core::audio::SAMPLES_PER_FRAME)
+        .ok_or_else(|| "codec sample count overflow".to_owned())?;
+    if pcm.len() != expected {
+        return Err(format!(
+            "codec returned {} samples for {frames} frames; expected {expected}",
+            pcm.len(),
+        ));
+    }
+    if let Some(index) = pcm.iter().position(|sample| !sample.is_finite()) {
+        return Err(format!(
+            "codec returned a non-finite sample at packet index {index}"
+        ));
+    }
+    Ok(())
+}
+
 /// Canonical target-language choices, including `auto`, as a JSON array.
 #[must_use]
 #[wasm_bindgen]
@@ -1901,6 +1923,8 @@ impl WasmEngine {
             self.codec
                 .stream_push(state, packet, *frames, pcm)
                 .map_err(|error| js_error("codec decode failed", error))?;
+            validate_codec_packet(pcm, *frames)
+                .map_err(|error| js_error("codec decode failed", error))?;
             codec_ms += js_sys::Date::now() - codec_started;
             samples_emitted += pcm.len();
             packet.clear();
@@ -2572,6 +2596,74 @@ mod tests {
         assert!(error.to_string().contains("frame_cap_reached"));
         assert_eq!(generator.calls, 3);
         assert_eq!(generator.remaining, 7);
+    }
+
+    #[test]
+    fn browser_codec_packet_rejects_empty_short_and_long_pcm() {
+        for frames in [1, 2, 4, 7] {
+            let expected = frames * ftts_core::audio::SAMPLES_PER_FRAME;
+            for actual in [0, expected - 1, expected + 1] {
+                let pcm = vec![0.0; actual];
+                assert_eq!(
+                    validate_codec_packet(&pcm, frames).unwrap_err(),
+                    format!(
+                        "codec returned {actual} samples for {frames} frames; expected {expected}"
+                    ),
+                );
+            }
+        }
+        assert_eq!(
+            validate_codec_packet(&[], usize::MAX).unwrap_err(),
+            "codec sample count overflow",
+        );
+    }
+
+    #[test]
+    fn browser_codec_packet_rejects_nan_and_infinities_including_the_tail() {
+        for frames in [1, 3, 4] {
+            let samples = frames * ftts_core::audio::SAMPLES_PER_FRAME;
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for index in [0, samples / 2, samples - 1] {
+                    let mut pcm = vec![0.25; samples];
+                    pcm[index] = invalid;
+                    assert_eq!(
+                        validate_codec_packet(&pcm, frames).unwrap_err(),
+                        format!("codec returned a non-finite sample at packet index {index}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn browser_codec_packet_preserves_finite_pcm_and_final_partial_packets() {
+        let values = [
+            -0.0,
+            0.0,
+            -1.0,
+            1.0,
+            -1.25,
+            1.25,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+        ];
+        // One, two, or three frames can be the final partial of a four-frame packet.
+        for frames in [1, 2, 3, 4] {
+            let pcm: Vec<f32> = values
+                .iter()
+                .copied()
+                .cycle()
+                .take(frames * ftts_core::audio::SAMPLES_PER_FRAME)
+                .collect();
+            let original_bits: Vec<u32> = pcm.iter().map(|sample| sample.to_bits()).collect();
+            validate_codec_packet(&pcm, frames).unwrap();
+            assert_eq!(
+                pcm.iter()
+                    .map(|sample| sample.to_bits())
+                    .collect::<Vec<_>>(),
+                original_bits,
+            );
+        }
     }
 
     #[test]
