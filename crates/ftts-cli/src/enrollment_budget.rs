@@ -41,8 +41,13 @@ impl Drop for EnrollmentChild {
     }
 }
 
+enum EnrollmentCancellation<'a> {
+    State(&'a CancelState),
+    Check(&'a dyn Fn() -> bool),
+}
+
 pub(crate) struct EnrollmentBudget<'a> {
-    cancellation: &'a CancelState,
+    cancellation: EnrollmentCancellation<'a>,
     limit: Duration,
     started: Instant,
     excluded: Cell<Duration>,
@@ -53,13 +58,27 @@ impl<'a> EnrollmentBudget<'a> {
         Self::started_at(limit, cancellation, Instant::now())
     }
 
+    /// Borrow the caller's live control without replacing or cancelling its token.
+    /// Batch jobs and talk sessions do not own a separate one-shot CancelState.
+    pub(crate) fn with_cancellation_check(
+        limit: Duration,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Self {
+        Self {
+            cancellation: EnrollmentCancellation::Check(cancelled),
+            limit,
+            started: Instant::now(),
+            excluded: Cell::new(Duration::ZERO),
+        }
+    }
+
     pub(crate) fn started_at(
         limit: Duration,
         cancellation: &'a CancelState,
         started: Instant,
     ) -> Self {
         Self {
-            cancellation,
+            cancellation: EnrollmentCancellation::State(cancellation),
             limit,
             started,
             excluded: Cell::new(Duration::ZERO),
@@ -71,6 +90,13 @@ impl<'a> EnrollmentBudget<'a> {
             .saturating_sub(self.excluded.get())
     }
 
+    fn cancelled(&self) -> bool {
+        match self.cancellation {
+            EnrollmentCancellation::State(state) => state.was_tripped(),
+            EnrollmentCancellation::Check(check) => check(),
+        }
+    }
+
     pub(crate) fn remaining(&self) -> Duration {
         self.limit.saturating_sub(self.elapsed_at(Instant::now()))
     }
@@ -78,7 +104,7 @@ impl<'a> EnrollmentBudget<'a> {
     /// Stop a local helper for either reason; the caller checks the typed result
     /// afterward so a deadline is never mistaken for cancellation or bad text.
     pub(crate) fn stop_requested(&self) -> bool {
-        self.cancellation.was_tripped() || self.remaining().is_zero()
+        self.cancelled() || self.remaining().is_zero()
     }
 
     pub(crate) fn engine_checkpoint(&self) -> Result<(), EngineError> {
@@ -86,7 +112,7 @@ impl<'a> EnrollmentBudget<'a> {
     }
 
     fn engine_checkpoint_at(&self, now: Instant) -> Result<(), EngineError> {
-        if self.cancellation.was_tripped() {
+        if self.cancelled() {
             return Err(EngineError::Cancelled);
         }
         if self.elapsed_at(now) >= self.limit {
@@ -107,6 +133,18 @@ impl<'a> EnrollmentBudget<'a> {
             ))),
             result => result.map_err(synth::engine_error),
         }
+    }
+
+    /// One clock covers resolution, decoding, cleanup and encoding. A late
+    /// source/model error must not conceal cancellation or expiry during that work.
+    pub(crate) fn run<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, FttsError>,
+    ) -> Result<T, FttsError> {
+        self.checkpoint()?;
+        let result = work();
+        self.checkpoint()?;
+        result
     }
 
     /// Exclude only a caller's explicit interactive decision, never model work,
@@ -183,6 +221,45 @@ mod tests {
             budget.checkpoint_at(started + limit + Duration::from_secs(1)),
             Err(FttsError::Cancelled(_))
         ));
+    }
+
+    #[test]
+    fn borrowed_control_stops_preparation_and_wins_over_racing_stage_errors() {
+        let cancelled = Cell::new(false);
+        let check = || cancelled.get();
+        let budget = EnrollmentBudget::with_cancellation_check(Duration::from_secs(30), &check);
+        assert_eq!(budget.run(|| Ok(17)).unwrap(), 17);
+        let result: Result<(), _> = budget.run(|| {
+            cancelled.set(true);
+            Err(FttsError::Input("the decoder also failed".into()))
+        });
+        assert!(matches!(result, Err(FttsError::Cancelled(_))));
+
+        let entered = Cell::new(false);
+        let result = budget.run(|| {
+            entered.set(true);
+            Ok(())
+        });
+        assert!(matches!(result, Err(FttsError::Cancelled(_))));
+        assert!(!entered.get(), "pre-cancelled work must not open or encode a source");
+    }
+
+    #[test]
+    fn expired_preparation_refuses_work_without_modifying_the_caller_token() {
+        let cancellation = CancelState::new();
+        let budget = EnrollmentBudget::started_at(
+            Duration::from_secs(1),
+            &cancellation,
+            Instant::now() - Duration::from_secs(2),
+        );
+        let entered = Cell::new(false);
+        let result = budget.run(|| {
+            entered.set(true);
+            Ok(())
+        });
+        assert!(matches!(result, Err(FttsError::BudgetTimeout(_))));
+        assert!(!entered.get());
+        assert!(!cancellation.was_tripped());
     }
 
     #[test]

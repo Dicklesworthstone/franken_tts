@@ -798,31 +798,63 @@ enum VoiceSource {
     Audio,
 }
 
-impl VoiceSource {
-    fn open(path: &Path) -> Result<Self, FttsError> {
-        let file = fs::File::open(path).map_err(|error| {
-            FttsError::Input(format!(
-                "cannot read voice source {}: {error}",
-                path.display()
-            ))
-        })?;
-        Self::read(path, file)
-    }
+// Match native voice import and CLI profile export. Recordings are sniffed only;
+// this bound applies to the packs and image cards retained for an in-memory parser.
+const MAX_VOICE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
-    fn read(path: &Path, mut reader: impl Read) -> Result<Self, FttsError> {
+impl VoiceSource {
+    fn open(
+        path: &Path,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<Self, FttsError> {
+        checkpoint().map_err(engine_error)?;
         let input_error = |error| {
             FttsError::Input(format!(
                 "cannot read voice source {}: {error}",
                 path.display()
             ))
         };
+        let metadata = fs::metadata(path);
+        checkpoint().map_err(engine_error)?;
+        if !metadata.map_err(input_error)?.is_file() {
+            return Err(FttsError::Input(format!(
+                "voice source {} must be a local regular file",
+                path.display()
+            )));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A path replaced with a FIFO after metadata must not park in open.
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let opened = options.open(path);
+        checkpoint().map_err(engine_error)?;
+        let file = opened.map_err(input_error)?;
+        let metadata = file.metadata();
+        checkpoint().map_err(engine_error)?;
+        let metadata = metadata.map_err(input_error)?;
+        if !metadata.is_file() {
+            return Err(FttsError::Input(format!(
+                "voice source {} must be a local regular file",
+                path.display()
+            )));
+        }
+        Self::read(path, file, Some(metadata.len()), checkpoint)
+    }
+
+    fn read(
+        path: &Path,
+        mut reader: impl Read,
+        file_bytes: Option<u64>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<Self, FttsError> {
         let mut bytes = Vec::with_capacity(12);
-        (&mut reader)
-            .take(12)
-            .read_to_end(&mut bytes)
-            .map_err(input_error)?;
+        read_voice_bytes(path, &mut reader, &mut bytes, 12, checkpoint)?;
         if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
-            reader.read_to_end(&mut bytes).map_err(input_error)?;
+            read_voice_payload(path, &mut reader, &mut bytes, file_bytes, checkpoint)?;
             let pack = ftts_artifacts::voice::parse_voice_features(&bytes).map_err(|error| {
                 FttsError::Input(format!(
                     "voice pack {} cannot be used: {error}",
@@ -834,7 +866,7 @@ impl VoiceSource {
         // JPEG requires the first marker following SOI. A two-byte test would
         // misclassify valid raw embeddings starting with FF D8.
         if bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-            reader.read_to_end(&mut bytes).map_err(input_error)?;
+            read_voice_payload(path, &mut reader, &mut bytes, file_bytes, checkpoint)?;
             return crate::card::decode_card(&bytes).map(|(_, vector)| Self::Embedding(vector));
         }
         if bytes.len() == 12
@@ -848,11 +880,13 @@ impl VoiceSource {
         }
         // Headerless vectors have exactly one accepted length. One lookahead
         // byte distinguishes them from larger inputs, including untagged MP3s.
-        let remaining = SPEAKER_VECTOR_BYTES + 1 - bytes.len();
-        reader
-            .take(remaining as u64)
-            .read_to_end(&mut bytes)
-            .map_err(input_error)?;
+        read_voice_bytes(
+            path,
+            &mut reader,
+            &mut bytes,
+            SPEAKER_VECTOR_BYTES + 1,
+            checkpoint,
+        )?;
         if bytes.len() == SPEAKER_VECTOR_BYTES {
             return decode_speaker_vector(path, &bytes).map(Self::Embedding);
         }
@@ -864,15 +898,90 @@ impl VoiceSource {
         bundle: &ModelBundle,
         path: &Path,
         cleanup: ReferenceCleanup<'_>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
     ) -> Result<Vec<f32>, FttsError> {
         match self {
             Self::Pack(pack) => Ok(pack.embedding),
             Self::Embedding(vector) => Ok(vector),
             Self::Audio => {
-                speaker_from_reference_pcm(bundle, decode_reference_audio_any(path)?, cleanup)
+                let pcm = decode_reference_audio_any_with_checkpoint(path, &|| {
+                    checkpoint().map_err(engine_error)
+                })?;
+                checkpoint().map_err(engine_error)?;
+                ReferenceEnrollment::new(bundle)
+                    .encode_with_checkpoint(pcm, cleanup, checkpoint)
+                    .map(|(vector, _)| vector)
             }
         }
     }
+}
+
+/// Read at most the requested total bytes, polling before and after each bounded read.
+/// The post-read checkpoint preserves interruption even if the same read failed.
+fn read_voice_bytes(
+    path: &Path,
+    reader: &mut impl Read,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+    checkpoint: &dyn Fn() -> Result<(), EngineError>,
+) -> Result<(), FttsError> {
+    let mut buffer = [0_u8; 16 * 1024];
+    while bytes.len() < limit {
+        checkpoint().map_err(engine_error)?;
+        let capacity = buffer.len().min(limit - bytes.len());
+        let read = reader.read(&mut buffer[..capacity]);
+        checkpoint().map_err(engine_error)?;
+        let count = match read {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(FttsError::Input(format!(
+                    "cannot read voice source {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        let wanted = bytes.len() + count;
+        if wanted > bytes.capacity() {
+            // Cap geometric growth too: the one-byte overflow probe must not
+            // double an otherwise full 64 MiB allocation.
+            let capacity = bytes.capacity().saturating_mul(2).max(wanted).min(limit);
+            bytes.try_reserve_exact(capacity - bytes.len()).map_err(|_| {
+                FttsError::Input(format!(
+                    "cannot reserve memory for voice source {}",
+                    path.display()
+                ))
+            })?;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    Ok(())
+}
+
+fn read_voice_payload(
+    path: &Path,
+    reader: &mut impl Read,
+    bytes: &mut Vec<u8>,
+    file_bytes: Option<u64>,
+    checkpoint: &dyn Fn() -> Result<(), EngineError>,
+) -> Result<(), FttsError> {
+    let oversized = || FttsError::Input(format!(
+        "voice pack or card {} exceeds the 64 MiB input limit",
+        path.display()
+    ));
+    checkpoint().map_err(engine_error)?;
+    if file_bytes.is_some_and(|length| length > MAX_VOICE_SOURCE_BYTES as u64) {
+        return Err(oversized());
+    }
+    // The actual read stays bounded if the file grows after metadata was read.
+    read_voice_bytes(path, reader, bytes, MAX_VOICE_SOURCE_BYTES + 1, checkpoint)?;
+    if bytes.len() > MAX_VOICE_SOURCE_BYTES {
+        return Err(oversized());
+    }
+    Ok(())
 }
 
 /// Derive a speaker vector from a voice source: a raw x-vector file, or reference audio.
@@ -890,7 +999,20 @@ pub fn speaker_from_voice(
     path: &Path,
     cleanup: ReferenceCleanup<'_>,
 ) -> Result<Vec<f32>, FttsError> {
-    VoiceSource::open(path)?.into_embedding(bundle, path, cleanup)
+    speaker_from_voice_with_checkpoint(bundle, path, cleanup, &|| Ok(()))
+}
+
+pub(crate) fn speaker_from_voice_with_checkpoint(
+    bundle: &ModelBundle,
+    path: &Path,
+    cleanup: ReferenceCleanup<'_>,
+    checkpoint: &dyn Fn() -> Result<(), EngineError>,
+) -> Result<Vec<f32>, FttsError> {
+    checkpoint().map_err(engine_error)?;
+    let result = VoiceSource::open(path, checkpoint)
+        .and_then(|source| source.into_embedding(bundle, path, cleanup, checkpoint));
+    checkpoint().map_err(engine_error)?;
+    result
 }
 
 /// Derive a speaker vector from already-decoded mono 24 kHz reference PCM.
@@ -926,7 +1048,17 @@ pub fn say_voice_conditioning(
     path: &Path,
     denoise_report: Option<&mut Option<DenoiseReport>>,
 ) -> Result<VoiceConditioning, FttsError> {
-    match VoiceSource::open(path)? {
+    say_voice_conditioning_with_checkpoint(bundle, path, denoise_report, &|| Ok(()))
+}
+
+pub(crate) fn say_voice_conditioning_with_checkpoint(
+    bundle: &ModelBundle,
+    path: &Path,
+    denoise_report: Option<&mut Option<DenoiseReport>>,
+    checkpoint: &dyn Fn() -> Result<(), EngineError>,
+) -> Result<VoiceConditioning, FttsError> {
+    checkpoint().map_err(engine_error)?;
+    let result = VoiceSource::open(path, checkpoint).and_then(|source| match source {
         VoiceSource::Pack(pack) => VoiceConditioning::from_features(pack),
         source => source
             .into_embedding(
@@ -936,9 +1068,12 @@ pub fn say_voice_conditioning(
                     denoise: denoise_report,
                     dereverb: None,
                 },
+                checkpoint,
             )
             .map(VoiceConditioning::XVector),
-    }
+    });
+    checkpoint().map_err(engine_error)?;
+    result
 }
 
 /// The enrollment half of [`speaker_from_reference_pcm`], also returning the CLEANED pcm the
@@ -1390,12 +1525,39 @@ fn decode_reference_audio_with_limit(
     // A duration ceiling alone allows almost a gigabyte of mono scratch at
     // 384 kHz. Keep the explicit file-conversion path bounded at every rate.
     const MAX_BOUNDED_AUDIO_FRAMES: u64 = 32 * 1024 * 1024;
-    let file = fs::File::open(path).map_err(|error| {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Source sniffing and decoding use separate opens. Revalidate the opened
+        // file, and do not block if the path was replaced with a FIFO meanwhile.
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let opened = options.open(path);
+    checkpoint()?;
+    let file = opened.map_err(|error| {
         FttsError::Input(format!(
             "cannot open reference audio {}: {error}",
             path.display()
         ))
     })?;
+    let metadata = file.metadata();
+    checkpoint()?;
+    if !metadata
+        .map_err(|error| {
+            FttsError::Input(format!(
+                "cannot inspect reference audio {}: {error}",
+                path.display()
+            ))
+        })?
+        .is_file()
+    {
+        return Err(FttsError::Input(format!(
+            "reference audio {} must be a local regular file",
+            path.display()
+        )));
+    }
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
         hint.with_extension(extension);
@@ -4533,23 +4695,204 @@ mod tests {
         ] {
             let source = Cursor::new(header).chain(UnexpectedRead);
             assert!(matches!(
-                VoiceSource::read(path, source),
+                VoiceSource::read(path, source, None, &|| Ok(())),
                 Ok(VoiceSource::Audio)
             ));
         }
         let unknown = vec![0u8; SPEAKER_VECTOR_BYTES + 1];
         let source = Cursor::new(unknown).chain(UnexpectedRead);
         assert!(matches!(
-            VoiceSource::read(path, source),
+            VoiceSource::read(path, source, None, &|| Ok(())),
             Ok(VoiceSource::Audio)
         ));
         let raw = vec![0u8; SPEAKER_VECTOR_BYTES];
-        assert!(matches!(VoiceSource::read(path, raw.as_slice()),
+        assert!(matches!(VoiceSource::read(path, raw.as_slice(), None, &|| Ok(())),
             Ok(VoiceSource::Embedding(vector)) if vector.len() == TALKER_HIDDEN));
         assert!(
-            matches!(VoiceSource::read(path, ftts_artifacts::voice::VOICE_MAGIC.as_slice()),
+            matches!(VoiceSource::read(path, ftts_artifacts::voice::VOICE_MAGIC.as_slice(), None, &|| Ok(())),
             Err(FttsError::Input(message)) if message.contains("voice pack"))
         );
+    }
+
+    #[test]
+    fn voice_payloads_reject_oversized_metadata_before_reading_the_body() {
+        struct UnexpectedRead;
+        impl Read for UnexpectedRead {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("oversized voice payload must be rejected before reading its body")
+            }
+        }
+        for prefix in [
+            ftts_artifacts::voice::VOICE_MAGIC.as_slice(),
+            b"\x89PNG\r\n\x1a\n".as_slice(),
+            &[0xff, 0xd8, 0xff],
+        ] {
+            let mut header = [0_u8; 12];
+            header[..prefix.len()].copy_from_slice(prefix);
+            let source = std::io::Cursor::new(header).chain(UnexpectedRead);
+            let result = VoiceSource::read(
+                Path::new("oversized-voice"),
+                source,
+                Some(MAX_VOICE_SOURCE_BYTES as u64 + 1),
+                &|| Ok(()),
+            );
+            assert!(matches!(result, Err(FttsError::Input(message))
+                if message.contains("64 MiB") && message.contains("oversized-voice")));
+        }
+    }
+
+    #[test]
+    fn voice_reads_are_bounded_and_interruption_wins_over_a_racing_io_error() {
+        use std::cell::Cell;
+
+        struct CountingReader {
+            total: usize,
+            largest: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.largest = self.largest.max(buffer.len());
+                self.total += buffer.len();
+                buffer.fill(7);
+                Ok(buffer.len())
+            }
+        }
+        let mut source = CountingReader { total: 0, largest: 0 };
+        let limit = 40_003;
+        let mut bytes = Vec::new();
+        read_voice_bytes(Path::new("bounded"), &mut source, &mut bytes, limit, &|| Ok(()))
+            .unwrap();
+        assert_eq!(bytes, vec![7; limit]);
+        assert_eq!(source.total, limit, "the overflow probe must remain bounded");
+        assert!(source.largest <= 16 * 1024);
+
+        struct FailingReader<'a>(&'a Cell<bool>);
+        impl Read for FailingReader<'_> {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.set(true);
+                Err(std::io::Error::other("the source also failed"))
+            }
+        }
+        for expired in [false, true] {
+            let interrupted = Cell::new(false);
+            let mut source = FailingReader(&interrupted);
+            let checkpoint = || {
+                if !interrupted.get() {
+                    Ok(())
+                } else if expired {
+                    Err(EngineError::BudgetExceeded(ftts_core::EngineStage::Enrollment))
+                } else {
+                    Err(EngineError::Cancelled)
+                }
+            };
+            let mut bytes = Vec::new();
+            let error = read_voice_bytes(
+                Path::new("racing-error"), &mut source, &mut bytes, 12, &checkpoint,
+            ).unwrap_err();
+            assert!(matches!((expired, error),
+                (false, FttsError::Cancelled(_)) | (true, FttsError::BudgetTimeout(_))));
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn checked_voice_resolution_preserves_quality_identity_and_preempts_missing_inputs() {
+        use ftts_artifacts::voice::{
+            ConsentAttestation, ConsentMethod, Provenance, VoicePack, VoiceProfile,
+            serialize_voice_pack,
+        };
+        let root = model_bundle_fixture("checked-voice-input", &["model.safetensors"]);
+        let bundle = ModelBundle::resolve(&root).unwrap();
+        let pack = VoicePack {
+            profile: VoiceProfile::Private,
+            consent: ConsentAttestation { attested: true, method: ConsentMethod::Imported },
+            language: Some("en".into()),
+            transcript: Some("  Keep these exact reference words.\n".into()),
+            speech_regions: vec![(0, 3_840)],
+            diagnostics: None,
+            preprocessing: None,
+            provenance: Provenance::default(),
+            embedding: vec![0.25; TALKER_HIDDEN],
+            codec_codes: Some((0..32).collect()),
+            reference_audio: None,
+            mean_members: Vec::new(),
+            section_digests: Default::default(),
+        };
+        let path = root.join("quality.ftvoice");
+        fs::write(&path, serialize_voice_pack(&pack).unwrap()).unwrap();
+        let mut report = None;
+        let conditioning = say_voice_conditioning_with_checkpoint(
+            &bundle, &path, Some(&mut report), &|| Ok(()),
+        ).unwrap();
+        let VoiceConditioning::Icl { transcript, codec_codes, embedding } = conditioning else {
+            panic!("checked preparation must preserve a QUALITY pack's ICL identity");
+        };
+        assert_eq!(transcript, pack.transcript.unwrap());
+        assert_eq!(codec_codes, (0..32).collect::<Vec<u16>>());
+        assert_eq!(embedding, pack.embedding);
+        assert!(report.is_none(), "a pack must not be denoised or re-enrolled");
+        assert_eq!(
+            speaker_from_voice_with_checkpoint(
+                &bundle, &path, ReferenceCleanup { denoise: None, dereverb: None }, &|| Ok(()),
+            ).unwrap(),
+            embedding,
+        );
+
+        // The fake model files above cannot be loaded, and this source is absent.
+        // Cancellation/expiry must win before either source IO or model hydration.
+        let absent = root.join("missing.wav");
+        for expired in [false, true] {
+            let checkpoint = || if expired {
+                Err(EngineError::BudgetExceeded(ftts_core::EngineStage::Enrollment))
+            } else {
+                Err(EngineError::Cancelled)
+            };
+            let results = [
+                say_voice_conditioning_with_checkpoint(&bundle, &absent, None, &checkpoint)
+                    .map(|_| ()),
+                speaker_from_voice_with_checkpoint(
+                    &bundle, &absent, ReferenceCleanup { denoise: None, dereverb: None }, &checkpoint,
+                ).map(|_| ()),
+            ];
+            for result in results {
+                assert!(matches!((expired, result),
+                    (false, Err(FttsError::Cancelled(_))) |
+                    (true, Err(FttsError::BudgetTimeout(_)))));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_sources_reject_fifos_without_waiting_and_accept_regular_symlinks() {
+        let root = model_bundle_fixture("voice-file-kinds", &[]);
+        let fifo = root.join("reference.wav");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        ).unwrap();
+        assert!(matches!(VoiceSource::open(&fifo, &|| Ok(())),
+            Err(FttsError::Input(message)) if message.contains("regular file")));
+
+        // A decoder may reopen a path after sniffing; even that open must not
+        // wait for a FIFO writer. The watchdog makes a regression fail promptly.
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            send.send(decode_reference_audio_with_checkpoint(&fifo, &|| Ok(()))).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5))
+            .expect("reference decoder blocked opening a FIFO without a writer");
+        worker.join().unwrap();
+        assert!(matches!(result,
+            Err(FttsError::Input(message)) if message.contains("regular file")));
+
+        let vector_path = root.join("source.spk");
+        fs::write(&vector_path, vec![0; SPEAKER_VECTOR_BYTES]).unwrap();
+        let linked = root.join("linked.spk");
+        std::os::unix::fs::symlink(&vector_path, &linked).unwrap();
+        assert!(matches!(VoiceSource::open(&linked, &|| Ok(())),
+            Ok(VoiceSource::Embedding(vector)) if vector == vec![0.0; TALKER_HIDDEN]));
     }
 
     // These fixtures exercise preflight geometry and refusal without model weights.
@@ -5591,14 +5934,15 @@ mod tests {
         let polls = std::cell::Cell::new(0);
         let decoded = decode_reference_audio_any_with_checkpoint(&path, &|| {
             polls.set(polls.get() + 1);
-            if polls.get() == 4 {
+            // The opened-file and regular-file checks precede packet decoding.
+            if polls.get() == 6 {
                 Err(FttsError::BudgetTimeout("stop during input".into()))
             } else {
                 Ok(())
             }
         });
         assert!(matches!(decoded, Err(FttsError::BudgetTimeout(_))));
-        assert_eq!(polls.get(), 4);
+        assert_eq!(polls.get(), 6);
 
         polls.set(0);
         let converted = resample_to_speaker_rate(pcm, 48_000, &|| {

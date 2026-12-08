@@ -1800,22 +1800,35 @@ fn run_talk_command(
     let model = resolve_model(args.model.as_deref(), environment)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
     let voices = |name: &str| -> Result<synth::VoiceConditioning, FttsError> {
-        let path = match materialize_preset_voice(name) {
-            Some(result) => result?,
-            None => PathBuf::from(name),
-        };
-        if args.icl {
-            return synth::say_voice_conditioning(&bundle, &path, None);
-        }
-        synth::speaker_from_voice(
-            &bundle,
-            &path,
-            synth::ReferenceCleanup {
-                denoise: None,
-                dereverb: None,
-            },
-        )
-        .map(synth::VoiceConditioning::XVector)
+        let cancelled = || TALK_STRIKES.load(Ordering::Acquire) > 0;
+        let budget = enrollment_budget::EnrollmentBudget::with_cancellation_check(
+            enrollment_budget::configured(environment),
+            &cancelled,
+        );
+        budget.run(|| {
+            let path = match materialize_preset_voice(name) {
+                Some(result) => result?,
+                None => PathBuf::from(name),
+            };
+            if args.icl {
+                return synth::say_voice_conditioning_with_checkpoint(
+                    &bundle,
+                    &path,
+                    None,
+                    &|| budget.engine_checkpoint(),
+                );
+            }
+            synth::speaker_from_voice_with_checkpoint(
+                &bundle,
+                &path,
+                synth::ReferenceCleanup {
+                    denoise: None,
+                    dereverb: None,
+                },
+                &|| budget.engine_checkpoint(),
+            )
+            .map(synth::VoiceConditioning::XVector)
+        })
     };
     talk::run_talk_with_conditioning(
         &bundle,
@@ -3011,7 +3024,13 @@ fn run_say_events(
     let text = read_text(args, stdin)?;
     let normalized_text = preview_normalized_text(&text, &normalization)?;
     let model = resolve_model(args.model.as_deref(), environment)?;
-    let voice = resolve_requested_voice(args.voice.as_deref(), environment)?;
+    let voice_budget = enrollment_budget::EnrollmentBudget::new(
+        enrollment_budget::configured(environment),
+        output.cancel,
+    );
+    let voice = voice_budget.run(|| {
+        resolve_requested_voice(args.voice.as_deref(), environment)
+    })?;
     emit_stage(run, emit, "resolve", "end", &mut seq)?;
 
     let request = SynthesisRequest::new(text)
@@ -3075,6 +3094,7 @@ fn run_say_events(
     // A run that synthesizes for thirty seconds and then discovers it has nowhere to put the
     // result has wasted the user's time; the refusal belongs here, before the weights load.
     let raw_stream = args.stream == Some(StreamMode::Raw);
+    voice_budget.checkpoint()?;
     let mut audio = match (&output_plan, raw_stream) {
         (Some(plan), false) if audio_format == talk::TalkAudioFormat::Mulaw8Khz => {
             AudioOutput::mulaw_file(&plan.wav_path)?
@@ -3098,35 +3118,31 @@ fn run_say_events(
     // --- model load ------------------------------------------------------------------------
     emit_stage(run, emit, "load", "begin", &mut seq)?;
     let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
-    let voice_path = match voice.as_deref().map(PathBuf::from).or_else(|| {
-        // Packs outrank raw vectors when both exist; a pack is what modern enrollment writes.
-        ["default.ftvoice", "default.spk"]
-            .iter()
-            .map(|name| bundle.root.join(name))
-            .find(|candidate| candidate.is_file())
-    }) {
-        Some(path) => path,
-        // Out-of-box: no --voice, no FTTS_DEFAULT_VOICE, no enrollment — speak with the built-in
-        // default preset rather than refusing. The presets are real enrolled x-vectors taken from
-        // speech, so they sit on the speaker encoder's manifold; any user enrollment or explicit
-        // voice always outranks them.
-        None => materialize_preset_voice(DEFAULT_PRESET_VOICE)
-            .expect("the default preset name is a member of PRESET_VOICES")?,
-    };
-    // A `--voice` that names an audio file (not a .spk vector) computes an ephemeral
-    // enrollment, and gets the same automatic denoise `ftts enroll` applies — otherwise the
-    // one-off form of the exact same operation would sound worse than the saved form. The
-    // report goes unread here: `say` has no enrollment console, and the .spk/preset paths
-    // never enter the cleanup code.
+    // An audio voice source gets the same automatic cleanup as explicit enrollment.
+    // Packs already carry their cleaned-audio identity and skip that work.
     let mut say_denoise_report = None;
-    let denoise_ephemeral = bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file();
-    // Ephemeral audio sources keep the automatic denoise here (same rationale as enroll);
-    // pack sources already carry their cleaned-audio identity, so no second cleanup runs.
-    let voice_conditioning = synth::say_voice_conditioning(
-        &bundle,
-        &voice_path,
-        (denoise_ephemeral).then_some(&mut say_denoise_report),
-    )?;
+    let (voice_path, voice_conditioning) = voice_budget.run(|| {
+        let voice_path = match voice.as_deref().map(PathBuf::from).or_else(|| {
+            // Packs outrank raw vectors when both exist; a pack is what modern enrollment writes.
+            ["default.ftvoice", "default.spk"]
+                .iter()
+                .map(|name| bundle.root.join(name))
+                .find(|candidate| candidate.is_file())
+        }) {
+            Some(path) => path,
+            // Any user enrollment or explicit voice outranks the built-in enrolled preset.
+            None => materialize_preset_voice(DEFAULT_PRESET_VOICE)
+                .expect("the default preset name is a member of PRESET_VOICES")?,
+        };
+        let denoise_ephemeral = bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file();
+        let conditioning = synth::say_voice_conditioning_with_checkpoint(
+            &bundle,
+            &voice_path,
+            denoise_ephemeral.then_some(&mut say_denoise_report),
+            &|| voice_budget.engine_checkpoint(),
+        )?;
+        Ok((voice_path, conditioning))
+    })?;
     let generation_trace = cli
         .trace
         .as_deref()
@@ -8293,6 +8309,61 @@ mod tests {
             serde_json::from_str::<Value>(stderr.trim()).expect("run error")["event"],
             "run_error"
         );
+    }
+
+    #[test]
+    fn implicit_voice_refusal_preserves_existing_audio_outputs() {
+        let root = voice_writer_test_dir("say-voice-refusal");
+        let missing = root.join("absent.ftvoice");
+        for extension in ["wav", "ulaw"] {
+            let destination = root.join(format!("existing.{extension}"));
+            for pre_cancelled in [false, true] {
+                fs::write(&destination, b"previous complete recording").unwrap();
+                let cli = Cli::parse_from([
+                    "ftts",
+                    "say",
+                    "Do not replace an existing recording for an invalid voice.",
+                    "--model",
+                    root.to_str().unwrap(),
+                    "--voice",
+                    missing.to_str().unwrap(),
+                    "-o",
+                    destination.to_str().unwrap(),
+                ]);
+                let Command::Say(args) = &cli.command else {
+                    panic!("say command");
+                };
+                let cancel = std::sync::Arc::new(CancelState::new());
+                if pre_cancelled {
+                    cancel.token.cancel();
+                }
+                let mut discard = io::sink();
+                let result = run_say_events(
+                    &cli,
+                    args,
+                    &Environment::default(),
+                    &mut io::empty(),
+                    &robot::RunContext::generate(),
+                    SayEventOutput {
+                        cancel: &cancel,
+                        raw_audio: &mut discard,
+                        human_progress: false,
+                    },
+                    &mut |_| Ok(()),
+                );
+                if pre_cancelled {
+                    assert!(matches!(result, Err(FttsError::Cancelled(_))));
+                } else {
+                    assert!(matches!(result, Err(FttsError::Input(message))
+                        if message.contains("absent.ftvoice")));
+                }
+                assert_eq!(
+                    fs::read(&destination).unwrap(),
+                    b"previous complete recording",
+                    "{extension}: voice refusal must precede opening the output",
+                );
+            }
+        }
     }
 
     #[test]

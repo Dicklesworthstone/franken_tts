@@ -477,6 +477,7 @@ impl BatchSession for NativeBatchSession<'_, '_, '_> {
                 job.voice.as_deref().or(self.default_voice),
                 self.environment,
                 self.bundle,
+                cancellation,
             )?,
         };
         let result = self.inner.try_admit(&synth::BatchSynthesisRequest {
@@ -505,29 +506,38 @@ fn load_voice(
     explicit: Option<&Path>,
     environment: &Environment,
     bundle: &synth::ModelBundle,
+    cancellation: &CancellationToken,
 ) -> Result<synth::VoiceConditioning, FttsError> {
-    let selected = crate::resolve_requested_voice(explicit, environment)?
-        .map(PathBuf::from)
-        .or_else(|| {
-            ["default.ftvoice", "default.spk"]
-                .iter()
-                .map(|name| bundle.root.join(name))
-                .find(|path| path.is_file())
-        });
-    let path = match selected {
-        Some(path) => path,
-        None => crate::preset_voice_path(crate::DEFAULT_PRESET_VOICE)?,
-    };
-    let mut report = None;
-    synth::say_voice_conditioning(
-        bundle,
-        &path,
-        bundle
-            .root
-            .join(synth::DENOISE_ARTIFACT_RELPATH)
-            .is_file()
-            .then_some(&mut report),
-    )
+    let cancelled = || cancellation.is_cancelled();
+    let budget = crate::enrollment_budget::EnrollmentBudget::with_cancellation_check(
+        crate::enrollment_budget::configured(environment),
+        &cancelled,
+    );
+    budget.run(|| {
+        let selected = crate::resolve_requested_voice(explicit, environment)?
+            .map(PathBuf::from)
+            .or_else(|| {
+                ["default.ftvoice", "default.spk"]
+                    .iter()
+                    .map(|name| bundle.root.join(name))
+                    .find(|path| path.is_file())
+            });
+        let path = match selected {
+            Some(path) => path,
+            None => crate::preset_voice_path(crate::DEFAULT_PRESET_VOICE)?,
+        };
+        let mut report = None;
+        synth::say_voice_conditioning_with_checkpoint(
+            bundle,
+            &path,
+            bundle
+                .root
+                .join(synth::DENOISE_ARTIFACT_RELPATH)
+                .is_file()
+                .then_some(&mut report),
+            &|| budget.engine_checkpoint(),
+        )
+    })
 }
 
 fn copy_error(error: &FttsError) -> FttsError {
@@ -936,6 +946,27 @@ mod tests {
             voice_pack: crate::VoicePackProfile::Private,
             normalize: crate::NormalizeMode::Verbatim,
         }
+    }
+
+    #[test]
+    fn implicit_voice_preparation_observes_the_job_cancellation_before_io() {
+        let bundle = synth::ModelBundle {
+            root: PathBuf::from("missing-batch-model"),
+            main: PathBuf::from("missing-batch-model/model.safetensors"),
+            canonical_main: None,
+            codec: PathBuf::from("missing-batch-model/codec.safetensors"),
+        };
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let error = load_voice(
+            Some(Path::new("missing-batch-voice.wav")),
+            &Environment::default(),
+            &bundle,
+            &cancellation,
+        )
+        .unwrap_err();
+        assert!(matches!(error, FttsError::Cancelled(_)));
+        assert!(cancellation.is_cancelled());
     }
 
     fn scratch_directory() -> PathBuf {

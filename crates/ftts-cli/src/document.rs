@@ -290,31 +290,48 @@ impl<'a> Document<'a> {
     fn load_voices(
         &self,
         bundle: &synth::ModelBundle,
-        default: Option<&str>,
+        default: Option<&Path>,
+        environment: &Environment,
+        cancel: &CancelState,
     ) -> Result<BTreeMap<Option<&'a str>, (PathBuf, synth::VoiceConditioning)>, FttsError> {
         self.voice_counts()
             .into_keys()
             .map(|preset| {
-                let path = match preset {
-                    Some(name) => match self.bindings.get(name) {
-                        Some(&path) => path.to_owned(),
-                        None => preset_voice_path(name)?,
-                    },
-                    None => match default.map(PathBuf::from).or_else(|| {
-                        ["default.ftvoice", "default.spk"]
-                            .iter()
-                            .map(|name| bundle.root.join(name))
-                            .find(|path| path.is_file())
-                    }) {
-                        Some(path) => path,
-                        None => preset_voice_path(DEFAULT_PRESET_VOICE)?,
-                    },
-                };
-                let mut report = None;
-                let denoise = bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file();
-                let conditioning =
-                    synth::say_voice_conditioning(bundle, &path, denoise.then_some(&mut report))?;
-                Ok((preset, (path, conditioning)))
+                let budget = enrollment_budget::EnrollmentBudget::new(
+                    enrollment_budget::configured(environment),
+                    cancel,
+                );
+                budget.run(|| {
+                    let path = match preset {
+                        Some(name) => match self.bindings.get(name) {
+                            Some(&path) => {
+                                resolve_existing_file(path, &format!("--cast {name} source"))?;
+                                path.to_owned()
+                            }
+                            None => preset_voice_path(name)?,
+                        },
+                        None => match resolve_requested_voice(default, environment)?
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                ["default.ftvoice", "default.spk"]
+                                    .iter()
+                                    .map(|name| bundle.root.join(name))
+                                    .find(|path| path.is_file())
+                            }) {
+                            Some(path) => path,
+                            None => preset_voice_path(DEFAULT_PRESET_VOICE)?,
+                        },
+                    };
+                    let mut report = None;
+                    let denoise = bundle.root.join(synth::DENOISE_ARTIFACT_RELPATH).is_file();
+                    let conditioning = synth::say_voice_conditioning_with_checkpoint(
+                        bundle,
+                        &path,
+                        denoise.then_some(&mut report),
+                        &|| budget.engine_checkpoint(),
+                    )?;
+                    Ok((preset, (path, conditioning)))
+                })
             })
             .collect()
     }
@@ -422,13 +439,15 @@ pub(super) fn run(
     )?;
     drop(text);
     let admission = document.preflight(&settings)?;
-    for name in document.voice_counts().keys().flatten() {
-        if let Some(path) = document.bindings.get(name) {
-            resolve_existing_file(path, &format!("--cast {name} source"))?;
+    if args.check {
+        for name in document.voice_counts().keys().flatten() {
+            if let Some(path) = document.bindings.get(name) {
+                resolve_existing_file(path, &format!("--cast {name} source"))?;
+            }
         }
     }
     let model = resolve_model(args.model.as_deref(), environment)?;
-    let voice = if document.chunks.iter().any(|chunk| chunk.voice.is_none()) {
+    let voice = if args.check && document.chunks.iter().any(|chunk| chunk.voice.is_none()) {
         resolve_requested_voice(args.voice.as_deref(), environment)?
     } else {
         None
@@ -458,6 +477,20 @@ pub(super) fn run(
         return Ok(());
     }
 
+    if plan.is_none() && !raw {
+        return Err(FttsError::Usage(
+            "document narration needs -o PATH or --stream raw".into(),
+        ));
+    }
+
+    // Resolve every used voice before opening an output that may replace existing audio.
+    // Each voice keeps one budget from path selection through completed preparation.
+    checkpoint(output.cancel)?;
+    emit_stage(run, emit, "load", "begin", &mut seq)?;
+    let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
+    let voices = document.load_voices(&bundle, args.voice.as_deref(), environment, output.cancel)?;
+    checkpoint(output.cancel)?;
+
     let mut audio = match (&plan, raw, format) {
         (Some(plan), false, talk::TalkAudioFormat::Mulaw8Khz) => {
             AudioOutput::mulaw_file(&plan.wav_path)?
@@ -465,11 +498,7 @@ pub(super) fn run(
         (Some(plan), false, _) => AudioOutput::wav(&plan.wav_path)?,
         (None, true, talk::TalkAudioFormat::Mulaw8Khz) => AudioOutput::raw_mulaw(),
         (None, true, _) => AudioOutput::raw(),
-        (None, false, _) => {
-            return Err(FttsError::Usage(
-                "document narration needs -o PATH or --stream raw".into(),
-            ));
-        }
+        (None, false, _) => unreachable!("the output destination was checked before voice loading"),
         (Some(_), true, _) => unreachable!("clap enforces the output conflict"),
     };
 
@@ -482,9 +511,6 @@ pub(super) fn run(
     let mut source_samples = 0_u64;
     let rendered = (|| {
         checkpoint(output.cancel)?;
-        emit_stage(run, emit, "load", "begin", &mut seq)?;
-        let bundle = synth::ModelBundle::resolve(Path::new(&model))?;
-        let voices = document.load_voices(&bundle, voice.as_deref())?;
         let trace = cli
             .trace
             .as_deref()
@@ -1489,6 +1515,124 @@ mod tests {
     }
 
     #[test]
+    fn invalid_document_voices_preserve_existing_wav_and_mulaw_outputs() {
+        use clap::Parser as _;
+
+        let root = super::super::tests::voice_writer_test_dir("document-invalid-voice-output");
+        fs::create_dir(root.join("speech_tokenizer")).unwrap();
+        for name in [
+            "model.safetensors",
+            "speech_tokenizer/model.safetensors",
+            "vocab.json",
+            "merges.txt",
+            "tokenizer_config.json",
+        ] {
+            // Bundle resolution accepts these filenames, but no model can load them.
+            fs::write(root.join(name), []).unwrap();
+        }
+        let missing = root.join("missing.ftvoice");
+        let binding = format!("narrator={}", missing.display());
+        let sentinel = b"keep the existing recording unchanged";
+        for cast in [false, true] {
+            for extension in ["wav", "ulaw"] {
+                let destination = root.join(format!("existing-{cast}.{extension}"));
+                fs::write(&destination, sentinel).unwrap();
+                let selector = if cast {
+                    ["--cast", binding.as_str()]
+                } else {
+                    ["--voice", missing.to_str().unwrap()]
+                };
+                let cli = Cli::try_parse_from(
+                    [
+                        "ftts",
+                        "say",
+                        "--document=jsonl",
+                        "--file",
+                        "-",
+                        "--no-resident",
+                        "--model",
+                        root.to_str().unwrap(),
+                        "-o",
+                        destination.to_str().unwrap(),
+                    ]
+                    .into_iter()
+                    .chain(selector),
+                )
+                .unwrap();
+                let Command::Say(args) = &cli.command else {
+                    panic!("document narration arguments")
+                };
+                let script = if cast {
+                    r#"{"text":"Hello.","voice":"narrator"}"#
+                } else {
+                    r#"{"text":"Hello."}"#
+                };
+                let cancellation = std::sync::Arc::new(CancelState::new());
+                let error = run(
+                    &cli,
+                    args,
+                    &Environment::default(),
+                    &mut std::io::Cursor::new(script.as_bytes()),
+                    &robot::RunContext::generate(),
+                    SayEventOutput {
+                        cancel: &cancellation,
+                        raw_audio: &mut Vec::new(),
+                        human_progress: false,
+                    },
+                    &mut |_| Ok(()),
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(&error, FttsError::Input(message) if message.contains("missing.ftvoice")),
+                    "{error}"
+                );
+                assert_eq!(
+                    fs::read(&destination).unwrap(),
+                    sentinel,
+                    "invalid voice must not replace {extension} output (cast={cast})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_voice_loading_precedes_source_errors_without_consuming_the_token() {
+        let root = std::env::temp_dir().join(format!(
+            "ftts-document-cancelled-voice-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let bundle = synth::ModelBundle {
+            root: root.clone(),
+            main: root.join("unused-model"),
+            canonical_main: None,
+            codec: root.join("unused-codec"),
+        };
+        let path = root.join("absent.ftvoice");
+        let environment = Environment::default();
+        let document = document();
+        let cancel = CancelState::new();
+
+        let source_error = document
+            .load_voices(&bundle, Some(&path), &environment, &cancel)
+            .err()
+            .expect("the missing voice must fail without loading a model");
+        assert!(!matches!(source_error, FttsError::Cancelled(_)));
+        assert!(!cancel.was_tripped());
+
+        cancel.token.cancel();
+        let cancelled = document
+            .load_voices(&bundle, Some(&path), &environment, &cancel)
+            .err()
+            .expect("pre-cancelled narration must not resolve the voice");
+        assert!(matches!(cancelled, FttsError::Cancelled(_)));
+        assert!(cancel.was_tripped(), "voice loading must preserve cancellation");
+    }
+
+    #[test]
     fn cast_loads_each_used_speaker_once_and_fingerprints_the_actual_sources() {
         let root = super::super::tests::voice_writer_test_dir("document-cast");
         for name in [
@@ -1514,7 +1658,12 @@ mod tests {
             &NormalizationOptions::default(), 32, DocumentFormat::Jsonl, SynthesisLanguage::English,
         ).unwrap();
         let voices = document
-            .load_voices(&bundle, private_voice.to_str())
+            .load_voices(
+                &bundle,
+                Some(&private_voice),
+                &Environment::default(),
+                &CancelState::new(),
+            )
             .unwrap();
         assert_eq!(voices.len(), 2);
         assert_ne!(
@@ -1588,7 +1737,12 @@ mod tests {
         )
         .unwrap();
         let voices = doc
-            .load_voices(&bundle, Some("unused-default.ftvoice"))
+            .load_voices(
+                &bundle,
+                Some(Path::new("unused-default.ftvoice")),
+                &Environment::default(),
+                &CancelState::new(),
+            )
             .unwrap();
         assert_eq!(voices.len(), 2);
         for (name, role) in [("host", &cast[0]), ("aria", &cast[1])] {
