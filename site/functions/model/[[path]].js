@@ -31,85 +31,236 @@ const ALLOWED = new Set([
 ]);
 
 const IMMUTABLE = "public, max-age=31536000, immutable";
+// Three stalled origins must still fail over within the loader's 60s idle budget.
+// This bounds headers/metadata only; successful model bodies remain streamed.
+const MIRROR_HEADER_TIMEOUT_MS = 12_000;
 
-/// Parses a single-range `Range` header into R2's range option, or null for
-/// whole-file / unsupported forms. The loader only sends `bytes=start-end`,
-/// but suffix (`bytes=-n`) and open (`bytes=start-`) forms are handled so a
-/// hand-typed curl behaves.
-function parseRange(header) {
-  const match = /^bytes=(\d*)-(\d*)$/.exec(header ?? "");
-  if (!match || (match[1] === "" && match[2] === "")) return null;
-  if (match[1] === "") return { suffix: Number(match[2]) };
-  const offset = Number(match[1]);
-  if (match[2] === "") return { offset };
-  return { offset, length: Number(match[2]) - offset + 1 };
+function byteCount(value) {
+  if ((typeof value !== "number" && !/^\d+$/.test(value ?? "")) ||
+      !Number.isSafeInteger(Number(value)) || Number(value) < 0) {
+    throw new Error("invalid byte count");
+  }
+  return Number(value);
 }
 
-function fromR2(object, rangeRequested, totalBytes) {
+// Reject malformed/unsafe ranges before R2 can interpret them as whole-file reads.
+// Keep suffix and open ranges for direct clients as well as the loader's closed ones.
+function parseRange(header) {
+  if (header === null) return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!match || (!match[1] && !match[2])) throw new Error("expected one byte range");
+  if (match[1] === "") {
+    const suffix = byteCount(match[2]);
+    if (!suffix) throw new Error("empty suffix range");
+    return { suffix };
+  }
+  const offset = byteCount(match[1]);
+  if (match[2] === "") return { offset };
+  const end = byteCount(match[2]);
+  if (end < offset) throw new Error("reversed byte range");
+  return { offset, length: byteCount(end - offset + 1) };
+}
+
+function rangeWindow(range, total) {
+  const offset = range.suffix === undefined ? range.offset : Math.max(0, total - range.suffix);
+  if (offset >= total) throw new Error("range exceeds the mirror object");
+  return { offset, length: Math.min(range.length ?? total - offset, total - offset) };
+}
+
+function discardBody(value, reason) {
+  try { Promise.resolve(value?.body?.cancel(reason)).catch(() => {}); } catch { /* already closed */ }
+}
+
+// A fetch or binding can ignore abort, including while returning a late response.
+// Race independently and close unused bodies without waiting for their cancel promises.
+async function boundedMirror(request, open, describe) {
+  request.signal.throwIfAborted();
+  const controller = new AbortController();
+  let opened;
+  let abandoned = false;
+  let stopBody;
+  let rejectAttempt;
+  const interrupted = new Promise((_, reject) => { rejectAttempt = reject; });
+  const aborted = () => {
+    controller.abort(request.signal.reason);
+    stopBody?.(request.signal.reason);
+    rejectAttempt(request.signal.reason);
+  };
+  request.signal.addEventListener("abort", aborted, { once: true });
+  const timer = setTimeout(() => {
+    const error = new Error("model mirror response headers timed out");
+    // Reject with our timeout even when abort immediately rejects the fetch too.
+    rejectAttempt(error);
+    controller.abort(error);
+  }, MIRROR_HEADER_TIMEOUT_MS);
+  const detach = () => {
+    clearTimeout(timer);
+    request.signal.removeEventListener("abort", aborted);
+  };
+  const opening = Promise.resolve().then(() => {
+    request.signal.throwIfAborted();
+    return open(controller.signal);
+  }).then(value => {
+    opened = value;
+    if (abandoned) discardBody(value);
+    return value;
+  });
+  try {
+    const value = await Promise.race([opening, interrupted]);
+    request.signal.throwIfAborted();
+    const { body, headers, status, bytes } = describe(value);
+    if (!body) throw new Error("model mirror returned no body");
+    clearTimeout(timer);
+    const reader = body.getReader();
+    let ended = false;
+    let received = 0;
+    const finish = () => {
+      ended = true;
+      detach();
+      try { reader.releaseLock(); } catch { /* a cancelled read may still be pending */ }
+    };
+    const cancel = (reason) => {
+      if (ended) return;
+      controller.abort(reason);
+      try { Promise.resolve(reader.cancel(reason)).catch(() => {}); } catch { /* already closed */ }
+      finish();
+    };
+    const stream = new ReadableStream({
+      start(output) {
+        stopBody = (reason) => {
+          if (ended) return;
+          cancel(reason);
+          output.error(reason);
+        };
+      },
+      async pull(output) {
+        try {
+          const { done, value } = await reader.read();
+          if (ended) return;
+          if (done) {
+            if (bytes !== null && received !== bytes) throw new Error("model mirror body ended before its declared length");
+            finish();
+            output.close();
+          } else {
+            if (bytes !== null && value.byteLength > bytes - received) throw new Error("model mirror body exceeds its declared length");
+            received += value.byteLength;
+            output.enqueue(value);
+          }
+        } catch (error) {
+          if (!ended) stopBody(error);
+        }
+      },
+      cancel,
+    }, { highWaterMark: 0 });
+    request.signal.throwIfAborted();
+    return new Response(stream, { status, headers });
+  } catch (error) {
+    abandoned = true;
+    controller.abort(error);
+    if (stopBody) stopBody(error);
+    else discardBody(opened, error);
+    detach();
+    throw error;
+  }
+}
+
+function fromR2(object, range) {
+  if (!object) throw new Error("model mirror object missing");
+  const total = byteCount(object.size);
+  const window = range ? rangeWindow(range, total) : { offset: 0, length: total };
+  // R2 returns the resolved offset/length even for suffix reads. Presence of
+  // object.range alone does not mean a partial response; validate its actual span.
+  if (object.range && (object.range.offset !== window.offset || object.range.length !== window.length)) {
+    throw new Error("R2 returned the wrong byte range");
+  }
+  if (range && !object.range) throw new Error("R2 ignored the requested byte range");
   const headers = new Headers();
   headers.set("content-type", "application/octet-stream");
   headers.set("accept-ranges", "bytes");
   headers.set("etag", object.httpEtag);
   headers.set("cache-control", IMMUTABLE);
-  if (rangeRequested && object.range) {
-    const start = object.range.offset ?? 0;
-    const length = object.range.length ?? totalBytes - start;
-    headers.set("content-length", String(length));
-    headers.set(
-      "content-range",
-      `bytes ${start}-${start + length - 1}/${totalBytes}`,
-    );
-    return new Response(object.body, { status: 206, headers });
+  headers.set("content-length", String(window.length));
+  if (range) {
+    headers.set("content-range", `bytes ${window.offset}-${window.offset + window.length - 1}/${total}`);
   }
-  headers.set("content-length", String(object.size));
-  return new Response(object.body, { status: 200, headers });
+  return { body: object.body, headers, status: range ? 206 : 200, bytes: window.length };
 }
 
-async function fromUpstream(request, base, asset) {
-  const upstream = new Request(base + asset, {
-    headers: request.headers.has("range")
-      ? { range: request.headers.get("range") }
-      : {},
-    redirect: "follow",
-  });
-  const response = await fetch(upstream);
+function describeUpstream(response, range) {
+  const length = response.headers.get("content-length");
+  let bytes = length === null ? null : byteCount(length);
+  const contentRange = response.headers.get("content-range");
+  const encoding = response.headers.get("content-encoding");
+  if (encoding && encoding.toLowerCase() !== "identity") throw new Error("model mirror encoded the requested bytes");
+  if (response.status === 206 && range) {
+    const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange ?? "");
+    if (!match) throw new Error("model mirror omitted Content-Range");
+    const offset = byteCount(match[1]), end = byteCount(match[2]);
+    const actual = byteCount(end - offset + 1);
+    const expected = match[3] === "*" ? range : rangeWindow(range, byteCount(match[3]));
+    if (!actual || offset !== expected.offset || actual !== expected.length ||
+        (bytes !== null && bytes !== actual)) throw new Error("model mirror returned the wrong byte range");
+    bytes = actual;
+  } else if (response.status === 200 && contentRange === null) {
+    if (range) {
+      // Some mirrors ignore Range for a small whole-file request. Accept that
+      // only when Content-Length proves that exactly the requested bytes follow.
+      const whole = bytes !== null && bytes > 0 && (range.suffix !== undefined
+        ? range.suffix >= bytes
+        : range.offset === 0 && (range.length === undefined || range.length === bytes));
+      if (!whole) throw new Error("model mirror ignored the requested byte range");
+    }
+  } else {
+    throw new Error(`model mirror returned HTTP ${response.status}`);
+  }
   const headers = new Headers();
   for (const name of ["content-type", "content-length", "content-range", "accept-ranges", "etag"]) {
-    const value = response.headers.get(name);
-    if (value !== null) headers.set(name, value);
+    const header = response.headers.get(name);
+    if (header !== null) headers.set(name, header);
   }
-  // Model files are immutable at this tag; let the CDN and the browser keep them.
   headers.set("cache-control", IMMUTABLE);
-  return new Response(response.body, { status: response.status, headers });
+  return { body: response.body, headers, status: response.status, bytes };
+}
+
+function fromUpstream(request, base, asset, range) {
+  return boundedMirror(request, signal => {
+    const headers = {
+      "accept-encoding": "identity",
+      "user-agent": "franken_tts-model-mirror (+https://github.com/Dicklesworthstone/franken_tts)",
+      ...(range ? { range: request.headers.get("range") } : {}),
+    };
+    return fetch(new Request(base + asset, { headers, redirect: "follow", signal }));
+  }, response => describeUpstream(response, range));
 }
 
 export async function onRequestGet({ request, params, env }) {
+  request.signal.throwIfAborted();
   const asset = Array.isArray(params.path) ? params.path.join("/") : params.path;
   if (!ALLOWED.has(asset)) {
-    return new Response("unknown model asset", { status: 404 });
+    return new Response("unknown model asset", { status: 404, headers: { "cache-control": "no-store" } });
+  }
+  let range;
+  try { range = parseRange(request.headers.get("range")); } catch {
+    return new Response("expected one valid byte range", { status: 416, headers: { "cache-control": "no-store" } });
   }
 
-  try {
-    const fromHf = await fromUpstream(request, HF_BASE, asset);
-    if (fromHf.status < 400) return fromHf;
-  } catch {
-    // HF unreachable: mirrors below.
-  }
-
+  const mirrors = [() => fromUpstream(request, HF_BASE, asset, range)];
   if (env.MODEL_BUCKET) {
+    mirrors.push(() => boundedMirror(request,
+      () => env.MODEL_BUCKET.get(asset, range ? { range } : undefined),
+      object => fromR2(object, range)));
+  }
+  mirrors.push(() => fromUpstream(request, RELEASE_BASE, asset, range));
+  for (const mirror of mirrors) {
     try {
-      const range = parseRange(request.headers.get("range"));
-      // One read per request: even a ranged `get` reports the FULL object size
-      // on `object.size`, which is all content-range needs — no `head` call.
-      const object = range
-        ? await env.MODEL_BUCKET.get(asset, { range })
-        : await env.MODEL_BUCKET.get(asset);
-      if (object) return fromR2(object, range !== null, object.size);
-      // Object missing from the bucket: fall through to GitHub.
+      return await mirror();
     } catch {
-      // R2 hiccup: fall through to GitHub rather than 5xx the download.
+      // A disconnected client is terminal, never a reason to spend its next mirror.
+      request.signal.throwIfAborted();
     }
   }
-
-  return fromUpstream(request, RELEASE_BASE, asset);
+  // Transient mirror errors must never inherit the model's one-year cache policy.
+  return new Response("Model mirrors are unavailable or returned an invalid byte range. Please retry.", {
+    status: 502, headers: { "cache-control": "no-store", "retry-after": "1" },
+  });
 }
