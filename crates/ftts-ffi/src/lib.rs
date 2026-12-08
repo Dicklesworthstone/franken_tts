@@ -705,13 +705,11 @@ pub unsafe extern "C" fn ftts_preset_vector(name: *const c_char, out: *mut f32) 
             set_error(format!("unknown preset voice `{name}`"));
             return 1;
         };
-        // SAFETY: the header requires `out` to have room for SPEAKER_WIDTH floats, and every
-        // embedded preset is exactly SPEAKER_WIDTH * 4 bytes (asserted by the test below).
-        #[allow(unsafe_code)]
-        let target = unsafe { std::slice::from_raw_parts_mut(out, SPEAKER_WIDTH) };
         let (chunks, _remainder) = bytes.as_chunks::<4>();
-        for (slot, chunk) in target.iter_mut().zip(chunks) {
-            *slot = f32::from_le_bytes(*chunk);
+        for (index, chunk) in chunks.iter().take(SPEAKER_WIDTH).enumerate() {
+            // SAFETY: the caller provides aligned writable space for SPEAKER_WIDTH floats.
+            // Raw writes initialize each element without reading the previous contents.
+            unsafe { out.add(index).write(f32::from_le_bytes(*chunk)) };
         }
         0
     })
@@ -2266,10 +2264,10 @@ pub unsafe extern "C" fn ftts_enroll(
             set_error("speaker encoder produced an unexpected vector width");
             return 1;
         }
-        // SAFETY: out is non-null and the header requires SPEAKER_WIDTH floats of room.
-        #[allow(unsafe_code)]
-        let target = unsafe { std::slice::from_raw_parts_mut(out, SPEAKER_WIDTH) };
-        target.copy_from_slice(&vector);
+        // SAFETY: out is aligned and writable for SPEAKER_WIDTH floats, and vector
+        // is a separate owned allocation of exactly that length. Raw copying initializes
+        // caller storage without reading it; all validation and model errors precede it.
+        unsafe { std::ptr::copy_nonoverlapping(vector.as_ptr(), out, SPEAKER_WIDTH) };
         0
     })
 }
@@ -2281,7 +2279,10 @@ pub const FTTS_VOICE_PROFILE_MINIMAL: i32 = 2;
 /// Publish one owned artifact buffer. On every error each supplied output slot is cleared.
 ///
 /// # Safety
-/// Each non-null output slot must be writable and disjoint from the inputs and other slot.
+/// Each non-null output slot must be aligned, writable and disjoint from the inputs
+/// and other slot. Output slots need not be initialized.
+// SAFETY: callers provide writable disjoint slots; raw writes initialize them
+// before publication without borrowing or reading their previous contents.
 #[allow(unsafe_code)]
 unsafe fn export_voice_bytes(
     out_bytes: *mut *mut u8,
@@ -2289,23 +2290,27 @@ unsafe fn export_voice_bytes(
     build: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> i32 {
     guarded(1, || {
-        // SAFETY: both slots are writable and disjoint by contract.
-        let (mut out_bytes, mut out_len) = unsafe { (out_bytes.as_mut(), out_len.as_mut()) };
-        if let Some(slot) = out_bytes.as_deref_mut() {
-            *slot = std::ptr::null_mut();
+        if !out_bytes.is_null() {
+            // SAFETY: this aligned slot is writable by contract, even if uninitialized.
+            unsafe { out_bytes.write(std::ptr::null_mut()) };
         }
-        if let Some(slot) = out_len.as_deref_mut() {
-            *slot = 0;
+        if !out_len.is_null() {
+            // SAFETY: this aligned slot is writable by contract, even if uninitialized.
+            unsafe { out_len.write(0) };
         }
-        let (Some(out_bytes), Some(out_len)) = (out_bytes, out_len) else {
+        if out_bytes.is_null() || out_len.is_null() {
             set_error("null voice export output slot");
             return 1;
-        };
+        }
         match build() {
             Ok(bytes) if bytes.len() <= FTTS_MAX_VOICE_FILE_BYTES => {
                 let bytes = bytes.into_boxed_slice();
-                *out_len = bytes.len();
-                *out_bytes = Box::into_raw(bytes).cast::<u8>();
+                // SAFETY: both checked slots are writable and disjoint. Transfer
+                // this boxed slice exactly once with its matching allocation length.
+                unsafe {
+                    out_len.write(bytes.len());
+                    out_bytes.write(Box::into_raw(bytes).cast::<u8>());
+                }
                 0
             }
             Ok(_) => {
@@ -2709,14 +2714,15 @@ pub unsafe extern "C" fn ftts_video_render_frame(
             set_error("null pointer to ftts_video_render_frame");
             return 1;
         }
-        let bytes = ftts_video::WIDTH * ftts_video::HEIGHT * 3;
-        // SAFETY: per the contract above.
-        #[allow(unsafe_code)]
-        let (renderer, rgb) = unsafe { (&*renderer, std::slice::from_raw_parts_mut(out, bytes)) };
-        video_status(
-            owned_video_window(renderer, frame)
-                .and_then(|samples| renderer.inner.render_window(frame, samples, rgb)),
-        )
+        // SAFETY: the caller keeps this immutable renderer live for the call.
+        let renderer = unsafe { &*renderer };
+        video_status(owned_video_window(renderer, frame).and_then(|samples| {
+            let rgb = render_video_rgb(renderer, frame, samples)?;
+            // SAFETY: out has room for exactly this frame and is disjoint from
+            // our owned source. Raw copying permits uninitialized caller storage.
+            unsafe { std::ptr::copy_nonoverlapping(rgb.as_ptr(), out, rgb.len()) };
+            Ok(())
+        }))
     })
 }
 
@@ -2741,17 +2747,17 @@ pub unsafe extern "C" fn ftts_video_render_frame_bgra(
             set_error("null pointer to ftts_video_render_frame_bgra");
             return 1;
         }
-        let Some(buffer_len) = bgra_len(stride) else {
+        if bgra_len(stride).is_none() {
             return 1;
-        };
-        // SAFETY: per the contract above.
-        #[allow(unsafe_code)]
-        let (renderer, bgra) =
-            unsafe { (&*renderer, std::slice::from_raw_parts_mut(out, buffer_len)) };
+        }
+        // SAFETY: the caller keeps this immutable renderer live for the call.
+        let renderer = unsafe { &*renderer };
         video_status(owned_video_window(renderer, frame).and_then(|samples| {
-            renderer
-                .inner
-                .render_window_bgra(frame, samples, bgra, stride)
+            let rgb = render_video_rgb(renderer, frame, samples)?;
+            // SAFETY: validated stride and caller-owned storage cover every row.
+            // Only pixels are written; uninitialized padding is never borrowed.
+            unsafe { write_bgra_pixels(&rgb, out, stride) };
+            Ok(())
         }))
     })
 }
@@ -2763,6 +2769,40 @@ fn owned_video_window(renderer: &FttsVideoRenderer, frame: usize) -> Result<&[f3
         .as_ref()
         .map(|samples| &samples[range])
         .ok_or_else(|| "video frame requires a caller-supplied PCM window".into())
+}
+
+fn render_video_rgb(
+    renderer: &FttsVideoRenderer,
+    frame: usize,
+    samples: &[f32],
+) -> Result<Vec<u8>, String> {
+    let mut rgb = vec![0; ftts_video::WIDTH * ftts_video::HEIGHT * 3];
+    renderer.inner.render_window(frame, samples, &mut rgb)?;
+    Ok(rgb)
+}
+
+/// Publish one RGB24 frame as BGRA32 without reading caller storage or row padding.
+///
+/// # Safety
+/// `out` must be exclusively writable for `stride * HEIGHT` bytes and disjoint
+/// from `rgb`. The stride must have passed `bgra_len`; output may be uninitialized.
+// SAFETY: callers validate geometry and exclusive output storage. Every raw write
+// is one pixel within that allocation; no reference to caller memory is constructed.
+#[allow(unsafe_code)]
+unsafe fn write_bgra_pixels(rgb: &[u8], out: *mut u8, stride: usize) {
+    assert_eq!(rgb.len(), ftts_video::WIDTH * ftts_video::HEIGHT * 3);
+    for (row, source) in rgb.chunks_exact(ftts_video::WIDTH * 3).enumerate() {
+        for (column, pixel) in source.chunks_exact(3).enumerate() {
+            let offset = row * stride + column * 4;
+            // SAFETY: the checked stride bounds this four-byte pixel within the
+            // caller allocation. [u8; 4] has byte alignment and write reads no old data.
+            unsafe {
+                out.add(offset)
+                    .cast::<[u8; 4]>()
+                    .write([pixel[2], pixel[1], pixel[0], 255]);
+            }
+        }
+    }
 }
 
 fn video_status(result: Result<(), String>) -> i32 {
@@ -2810,9 +2850,9 @@ pub unsafe extern "C" fn ftts_video_render_window_bgra(
             set_error("invalid pointers for windowed video rendering");
             return 1;
         }
-        let Some(buffer_len) = bgra_len(stride) else {
+        if bgra_len(stride).is_none() {
             return 1;
-        };
+        }
         // SAFETY: live immutable renderer per the contract.
         let renderer = unsafe { &*renderer };
         let required = match renderer.inner.frame_window(frame) {
@@ -2832,12 +2872,11 @@ pub unsafe extern "C" fn ftts_video_render_window_bgra(
         } else {
             unsafe { std::slice::from_raw_parts(pcm, len) }
         };
-        let bgra = unsafe { std::slice::from_raw_parts_mut(out, buffer_len) };
-        video_status(
-            renderer
-                .inner
-                .render_window_bgra(frame, samples, bgra, stride),
-        )
+        video_status(render_video_rgb(renderer, frame, samples).map(|rgb| {
+            // SAFETY: validated stride and caller-owned disjoint output cover
+            // every pixel. Raw writes preserve row padding without borrowing it.
+            unsafe { write_bgra_pixels(&rgb, out, stride) };
+        }))
     })
 }
 
@@ -3499,6 +3538,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn voice_export_initializes_uninitialized_slots_and_transfers_owned_bytes() {
+        use std::mem::MaybeUninit;
+
+        for expected in [Vec::new(), vec![3_u8, 1, 4, 1, 5]] {
+            let mut bytes = MaybeUninit::<*mut u8>::uninit();
+            let mut len = MaybeUninit::<usize>::uninit();
+            // SAFETY: both slots are aligned, writable and disjoint. The helper
+            // initializes them before return, including for an empty owned buffer.
+            let (status, bytes, len) = unsafe {
+                let status = export_voice_bytes(bytes.as_mut_ptr(), len.as_mut_ptr(), || {
+                    Ok(expected.clone())
+                });
+                (status, bytes.assume_init(), len.assume_init())
+            };
+            assert_eq!(status, 0);
+            assert!(!bytes.is_null());
+            assert_eq!(len, expected.len());
+            // SAFETY: success transferred one initialized boxed slice; read it
+            // before releasing that same pointer/length pair exactly once.
+            unsafe {
+                assert_eq!(std::slice::from_raw_parts(bytes, len), expected.as_slice());
+                ftts_voice_bytes_free(bytes, len);
+            }
+        }
+    }
+
+    #[test]
+    fn voice_export_initializes_error_outputs_even_when_build_panics() {
+        use std::mem::MaybeUninit;
+
+        for should_panic in [false, true] {
+            let mut bytes = MaybeUninit::<*mut u8>::uninit();
+            let mut len = MaybeUninit::<usize>::uninit();
+            // SAFETY: aligned disjoint slots remain writable through the call,
+            // which initializes them even when artifact construction fails.
+            let (status, bytes, len) = unsafe {
+                let status = export_voice_bytes(bytes.as_mut_ptr(), len.as_mut_ptr(), || {
+                    assert!(!should_panic, "injected voice export panic");
+                    Err("injected voice export failure".to_owned())
+                });
+                (status, bytes.assume_init(), len.assume_init())
+            };
+            assert_ne!(status, 0);
+            assert!(bytes.is_null());
+            assert_eq!(len, 0);
+        }
+    }
+
+    #[test]
+    fn voice_export_clears_present_output_before_rejecting_null_peer() {
+        use std::cell::Cell;
+        use std::mem::MaybeUninit;
+
+        let calls = Cell::new(0);
+        let build = || {
+            calls.set(calls.get() + 1);
+            Ok(vec![7_u8])
+        };
+        let mut bytes = MaybeUninit::<*mut u8>::uninit();
+        // SAFETY: the non-null slot is writable and the missing peer is rejected
+        // after initializing this slot, without evaluating the artifact builder.
+        unsafe {
+            assert_ne!(
+                export_voice_bytes(bytes.as_mut_ptr(), std::ptr::null_mut(), build),
+                0
+            );
+            assert!(bytes.assume_init().is_null());
+        }
+        let mut len = MaybeUninit::<usize>::uninit();
+        // SAFETY: the length slot is writable; the missing pointer slot is rejected.
+        unsafe {
+            assert_ne!(
+                export_voice_bytes(std::ptr::null_mut(), len.as_mut_ptr(), build),
+                0
+            );
+            assert_eq!(len.assume_init(), 0);
+        }
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]
@@ -4523,6 +4643,160 @@ mod tests {
             events_before_close,
             "no callback may fire after the engine is closed"
         );
+    }
+
+    #[test]
+    fn preset_vector_initializes_output_and_preserves_tail_and_failed_calls() {
+        use std::mem::MaybeUninit;
+
+        const TAIL: usize = 3;
+        let sentinel = 12345.25_f32;
+        for &(name, _, bytes) in PRESET_VOICES {
+            let name = CString::new(name).unwrap();
+            let mut output = vec![MaybeUninit::<f32>::uninit(); SPEAKER_WIDTH + TAIL];
+            for slot in &mut output[SPEAKER_WIDTH..] {
+                slot.write(sentinel);
+            }
+            // SAFETY: the name is live and the aligned, disjoint output has the
+            // required writable width. Its prefix intentionally starts uninitialized.
+            assert_eq!(
+                unsafe { ftts_preset_vector(name.as_ptr(), output.as_mut_ptr().cast::<f32>()) },
+                0,
+                "{name:?}"
+            );
+            let mut expected: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
+                .collect();
+            expected.extend(std::iter::repeat_n(sentinel.to_bits(), TAIL));
+            // SAFETY: successful export initialized the complete prefix; each
+            // tail cell was initialized before the call and must remain untouched.
+            let actual: Vec<u32> = output
+                .iter()
+                .map(|slot| unsafe { slot.assume_init() }.to_bits())
+                .collect();
+            assert_eq!(actual, expected, "{name:?}");
+
+            // SAFETY: the same initialized allocation is writable; an unknown
+            // name is rejected before the function writes any output element.
+            assert_eq!(
+                unsafe {
+                    ftts_preset_vector(c"not-a-preset".as_ptr(), output.as_mut_ptr().cast::<f32>())
+                },
+                1
+            );
+            // SAFETY: every cell was already initialized by the successful call
+            // or its canary setup; failure must preserve those exact contents.
+            let after_error: Vec<u32> = output
+                .iter()
+                .map(|slot| unsafe { slot.assume_init() }.to_bits())
+                .collect();
+            assert_eq!(
+                after_error, expected,
+                "failed call changed output for {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn video_rgb_output_initializes_only_frame_bytes() {
+        use std::mem::MaybeUninit;
+
+        let pcm = vec![0.0_f32; 801];
+        let label = CString::new("output").unwrap();
+        let reference = ftts_video::FrameRenderer::new(pcm.clone(), 24_000, "output").unwrap();
+        let bytes = ftts_video::WIDTH * ftts_video::HEIGHT * 3;
+        let mut expected = vec![0; bytes];
+        reference.render_into(0, &mut expected);
+        let mut output = vec![MaybeUninit::<u8>::uninit(); bytes + 9];
+        for byte in &mut output[bytes..] {
+            byte.write(0xa7);
+        }
+        // SAFETY: inputs and output storage stay live. The prefix is read only
+        // after successful initialization, and the handle is closed exactly once.
+        unsafe {
+            let renderer = ftts_video_open(pcm.as_ptr(), pcm.len(), 24_000, label.as_ptr());
+            assert!(!renderer.is_null(), "{}", last_error());
+            let out = output.as_mut_ptr().cast::<u8>();
+            assert_eq!(ftts_video_render_frame(renderer, 0, out), 0);
+            let actual = std::slice::from_raw_parts(out, output.len());
+            assert_eq!(&actual[..bytes], expected.as_slice());
+            assert_eq!(&actual[bytes..], &[0xa7; 9]);
+            let before_error = actual.to_vec();
+            assert_eq!(ftts_video_render_frame(renderer, usize::MAX, out), 1);
+            assert_eq!(std::slice::from_raw_parts(out, output.len()), before_error);
+            ftts_video_close(renderer);
+        }
+    }
+
+    #[test]
+    fn video_bgra_outputs_initialize_pixels_and_preserve_padding_and_tails() {
+        use std::mem::MaybeUninit;
+
+        let pcm = vec![0.0_f32; 801];
+        let label = CString::new("output").unwrap();
+        let reference = ftts_video::FrameRenderer::new(pcm.clone(), 24_000, "output").unwrap();
+        let row_bytes = ftts_video::WIDTH * 4;
+        let stride = row_bytes + 13;
+        let bytes = stride * ftts_video::HEIGHT;
+        let mut expected = vec![0x6d; bytes + 11];
+        reference.render_into_bgra(0, &mut expected[..bytes], stride);
+
+        for windowed in [false, true] {
+            let mut output = vec![MaybeUninit::<u8>::uninit(); bytes + 11];
+            for row in 0..ftts_video::HEIGHT {
+                for byte in &mut output[row * stride + row_bytes..(row + 1) * stride] {
+                    byte.write(0x6d);
+                }
+            }
+            for byte in &mut output[bytes..] {
+                byte.write(0x6d);
+            }
+            // SAFETY: inputs and writable output remain disjoint and live. Only
+            // padding/tail begin initialized; successful rendering fills the pixels.
+            unsafe {
+                let renderer = if windowed {
+                    ftts_video_open_windowed(pcm.len(), 24_000, label.as_ptr())
+                } else {
+                    ftts_video_open(pcm.as_ptr(), pcm.len(), 24_000, label.as_ptr())
+                };
+                assert!(!renderer.is_null(), "{}", last_error());
+                let (mut offset, mut count) = (0, 0);
+                assert_eq!(
+                    ftts_video_frame_window(renderer, 0, &raw mut offset, &raw mut count),
+                    0
+                );
+                let window = &pcm[offset..offset + count];
+                let out = output.as_mut_ptr().cast::<u8>();
+                let render = |frame, row_stride| {
+                    if windowed {
+                        ftts_video_render_window_bgra(
+                            renderer,
+                            frame,
+                            window.as_ptr(),
+                            count,
+                            out,
+                            row_stride,
+                        )
+                    } else {
+                        ftts_video_render_frame_bgra(renderer, frame, out, row_stride)
+                    }
+                };
+                assert_eq!(render(0, stride), 0);
+                assert_eq!(std::slice::from_raw_parts(out, output.len()), expected);
+                // Invalid frame/stride values are rejected before output access,
+                // including a stride whose advertised buffer size cannot exist.
+                for (frame, bad_stride) in
+                    [(usize::MAX, stride), (0, row_bytes - 1), (0, usize::MAX)]
+                {
+                    assert_eq!(render(frame, bad_stride), 1);
+                    assert_eq!(std::slice::from_raw_parts(out, output.len()), expected);
+                }
+                ftts_video_close(renderer);
+            }
+        }
     }
 
     #[test]
