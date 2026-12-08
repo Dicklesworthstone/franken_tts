@@ -262,6 +262,21 @@ test("voice inspection validates without model inference and frees only its own 
   assert.equal(worker.calls, 0);
 });
 
+test("cast admission uses the loaded tokenizer for every section without decoding or reading weights", async () => {
+  const worker = await workerFixture(assert.fail, { request: assert.fail });
+  const check = (id, ...texts) => worker.request({ type: "checkPassageVoice", requestId: id,
+    voicePack: Uint8Array.of(1), sections: texts.map(text => ({ text, language: "english" })) });
+  await check(1, "first", "second");
+  await check(2, "first", "oversized reference");
+  const replies = worker.replies.filter(reply => reply.type === "checkPassageVoice");
+  assert.equal(replies[0].ok, true);
+  assert.equal(replies[1].ok, false);
+  assert.match(replies[1].error, /memory budget/);
+  assert.equal(worker.calls, 0);
+  assert.equal(worker.voices.length, 2);
+  assert.ok(worker.voices.every(voice => voice.freed));
+});
+
 test("quality synthesis fetches transcript rows, retains the complete voice through backpressure and frees it", async () => {
   const worker = await workerFixture(async (text, emit) => emit(Float32Array.of(0.25)));
   const done = worker.request({ ...request(1), voicePack: Uint8Array.of(1, 2), voiceVector: new Float32Array(1024) });

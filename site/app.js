@@ -4,7 +4,7 @@ import { clearCache, cachedBytes } from "./loader.js?v=@SITEV@";
 import { selectLocalModelFiles, readLocalModel } from "./local-model.js?v=@SITEV@";
 import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readSections } from "./reading.js?v=@SITEV@";
-import { PASSAGE_SOURCE_LIMIT, preparePassageScript } from "./passage-script.js?v=@SITEV@";
+import { PASSAGE_SOURCE_LIMIT, assignCastRole, loadPassageVoices, preparePassageScript } from "./passage-script.js?v=@SITEV@";
 import { preparePronunciation } from "./pronunciation.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { readReferenceWav, referenceInterval } from "./reference-audio.js?v=@SITEV@";
@@ -89,6 +89,11 @@ const ui = Object.fromEntries(
     "passage-help",
     "passage-status",
     "passage-example",
+    "cast-role",
+    "cast-voice",
+    "cast-assign",
+    "cast-list",
+    "cast-status",
     "play-while-generating",
     "dice",
     "wave-canvas",
@@ -116,6 +121,8 @@ let cacheClearing = false;
 let unfinishedReading = null;
 let recordingState = "idle";
 const voiceLibrary = createVoiceLibrary();
+const castBindings = new Map();
+let castVoiceNames = new Map();
 let voiceLibraryReady = false;
 let voiceLibraryBusy = false;
 let activeSavedVoiceId = null;
@@ -168,7 +175,7 @@ let readingController = null;
 // here and its worker is retired so the page can load a fresh engine. Ceilings are deliberately far
 // past slow-phone reality (browser synthesis measured 0.31-0.43x realtime; hydration runs
 // minutes on a cold phone): the watchdog exists to catch "never", not "slow".
-const CALL_CEILINGS_MS = { init: 120_000, load: 20 * 60_000, synthesize: 15 * 60_000, enroll: 5 * 60_000, inspectVoice: 120_000 };
+const CALL_CEILINGS_MS = { init: 120_000, load: 20 * 60_000, synthesize: 15 * 60_000, enroll: 5 * 60_000, inspectVoice: 120_000, checkPassageVoice: 120_000 };
 
 function call(type, payload = {}, transfer = [], onProgress) {
   return new Promise((resolve, reject) => {
@@ -1190,7 +1197,47 @@ function renderSavedVoices(snapshot) {
     activeSavedVoiceId = null;
   }
   updateSavedVoiceControls();
+  const previousCastVoice = ui.castVoice.value;
+  ui.castVoice.replaceChildren(...[...ui.savedVoices.options].map(option => option.cloneNode(true)));
+  castVoiceNames = new Map(snapshot.voices.map(voice => [voice.id, voice.name]));
+  ui.castVoice.value = castVoiceNames.has(previousCastVoice) ? previousCastVoice : "";
+  ui.castVoice.disabled = !castVoiceNames.size;
+  ui.castAssign.disabled = !castVoiceNames.size;
+  renderCastBindings();
 }
+
+function renderCastBindings() {
+  ui.castList.replaceChildren();
+  for (const [role, id] of castBindings) {
+    const item = document.createElement("li");
+    item.textContent = `${role} → ${castVoiceNames.get(id) ?? "removed voice"} `;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "pg-chip";
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove assignment for ${role}`);
+    remove.addEventListener("click", () => {
+      castBindings.delete(role);
+      ui.castStatus.textContent = `Removed the assignment for ${role}.`;
+      renderCastBindings();
+      updatePronunciationPreview();
+    });
+    item.appendChild(remove);
+    ui.castList.appendChild(item);
+  }
+}
+
+ui.castAssign.addEventListener("click", () => {
+  try {
+    const role = ui.castRole.value.trim();
+    assignCastRole(castBindings, role, ui.castVoice.value);
+    renderCastBindings();
+    ui.castStatus.textContent = `Assigned ${castVoiceNames.get(ui.castVoice.value)} to ${role}. This cast stays in this tab.`;
+    updatePronunciationPreview();
+  } catch (error) {
+    ui.castStatus.textContent = error.message;
+  }
+});
 
 function rememberSavedSelection(id) {
   if (!voiceLibraryReady) return;
@@ -1403,7 +1450,7 @@ function updatePronunciationPreview() {
   if (!scriptMode && !ui.pronunciations.value) return;
   try {
     const draft = scriptMode
-      ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value)
+      ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value, undefined, castBindings)
       : preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
     if (scriptMode) {
       const languages = [...new Set(draft.sections.map(section => section.language))].join(", ");
@@ -1604,7 +1651,7 @@ async function synthesizeReading(retry = null) {
   if (!retry) {
     try {
       if (ui.readSections.checked && ui.readingFormat.value === "jsonl") {
-        passageScript = preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value, supportedLanguages);
+        passageScript = preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value, supportedLanguages, castBindings);
         spokenText = ui.text.value;
       } else {
         spokenText = preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength).text;
@@ -1701,8 +1748,14 @@ async function synthesizeReading(retry = null) {
       if (Number.isFinite(globalThis.__fttsPacketFrames)) payload.packetFrames = globalThis.__fttsPacketFrames;
       if (globalThis.__fttsDebugTaps) payload.debugTaps = true;
       if (globalThis.__fttsCanonicalNorm) payload.canonicalNorm = true;
-      unfinishedReading = null;
     }
+    let castVoices = retry?.castVoices;
+    if (!retry && passageScript?.sections.some(section => section.savedVoiceId)) {
+      ui.synthStatus.textContent = "Checking the voices assigned to this reading…";
+      castVoices = await loadPassageVoices(passageScript.sections, voiceLibrary,
+        (voicePack, sections) => call("checkPassageVoice", { voicePack, sections }), readingController.signal);
+    }
+    if (!retry) unfinishedReading = null;
     const result = reading || streaming
       ? await readSections({
           text: payload.text,
@@ -1712,15 +1765,16 @@ async function synthesizeReading(retry = null) {
           playWhileGenerating: livePlayback,
           streamPackets: streaming,
           signal: readingController.signal,
-          synthesize: (text, onPacket, language, voice) => call("synthesize", {
+          synthesize: (text, onPacket, language, voice, savedVoiceId) => call("synthesize", {
             ...payload, text, language: language ?? payload.language,
-            ...(voice ? { voiceName: voice, voiceVector: undefined, voicePack: undefined } : {}),
+            ...(voice ? { voiceName: savedVoiceId ? undefined : voice, voiceVector: undefined, voicePack: undefined } : {}),
+            ...(savedVoiceId ? castVoices.get(savedVoiceId) : {}),
           }, [], onPacket),
           onAudio: (seconds) => { generatedSeconds = seconds; },
           onInterrupted: (recording, error) => {
             if (retry && recording.completedSections === retry.from.sections &&
                 recording.pcm.byteLength <= retry.from.prefix.buffer.byteLength) return;
-            unfinishedReading = recording.resumeFrom ? { payload, passageScript, from: recording.resumeFrom, totalSections: recording.totalSections } : null;
+            unfinishedReading = recording.resumeFrom ? { payload, passageScript, castVoices, from: recording.resumeFrom, totalSections: recording.totalSections } : null;
             publishRecording(recording, payload.language, error);
           },
           onProgress: (done, total) => {
@@ -1979,8 +2033,11 @@ function buildShareUrl() {
   if (activeLocalModel || sharedLocalSource) params.set("model", "local");
   const scriptMode = ui.readSections.checked && ui.readingFormat.value === "jsonl";
   const draft = scriptMode
-    ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value)
+    ? preparePassageScript(ui.text.value, ui.pronunciations.value, ui.language.value, undefined, castBindings)
     : preparePronunciation(ui.text.value, ui.pronunciations.value, ui.text.maxLength);
+  if (scriptMode && draft.passages.some(p => p.savedVoiceId)) {
+    throw new Error("This reading uses a local cast. Download the generated audio to share it, or assign built-in voices before copying a link.");
+  }
   const usesSelectedVoice = !scriptMode || draft.passages.some(p => !p.voice);
   if (usesSelectedVoice && ui.voice.value === "__cloned__" && clonedUsesReference) {
     throw new Error("This voice uses a reference transcript and speech codes. Export its .ftvoice pack to share the complete voice, or download the generated audio.");

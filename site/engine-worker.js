@@ -1118,6 +1118,23 @@ async function handleMessage({ data }) {
         }, [vector.buffer]);
         break;
       }
+      case "checkPassageVoice": {
+        if (!engine || typeof engine.text_row_ids_for_voice !== "function" ||
+            typeof engine.synthesize_voice_with_text_rows !== "function" ||
+            (typeof engine.synthesize_stream === "function" && typeof engine.synthesize_voice_stream !== "function")) {
+          throw new Error("This engine cannot synthesize .ftvoice packs. Reload the page to update it.");
+        }
+        if (!Array.isArray(data.sections) || !data.sections.length || data.sections.length > 100) {
+          throw new Error("Expected 1–100 reading sections.");
+        }
+        const voice = importVoice(data.voicePack);
+        for (const { text, language } of data.sections) {
+          if (typeof text !== "string" || !text.length || text.length > 600) throw new Error("Invalid reading section text.");
+          engine.text_row_ids_for_voice(text, voice, requireSynthesisLanguage(language, supportedLanguages), 0);
+        }
+        reply("checkPassageVoice", { ok: true, requestId: data.requestId });
+        break;
+      }
       case "synthesize": {
         if (!engine) throw new Error("engine not loaded");
         if (teamDead) {

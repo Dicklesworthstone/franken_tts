@@ -407,8 +407,18 @@
             </select>
             <div id="passage-help" class="hidden pg-note">
               Enter one object per line, such as <code>{"text":"Bonjour.","language":"fr","voice":"aria"}</code>.
-              Each passage can choose a built-in voice and speech language. Omitted fields use the selected voice and language.
+              Use a built-in voice or assign a saved voice to a role, then put the role in the passage’s <code>voice</code> field. Omitted fields use the selected voice and language.
               <button type="button" id="passage-example" class="pg-chip">Use a bilingual example</button>
+              <fieldset class="my-2 rounded-xl border border-white/10 p-3">
+                <legend class="pg-status">Cast saved voices for this reading</legend>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label>Role <input id="cast-role" class="pg-input" style="max-width: 10em" maxlength="64" placeholder="narrator" /></label>
+                  <label>Saved voice <select id="cast-voice" class="pg-input" style="max-width: 14em" disabled><option value="">No saved voices yet</option></select></label>
+                  <button id="cast-assign" type="button" class="pg-chip" disabled>Assign voice</button>
+                </div>
+                <ul id="cast-list" aria-label="Assigned roles"></ul>
+                <p id="cast-status" role="status">Import or record a voice, then choose Keep this voice to add it to the cast.</p>
+              </fieldset>
               <p id="passage-status" role="status"></p>
             </div>
           </div>

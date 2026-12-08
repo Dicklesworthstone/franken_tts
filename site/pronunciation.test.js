@@ -51,10 +51,11 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   };
   const location = { origin: "https://example.test", pathname: "/playground", hash: "" };
   const errors = [];
-  const api = new Function("ui", "location", "preparePronunciation", "preparePassageScript", "showError",
+  const castBindings = new Map();
+  const api = new Function("ui", "location", "preparePronunciation", "preparePassageScript", "castBindings", "showError",
     "let activeLocalModel = null, sharedLocalSource = false; const READING_TEXT_LIMIT = 6000, normalizeSynthesisLanguage = l => l ?? 'english', updateReadingLimit = () => {}, updateVoiceCharacter = () => {};\n" +
     handlers + boot + "\nconst reportPreviousCrash = () => null, clearStage = () => {}, initializeWorker = () => { throw Error('unexpected standard model initialization'); };" +
-    "\nreturn { buildShareUrl, applySharedFragment, boot, setLocal: model => { activeLocalModel = model; } };")(ui, location, preparePronunciation, preparePassageScript, e => errors.push(e));
+    "\nreturn { buildShareUrl, applySharedFragment, boot, setLocal: model => { activeLocalModel = model; } };")(ui, location, preparePronunciation, preparePassageScript, castBindings, e => errors.push(e));
   const url = new URL(api.buildShareUrl());
   assert.ok(url.hash.startsWith("#v=1&"));
   assert.equal(new URLSearchParams(url.hash.slice(1)).get("pron"), "GPU=gee pee you");
@@ -102,6 +103,11 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   assert.equal(presetCast.get("voice"), "matt");
   assert.equal(presetCast.has("vec"), false);
   assert.equal(presetCast.has("name"), false);
+  castBindings.set("aria", "private-local-id");
+  assert.throws(() => api.buildShareUrl(), /local cast/);
+  castBindings.clear();
+  castBindings.set("unused-role", "another-private-id");
+  assert.doesNotMatch(api.buildShareUrl(), /private-id|unused-role/);
   ui.text.value = script;
   ui.voice.value = "matt";
   location.hash = shared.hash.replace("read=1", "read=0");

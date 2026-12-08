@@ -7,7 +7,16 @@ import { READING_TEXT_LIMIT, readingSections } from "./reading.js?v=@SITEV@";
 // JSON escaping and field names may need more space than the spoken text.
 export const PASSAGE_SOURCE_LIMIT = 65536;
 
-export function preparePassageScript(source, dictionary, defaultLanguage, supportedLanguages) {
+export function assignCastRole(bindings, role, savedVoiceId) {
+  if (typeof role !== "string" || !/^[A-Za-z0-9_-]{1,64}$/u.test(role) || role === "default") {
+    throw new Error("Use 1–64 letters (A–Z or a–z), digits, underscores or hyphens for a role. The name default is reserved.");
+  }
+  if (!savedVoiceId) throw new Error("Choose a saved voice to assign.");
+  if (!bindings.has(role) && bindings.size >= 16) throw new Error("A reading accepts up to 16 assigned roles.");
+  bindings.set(role, savedVoiceId);
+}
+
+export function preparePassageScript(source, dictionary, defaultLanguage, supportedLanguages, bindings) {
   if (source.length > PASSAGE_SOURCE_LIMIT) throw new Error(`Passage scripts accept up to ${PASSAGE_SOURCE_LIMIT} characters of JSONL.`);
   const pronounce = compilePronunciation(dictionary);
   const sections = [];
@@ -33,10 +42,11 @@ export function preparePassageScript(source, dictionary, defaultLanguage, suppor
         throw new Error("text must be a Unicode string without NUL.");
       }
       const voice = row.voice;
-      if (voice != null && !PRESETS.some(p => p.name === voice)) {
-        throw new Error("voice must name a built-in preset such as aria or matt.");
+      const savedVoiceId = bindings?.get(voice);
+      if (voice != null && !savedVoiceId && !PRESETS.some(p => p.name === voice)) {
+        throw new Error("Unknown passage voice. Assign the role to a saved voice or choose a built-in preset such as aria.");
       }
-      const selection = voice == null ? {} : { voice };
+      const selection = voice == null ? {} : savedVoiceId ? { voice, savedVoiceId } : { voice };
       const language = supportedLanguages
         ? requireSynthesisLanguage(row.language ?? defaultLanguage, supportedLanguages)
         : normalizeSynthesisLanguage(row.language ?? defaultLanguage);
@@ -61,4 +71,37 @@ export function preparePassageScript(source, dictionary, defaultLanguage, suppor
   }
   if (!passages.length) throw new Error("Enter at least one JSONL passage.");
   return { sections, passages, matches: [...matches.values()] };
+}
+
+
+// Resolve only roles this script actually uses. A library ID retains its recipe
+// across renames. Resume owns the snapshot even if the saved voice is later deleted.
+export async function loadPassageVoices(sections, library, checkPack, signal) {
+  const groups = new Map();
+  for (const section of sections) {
+    if (!section.savedVoiceId) continue;
+    if (!groups.has(section.savedVoiceId)) groups.set(section.savedVoiceId, []);
+    groups.get(section.savedVoiceId).push(section);
+  }
+  const recipes = new Map();
+  if (!groups.size) return recipes;
+  const { voices } = await library.list();
+  for (const [id, group] of groups) {
+    signal.throwIfAborted();
+    const saved = voices.find(voice => voice.id === id);
+    if (!saved) throw new Error(`The saved voice for role "${group[0].voice}" was removed. Assign a new voice before reading.`);
+    if (saved.pack) {
+      // Admission includes the reference transcript and codec prefix. A late
+      // invalid role must fail before audio from the first passage is played.
+      try {
+        await checkPack(saved.pack, group.map(({ text, language }) => ({ text, language })));
+      } catch (error) {
+        signal.throwIfAborted();
+        throw new Error(`Cannot read as "${group[0].voice}": ${error.message}`);
+      }
+    }
+    recipes.set(id, saved.pack ? { voicePack: saved.pack } : { voiceVector: saved.vector });
+  }
+  signal.throwIfAborted();
+  return recipes;
 }

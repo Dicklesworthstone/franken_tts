@@ -3,12 +3,12 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { readSections, readingSections, SPEECH_SAMPLE_LIMIT } from "./reading.js";
 import { preparePronunciation } from "./pronunciation.js";
-import { preparePassageScript } from "./passage-script.js";
+import { preparePassageScript, loadPassageVoices, assignCastRole } from "./passage-script.js";
 
 // Exercise the production click handlers with their actual text preparer.
 function synthesisHandler(...parameters) {
-  return new Function("preparePronunciation", "preparePassageScript", ...parameters)
-    .bind(null, preparePronunciation, preparePassageScript);
+  return new Function("preparePronunciation", "preparePassageScript", "loadPassageVoices", ...parameters)
+    .bind(null, preparePronunciation, preparePassageScript, loadPassageVoices);
 }
 
 function deferred() {
@@ -849,15 +849,18 @@ test("resuming joins completed sections to regenerated speech and replaces a par
   await assert.rejects(readSections({ ...options, text: "Other. Text.", resumeFrom: partial.resumeFrom }), /does not match/);
 });
 
-for (const scriptMode of [false, true]) {
-test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain reading"} through failed retries and edited settings`, async () => {
+for (const mode of ["plain reading", "preset cast", "local cast"]) {
+test(`resume preserves the ${mode} through failed retries and edited settings`, async () => {
+  const scriptMode = mode !== "plain reading";
+  const local = mode === "local cast";
   const ui = { readingFormat: { value: scriptMode ? "jsonl" : "text" }, pronunciations: { value: "1=One\n2=Two" } };
   for (const id of ["speak", "resumeReading", "stopSynthesis", "synthBar", "readSections", "playWhileGenerating",
     "player", "text", "language", "voice", "seed", "synthStatus", "playAgain", "download", "downloadMp3"]) {
     ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener(type, fn) { this[type] = fn; } };
   }
   Object.assign(ui.player, { pause: noop, load: noop, play: assert.fail });
-  const source = scriptMode ? '{"text":"1.","language":"fr","voice":"leo"}\n{"text":"2."}' : "1. 2.";
+  const source = local ? '{"text":"1.","language":"fr","voice":"leo"}\n{"text":"2.","voice":"Guide"}'
+    : scriptMode ? '{"text":"1.","language":"fr","voice":"leo"}\n{"text":"2."}' : "1. 2.";
   Object.assign(ui.text, { value: source, maxLength: 6000 });
   ui.language.value = "japanese";
   ui.voice.value = "__cloned__";
@@ -869,7 +872,15 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const start = app.indexOf('ui.speak.addEventListener("click"');
   const end = app.indexOf("// The enrollment script", start);
-  const run = synthesisHandler("ui", "readSections", "call", "noop", "setWavBlob", "globalThis",
+  const castBindings = new Map();
+  if (local) {
+    assignCastRole(castBindings, "leo", "first-voice");
+    assignCastRole(castBindings, "Guide", "second-voice");
+  }
+  const pack = Uint8Array.of(1, 2);
+  const vector = new Float32Array(1024).fill(0.125);
+  const voices = [{ id: "first-voice", vector }, { id: "second-voice", pack }];
+  const run = synthesisHandler("ui", "readSections", "call", "noop", "setWavBlob", "globalThis", "castBindings", "voiceLibrary",
     `const clonedPack = "test-quality-pack", clonedVector = [0.75];
     const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
       clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop, showError = noop,
@@ -879,6 +890,11 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
     app.slice(start, end) + "\nreturn () => unfinishedReading;");
   const globals = {};
   const checkpoint = run(ui, (opts) => readSections({ ...opts, createContext: silentPlayback }), async (_type, p, _transfer, emit) => {
+    if (_type === "checkPassageVoice") {
+      assert.deepEqual(p, { voicePack: pack, sections: [{ text: "Two.", language: "japanese" }] });
+      assert.equal(requests.length, 0);
+      return;
+    }
     requests.push([p.text, p.language, p.seed, p.voiceName, p.voiceVector, p.voicePack]);
     if (p.text === "Two." && ++attempt < 3) {
       if (attempt === 1) await emit(packet(-1, -1));
@@ -886,7 +902,7 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
       throw new Error("interrupted");
     }
     return packet(p.text === "One." ? 0.25 : 0.5);
-  }, noop, (samples) => published.push(samples), globals);
+  }, noop, (samples) => published.push(samples), globals, castBindings, { list: async () => ({ voices }) });
   await ui.speak.click();
   const saved = checkpoint();
   assert.equal(saved.from.sections, 1);
@@ -897,6 +913,13 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
     assert.equal(requests.length, 2, "a later unsupported language must fail before the first worker request");
     assert.equal(checkpoint(), saved);
     ui.text.value = source;
+  }
+  if (local) {
+    castBindings.set("Guide", "deleted-id");
+    voices.length = 0;
+    await ui.speak.click();
+    assert.equal(requests.length, 2, "a deleted voice on a new reading must fail before playback");
+    assert.equal(checkpoint(), saved);
   }
   ui.pronunciations.value = "malformed current draft";
   await ui.speak.click();
@@ -914,7 +937,8 @@ test(`resume preserves the ${scriptMode ? "per-passage language plan" : "plain r
   assert.equal(checkpoint(), null);
   assert.deepEqual(published[1], [0.25, 0.5]);
   assert.deepEqual(requests, ["One.", "Two.", "Two.", "Two."].map((s, i) =>
-    [s, scriptMode && i === 0 ? "french" : "japanese", 23, ...(scriptMode && i === 0 ? ["leo", undefined, undefined] : [undefined, [0.75], "test-quality-pack"])]));
+    [s, scriptMode && i === 0 ? "french" : "japanese", 23, ...(local ? i === 0 ? [undefined, vector, undefined] : [undefined, undefined, pack]
+      : scriptMode && i === 0 ? ["leo", undefined, undefined] : [undefined, [0.75], "test-quality-pack"])]));
   assert.deepEqual(globals.__fttsLastRequestedLanguages, scriptMode ? ["french", "japanese"] : ["japanese"]);
   assert.equal(globals.__fttsLastLanguage, scriptMode ? null : "japanese");
 });
@@ -1023,4 +1047,20 @@ test("a retry prefix cannot be joined to the same JSON source with changed langu
   await assert.rejects(readSections({ ...options, resumeFrom: prefix,
     passageSections: preparePassageScript(source, "", "de").sections, synthesize: assert.fail,
   }), /does not match/);
+});
+
+test("script roles are explicit and bounded, and only assignments used by a passage participate", () => {
+  const cast = new Map();
+  for (const invalid of ["", "default", "../voice", "é", "a".repeat(65), 42]) {
+    assert.throws(() => assignCastRole(cast, invalid, "saved-id"), /role/);
+  }
+  assert.throws(() => assignCastRole(cast, "narrator", ""), /Choose a saved voice/);
+  for (let i = 0; i < 15; i++) assignCastRole(cast, "speaker-" + i, "unused");
+  assignCastRole(cast, "__proto__", "old");
+  assignCastRole(cast, "__proto__", "first-voice");
+  assert.throws(() => assignCastRole(cast, "overflow", "other"), /16/);
+  const source = '{"text":"Hello.","voice":"__proto__"}\n{"text":"Goodbye.","voice":"aria"}';
+  assert.throws(() => preparePassageScript(source, "", "en"), /line 1: Unknown passage voice/);
+  const script = preparePassageScript(source, "", "en", undefined, cast);
+  assert.deepEqual(script.sections.map(s => s.savedVoiceId), ["first-voice", undefined]);
 });

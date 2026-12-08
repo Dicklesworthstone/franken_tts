@@ -46,7 +46,7 @@ export async function readSections({
 }) {
   const sections = passageSections ?? (split ? readingSections(text) : [text]).map(text => ({ text }));
   // Each section must have the same text, target language and speaker on resume.
-  const passageKey = passageSections ? JSON.stringify(sections.map(s => [s.text, s.language, s.voice])) : undefined;
+  const passageKey = passageSections ? JSON.stringify(sections.map(s => [s.text, s.language, s.voice, s.savedVoiceId])) : undefined;
   signal.throwIfAborted();
   // Only whole sections can be reused. A failed section may already have sent
   // playable packets, but its model state cannot be continued after a restart.
@@ -192,7 +192,7 @@ export async function readSections({
           if (!accepting || !sectionOpen) throw new Error("This reading has ended for this packet stream.");
           streamed = true;
           await receive(packet, true);
-        } : undefined, section.language, section.voice);
+        } : undefined, section.language, section.voice, section.savedVoiceId);
       } finally {
         sectionOpen = false;
       }
