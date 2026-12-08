@@ -1877,7 +1877,7 @@ impl FrameGenerator for QwenGenerator<'_> {
         outputs: &mut [Result<FrameStep, GenerationError>],
     ) {
         let ready = || Ok(());
-        let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = vec![&ready; generators.len()];
+        let checkpoints = vec![ftts_core::WorkCheckpoint::untracked(&ready); generators.len()];
         let mut guarded = (0..outputs.len())
             .map(|_| {
                 Err(EngineError::Generation(GenerationError::new(
@@ -1893,7 +1893,7 @@ impl FrameGenerator for QwenGenerator<'_> {
 
     fn next_frames_with_checkpoints(
         generators: &mut [&mut Self],
-        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        checkpoints: &[ftts_core::WorkCheckpoint<'_>],
         outputs: &mut [Result<FrameStep, EngineError>],
     ) {
         assert_eq!(generators.len(), outputs.len());
@@ -1903,22 +1903,34 @@ impl FrameGenerator for QwenGenerator<'_> {
         // EngineError variant returned by that caller-owned checkpoint.
         let interrupted: Vec<_> = generators
             .iter()
-            .map(|_| std::cell::Cell::new(false))
+            .map(|generator| (std::cell::Cell::new(false), generator.timings.frames))
             .collect();
-        let checks: Vec<_> = checkpoints
+        let checks: Vec<_> = interrupted
             .iter()
-            .zip(&interrupted)
-            .map(|(checkpoint, interrupted)| {
-                move || checkpoint().inspect_err(|_| interrupted.set(true))
-            })
+            .map(|(interrupted, _)| move |_: &EngineError| interrupted.set(true))
             .collect();
-        let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = checks
+        let checkpoints: Vec<_> = checkpoints
             .iter()
-            .map(|check| check as &dyn Fn() -> Result<(), EngineError>)
+            .zip(&checks)
+            .map(|(checkpoint, check)| checkpoint.observing_errors(check))
             .collect();
         Self::advance_checked_batch(generators, &checkpoints, outputs);
-        for (generator, interrupted) in generators.iter_mut().zip(&interrupted) {
+        for (((generator, (interrupted, published_frames)), checkpoint), output) in generators
+            .iter_mut()
+            .zip(&interrupted)
+            .zip(&checkpoints)
+            .zip(outputs)
+        {
+            if output.is_ok()
+                && let Err(error) = checkpoint.check()
+            {
+                *output = Err(error);
+            }
             if interrupted.get() {
+                // Publication remains private until the complete cohort check
+                // succeeds. Keep actual work timings, but a late interruption
+                // cannot count this rejected frame as published.
+                generator.timings.frames = *published_frames;
                 generator.discard_interrupted_frame();
             }
         }
@@ -1928,7 +1940,7 @@ impl FrameGenerator for QwenGenerator<'_> {
 impl QwenGenerator<'_> {
     fn advance_checked_batch(
         generators: &mut [&mut Self],
-        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        checkpoints: &[ftts_core::WorkCheckpoint<'_>],
         outputs: &mut [Result<FrameStep, EngineError>],
     ) {
         // Diagnostic lines and the shadow drafter have singleton ordering and
@@ -1937,7 +1949,8 @@ impl QwenGenerator<'_> {
             for ((generator, output), checkpoint) in
                 generators.iter_mut().zip(outputs).zip(checkpoints)
             {
-                *output = generator.next_frame_with_checkpoint(*checkpoint);
+                let _scope = checkpoint.scope();
+                *output = generator.next_frame_with_checkpoint(&|| checkpoint.check());
             }
             return;
         }
@@ -1950,7 +1963,9 @@ impl QwenGenerator<'_> {
         while !remaining.is_empty() {
             let first = remaining.remove(0);
             if !first.1.micro_batch_eligible() {
-                outputs[first.0] = first.1.next_frame_with_checkpoint(checkpoints[first.0]);
+                let checkpoint = checkpoints[first.0];
+                let _scope = checkpoint.scope();
+                outputs[first.0] = first.1.next_frame_with_checkpoint(&|| checkpoint.check());
                 continue;
             }
             let mut cohort = vec![first];
@@ -2061,16 +2076,17 @@ impl QwenGenerator<'_> {
 
     fn next_compatible_frames(
         cohort: Vec<(usize, &mut Self)>,
-        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        checkpoints: &[ftts_core::WorkCheckpoint<'_>],
         outputs: &mut [Result<FrameStep, EngineError>],
     ) {
         let mut selected = Vec::with_capacity(cohort.len());
         for (index, generator) in cohort {
-            let prepared = checkpoints[index]().and_then(|()| {
+            let _scope = checkpoints[index].scope();
+            let prepared = checkpoints[index].check().and_then(|()| {
                 let prepared = generator
                     .prepare_next_frame()
                     .map_err(EngineError::Generation);
-                checkpoints[index]().and(prepared)
+                checkpoints[index].check().and(prepared)
             });
             match prepared {
                 Ok(FrameStart::Ready(frame)) => selected.push((index, generator, frame)),
@@ -2082,7 +2098,10 @@ impl QwenGenerator<'_> {
             for (index, generator, frame) in selected {
                 // Primary selection already happened; never draw it a second time
                 // when EOS or a text stall shrinks a cohort to one active row.
-                match generator.decode_selected_frame_with_checkpoint(frame, checkpoints[index]) {
+                let _scope = checkpoints[index].scope();
+                match generator
+                    .decode_selected_frame_with_checkpoint(frame, &|| checkpoints[index].check())
+                {
                     Ok(step) => outputs[index] = Ok(step),
                     Err(error) => outputs[index] = Err(error),
                 }
@@ -2093,6 +2112,10 @@ impl QwenGenerator<'_> {
         let count = selected.len();
         let started = StageTimer::start();
         let indices: Vec<_> = selected.iter().map(|(index, _, _)| *index).collect();
+        let scopes: Vec<_> = indices
+            .iter()
+            .map(|&index| checkpoints[index].scope())
+            .collect();
         let (failures, outcomes) = {
             let (first, peers) = selected.split_first_mut().expect("nonempty active cohort");
             let first_generator = &mut *first.1;
@@ -2152,7 +2175,7 @@ impl QwenGenerator<'_> {
                             }
                         }
                     },
-                    |index| checkpoints[indices[index]](),
+                    |index| checkpoints[indices[index]].check(),
                 )
             });
             let failures = samplers
@@ -2161,16 +2184,20 @@ impl QwenGenerator<'_> {
                 .collect::<Vec<_>>();
             (failures, outcomes)
         };
+        drop(scopes);
         let elapsed = started.elapsed();
         let mut healthy = Vec::with_capacity(count);
         for (((index, generator, frame), failure), outcome) in
             selected.into_iter().zip(failures).zip(outcomes)
         {
-            let result = outcome.and_then(|()| checkpoints[index]()).and_then(|()| {
-                failure.map_or(Ok(()), |error| {
-                    Err(EngineError::Generation(generation_error(error)))
-                })
-            });
+            let _scope = checkpoints[index].scope();
+            let result = outcome
+                .and_then(|()| checkpoints[index].check())
+                .and_then(|()| {
+                    failure.map_or(Ok(()), |error| {
+                        Err(EngineError::Generation(generation_error(error)))
+                    })
+                });
             match result {
                 Err(error) => outputs[index] = Err(error),
                 Ok(()) => {
@@ -2185,7 +2212,7 @@ impl QwenGenerator<'_> {
 
     fn finish_compatible_frames(
         selected: Vec<(usize, &mut Self, SelectedFrame)>,
-        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        checkpoints: &[ftts_core::WorkCheckpoint<'_>],
         outputs: &mut [Result<FrameStep, EngineError>],
     ) {
         if selected.len() < 2
@@ -2198,7 +2225,10 @@ impl QwenGenerator<'_> {
             for (index, generator, frame) in selected {
                 // Residual codes have already been selected. A failed neighbour
                 // must never cause this survivor to draw any token a second time.
-                match generator.finish_generated_frame_with_checkpoint(frame, checkpoints[index]) {
+                let _scope = checkpoints[index].scope();
+                match generator
+                    .finish_generated_frame_with_checkpoint(frame, &|| checkpoints[index].check())
+                {
                     Ok(step) => outputs[index] = Ok(step),
                     Err(error) => outputs[index] = Err(error),
                 }
@@ -2208,9 +2238,10 @@ impl QwenGenerator<'_> {
 
         let mut prepared = Vec::with_capacity(selected.len());
         for (index, generator, frame) in selected {
-            let feedback = checkpoints[index]().and_then(|()| {
+            let _scope = checkpoints[index].scope();
+            let feedback = checkpoints[index].check().and_then(|()| {
                 let feedback = generator.prepare_frame_feedback(frame);
-                checkpoints[index]().map(|()| feedback)
+                checkpoints[index].check().map(|()| feedback)
             });
             match feedback {
                 Ok(feedback) => prepared.push((index, generator, feedback)),
@@ -2222,9 +2253,14 @@ impl QwenGenerator<'_> {
         }
         let indices: Vec<_> = prepared.iter().map(|(index, _, _)| *index).collect();
         let started = StageTimer::start();
-        for (_, generator, _) in &mut prepared {
+        for (index, generator, _) in &mut prepared {
+            let _scope = checkpoints[*index].scope();
             generator.prepare_decode_rotary();
         }
+        let scopes: Vec<_> = indices
+            .iter()
+            .map(|&index| checkpoints[index].scope())
+            .collect();
         let outcomes = {
             let count = prepared.len();
             let (first, peers) = prepared.split_first_mut().expect("nonempty talker cohort");
@@ -2263,13 +2299,15 @@ impl QwenGenerator<'_> {
                     &mut rows,
                     route.mode,
                     scratch,
-                    |index| checkpoints[indices[index]](),
+                    |index| checkpoints[indices[index]].check(),
                 )
             })
         };
+        drop(scopes);
         let elapsed = started.elapsed();
         for ((index, generator, feedback), outcome) in prepared.into_iter().zip(outcomes) {
-            match outcome.and_then(|()| checkpoints[index]()) {
+            let _scope = checkpoints[index].scope();
+            match outcome.and_then(|()| checkpoints[index].check()) {
                 Ok(()) => {
                     generator.timings.talker += elapsed;
                     generator.timings.batched_talker_frames += 1;
@@ -3071,7 +3109,11 @@ mod tests {
             generators.len()
         ];
         let mut rows: Vec<_> = generators.iter_mut().collect();
-        QwenGenerator::next_frames_with_checkpoints(&mut rows, checkpoints, &mut outputs);
+        let checkpoints: Vec<_> = checkpoints
+            .iter()
+            .map(|checkpoint| ftts_core::WorkCheckpoint::untracked(*checkpoint))
+            .collect();
+        QwenGenerator::next_frames_with_checkpoints(&mut rows, &checkpoints, &mut outputs);
         outputs
     }
 
@@ -4172,7 +4214,7 @@ mod tests {
         )))];
         QwenGenerator::finish_compatible_frames(
             vec![(0, &mut actual, selected)],
-            &[&|| Ok(())],
+            &[ftts_core::WorkCheckpoint::untracked(&|| Ok(()))],
             &mut outputs,
         );
         assert_eq!(outputs, vec![singleton]);
@@ -4471,7 +4513,7 @@ mod tests {
 
         fn next_frames_with_checkpoints(
             generators: &mut [&mut Self],
-            checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+            checkpoints: &[ftts_core::WorkCheckpoint<'_>],
             outputs: &mut [Result<FrameStep, EngineError>],
         ) {
             let mut rows: Vec<_> = generators.iter_mut().map(|row| &mut *row.0).collect();

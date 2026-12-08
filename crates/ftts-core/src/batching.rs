@@ -34,10 +34,11 @@ use std::{
 use crate::{
     CancellationToken, CodeFrame, EngineError, EngineStage, FrameGenerator, FrameStep,
     GenerationError, NormalizationTraceSummary, PreparedText, PromptGeometry, SynthesisResult,
-    TtsEngine, UtteranceStart,
+    TtsEngine, UtteranceStart, WorkCheckpoint,
     admission::{
         AdmissionPlan, AdmissionPolicy, AdmissionRejection, MAX_CONTEXT_TOKENS, StopReason,
     },
+    work::ActiveWork,
 };
 
 /// Unique identifier for an active stream in the batch scheduler.
@@ -462,6 +463,7 @@ struct BatchProgress {
     id: StreamId,
     cancellation: CancellationToken,
     started: Instant,
+    work: ActiveWork,
     delivered_frames: Cell<u64>,
     frame_limit: u64,
     prepared_token_count: usize,
@@ -470,6 +472,11 @@ struct BatchProgress {
 
 impl BatchProgress {
     fn checkpoint(&self, engine: &TtsEngine) -> Result<(), EngineError> {
+        self.check_wall(engine)?;
+        self.work.check(1, &engine.config)
+    }
+
+    fn check_wall(&self, engine: &TtsEngine) -> Result<(), EngineError> {
         self.cancellation.checkpoint()?;
         // Match the ordinary engine's rolling budget, including saturating an
         // unrepresentable caller-supplied duration rather than wrapping it.
@@ -924,16 +931,16 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     /// late admission. Checkpoints reach the model's bounded work seams. Every row's
     /// outcome is retained before the first error is returned; errors are local to
     /// their row and remain available through [`Self::stream_engine_error`].
-    pub fn step_quantum_with_checkpoints(
+    pub fn step_quantum_with_checkpoints<'work>(
         &mut self,
-        checkpoint: &dyn Fn(StreamId) -> Result<(), EngineError>,
+        checkpoint: &dyn Fn(StreamId) -> WorkCheckpoint<'work>,
     ) -> Result<QuantumOutcome, EngineError> {
         self.step_quantum_inner(Some(checkpoint))
     }
 
-    fn step_quantum_inner(
+    fn step_quantum_inner<'work>(
         &mut self,
-        checkpoint: Option<&dyn Fn(StreamId) -> Result<(), EngineError>>,
+        checkpoint: Option<&dyn Fn(StreamId) -> WorkCheckpoint<'work>>,
     ) -> Result<QuantumOutcome, EngineError> {
         self.metrics.total_quanta += 1;
         self.first_ready_at = None;
@@ -980,18 +987,14 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
                 .map(|(_, stream)| &mut stream.generator)
                 .collect();
             if let Some(checkpoint) = checkpoint {
-                let checks: Vec<_> = cohort.iter().map(|&id| move || checkpoint(id)).collect();
-                let checkpoints: Vec<&dyn Fn() -> Result<(), EngineError>> = checks
-                    .iter()
-                    .map(|check| check as &dyn Fn() -> Result<(), EngineError>)
-                    .collect();
+                let checkpoints: Vec<_> = cohort.iter().map(|&id| checkpoint(id)).collect();
                 G::next_frames_with_checkpoints(&mut generators, &checkpoints, &mut outputs);
                 // Later peer work may cancel or expire an earlier successful row.
                 // No output crosses the scheduler boundary until all rows return.
                 // Preserve the first error for rows already interrupted or failed.
                 for (&id, output) in cohort.iter().zip(&mut outputs) {
                     if output.is_ok()
-                        && let Err(error) = checkpoint(id)
+                        && let Err(error) = checkpoint(id).check()
                     {
                         *output = Err(error);
                     }
@@ -1098,7 +1101,9 @@ impl TtsEngine {
     ///
     /// A row's rolling deadline starts before its prefill and adds the configured
     /// frame budget only after delivery. Peer prefill, queue and callback wall time
-    /// count toward that deadline. Cohorts dispatch immediately; `queue_delay` and
+    /// count toward that deadline. A separate no-progress interval counts only
+    /// work in which this row participates; unrelated peers never consume it.
+    /// Cohorts dispatch immediately; `queue_delay` and
     /// `quantum_slice` do not add waits to a fully supplied batch. Like the native
     /// scheduler, this API requires working `std::time::Instant` clock support.
     ///
@@ -1223,13 +1228,16 @@ impl TtsEngine {
                 continue;
             }
             let started = Instant::now();
+            let work = ActiveWork::default();
             let checkpoint = || {
                 cancellation.checkpoint()?;
                 if started.elapsed() > self.config.synthesis_stage_budget {
                     return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
                 }
-                Ok(())
+                work.check(1, &self.config)
             };
+            let prefill_scope =
+                WorkCheckpoint::tracked(&checkpoint, &work, &self.config, 1).scope();
             let id = match scheduler.admit_reserved_with_checkpoint(
                 generator,
                 &prepared,
@@ -1243,23 +1251,30 @@ impl TtsEngine {
                     continue;
                 }
             };
+            drop(prefill_scope);
             let progress = BatchProgress {
                 id,
                 cancellation,
                 started,
+                work,
                 delivered_frames: Cell::new(0),
                 frame_limit: admission.plan.predicted_max_frames,
                 prepared_token_count: prepared.token_ids.len(),
                 normalization: prepared.normalization_trace.summary(),
             };
-            let checkpoint = || progress.checkpoint(self);
+            let wall = || progress.check_wall(self);
+            let control = WorkCheckpoint::tracked(&wall, &progress.work, &self.config, 1);
+            let checkpoint = || control.check();
+            let begin_scope = control.scope();
             if let Err(error) = checkpoint()
                 .and_then(|()| consumer.begin(&checkpoint))
                 .and_then(|()| checkpoint())
             {
+                drop(begin_scope);
                 retire_batch_request(&mut scheduler, id);
                 results[index] = Some(Err(error));
             } else {
+                drop(begin_scope);
                 live[index] = Some((progress, consumer));
             }
         }
@@ -1277,13 +1292,28 @@ impl TtsEngine {
             if live.iter().all(Option::is_none) {
                 break;
             }
+            let wall_checks: Vec<_> = live
+                .iter()
+                .flatten()
+                .map(|(progress, _)| move || progress.check_wall(self))
+                .collect();
+            let controls: Vec<_> = live
+                .iter()
+                .flatten()
+                .zip(&wall_checks)
+                .map(|((progress, _), wall)| {
+                    (
+                        progress.id,
+                        WorkCheckpoint::tracked(wall, &progress.work, &self.config, 1),
+                    )
+                })
+                .collect();
             let quantum_error = match scheduler.step_quantum_with_checkpoints(&|id| {
-                live.iter()
-                    .flatten()
-                    .find(|(progress, _)| progress.id == id)
+                controls
+                    .iter()
+                    .find(|(row, _)| *row == id)
                     .expect("scheduled batch row has progress")
-                    .0
-                    .checkpoint(self)
+                    .1
             }) {
                 // Model and checkpoint errors are retained per row. Healthy peers
                 // still advance even when the quantum returns the first failure.
@@ -1292,6 +1322,8 @@ impl TtsEngine {
                     "fresh batch requests have no runnable scheduling work",
                 ))),
             };
+            drop(controls);
+            drop(wall_checks);
             let mut deliveries: Vec<_> = (0..count).map(|_| None).collect();
             for (index, slot) in live.iter_mut().enumerate() {
                 let Some((progress, _)) = slot.as_ref() else {
@@ -1360,7 +1392,7 @@ impl TtsEngine {
                 .iter()
                 .map(|(_, progress, _, _, _)| {
                     let progress = *progress;
-                    move || progress.checkpoint(self)
+                    move || progress.check_wall(self)
                 })
                 .collect();
             let mut rows: Vec<_> = bindings
@@ -1371,7 +1403,12 @@ impl TtsEngine {
                         consumer: &mut **consumer,
                         frames: std::mem::take(frames),
                         flush: reason.is_some(),
-                        checkpoint,
+                        checkpoint: WorkCheckpoint::tracked(
+                            checkpoint,
+                            &progress.work,
+                            &self.config,
+                            1,
+                        ),
                         delivered_frames: &progress.delivered_frames,
                         result: Err(EngineError::Generation(GenerationError::new(
                             "batch consumer did not report a delivery outcome",
@@ -1443,6 +1480,7 @@ mod tests {
         geometry: Option<PromptGeometry>,
         forbid_begin: bool,
         append_token_override: Option<u64>,
+        delay_at_frame: Option<(usize, Duration)>,
     }
 
     impl MockGenerator {
@@ -1460,6 +1498,7 @@ mod tests {
                 geometry: None,
                 forbid_begin: false,
                 append_token_override: None,
+                delay_at_frame: None,
             }
         }
 
@@ -1524,6 +1563,11 @@ mod tests {
 
         fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
             self.next_calls += 1;
+            if let Some((frame, delay)) = self.delay_at_frame
+                && self.current_frame == frame
+            {
+                std::thread::sleep(delay);
+            }
             if self.failure_at_frame == Some(self.current_frame) {
                 return Err(GenerationError::new(format!(
                     "stream {} failed at frame {}",
@@ -1621,7 +1665,7 @@ mod tests {
 
         fn next_frames_with_checkpoints(
             generators: &mut [&mut Self],
-            checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+            checkpoints: &[WorkCheckpoint<'_>],
             outputs: &mut [Result<FrameStep, EngineError>],
         ) {
             assert_eq!(generators.len(), outputs.len());
@@ -1632,7 +1676,10 @@ mod tests {
                 generators.iter_mut().zip(checkpoints).zip(outputs)
             {
                 if generator.report_result {
-                    *output = generator.inner.next_frame_with_checkpoint(*checkpoint);
+                    let _scope = checkpoint.scope();
+                    *output = generator
+                        .inner
+                        .next_frame_with_checkpoint(&|| checkpoint.check());
                 }
             }
         }
@@ -2129,14 +2176,15 @@ mod tests {
             );
             finished_work.push(completed);
         }
+        let ready = || Ok(());
         scheduler
-            .step_quantum_with_checkpoints(&|_| Ok(()))
+            .step_quantum_with_checkpoints(&|_| WorkCheckpoint::untracked(&ready))
             .unwrap();
         // The next cohort is [third, first], rather than map order. Fail the
         // third row at its second internal check, before its fake model advances.
         let checks = Cell::new(0);
         let expired = EngineError::BudgetExceeded(EngineStage::Synthesis);
-        let result = scheduler.step_quantum_with_checkpoints(&|id| {
+        let check = |id| {
             if id == ids[2] {
                 checks.set(checks.get() + 1);
                 if checks.get() == 2 {
@@ -2147,6 +2195,16 @@ mod tests {
                 }
             }
             Ok(())
+        };
+        let row_checks: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                let check = &check;
+                move || check(id)
+            })
+            .collect();
+        let result = scheduler.step_quantum_with_checkpoints(&|id| {
+            WorkCheckpoint::untracked(&row_checks[ids.iter().position(|&row| row == id).unwrap()])
         });
         assert_eq!(result, Err(expired.clone()));
         // A later cancellation must not replace the recorded deadline failure.
@@ -2174,7 +2232,7 @@ mod tests {
         assert_eq!(retired.error(), None);
         assert_eq!(scheduler.stream_engine_error(ids[2]), None);
         scheduler
-            .step_quantum_with_checkpoints(&|_| Ok(()))
+            .step_quantum_with_checkpoints(&|_| WorkCheckpoint::untracked(&ready))
             .unwrap();
         assert_eq!(scheduler.metrics().total_streams_failed, 1);
     }
@@ -2344,14 +2402,15 @@ mod tests {
         }
         fn next_frames_with_checkpoints(
             generators: &mut [&mut Self],
-            checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+            checkpoints: &[WorkCheckpoint<'_>],
             outputs: &mut [Result<FrameStep, EngineError>],
         ) {
             {
                 let mut inner: Vec<_> = generators.iter_mut().map(|row| &mut row.inner).collect();
                 CohortGenerator::next_frames_with_checkpoints(&mut inner, checkpoints, outputs);
             }
-            for row in generators {
+            for (row, checkpoint) in generators.iter_mut().zip(checkpoints) {
+                let _scope = checkpoint.scope();
                 if !row.step_delay.is_zero() {
                     std::thread::sleep(row.step_delay);
                 }
@@ -2840,6 +2899,55 @@ mod tests {
         );
         assert_eq!(drops.get(), (3, true));
         assert_eq!(*calls.borrow(), vec![vec![2, 3], vec![3], vec![3]]);
+    }
+
+    #[test]
+    fn prepared_batch_fast_prefix_cannot_hide_a_generator_or_callback_stall() {
+        for stalled_generator in [false, true] {
+            let engine = TtsEngine::new(crate::EngineConfig {
+                synthesis_stage_budget: Duration::from_secs(30),
+                synthesis_frame_budget: Duration::from_millis(50),
+                admission: AdmissionPolicy {
+                    max_new_tokens: 400,
+                    heuristic_eos_backstop: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+            let calls = CohortCalls::default();
+            let mut slow = MockGenerator::new(1, 300);
+            if stalled_generator {
+                slow.delay_at_frame = Some((256, Duration::from_millis(200)));
+            }
+            let mut delivered = [0; 2];
+            let result = engine
+                .synthesize_prepared_batch_to(
+                    vec![
+                        facade_request(slow, &calls),
+                        facade_request(MockGenerator::new(2, 300), &calls),
+                    ],
+                    facade_config(2, 2),
+                    |index, _| {
+                        delivered[index] += 1;
+                        if !stalled_generator && index == 0 && delivered[0] == 257 {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                result[0],
+                Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+            );
+            assert_eq!(delivered[0], if stalled_generator { 256 } else { 257 });
+            assert_eq!(
+                delivered[1], 300,
+                "a peer's stall is not this row's active work"
+            );
+            assert_eq!(result[1].as_ref().unwrap().generated_frames, 300);
+        }
     }
 
     #[test]

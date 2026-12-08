@@ -21,7 +21,7 @@ use std::{
 use crate::{
     CancellationToken, CodeFrame, CodecDecoder, CodecPacket, EngineConfig, EngineError,
     EngineStage, FrameGenerator, GenerationError, NormalizationTraceSummary, PcmSynthesisResult,
-    PreparedText, SynthesisAdmission, SynthesisResult, TtsEngine, UtteranceStart,
+    PreparedText, SynthesisAdmission, SynthesisResult, TtsEngine, UtteranceStart, WorkCheckpoint,
     admission::{AdmissionPlan, AdmissionRejection, StopReason},
     audio::SAMPLES_PER_FRAME,
     batching::{
@@ -29,6 +29,7 @@ use crate::{
         ContinuousBatchScheduler, StreamId, StreamStatus,
     },
     pcm::PacketLayout,
+    work::ActiveWork,
 };
 
 /// One owned request admitted to a live PCM session.
@@ -61,6 +62,8 @@ pub struct LivePcmCompletion {
 /// Drive this value from one owner. Cancellation is observed when it is driven or
 /// at a decoder checkpoint. Active wall time between calls counts toward the
 /// rolling synthesis budget; waiting for continuation text is excluded. The text
+/// no-progress interval counts only this row's model, codec and callback work;
+/// unrelated peer operations do not consume it. The text
 /// stall timeout closes the text stream on the next step and lets the model reach
 /// EOS. Initial, final and text-stall partial packets are delivered without padding.
 ///
@@ -152,6 +155,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             progress: LiveProgress {
                 cancellation: request.cancellation,
                 started: Instant::now(),
+                work: ActiveWork::default(),
                 stalled_total: Duration::ZERO,
                 waiting_since: None,
                 stall_started: None,
@@ -168,7 +172,10 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             pending_credit: 0,
             flush: false,
         };
-        let checkpoint = || row.progress.checkpoint(&self.engine.config);
+        let wall = || row.progress.check_wall(&self.engine.config);
+        let work = WorkCheckpoint::tracked(&wall, &row.progress.work, &self.engine.config, 1);
+        let checkpoint = || work.check();
+        let scope = work.scope();
         let id = self.scheduler.admit_with_policy(
             request.generator,
             &request.prepared,
@@ -179,6 +186,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         let initialized = checkpoint()
             .and_then(|()| row.packet.begin(&checkpoint))
             .and_then(|()| checkpoint());
+        drop(scope);
         if let Err(error) = initialized {
             row.packet.end();
             self.scheduler.cancel(id);
@@ -231,7 +239,10 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         let mut accepted = None;
         let config = &self.engine.config;
         let progress = &rows.get(&id).expect("live row remains admitted").progress;
-        let checkpoint = || progress.checkpoint(config);
+        let wall = || progress.check_wall(config);
+        let work = WorkCheckpoint::tracked(&wall, &progress.work, config, 1);
+        let checkpoint = || work.check();
+        let scope = work.scope();
         let result =
             self.scheduler
                 .append_text_checked(id, prepared, &checkpoint, |plan, added| {
@@ -245,6 +256,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                     accepted = Some((plan, added));
                     Ok(())
                 });
+        drop(scope);
         let row = self.rows.get_mut(&id).expect("live row remains admitted");
         if let Some((plan, added)) = accepted {
             // A failing model append may already have allocated state. Keep its
@@ -301,7 +313,11 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             return Err(live_error("the text stream is already finished"));
         }
         row.progress.pause_wait();
+        let wall = || row.progress.check_wall(&self.engine.config);
+        let work = WorkCheckpoint::tracked(&wall, &row.progress.work, &self.engine.config, 1);
+        let scope = work.scope();
         let result = self.scheduler.finish_text(id);
+        drop(scope);
         if result.is_ok() {
             row.text_finished = true;
             row.progress.stop_stall();
@@ -474,14 +490,32 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         }
         // The scheduler records model and checkpoint failures per row before
         // returning. A failed or cancelled request cannot terminate healthy peers.
-        let rows = &self.rows;
         let config = &self.engine.config;
+        let wall_checks: Vec<_> = self
+            .rows
+            .values()
+            .map(|row| move || row.progress.check_wall(config))
+            .collect();
+        let controls: Vec<_> = self
+            .rows
+            .iter()
+            .zip(&wall_checks)
+            .map(|((&id, row), wall)| {
+                (
+                    id,
+                    WorkCheckpoint::tracked(wall, &row.progress.work, config, 1),
+                )
+            })
+            .collect();
         let _ = self.scheduler.step_quantum_with_checkpoints(&|id| {
-            rows.get(&id)
-                .ok_or_else(unknown_stream)?
-                .progress
-                .checkpoint(config)
+            controls
+                .iter()
+                .find(|(row, _)| *row == id)
+                .expect("scheduled row has a progress clock")
+                .1
         });
+        drop(controls);
+        drop(wall_checks);
         for (&id, row) in &mut self.rows {
             row.pending_credit = 0;
             row.flush = false;
@@ -492,10 +526,16 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                 row.progress.checkpoint(&self.engine.config)?;
                 let frames = self.scheduler.take_frames(id).ok_or_else(unknown_stream)?;
                 for frame in frames {
+                    let wall = || row.progress.check_wall(&self.engine.config);
+                    let work =
+                        WorkCheckpoint::tracked(&wall, &row.progress.work, &self.engine.config, 1);
+                    let _scope = work.scope();
                     row.packet.buffer(frame)?;
+                    work.check()?;
                     if row.packet.buffered_frames == row.packet.packet_frames {
                         row.pending_credit += 1;
                     } else {
+                        work.record_progress()?;
                         row.progress
                             .frame_credits
                             .set(row.progress.frame_credits.get() + 1);
@@ -544,12 +584,12 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             .map(|(_, progress, _, _, _)| {
                 let progress = *progress;
                 let config = &self.engine.config;
-                move || progress.checkpoint(config)
+                move || progress.check_wall(config)
             })
             .collect();
         let mut indices = Vec::new();
         let mut packets = Vec::new();
-        for (index, ((_, _, packet, flush, _), checkpoint)) in
+        for (index, ((_, progress, packet, flush, _), checkpoint)) in
             bindings.iter_mut().zip(&checkpoints).enumerate()
         {
             let packet = &mut **packet;
@@ -565,7 +605,12 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                 codes: &packet.codes,
                 frames: packet.buffered_frames,
                 output: &mut packet.pcm,
-                checkpoint,
+                checkpoint: WorkCheckpoint::tracked(
+                    checkpoint,
+                    &progress.work,
+                    &self.engine.config,
+                    packet.buffered_frames,
+                ),
             });
         }
         let mut decoded = vec![
@@ -590,11 +635,18 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             .map(
                 |(((id, progress, packet, _, credits), checkpoint), decoded)| {
                     let result = (|| {
-                        checkpoint()?;
+                        let work = WorkCheckpoint::tracked(
+                            checkpoint,
+                            &progress.work,
+                            &self.engine.config,
+                            packet.buffered_frames,
+                        );
+                        work.check()?;
                         if let Some(decoded) = decoded {
                             decoded?;
+                            let _scope = work.scope();
                             packet.validate_pcm()?;
-                            checkpoint()?;
+                            work.check()?;
                             let delivered = consume_pcm(*id, &packet.pcm, packet.buffered_frames)
                                 .map_err(EngineError::Generation);
                             if delivered.is_ok() {
@@ -607,7 +659,8 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                             }
                             // Check failed callbacks too: cancellation or expiry
                             // wins over a racing sink error, before any time credit.
-                            checkpoint().and(delivered)?;
+                            work.check().and(delivered)?;
+                            work.record_progress()?;
                             progress
                                 .frame_credits
                                 .set(progress.frame_credits.get() + *credits);
@@ -737,6 +790,7 @@ fn unknown_stream() -> EngineError {
 struct LiveProgress {
     cancellation: CancellationToken,
     started: Instant,
+    work: ActiveWork,
     stalled_total: Duration,
     waiting_since: Option<Instant>,
     stall_started: Option<Instant>,
@@ -748,6 +802,11 @@ struct LiveProgress {
 
 impl LiveProgress {
     fn checkpoint(&self, config: &EngineConfig) -> Result<(), EngineError> {
+        self.check_wall(config)?;
+        self.work.check(1, config)
+    }
+
+    fn check_wall(&self, config: &EngineConfig) -> Result<(), EngineError> {
         self.cancellation.checkpoint()?;
         let earned = config
             .synthesis_frame_budget
@@ -921,9 +980,16 @@ mod tests {
         cancel_during_append: Option<CancellationToken>,
         finish_tail: usize,
         audit_engine: Option<Arc<TtsEngine>>,
+        delay_at: Option<(usize, Duration)>,
+        append_prepare_delay: Duration,
     }
 
     impl FrameGenerator for Generator {
+        fn appended_text_tokens(&self, prepared: &PreparedText) -> Result<u64, GenerationError> {
+            std::thread::sleep(self.append_prepare_delay);
+            Ok(prepared.token_ids.len() as u64)
+        }
+
         fn begin_utterance(
             &mut self,
             prepared: &PreparedText,
@@ -965,6 +1031,11 @@ mod tests {
         }
 
         fn next_frame(&mut self) -> Result<FrameStep, GenerationError> {
+            if let Some((frame, delay)) = self.delay_at
+                && self.next == frame
+            {
+                std::thread::sleep(delay);
+            }
             if self.fail_at == Some(self.next) {
                 return Err(GenerationError::new("generator failed"));
             }
@@ -998,7 +1069,7 @@ mod tests {
 
         fn next_frames_with_checkpoints(
             generators: &mut [&mut Self],
-            checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+            checkpoints: &[WorkCheckpoint<'_>],
             outputs: &mut [Result<FrameStep, EngineError>],
         ) {
             if let Some(first) = generators.first() {
@@ -1012,7 +1083,8 @@ mod tests {
             for ((generator, checkpoint), output) in
                 generators.iter_mut().zip(checkpoints).zip(outputs)
             {
-                *output = generator.next_frame_with_checkpoint(*checkpoint);
+                let _scope = checkpoint.scope();
+                *output = generator.next_frame_with_checkpoint(&|| checkpoint.check());
             }
         }
     }
@@ -1037,6 +1109,7 @@ mod tests {
         omit_output: bool,
         non_finite: bool,
         audit_engine: Option<Arc<TtsEngine>>,
+        delay: Duration,
     }
 
     impl CodecDecoder for Decoder {
@@ -1072,6 +1145,7 @@ mod tests {
         ) -> Result<(), EngineError> {
             checkpoint()?;
             assert_eq!(codes.len(), frames);
+            std::thread::sleep(self.delay);
             output.clear();
             for &code in codes {
                 output.extend(std::iter::repeat_n(code as f32, SAMPLES_PER_FRAME));
@@ -1097,11 +1171,12 @@ mod tests {
             }
             for (packet, output) in packets.iter_mut().zip(outputs) {
                 if !packet.decoder.omit_output {
+                    let _scope = packet.checkpoint.scope();
                     *output = packet.decoder.decode_packet(
                         packet.codes,
                         packet.frames,
                         packet.output,
-                        packet.checkpoint,
+                        &|| packet.checkpoint.check(),
                     );
                 }
             }
@@ -1150,6 +1225,8 @@ mod tests {
                 cancel_during_append: None,
                 finish_tail: 0,
                 audit_engine: None,
+                delay_at: None,
+                append_prepare_delay: Duration::ZERO,
             },
             decoder: Decoder {
                 trace: Arc::clone(trace),
@@ -1159,6 +1236,7 @@ mod tests {
                 omit_output: false,
                 non_finite: false,
                 audit_engine: None,
+                delay: Duration::ZERO,
             },
             cancellation: CancellationToken::new(),
             packet_frames,
@@ -1188,6 +1266,145 @@ mod tests {
             },
             max_admitted_streams: 8,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn live_text_wait_is_excluded_but_append_preparation_is_active_work() {
+        for slow_preparation in [false, true] {
+            let mut config = config();
+            config.synthesis_frame_budget = Duration::from_millis(50);
+            let engine = TtsEngine::new(config).unwrap();
+            let trace = Arc::new(Trace::default());
+            let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+            let mut row = request(0, 1, 1, UtteranceStart::Continuation, &trace);
+            if slow_preparation {
+                row.generator.append_prepare_delay = Duration::from_millis(200);
+            }
+            let id = session.admit(row).unwrap();
+            assert!(session.step(|_, _, _| Ok(())).unwrap().is_empty());
+            assert!(session.step(|_, _, _| Ok(())).unwrap().is_empty());
+            assert_eq!(session.stream_status(id), Some(StreamStatus::AwaitingText));
+            std::thread::sleep(Duration::from_millis(150));
+            let appended = session.append_text(id, &prepared(1));
+            if slow_preparation {
+                assert_eq!(
+                    appended,
+                    Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+                );
+                let done = session
+                    .step(|_, _, _| panic!("expired append must not emit audio"))
+                    .unwrap();
+                assert_eq!(done.len(), 1);
+                assert_eq!(
+                    done[0].result,
+                    Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+                );
+                assert_eq!(done[0].packet_count, 1);
+            } else {
+                appended.unwrap();
+                session.finish_text(id).unwrap();
+                assert!(session.step(|_, _, _| Ok(())).unwrap().is_empty());
+                let done = session.step(|_, _, _| Ok(())).unwrap();
+                assert_eq!(
+                    done[0].result.as_ref().unwrap().synthesis.generated_frames,
+                    2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_fast_prefix_cannot_hide_a_late_generator_stall() {
+        let mut config = config();
+        config.synthesis_frame_budget = Duration::from_millis(50);
+        config.admission.max_new_tokens = 400;
+        let engine = TtsEngine::new(config).unwrap();
+        let trace = Arc::new(Trace::default());
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let mut stalled = request(0, 300, 1, UtteranceStart::Fresh, &trace);
+        stalled.generator.delay_at = Some((256, Duration::from_millis(200)));
+        let stalled = session.admit(stalled).unwrap();
+        let healthy = session
+            .admit(request(1000, 300, 1, UtteranceStart::Fresh, &trace))
+            .unwrap();
+        let mut done = Vec::new();
+        for _ in 0..302 {
+            done.extend(session.step(|_, _, _| Ok(())).unwrap());
+        }
+        let stopped = done.iter().find(|row| row.stream_id == stalled).unwrap();
+        assert_eq!(
+            stopped.result,
+            Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+        );
+        assert_eq!(stopped.packet_count, 256);
+        assert_eq!(
+            done.iter()
+                .find(|row| row.stream_id == healthy)
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .synthesis
+                .generated_frames,
+            300
+        );
+    }
+
+    #[test]
+    fn live_ragged_codec_and_callback_work_excludes_peers_and_checks_final_partial() {
+        for delayed_codec in [false, true] {
+            for late_partial in [false, true] {
+                let mut config = config();
+                config.synthesis_frame_budget = Duration::from_millis(20);
+                config.admission.max_new_tokens = 64;
+                let engine = TtsEngine::new(config).unwrap();
+                let trace = Arc::new(Trace::default());
+                let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+                let delay = Duration::from_millis(if late_partial { 200 } else { 80 });
+                let mut large = request(0, 23, 16, UtteranceStart::Fresh, &trace);
+                if delayed_codec {
+                    large.decoder.delay = delay;
+                }
+                let large = session.admit(large).unwrap();
+                let peer = session
+                    .admit(request(1000, 23, 1, UtteranceStart::Fresh, &trace))
+                    .unwrap();
+                let mut done = Vec::new();
+                let mut shapes = Vec::new();
+                for _ in 0..25 {
+                    done.extend(
+                        session
+                            .step(|id, _, frames| {
+                                if id == large {
+                                    shapes.push(frames);
+                                    if !delayed_codec {
+                                        std::thread::sleep(delay);
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .unwrap(),
+                    );
+                }
+                let peer = done.iter().find(|row| row.stream_id == peer).unwrap();
+                assert_eq!(peer.result.as_ref().unwrap().synthesis.generated_frames, 23);
+                let large = done.iter().find(|row| row.stream_id == large).unwrap();
+                if late_partial {
+                    assert_eq!(
+                        large.result,
+                        Err(EngineError::BudgetExceeded(EngineStage::Synthesis))
+                    );
+                    assert_eq!(large.packet_count, if delayed_codec { 1 } else { 2 });
+                    assert_eq!(shapes, if delayed_codec { vec![16] } else { vec![16, 7] });
+                } else {
+                    assert_eq!(
+                        large.result.as_ref().unwrap().synthesis.generated_frames,
+                        23
+                    );
+                    assert_eq!(shapes, [16, 7]);
+                }
+            }
         }
     }
 

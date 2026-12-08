@@ -2638,6 +2638,9 @@ pub struct CodecBatchPacket<'a, E> {
     pub output: &'a mut Vec<f32>,
     /// Preserves the caller's cancellation or resource-budget error unchanged.
     pub checkpoint: &'a dyn Fn() -> Result<(), E>,
+    /// Engine-owned activity clock, when this packet participates in a finite or
+    /// live batch. The typed checkpoint above preserves generic codec errors.
+    pub work: Option<ftts_core::WorkCheckpoint<'a>>,
 }
 
 /// Capacity of either retained activation buffer, including every waveform expansion. Operator
@@ -2703,7 +2706,13 @@ fn run_codec_batch_stage<E>(
         let Some(buffers) = work.as_mut() else {
             continue;
         };
-        let result = (packet.checkpoint)().and_then(|()| run(packet, buffers));
+        // Codec batching visits one packet at a time within each stage. Charging
+        // the whole cohort would expire a short packet behind a valid long peer.
+        let _scope = packet.work.as_ref().map(ftts_core::WorkCheckpoint::scope);
+        let result = (packet.checkpoint)().and_then(|()| {
+            let result = run(packet, buffers);
+            (packet.checkpoint)().and(result)
+        });
         if let Err(error) = result {
             packet.output.clear();
             packet.state.clear();
@@ -2731,6 +2740,7 @@ pub(crate) fn push_codec_batch_checked<E: From<CodecError>>(
     // workspace and follows the existing checked path directly.
     if packets.len() <= 1 || taps_active() {
         for (packet, outcome) in packets.iter_mut().zip(outcomes) {
+            let _scope = packet.work.as_ref().map(ftts_core::WorkCheckpoint::scope);
             packet.output.clear();
             *outcome = if packet.state.config != config
                 || config.groups == 0
@@ -2759,6 +2769,7 @@ pub(crate) fn push_codec_batch_checked<E: From<CodecError>>(
 
     let mut work = Vec::with_capacity(packets.len());
     for (packet, outcome) in packets.iter_mut().zip(outcomes.iter_mut()) {
+        let _scope = packet.work.as_ref().map(ftts_core::WorkCheckpoint::scope);
         packet.output.clear();
         let capacity = codec_batch_buffer_elements(config, weights, packet.frames);
         let result = (packet.checkpoint)().and_then(|()| {
@@ -4405,6 +4416,7 @@ mod tests {
                             frames: sizes[row],
                             output,
                             checkpoint,
+                            work: None,
                         },
                     )
                     .collect();
@@ -4417,9 +4429,11 @@ mod tests {
                 assert!(outcomes.iter().all(Result::is_ok));
                 drop(packets);
                 if round == 0 {
+                    // Validation visits each row once. Each stage then checks
+                    // before and after its row's work, before advancing peers.
                     assert_eq!(
-                        &visits.borrow()[..6],
-                        &[0, 1, 2, 0, 1, 2],
+                        &visits.borrow()[..9],
+                        &[0, 1, 2, 0, 0, 1, 1, 2, 2],
                         "ready rows must share stage execution rather than finish one utterance first"
                     );
                 }
@@ -4495,6 +4509,7 @@ mod tests {
                     frames: 2,
                     output: &mut healthy_pcm,
                     checkpoint: &good,
+                    work: None,
                 },
                 CodecBatchPacket {
                     state: invalid,
@@ -4502,6 +4517,7 @@ mod tests {
                     frames: 1,
                     output: &mut invalid_pcm,
                     checkpoint: &good,
+                    work: None,
                 },
                 CodecBatchPacket {
                     state: cancelled,
@@ -4509,6 +4525,7 @@ mod tests {
                     frames: 2,
                     output: &mut cancelled_pcm,
                     checkpoint: &cancel,
+                    work: None,
                 },
             ];
             let mut outcomes = [Ok(()), Ok(()), Ok(())];

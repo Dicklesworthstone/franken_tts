@@ -105,6 +105,10 @@ pub trait CodecDecoder {
     /// consumer afterward. Additional cohort scratch must be included in
     /// [`Self::batch_packet_scratch_bytes`]. Use the existing shared parallel owner;
     /// do not create a worker pool per row.
+    /// Hold the checkpoint's work scope only while that packet participates in
+    /// an operation. Serial stage interleaving requires separate per-packet scopes;
+    /// a shared operation holds every participant's scope. Preserve the checkpoint's
+    /// actual packet-size allowance and check late work before reporting success.
     ///
     /// The default is serial. `Self: Sized` preserves existing trait-object
     /// callers; [`TtsEngine::synthesize_prepared_codec_batch_to`] retains the
@@ -120,14 +124,15 @@ pub trait CodecDecoder {
     {
         assert_eq!(packets.len(), outputs.len());
         for (packet, output) in packets.iter_mut().zip(outputs) {
-            *output = (packet.checkpoint)().and_then(|()| {
+            let _scope = packet.checkpoint.scope();
+            *output = packet.checkpoint.check().and_then(|()| {
                 let decoded = packet.decoder.decode_packet(
                     packet.codes,
                     packet.frames,
                     packet.output,
-                    packet.checkpoint,
+                    &|| packet.checkpoint.check(),
                 );
-                (packet.checkpoint)().and(decoded)
+                packet.checkpoint.check().and(decoded)
             });
         }
     }
@@ -152,7 +157,7 @@ pub struct CodecPacket<'a, D: CodecDecoder> {
     /// Replace this row's PCM buffer; it is empty when the engine dispatches it.
     pub output: &'a mut Vec<f32>,
     /// Preserve this row's exact cancellation or budget error.
-    pub checkpoint: &'a dyn Fn() -> Result<(), EngineError>,
+    pub checkpoint: crate::WorkCheckpoint<'a>,
 }
 
 /// Successful PCM delivery, with the engine's original termination evidence.
@@ -453,18 +458,29 @@ pub(super) trait FrameConsumer {
     {
         for row in rows {
             row.result = (|| {
-                (row.checkpoint)()?;
+                row.checkpoint.check()?;
                 for frame in std::mem::take(&mut row.frames) {
-                    (row.checkpoint)()?;
-                    let delivery = row.consumer.consume(frame, row.checkpoint);
+                    let work = row
+                        .checkpoint
+                        .with_frames(row.consumer.consume_work_frames());
+                    let _scope = work.scope();
+                    work.check()?;
+                    let delivery = row.consumer.consume(frame, &|| work.check());
                     // Late delivery must not extend its own rolling deadline.
-                    (row.checkpoint)()?;
+                    work.check()?;
                     delivery?;
+                    work.record_progress()?;
                     row.delivered_frames.set(row.delivered_frames.get() + 1);
                 }
                 if row.flush {
-                    let flushed = row.consumer.flush(row.checkpoint);
-                    (row.checkpoint)().and(flushed)?;
+                    let pending = row.consumer.pending_frames();
+                    let work = row.checkpoint.with_frames(pending);
+                    let _scope = work.scope();
+                    let flushed = row.consumer.flush(&|| work.check());
+                    work.check().and(flushed)?;
+                    if pending > 0 {
+                        work.record_progress()?;
+                    }
                 }
                 Ok(())
             })();
@@ -480,7 +496,7 @@ pub(super) struct ConsumerBatchRow<'a, C> {
     pub(super) consumer: &'a mut C,
     pub(super) frames: Vec<CodeFrame>,
     pub(super) flush: bool,
-    pub(super) checkpoint: &'a dyn Fn() -> Result<(), EngineError>,
+    pub(super) checkpoint: crate::WorkCheckpoint<'a>,
     pub(super) delivered_frames: &'a std::cell::Cell<u64>,
     pub(super) result: Result<(), EngineError>,
 }
@@ -828,6 +844,10 @@ impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder> Fr
         self.0.buffer_bytes
     }
 
+    fn pending_frames(&self) -> usize {
+        self.0.buffered_frames
+    }
+
     fn begin(
         &mut self,
         checkpoint: &dyn Fn() -> Result<(), EngineError>,
@@ -854,17 +874,19 @@ impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder> Fr
         let mut pending = vec![(0_u64, None); rows.len()];
         for (index, row) in rows.iter_mut().enumerate() {
             row.result = (|| {
-                (row.checkpoint)()?;
+                row.checkpoint.check()?;
                 for frame in std::mem::take(&mut row.frames) {
-                    (row.checkpoint)()?;
+                    let _scope = row.checkpoint.scope();
+                    row.checkpoint.check()?;
                     let buffered = row.consumer.0.buffer_frame(frame);
-                    (row.checkpoint)()?;
+                    row.checkpoint.check()?;
                     buffered?;
                     if row.consumer.0.buffered_frames == row.consumer.0.packet_frames {
                         // The frame that fills the packet earns no time until
                         // decoding, callback, and the original checkpoint pass.
                         pending[index].0 += 1;
                     } else {
+                        row.checkpoint.record_progress()?;
                         row.delivered_frames.set(row.delivered_frames.get() + 1);
                     }
                 }
@@ -882,7 +904,8 @@ impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder> Fr
             {
                 continue;
             }
-            if let Err(error) = (row.checkpoint)() {
+            let checkpoint = row.checkpoint.with_frames(consumer.buffered_frames);
+            if let Err(error) = checkpoint.check() {
                 row.result = Err(error);
                 continue;
             }
@@ -893,7 +916,7 @@ impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder> Fr
                 codes: &consumer.codes,
                 frames: consumer.buffered_frames,
                 output: &mut consumer.pcm,
-                checkpoint: row.checkpoint,
+                checkpoint,
             });
         }
         let mut decoded: Vec<_> = packets
@@ -919,12 +942,15 @@ impl<F: FnMut(&[f32], usize) -> Result<(), GenerationError>, D: CodecDecoder> Fr
             row.result = (|| {
                 // Peer codec work and earlier callbacks count toward every live
                 // row's deadline, including an empty EOS or a buffered partial.
-                (row.checkpoint)()?;
+                let work = row.checkpoint.with_frames(row.consumer.0.buffered_frames);
+                work.check()?;
                 if let Some(decoded) = decoded {
                     decoded?;
-                    let delivered = row.consumer.0.deliver(row.checkpoint);
-                    (row.checkpoint)()?;
+                    let _scope = work.scope();
+                    let delivered = row.consumer.0.deliver(&|| work.check());
+                    work.check()?;
                     delivered?;
+                    work.record_progress()?;
                     row.delivered_frames
                         .set(row.delivered_frames.get() + credits);
                 }
@@ -1276,12 +1302,13 @@ mod tests {
             for (packet, output) in packets.iter_mut().zip(outputs) {
                 assert!(!packet.decoder.panic_batch, "codec cohort panicked");
                 if !packet.decoder.omit_outcome {
-                    *output = (packet.checkpoint)().and_then(|()| {
+                    let _scope = packet.checkpoint.scope();
+                    *output = packet.checkpoint.check().and_then(|()| {
                         packet.decoder.inner.decode_packet(
                             packet.codes,
                             packet.frames,
                             packet.output,
-                            packet.checkpoint,
+                            &|| packet.checkpoint.check(),
                         )
                     });
                 }
@@ -1691,7 +1718,7 @@ mod tests {
             consumer: &mut consumer,
             frames: vec![CodeFrame { codes: vec![1, 1] }],
             flush: false,
-            checkpoint: &checkpoint,
+            checkpoint: crate::WorkCheckpoint::untracked(&checkpoint),
             delivered_frames: &credits,
             result: Ok(()),
         }];

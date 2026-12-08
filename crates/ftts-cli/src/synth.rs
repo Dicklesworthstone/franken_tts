@@ -2606,7 +2606,7 @@ impl FrameGenerator for VoiceBatchGenerator<'_, '_> {
 
     fn next_frames_with_checkpoints(
         generators: &mut [&mut Self],
-        checkpoints: &[&dyn Fn() -> Result<(), ftts_core::EngineError>],
+        checkpoints: &[ftts_core::WorkCheckpoint<'_>],
         outputs: &mut [Result<ftts_core::FrameStep, ftts_core::EngineError>],
     ) {
         let mut rows: Vec<_> = generators.iter_mut().map(|g| &mut g.inner).collect();

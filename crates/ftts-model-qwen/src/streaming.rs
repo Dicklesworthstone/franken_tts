@@ -223,8 +223,9 @@ impl CodecDecoder for QwenStreamingDecoder<'_> {
         // Reject malformed or unbegun rows before any shared codec stage can
         // mutate their state. Conversion scratch was included in admission.
         for (packet, output) in packets.iter_mut().zip(outputs.iter_mut()) {
+            let _scope = packet.checkpoint.scope();
             packet.output.clear();
-            *output = (packet.checkpoint)().and_then(|()| {
+            *output = packet.checkpoint.check().and_then(|()| {
                 validate_codes(
                     packet.codes,
                     packet.frames,
@@ -242,6 +243,13 @@ impl CodecDecoder for QwenStreamingDecoder<'_> {
             }
         }
 
+        let checks: Vec<_> = packets
+            .iter()
+            .map(|packet| {
+                let checkpoint = packet.checkpoint;
+                move || checkpoint.check()
+            })
+            .collect();
         let mut dispatched = vec![false; packets.len()];
         for first in 0..packets.len() {
             if dispatched[first] || outputs[first].is_err() {
@@ -268,7 +276,8 @@ impl CodecDecoder for QwenStreamingDecoder<'_> {
                     codes: &packet.decoder.codes,
                     frames: packet.frames,
                     output: &mut *packet.output,
-                    checkpoint: packet.checkpoint,
+                    checkpoint: &checks[index],
+                    work: Some(packet.checkpoint),
                 });
             }
             let mut outcomes: Vec<_> = cohort
@@ -279,7 +288,7 @@ impl CodecDecoder for QwenStreamingDecoder<'_> {
             drop(cohort);
             for (index, outcome) in indices.into_iter().zip(outcomes) {
                 let packet = &mut packets[index];
-                outputs[index] = (packet.checkpoint)().and(outcome);
+                outputs[index] = packet.checkpoint.check().and(outcome);
                 if outputs[index].is_err() {
                     packet.output.clear();
                     packet.decoder.end_utterance();

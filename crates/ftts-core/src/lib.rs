@@ -21,6 +21,7 @@ pub mod ragged;
 pub mod server_admission;
 pub mod telephony;
 pub mod transcript;
+mod work;
 
 pub use batching::PreparedBatchRequest;
 pub use language::SynthesisLanguage;
@@ -29,6 +30,7 @@ pub use pcm::{
     CodecDecoder, CodecPacket, PcmSynthesisResult, PreparedCodecBatchRequest,
     PreparedPcmBatchRequest,
 };
+pub use work::{WorkCheckpoint, WorkScope};
 
 use std::{
     cell::Cell,
@@ -941,6 +943,10 @@ pub trait FrameGenerator {
     ///
     /// The default uses each generator's interruptible singleton method. Backends
     /// may override this hook to retain shared matrix execution across healthy rows.
+    /// Hold each checkpoint's work scope only during operations that include its
+    /// row: one scope for serial work, one per participant for shared operations.
+    /// Unrelated peer work must not consume a row's no-progress interval. Scopes
+    /// nest without double-counting; they never grant progress or frame credits.
     /// [`Self::next_frames`] remains available to callers that own their work limits
     /// outside the model; the engine's finite and live facades use this method.
     ///
@@ -948,7 +954,7 @@ pub trait FrameGenerator {
     /// The default implementation panics if the slices have different lengths.
     fn next_frames_with_checkpoints(
         generators: &mut [&mut Self],
-        checkpoints: &[&dyn Fn() -> Result<(), EngineError>],
+        checkpoints: &[WorkCheckpoint<'_>],
         outputs: &mut [Result<FrameStep, EngineError>],
     ) where
         Self: Sized,
@@ -957,7 +963,8 @@ pub trait FrameGenerator {
         assert_eq!(generators.len(), outputs.len());
         for ((generator, checkpoint), output) in generators.iter_mut().zip(checkpoints).zip(outputs)
         {
-            *output = generator.next_frame_with_checkpoint(*checkpoint);
+            let _scope = checkpoint.scope();
+            *output = generator.next_frame_with_checkpoint(&|| checkpoint.check());
         }
     }
 }
