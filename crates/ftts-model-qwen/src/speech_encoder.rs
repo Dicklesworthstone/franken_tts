@@ -126,19 +126,33 @@ impl EncoderConv {
     /// Output frame count for `frames` input frames, mirroring `_get_extra_padding_for_conv1d`:
     /// `n = ceil((L − k + padding_total) / s + 1) − 1`, output = `n + 1 = div_ceil(L − k + pt, s) + 1`.
     fn output_frames(&self, frames: usize) -> usize {
-        let padding_total = self.kernel - self.stride;
-        // Enrollment audio is always at least one frame; the stem (k=7) needs L >= 1 after the
-        // guard in `encode_24khz_pcm`, and every later stage only shrinks by its stride.
-        let numerator = frames + padding_total - self.kernel;
-        numerator.div_ceil(self.stride) + 1
+        frames.div_ceil(self.stride)
     }
 
-    /// The reference forward: left-pad `padding_total`, right-pad the ceil-to-frame extra, then
-    /// one im2col GEMM with the bias seeded under `beta = 1` (the codec's proven-exact form).
-    fn forward(&self, input: &[f32], frames: usize) -> Vec<f32> {
+    /// Continue from the previous packet's last `kernel - stride` inputs. Non-final packets
+    /// must end on a stride boundary, so only the final packet can require right padding.
+    fn forward(&self, input: &[f32], frames: usize, history: &mut Vec<f32>) -> Vec<f32> {
         assert_eq!(input.len(), frames * self.in_channels, "conv input shape");
         let padding_total = self.kernel - self.stride;
         let out_frames = self.output_frames(frames);
+        let reduction = self.in_channels * self.kernel;
+        let project = |columns: &[f32]| {
+            let mut output = vec![0.0f32; out_frames * self.out_channels];
+            f32ref::linear_with_accumulation(
+                columns,
+                &self.weight,
+                self.bias.as_deref(),
+                out_frames,
+                reduction,
+                self.out_channels,
+                f32ref::F32LinearAccumulation::AccelerateBiasSeededRowInvariant,
+                &mut output,
+            );
+            output
+        };
+        if self.kernel == 1 {
+            return project(input);
+        }
         // ideal_length − length, always in [0, stride): how far the input misses a whole frame.
         let extra = ((out_frames - 1) * self.stride + self.kernel - padding_total) - frames;
         let padded_frames = padding_total + frames + extra;
@@ -146,25 +160,27 @@ impl EncoderConv {
         let mut padded = vec![0.0f32; padded_frames * self.in_channels];
         padded[padding_total * self.in_channels..(padding_total + frames) * self.in_channels]
             .copy_from_slice(input);
-        if self.pad_mode == PadMode::Replicate {
-            // torch `replicate` pad repeats the edge frame; `constant` leaves the zeros above.
-            let (first, rest) = padded.split_at_mut(padding_total * self.in_channels);
-            for row in first.chunks_mut(self.in_channels) {
-                row.copy_from_slice(&rest[..self.in_channels]);
-            }
-            if extra > 0 {
-                let last_source = (padding_total + frames - 1) * self.in_channels
-                    ..(padding_total + frames) * self.in_channels;
-                let last = padded[last_source].to_vec();
-                for row in padded[(padding_total + frames) * self.in_channels..]
-                    .chunks_mut(self.in_channels)
-                {
-                    row.copy_from_slice(&last);
-                }
+        let left = &mut padded[..padding_total * self.in_channels];
+        if !history.is_empty() {
+            left.copy_from_slice(history);
+        } else if self.pad_mode == PadMode::Replicate {
+            for row in left.chunks_exact_mut(self.in_channels) {
+                row.copy_from_slice(&input[..self.in_channels]);
             }
         }
+        if self.pad_mode == PadMode::Replicate && extra > 0 {
+            let last = &input[input.len() - self.in_channels..];
+            for row in padded[(padding_total + frames) * self.in_channels..]
+                .chunks_exact_mut(self.in_channels)
+            {
+                row.copy_from_slice(last);
+            }
+        }
+        history.clear();
+        history.extend_from_slice(
+            &padded[frames * self.in_channels..(padding_total + frames) * self.in_channels],
+        );
 
-        let reduction = self.in_channels * self.kernel;
         let mut columns = vec![0.0f32; out_frames * reduction];
         for frame in 0..out_frames {
             let start = frame * self.stride;
@@ -176,18 +192,8 @@ impl EncoderConv {
                 }
             }
         }
-        let mut output = vec![0.0f32; out_frames * self.out_channels];
-        f32ref::linear_with_accumulation(
-            &columns,
-            &self.weight,
-            self.bias.as_deref(),
-            out_frames,
-            reduction,
-            self.out_channels,
-            f32ref::F32LinearAccumulation::AccelerateBiasSeededRowInvariant,
-            &mut output,
-        );
-        output
+        drop(padded);
+        project(&columns)
     }
 }
 
@@ -199,19 +205,19 @@ struct ResidualUnit {
 }
 
 impl ResidualUnit {
-    fn forward(&self, input: &[f32], frames: usize) -> Vec<f32> {
-        let mut hidden = input.to_vec();
+    fn forward(&self, input: &mut [f32], frames: usize, history: &mut Vec<f32>) {
+        let mut hidden = {
+            let mut activated = input.to_vec();
+            elu_in_place(&mut activated);
+            self.conv_a.forward(&activated, frames, history)
+        };
         elu_in_place(&mut hidden);
-        let hidden = self.conv_a.forward(&hidden, frames);
-        let mut hidden_frames_checked = hidden;
-        elu_in_place(&mut hidden_frames_checked);
-        let branch = self.conv_b.forward(&hidden_frames_checked, frames);
+        // The pointwise projection has no history.
+        let branch = self.conv_b.forward(&hidden, frames, &mut Vec::new());
         debug_assert_eq!(branch.len(), input.len(), "residual unit preserves shape");
-        branch
-            .iter()
-            .zip(input.iter())
-            .map(|(b, r)| r + b)
-            .collect()
+        for (residual, value) in input.iter_mut().zip(branch) {
+            *residual += value;
+        }
     }
 }
 
@@ -312,11 +318,57 @@ impl RvqBranch {
     }
 }
 
-/// The complete encoder: SEANet stack, transformer, model-level downsample, split RVQ.
-pub struct SpeechEncoder {
+struct Seanet {
     stem: EncoderConv,
     stages: Vec<(ResidualUnit, EncoderConv)>,
     final_conv: EncoderConv,
+}
+
+impl Seanet {
+    /// Packet boundaries are multiples of the complete strided stack's input hop. Thus every
+    /// intermediate strided convolution ends on a real input row until the last packet. Only
+    /// the low-rate sequence is collected: the transformer needs the whole reference.
+    fn encode<E>(
+        &self,
+        pcm: &[f32],
+        frames_per_packet: usize,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Vec<f32>, E> {
+        let hop: usize = self.stages.iter().map(|(_, down)| down.stride).product();
+        let packet_samples = frames_per_packet.saturating_mul(hop).min(pcm.len());
+        let mut stem_history = Vec::new();
+        let mut stage_histories = vec![(Vec::new(), Vec::new()); self.stages.len()];
+        let mut final_history = Vec::new();
+        let mut encoded = Vec::new();
+        for packet in pcm.chunks(packet_samples) {
+            checkpoint()?;
+            let mut frames = packet.len();
+            let mut hidden = self.stem.forward(packet, frames, &mut stem_history);
+            for ((unit, down), (unit_history, down_history)) in
+                self.stages.iter().zip(&mut stage_histories)
+            {
+                checkpoint()?;
+                unit.forward(&mut hidden, frames, unit_history);
+                elu_in_place(&mut hidden);
+                checkpoint()?;
+                hidden = down.forward(&hidden, frames, down_history);
+                frames = down.output_frames(frames);
+            }
+            checkpoint()?;
+            elu_in_place(&mut hidden);
+            let block = self.final_conv.forward(&hidden, frames, &mut final_history);
+            if packet_samples == pcm.len() {
+                return Ok(block);
+            }
+            encoded.extend(block);
+        }
+        Ok(encoded)
+    }
+}
+
+/// The complete encoder: SEANet stack, transformer, model-level downsample, split RVQ.
+pub struct SpeechEncoder {
+    seanet: Seanet,
     transformer: Vec<TransformerLayer>,
     downsample: EncoderConv,
     semantic: RvqBranch,
@@ -545,9 +597,11 @@ impl SpeechEncoder {
         )?;
 
         Ok(Self {
-            stem,
-            stages,
-            final_conv,
+            seanet: Seanet {
+                stem,
+                stages,
+                final_conv,
+            },
             transformer,
             downsample,
             semantic,
@@ -585,22 +639,17 @@ impl SpeechEncoder {
             return Err(SpeechEncodeError::NonFiniteAudio { index }.into());
         }
 
-        // SEANet stack: stem, then per stage resblock → ELU → strided downsample, then the
-        // closing ELU → final conv. `frames` tracks the time axis through every stride.
-        let mut frames = pcm.len();
-        let mut hidden = self.stem.forward(pcm, frames);
-        for (unit, down) in &self.stages {
-            checkpoint()?;
-            hidden = unit.forward(&hidden, frames);
-            elu_in_place(&mut hidden);
-            checkpoint()?;
-            let next_frames = down.output_frames(frames);
-            hidden = down.forward(&hidden, frames);
-            frames = next_frames;
-        }
-        checkpoint()?;
-        elu_in_place(&mut hidden);
-        hidden = self.final_conv.forward(&hidden, frames);
+        // The first 64-channel residual convolution would otherwise materialize 553 MB of
+        // unfolded input for a 30 s reference. With 16 low-rate frames per packet it needs
+        // at most 16 × 960 × 64 × 3 floats. Preserve the original M on Apple: Accelerate can
+        // choose a different reduction for a different row count.
+        let frames_per_packet = if cfg!(any(target_os = "macos", target_os = "ios")) {
+            usize::MAX
+        } else {
+            16
+        };
+        let mut hidden = self.seanet.encode(pcm, frames_per_packet, checkpoint)?;
+        let frames = hidden.len() / HIDDEN;
 
         for layer in &self.transformer {
             checkpoint()?;
@@ -609,7 +658,7 @@ impl SpeechEncoder {
 
         checkpoint()?;
         let out_frames = self.downsample.output_frames(frames);
-        let embeddings = self.downsample.forward(&hidden, frames);
+        let embeddings = self.downsample.forward(&hidden, frames, &mut Vec::new());
         let mut codes = vec![0u32; out_frames * CODE_GROUPS];
         // Split RVQ: BOTH branches encode the same embeddings — the acoustic branch does NOT
         // see the semantic residual (`MimiSplitResidualVectorQuantizer.encode` passes
@@ -880,7 +929,7 @@ mod tests {
             stride: 2,
             pad_mode: PadMode::Constant,
         };
-        let out = unit.forward(&[1.0, 2.0, 3.0, 4.0], 4);
+        let out = unit.forward(&[1.0, 2.0, 3.0, 4.0], 4, &mut Vec::new());
         assert_eq!(out, vec![3.0, 10.0]);
     }
 
@@ -896,8 +945,80 @@ mod tests {
             pad_mode: PadMode::Replicate,
         };
         // padded = [1,1,1,2,3] + extra 1 replicated -> [1,1,1,2,3,3]; frames read [1,1,1,2],[1,2,3,3].
-        let out = unit.forward(&[1.0, 2.0, 3.0], 3);
+        let out = unit.forward(&[1.0, 2.0, 3.0], 3, &mut Vec::new());
         assert_eq!(out, vec![5.0, 9.0]);
+    }
+
+    #[test]
+    fn seanet_packets_preserve_history_and_only_pad_the_final_stride() {
+        // Multiple input channels and distinct taps make transposition or using another
+        // stage's history observable. Positive dyadic values keep the tiny fixture exact
+        // even on an Apple device whose platform GEMM changes order with row count.
+        fn layer(inputs: usize, outputs: usize, kernel: usize, stride: usize) -> EncoderConv {
+            EncoderConv {
+                in_channels: inputs,
+                out_channels: outputs,
+                kernel,
+                stride,
+                weight: (0..inputs * outputs * kernel)
+                    .map(|index| if index % 3 == 1 { 0.0 } else { 0.5 })
+                    .collect(),
+                bias: Some(vec![0.25; outputs]),
+                pad_mode: PadMode::Constant,
+            }
+        }
+        let unit = || ResidualUnit {
+            conv_a: layer(2, 1, 3, 1),
+            conv_b: layer(1, 2, 1, 1),
+        };
+        let seanet = Seanet {
+            stem: layer(1, 2, 7, 1),
+            stages: vec![(unit(), layer(2, 2, 4, 2)), (unit(), layer(2, 2, 6, 3))],
+            final_conv: layer(2, 2, 3, 1),
+        };
+        let pcm: Vec<f32> = (0..115).map(|i| ((i * 3 + 1) % 11) as f32).collect();
+        for samples in [1, 5, 6, 7, 95, 96, 97, 115] {
+            let pcm = &pcm[..samples];
+            let whole = seanet
+                .encode(pcm, usize::MAX, &|| Ok::<(), ()>(()))
+                .unwrap();
+            assert_eq!(whole.len(), samples.div_ceil(6) * 2);
+            for packet in [1, 2, 4, 16] {
+                let actual = seanet.encode(pcm, packet, &|| Ok::<(), ()>(())).unwrap();
+                assert_eq!(
+                    actual, whole,
+                    "{samples} samples, {packet} frames per packet"
+                );
+            }
+        }
+
+        // Cancel immediately before the second packet, then reuse the same encoder.
+        let calls = std::cell::Cell::new(0);
+        seanet
+            .encode(&pcm[..6], 1, &|| {
+                calls.set(calls.get() + 1);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        let first_packet_calls = calls.replace(0);
+        assert_eq!(
+            seanet.encode(&pcm, 1, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == first_packet_calls + 1 {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            }),
+            Err("cancelled")
+        );
+        assert_eq!(calls.get(), first_packet_calls + 1);
+        assert_eq!(
+            seanet.encode(&pcm, 1, &|| Ok::<(), ()>(())).unwrap(),
+            seanet
+                .encode(&pcm, usize::MAX, &|| Ok::<(), ()>(()))
+                .unwrap()
+        );
     }
 
     #[test]
