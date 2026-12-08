@@ -1068,7 +1068,6 @@ fn score_head_refined(
 /// allocated 96 temporary dequantized rows at each of 15 residual depths.
 #[derive(Default, Debug)]
 struct HeadScoreScratch {
-    coarse: Vec<f32>,
     candidates: Vec<usize>,
     kept: Vec<bool>,
     dequantized: Vec<f32>,
@@ -1080,6 +1079,19 @@ fn score_head_refined_with_scratch(
     head_f32: Option<&[f32]>,
     normed: &[f32],
     mode: QuantLinearMode,
+    logits: &mut [f32],
+    scratch: &mut HeadScoreScratch,
+) {
+    quant_linear(mode, normed, head_q8, None, 1, logits);
+    refine_head_logits(head_q8, head_f32, normed, logits, scratch);
+}
+
+/// Replace this stream's coarse logits in place with the refined candidate row.
+/// Singleton and cross-stream projections use the same candidate and dot order.
+fn refine_head_logits(
+    head_q8: &QuantizedMatrix,
+    head_f32: Option<&[f32]>,
+    normed: &[f32],
     logits: &mut [f32],
     scratch: &mut HeadScoreScratch,
 ) {
@@ -1104,11 +1116,8 @@ fn score_head_refined_with_scratch(
         head_q8.k, hidden,
         "refined q8 head reduction width mismatch"
     );
-    resize_filled(&mut scratch.coarse, vocab);
-    quant_linear(mode, normed, head_q8, None, 1, &mut scratch.coarse);
-
     select_refine_candidates(
-        &scratch.coarse,
+        logits,
         HEAD_REFINE_CANDIDATES.min(vocab),
         &mut scratch.candidates,
         &mut scratch.kept,
@@ -2289,7 +2298,7 @@ pub struct ResidualCodeScratch {
     normed_buf: Vec<f32>,
     /// The per-depth head logits, per scored position.
     logits_buf: Vec<f32>,
-    /// Coarse logits, top-candidate bookkeeping, and one widened Q8 row.
+    /// Top-candidate bookkeeping and one widened Q8 row.
     head_score: HeadScoreScratch,
 }
 
@@ -2333,7 +2342,7 @@ impl ResidualBatchScratch {
     }
 
     /// Decodes one residual frame for every independent row using shared Q8 body
-    /// projections at each layer and depth.
+    /// projections at each layer and shared Q8 head scoring at each depth.
     ///
     /// This is the same authoritative sixteen-position walk as
     /// [ResidualCodeScratch::decode_frame_into]. Each row's frame KV resets at
@@ -2450,7 +2459,7 @@ impl ResidualBatchScratch {
                 PositionRole::PrimaryCodeEmbedding { head }
                 | PositionRole::ResidualEmbedding { head, .. } => head,
             };
-            for (index, row) in rows.iter_mut().enumerate() {
+            for row in rows.iter_mut() {
                 let scratch = &mut *row.scratch;
                 ftts_kernels::f32ref::rms_norm(
                     &scratch.hidden_buf,
@@ -2460,32 +2469,64 @@ impl ResidualBatchScratch {
                     config.hidden_size,
                     &mut scratch.normed_buf,
                 );
-                match quant.heads {
-                    Some(heads) => score_head_refined_with_scratch(
-                        &heads[head],
-                        weights
-                            .heads
-                            .get(head)
-                            .copied()
-                            .filter(|head| !head.is_empty()),
-                        &scratch.normed_buf,
-                        quant.mode,
-                        &mut scratch.logits_buf,
-                        &mut scratch.head_score,
-                    ),
-                    None => matvec(
-                        weights.heads[head],
-                        &scratch.normed_buf,
-                        &mut scratch.logits_buf,
-                    ),
+            }
+            let head_f32 = weights.heads[head];
+            if let Some(heads) = quant.heads {
+                self.score_shared_head_q8(
+                    &heads[head],
+                    (!head_f32.is_empty()).then_some(head_f32),
+                    rows,
+                    quant.mode,
+                );
+            } else {
+                for row in rows.iter_mut() {
+                    matvec(
+                        head_f32,
+                        &row.scratch.normed_buf,
+                        &mut row.scratch.logits_buf,
+                    );
                 }
-                let code = select(index, &scratch.logits_buf);
+            }
+            for (index, row) in rows.iter_mut().enumerate() {
+                let code = select(index, &row.scratch.logits_buf);
                 assert!(
                     code < RESIDUAL_VOCAB,
                     "selector returned {code}, outside the residual vocab"
                 );
                 row.codes_out.push(code);
             }
+        }
+    }
+
+    /// A depth has one [2048, hidden] head shared by all streams. Project the
+    /// cohort in one kernel call, then select and refine each row independently.
+    fn score_shared_head_q8(
+        &mut self,
+        head: &QuantizedMatrix,
+        head_f32: Option<&[f32]>,
+        rows: &mut [ResidualBatchRow<'_>],
+        mode: QuantLinearMode,
+    ) {
+        // The final layer has finished with these two matrices until the next
+        // depth. Reuse their storage for the normalized inputs and coarse scores.
+        let inputs = &mut self.layer.normed;
+        inputs.clear();
+        for row in rows.iter() {
+            inputs.extend_from_slice(&row.scratch.normed_buf);
+        }
+        let coarse = &mut self.layer.qkv;
+        coarse.resize(rows.len() * RESIDUAL_VOCAB, 0.0);
+        quant_linear(mode, inputs, head, None, rows.len(), coarse);
+        for (row, scores) in rows.iter_mut().zip(coarse.chunks_exact(RESIDUAL_VOCAB)) {
+            let scratch = &mut row.scratch;
+            scratch.logits_buf.copy_from_slice(scores);
+            refine_head_logits(
+                head,
+                head_f32,
+                &scratch.normed_buf,
+                &mut scratch.logits_buf,
+                &mut scratch.head_score,
+            );
         }
     }
 
