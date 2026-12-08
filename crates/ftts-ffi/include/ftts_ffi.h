@@ -356,6 +356,18 @@ int32_t ftts_enroll_icl_voice(FttsEngine *engine, const float *pcm, size_t len,
  * caller; release it once with the exact length. Failure clears valid output slots. */
 int32_t ftts_voice_export_enrolled_private(const FttsVoice *voice, int32_t consent_attested,
                                            uint8_t **out_bytes, size_t *out_len);
+/* Export an existing .ftvoice under a privacy profile without loading a model.
+ * PRIVATE keeps the embedding, available ICL transcript and codec tokens, and
+ * metadata. MINIMAL keeps embeddings, consent and provenance. Both remove
+ * recordings from every retained member. The original file is never modified.
+ * input must be readable for len bytes (1..64 MiB). Output slots must be
+ * writable and disjoint from input and each other. On error, valid slots are
+ * NULL/0. Free the successful buffer once with ftts_voice_bytes_free. */
+#define FTTS_VOICE_PROFILE_PRIVATE 1
+#define FTTS_VOICE_PROFILE_MINIMAL 2
+int32_t ftts_voice_export_profile(const uint8_t *input, size_t len, int32_t profile,
+                                  uint8_t **out_bytes, size_t *out_len);
+
 void ftts_voice_bytes_free(uint8_t *bytes, size_t len);
 
 /* ---- branded share video: identical frames to `ftts make-video` -------------------- */

@@ -17,9 +17,11 @@ quality packs retain their reference transcript and codec frames for ordinary
 synthesis, Voice Lab comparisons, and profiling. Saving, renaming, and reopening
 the app preserve the complete pack; re-recording a voice replaces its conditioning.
 
-The share sheet offers **Share the complete voice pack** for imported packs. This
-exports the original bytes, including any reference speech, transcript, and
-enrollment metadata. The picture card remains an embedding-only export.
+In the voice card share sheet, choose **Private** to keep available transcript-backed
+conditioning and omit all reference recordings, including those in multi-reference
+packs. **Minimal** keeps each voiceprint, consent and provenance. **Original** shares
+the exact saved file, including any recordings it contains. The picture card carries
+the voiceprint only. Every pack export works with the model unloaded.
 
 ## Listen while generating
 

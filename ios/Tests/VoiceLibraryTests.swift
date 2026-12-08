@@ -172,9 +172,23 @@ final class VoiceLibraryTests: XCTestCase {
         XCTAssertEqual(reopened.voice(id: first.id)?.name, "Again")
         XCTAssertTrue(try XCTUnwrap(reopened.packedVoice(id: first.id)).usesReference)
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldURL.path))
-        let exported = try reopened.exportPack(id: first.id)
+        let exported = try await reopened.exportPack(id: first.id, profile: .original)
         defer { try? FileManager.default.removeItem(at: exported) }
         XCTAssertEqual(try Data(contentsOf: exported), bytes)
+        let privateURL = try await reopened.exportPack(id: first.id, profile: .privatePack)
+        let minimalURL = try await reopened.exportPack(id: first.id, profile: .minimal)
+        defer {
+            try? FileManager.default.removeItem(at: privateURL)
+            try? FileManager.default.removeItem(at: minimalURL)
+        }
+        XCTAssertEqual(Set([exported, privateURL, minimalURL]).count, 3)
+        let privateVoice = try ImportedVoiceArtifact.read(from: privateURL)
+        let minimalVoice = try ImportedVoiceArtifact.read(from: minimalURL)
+        XCTAssertTrue(privateVoice.voice.usesReference)
+        XCTAssertFalse(minimalVoice.voice.usesReference)
+        XCTAssertEqual(minimalVoice.voice.vector, privateVoice.voice.vector)
+        XCTAssertEqual(try Data(contentsOf: exported), bytes)
+        XCTAssertTrue(try XCTUnwrap(reopened.packedVoice(id: first.id)).usesReference)
         let candidate = VoiceComparisonCandidate(
             id: "reference", selectionID: "reference", name: "Again", character: "",
             speaker: replacement.vector, personal: true, voicePackID: first.id, usesReference: true)

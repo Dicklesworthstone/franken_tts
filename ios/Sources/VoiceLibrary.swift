@@ -4,6 +4,7 @@
 // The voice library is backed up with the app, independently of model downloads.
 
 import Foundation
+import FttsCore
 import Observation
 
 struct SavedVoicePack: Codable, Equatable, Sendable {
@@ -41,6 +42,38 @@ struct ImportedVoiceArtifact: Sendable {
     }
 }
 
+enum VoicePackExport: String, CaseIterable, Sendable {
+    case privatePack = "Private"
+    case minimal = "Minimal"
+    case original = "Original"
+
+    var description: String {
+        switch self {
+        case .privatePack:
+            "Keeps voiceprints, enrollment metadata and any reference transcript and speech codes. Removes recordings from every reference."
+        case .minimal:
+            "Shares the voiceprints, consent and provenance. Removes transcripts, speech codes, recordings and signal diagnostics."
+        case .original:
+            "Shares the complete saved file, including any recordings, transcripts and enrollment metadata it contains."
+        }
+    }
+
+    func data(from original: Data) throws -> Data {
+        guard self != .original else { return original }
+        let profile = self == .privatePack ? FTTS_VOICE_PROFILE_PRIVATE : FTTS_VOICE_PROFILE_MINIMAL
+        var bytes: UnsafeMutablePointer<UInt8>?
+        var length = 0
+        let result = original.withUnsafeBytes { input in
+            ftts_voice_export_profile(
+                input.bindMemory(to: UInt8.self).baseAddress, input.count, Int32(profile), &bytes, &length)
+        }
+        guard result == 0, let bytes else { throw EngineError.lastFromNative() }
+        return Data(bytesNoCopy: bytes, count: length, deallocator: .custom { pointer, count in
+            ftts_voice_bytes_free(pointer.assumingMemoryBound(to: UInt8.self), count)
+        })
+    }
+}
+
 /// A small snapshot that can verify and open one saved pack away from the UI actor.
 struct StoredVoiceArtifact: Sendable {
     let url: URL
@@ -54,6 +87,22 @@ struct StoredVoiceArtifact: Sendable {
             throw EngineError.native("the saved voice pack no longer matches this voice; import it again")
         }
         return artifact
+    }
+
+    // A nonisolated async method keeps validation, conversion and file IO off the UI actor.
+    func export(profile: VoicePackExport) async throws -> URL {
+        try Task.checkCancellation()
+        let original = try read().data
+        try Task.checkCancellation()
+        let bytes = try profile.data(from: original)
+        try Task.checkCancellation()
+        // Include the source generation and requested profile. An outstanding share sheet
+        // must keep referring to exactly the artifact the user chose.
+        let stem = url.deletingPathExtension().lastPathComponent
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "FrankenTTS-\(stem)-\(profile.rawValue.lowercased()).ftvoice")
+        try bytes.write(to: destination, options: .atomic)
+        return destination
     }
 }
 
@@ -192,14 +241,11 @@ final class VoiceLibrary {
             url: packURL(for: id, pack: pack), vector: voice.vector, usesReference: pack.usesReference)
     }
 
-    func exportPack(id: UUID) throws -> URL {
-        guard let artifact = try storedArtifact(id: id)?.read() else {
+    func exportPack(id: UUID, profile: VoicePackExport) async throws -> URL {
+        guard let artifact = try storedArtifact(id: id) else {
             throw EngineError.native("this voice has no saved voice pack")
         }
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FrankenTTS-\(id.uuidString).ftvoice")
-        try artifact.data.write(to: destination, options: .atomic)
-        return destination
+        return try await artifact.export(profile: profile)
     }
 
     func rename(id: UUID, to name: String) throws {

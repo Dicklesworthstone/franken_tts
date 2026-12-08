@@ -2274,6 +2274,89 @@ pub unsafe extern "C" fn ftts_enroll(
     })
 }
 
+/// Privacy profiles accepted by [`ftts_voice_export_profile`].
+pub const FTTS_VOICE_PROFILE_PRIVATE: i32 = 1;
+pub const FTTS_VOICE_PROFILE_MINIMAL: i32 = 2;
+
+/// Publish one owned artifact buffer. On every error each supplied output slot is cleared.
+///
+/// # Safety
+/// Each non-null output slot must be writable and disjoint from the inputs and other slot.
+#[allow(unsafe_code)]
+unsafe fn export_voice_bytes(
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+    build: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> i32 {
+    guarded(1, || {
+        // SAFETY: both slots are writable and disjoint by contract.
+        let (mut out_bytes, mut out_len) = unsafe { (out_bytes.as_mut(), out_len.as_mut()) };
+        if let Some(slot) = out_bytes.as_deref_mut() {
+            *slot = std::ptr::null_mut();
+        }
+        if let Some(slot) = out_len.as_deref_mut() {
+            *slot = 0;
+        }
+        let (Some(out_bytes), Some(out_len)) = (out_bytes, out_len) else {
+            set_error("null voice export output slot");
+            return 1;
+        };
+        match build() {
+            Ok(bytes) if bytes.len() <= FTTS_MAX_VOICE_FILE_BYTES => {
+                let bytes = bytes.into_boxed_slice();
+                *out_len = bytes.len();
+                *out_bytes = Box::into_raw(bytes).cast::<u8>();
+                0
+            }
+            Ok(_) => {
+                set_error("exported voice exceeds the 64 MiB voice file limit");
+                1
+            }
+            Err(error) => {
+                set_error(error);
+                1
+            }
+        }
+    })
+}
+
+/// Convert a complete, verified .ftvoice into a private or minimal pack without a model.
+/// This preserves its original consent and provenance, including retained mean members.
+///
+/// # Safety
+/// The input must be readable for `len` bytes. Output slots must be writable and
+/// disjoint from each other and the input. Free successful output with [`ftts_voice_bytes_free`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_voice_export_profile(
+    input: *const u8,
+    len: usize,
+    profile: i32,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    use ftts_artifacts::voice::{VoiceProfile, parse_voice_pack, serialize_voice_pack};
+
+    let convert = || {
+        let profile = match profile {
+            FTTS_VOICE_PROFILE_PRIVATE => VoiceProfile::Private,
+            FTTS_VOICE_PROFILE_MINIMAL => VoiceProfile::Minimal,
+            _ => return Err("unknown voice export profile".to_owned()),
+        };
+        if input.is_null() || !(1..=FTTS_MAX_VOICE_FILE_BYTES).contains(&len) {
+            return Err("voice export requires a .ftvoice file of up to 64 MiB".to_owned());
+        }
+        // SAFETY: non-null and bounded; the caller guarantees len readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(input, len) };
+        let pack = parse_voice_pack(bytes)
+            .and_then(|pack| pack.into_profile(profile))
+            .map_err(|error| error.to_string())?;
+        serialize_voice_pack(&pack).map_err(|error| error.to_string())
+    };
+    // SAFETY: the caller supplied writable disjoint output slots.
+    unsafe { export_voice_bytes(out_bytes, out_len, convert) }
+}
+
 /// Serialize a fresh enrollment as a private voice pack. Re-importing an artifact
 /// cannot replace its original provenance or consent record through this function.
 ///
@@ -2293,23 +2376,12 @@ pub unsafe extern "C" fn ftts_voice_export_enrolled_private(
         serialize_voice_pack,
     };
 
-    guarded(1, || {
-        // SAFETY: each non-null slot is writable and disjoint by contract.
-        unsafe {
-            if let Some(slot) = out_bytes.as_mut() {
-                *slot = std::ptr::null_mut();
-            }
-            if let Some(slot) = out_len.as_mut() {
-                *slot = 0;
-            }
-        }
-        if voice.is_null() || out_bytes.is_null() || out_len.is_null() {
-            set_error("null pointer to ftts_voice_export_enrolled_private");
-            return 1;
+    let serialize = || {
+        if voice.is_null() {
+            return Err("null voice to ftts_voice_export_enrolled_private".to_owned());
         }
         if !matches!(consent_attested, 0 | 1) {
-            set_error("consent_attested must be 0 or 1");
-            return 1;
+            return Err("consent_attested must be 0 or 1".to_owned());
         }
         // SAFETY: voice is live, immutable and borrowed only for this call.
         let voice = unsafe { &*voice };
@@ -2322,10 +2394,10 @@ pub unsafe extern "C" fn ftts_voice_export_enrolled_private(
             },
         ) = (voice.enrolled_samples, &voice.conditioning)
         else {
-            set_error(
-                "private export requires a freshly enrolled ICL voice; retain the original file for imported voices",
+            return Err(
+                "private export requires a freshly enrolled ICL voice; retain the original file for imported voices"
+                    .to_owned(),
             );
-            return 1;
         };
         // No source container or reference-language label was supplied to the
         // native PCM API. Preserve that distinction in the provenance record.
@@ -2351,25 +2423,13 @@ pub unsafe extern "C" fn ftts_voice_export_enrolled_private(
             mean_members: Vec::new(),
             section_digests: Default::default(),
         };
-        match serialize_voice_pack(&pack) {
-            Ok(bytes) => {
-                let bytes = bytes.into_boxed_slice();
-                // SAFETY: return exactly the pointer/length owned by this boxed slice.
-                unsafe {
-                    *out_len = bytes.len();
-                    *out_bytes = Box::into_raw(bytes).cast::<u8>();
-                }
-                0
-            }
-            Err(error) => {
-                set_error(error.to_string());
-                1
-            }
-        }
-    })
+        serialize_voice_pack(&pack).map_err(|error| error.to_string())
+    };
+    // SAFETY: the caller supplied writable disjoint output slots.
+    unsafe { export_voice_bytes(out_bytes, out_len, serialize) }
 }
 
-/// Free an owned artifact returned by [`ftts_voice_export_enrolled_private`].
+/// Free an owned artifact returned by a voice export function.
 ///
 /// # Safety
 /// `(bytes, len)` must be the exact returned pair, freed once. NULL is a no-op.
@@ -3371,6 +3431,104 @@ mod tests {
                 assert!(bytes.is_null());
                 assert_eq!(len, 0);
             }
+        }
+    }
+
+    #[test]
+    fn native_profile_exports_preserve_conditioning_and_strip_recordings_from_every_member() {
+        use ftts_artifacts::voice::{
+            VoicePack, VoiceProfile, parse_voice_pack, serialize_voice_pack,
+        };
+
+        let mut quality = portable_voice_fixture(true);
+        quality.profile = VoiceProfile::Portable;
+        quality.reference_audio = Some(vec![1, 2, 3]);
+        let mut first = portable_voice_fixture(false);
+        first.profile = VoiceProfile::Portable;
+        first.reference_audio = Some(vec![4, 5]);
+        first.provenance.source_audio_sha256 = Some("a".repeat(64));
+        let mut second = first.clone();
+        second.provenance.source_audio_sha256 = Some("b".repeat(64));
+        second.embedding[0] += 0.2;
+        let mean = VoicePack::from_mean_members(vec![first, second]).unwrap();
+        for original in [quality, mean] {
+            let input = serialize_voice_pack(&original).unwrap();
+            for (flag, profile) in [
+                (FTTS_VOICE_PROFILE_PRIVATE, VoiceProfile::Private),
+                (FTTS_VOICE_PROFILE_MINIMAL, VoiceProfile::Minimal),
+            ] {
+                let mut bytes = std::ptr::null_mut();
+                let mut len = 0;
+                // SAFETY: input and both output slots are live and disjoint. We release
+                // the output only after taking an owned, validated copy of the pack.
+                let exported = unsafe {
+                    assert_eq!(
+                        ftts_voice_export_profile(
+                            input.as_ptr(),
+                            input.len(),
+                            flag,
+                            &raw mut bytes,
+                            &raw mut len
+                        ),
+                        0,
+                        "{}",
+                        last_error()
+                    );
+                    let exported =
+                        parse_voice_pack(std::slice::from_raw_parts(bytes, len)).unwrap();
+                    ftts_voice_bytes_free(bytes, len);
+                    exported
+                };
+                assert_eq!(exported.profile, profile);
+                assert_eq!(exported.embedding, original.embedding);
+                assert_eq!(exported.consent, original.consent);
+                assert_eq!(exported.provenance, original.provenance);
+                assert!(exported.reference_audio.is_none());
+                if profile == VoiceProfile::Private {
+                    assert_eq!(exported.transcript, original.transcript);
+                    assert_eq!(exported.codec_codes, original.codec_codes);
+                } else {
+                    assert!(exported.transcript.is_none() && exported.codec_codes.is_none());
+                }
+                assert_eq!(exported.mean_members.len(), original.mean_members.len());
+                for (member, source) in exported.mean_members.iter().zip(&original.mean_members) {
+                    assert_eq!(member.profile, profile);
+                    assert!(member.reference_audio.is_none());
+                    assert_eq!(member.provenance, source.provenance);
+                    assert_eq!(member.embedding, source.embedding);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_profile_export_refuses_corrupt_input_and_clears_output_on_all_errors() {
+        let mut input =
+            ftts_artifacts::voice::serialize_voice_pack(&portable_voice_fixture(true)).unwrap();
+        *input.last_mut().unwrap() ^= 1;
+        for (len, flag) in [
+            (input.len(), FTTS_VOICE_PROFILE_PRIVATE),
+            (input.len(), 42),
+            (0, FTTS_VOICE_PROFILE_MINIMAL),
+            (FTTS_MAX_VOICE_FILE_BYTES + 1, FTTS_VOICE_PROFILE_MINIMAL),
+        ] {
+            let mut bytes = std::ptr::dangling_mut();
+            let mut count = 123;
+            // SAFETY: the oversized length is rejected before input is accessed.
+            unsafe {
+                assert_ne!(
+                    ftts_voice_export_profile(
+                        input.as_ptr(),
+                        len,
+                        flag,
+                        &raw mut bytes,
+                        &raw mut count
+                    ),
+                    0
+                );
+            }
+            assert!(bytes.is_null());
+            assert_eq!(count, 0);
         }
     }
 

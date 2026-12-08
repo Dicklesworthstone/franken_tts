@@ -56,7 +56,8 @@ struct VoiceCardSheet: View {
     let library: VoiceLibrary
     @Environment(\.dismiss) private var dismiss
 
-    @State private var packUrl: URL?
+    @State private var exportProfile: VoicePackExport = .privatePack
+    @State private var preparedPack: (profile: VoicePackExport, url: URL)?
     @State private var packError: String?
     @State private var cardUrl: URL?
     @State private var cardData: Data?
@@ -107,15 +108,23 @@ struct VoiceCardSheet: View {
                     .font(.system(size: Lab.typeSize(12), design: .monospaced))
                     .foregroundStyle(Lab.textSecondary)
                 if voice.pack != nil {
-                    Text("The .ftvoice file preserves the complete imported pack, including any reference speech, transcript, and enrollment metadata.")
+                    Picker("Voice pack contents", selection: $exportProfile) {
+                        ForEach(VoicePackExport.allCases, id: \.self) { profile in
+                            Text(profile.rawValue).tag(profile)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(exportProfile.description)
                         .font(.system(size: Lab.typeSize(14)))
                         .foregroundStyle(Lab.textSecondary)
-                    if let packUrl {
-                        ShareLink(item: packUrl) {
-                            Label("Share the complete voice pack", systemImage: "square.and.arrow.up")
+                    if let preparedPack, preparedPack.profile == exportProfile {
+                        ShareLink(item: preparedPack.url) {
+                            Label("Share \(exportProfile.rawValue.lowercased()) voice pack", systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(PrimaryButtonStyle())
+                    } else if packError == nil {
+                        ProgressView("Preparing voice pack…")
                     }
                     if let packError {
                         Text(packError).foregroundStyle(Lab.danger)
@@ -154,14 +163,20 @@ struct VoiceCardSheet: View {
             }
         }
         .presentationDetents([.large])
-        .task {
-            if voice.pack != nil {
-                do {
-                    packUrl = try library.exportPack(id: voice.id)
-                } catch {
-                    packError = error.localizedDescription
-                }
+        .task(id: exportProfile) {
+            guard voice.pack != nil else { return }
+            let profile = exportProfile
+            preparedPack = nil
+            packError = nil
+            do {
+                let url = try await library.exportPack(id: voice.id, profile: profile)
+                try Task.checkCancellation()
+                preparedPack = (profile, url)
+            } catch {
+                if !Task.isCancelled { packError = error.localizedDescription }
             }
+        }
+        .task {
             do {
                 let artifact = try await VoiceCardArtifactStore.shared.artifact(for: voice)
                 try Task.checkCancellation()
