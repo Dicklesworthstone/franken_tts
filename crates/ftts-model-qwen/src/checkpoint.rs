@@ -1048,8 +1048,10 @@ impl TextEmbeddingTable {
             )?;
             rows.resize(value_bytes, 0.0);
             for (slot, (source, dest)) in values
-                .chunks_exact(TEXT_EMBED_WIDTH)
-                .zip(rows.chunks_exact_mut(TEXT_EMBED_WIDTH))
+                .as_chunks::<TEXT_EMBED_WIDTH>()
+                .0
+                .iter()
+                .zip(rows.as_chunks_mut::<TEXT_EMBED_WIDTH>().0.iter_mut())
                 .enumerate()
             {
                 validated.widen_row(slot, source, dest);
@@ -2186,6 +2188,195 @@ impl TensorStore for CodecArtifactStore<'_> {
     }
 }
 
+/// The complete pinned decoder inventory, including the two input projections that
+/// canonical conversion preserves even though decoding only uses output projections.
+/// This validates staged ownership before any tensor is consumed by hydration.
+fn codec_decoder_shapes() -> std::collections::BTreeMap<String, Vec<usize>> {
+    type Shapes = std::collections::BTreeMap<String, Vec<usize>>;
+    fn shape(shapes: &mut Shapes, name: &str, dimensions: &[usize]) {
+        shapes.insert(format!("decoder.{name}"), dimensions.to_vec());
+    }
+    fn conv(shapes: &mut Shapes, name: &str, outputs: usize, inputs: usize, kernel: Option<usize>) {
+        let mut dimensions = vec![outputs, inputs];
+        dimensions.extend(kernel);
+        shape(shapes, &format!("{name}.weight"), &dimensions);
+        shape(shapes, &format!("{name}.bias"), &[outputs]);
+    }
+    let mut shapes = Shapes::new();
+    conv(&mut shapes, "decoder.0.conv", 1_536, 1_024, Some(7));
+    for (index, kernel) in [16, 10, 8, 6].into_iter().enumerate() {
+        let inputs = 1_536 >> index;
+        let outputs = inputs / 2;
+        let prefix = format!("decoder.{}.block", index + 1);
+        for name in ["alpha", "beta"] {
+            shape(&mut shapes, &format!("{prefix}.0.{name}"), &[inputs]);
+        }
+        shape(
+            &mut shapes,
+            &format!("{prefix}.1.conv.weight"),
+            &[inputs, outputs, kernel],
+        );
+        shape(&mut shapes, &format!("{prefix}.1.conv.bias"), &[outputs]);
+        for unit in 2..=4 {
+            for act in ["act1", "act2"] {
+                for name in ["alpha", "beta"] {
+                    shape(
+                        &mut shapes,
+                        &format!("{prefix}.{unit}.{act}.{name}"),
+                        &[outputs],
+                    );
+                }
+            }
+            conv(
+                &mut shapes,
+                &format!("{prefix}.{unit}.conv1.conv"),
+                outputs,
+                outputs,
+                Some(7),
+            );
+            conv(
+                &mut shapes,
+                &format!("{prefix}.{unit}.conv2.conv"),
+                outputs,
+                outputs,
+                Some(1),
+            );
+        }
+    }
+    shape(&mut shapes, "decoder.5.alpha", &[96]);
+    shape(&mut shapes, "decoder.5.beta", &[96]);
+    conv(&mut shapes, "decoder.6.conv", 1, 96, Some(7));
+    conv(&mut shapes, "pre_conv.conv", 1_024, 512, Some(3));
+    conv(&mut shapes, "pre_transformer.input_proj", 512, 1_024, None);
+    conv(&mut shapes, "pre_transformer.output_proj", 1_024, 512, None);
+    shape(&mut shapes, "pre_transformer.norm.weight", &[512]);
+    for layer in 0..8 {
+        let prefix = format!("pre_transformer.layers.{layer}");
+        for name in [
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "mlp_layer_scale.scale",
+            "self_attn_layer_scale.scale",
+        ] {
+            shape(&mut shapes, &format!("{prefix}.{name}"), &[512]);
+        }
+        for name in ["k_proj", "q_proj", "v_proj"] {
+            shape(
+                &mut shapes,
+                &format!("{prefix}.self_attn.{name}.weight"),
+                &[1_024, 512],
+            );
+        }
+        shape(
+            &mut shapes,
+            &format!("{prefix}.self_attn.o_proj.weight"),
+            &[512, 1_024],
+        );
+        shape(
+            &mut shapes,
+            &format!("{prefix}.mlp.down_proj.weight"),
+            &[512, 1_024],
+        );
+        for name in ["gate_proj", "up_proj"] {
+            shape(
+                &mut shapes,
+                &format!("{prefix}.mlp.{name}.weight"),
+                &[1_024, 512],
+            );
+        }
+    }
+    for (part, layers) in [("rvq_first", 1), ("rvq_rest", 15)] {
+        let prefix = format!("quantizer.{part}");
+        shape(
+            &mut shapes,
+            &format!("{prefix}.input_proj.weight"),
+            &[256, 512, 1],
+        );
+        shape(
+            &mut shapes,
+            &format!("{prefix}.output_proj.weight"),
+            &[512, 256, 1],
+        );
+        for layer in 0..layers {
+            shape(
+                &mut shapes,
+                &format!("{prefix}.vq.layers.{layer}._codebook.cluster_usage"),
+                &[2_048],
+            );
+            shape(
+                &mut shapes,
+                &format!("{prefix}.vq.layers.{layer}._codebook.embedding_sum"),
+                &[2_048, 256],
+            );
+        }
+    }
+    for stage in 0..2 {
+        let prefix = format!("upsample.{stage}");
+        conv(
+            &mut shapes,
+            &format!("{prefix}.0.conv"),
+            1_024,
+            1_024,
+            Some(2),
+        );
+        conv(
+            &mut shapes,
+            &format!("{prefix}.1.dwconv.conv"),
+            1_024,
+            1,
+            Some(7),
+        );
+        for name in ["gamma", "norm.bias", "norm.weight"] {
+            shape(&mut shapes, &format!("{prefix}.1.{name}"), &[1_024]);
+        }
+        conv(
+            &mut shapes,
+            &format!("{prefix}.1.pwconv1"),
+            4_096,
+            1_024,
+            None,
+        );
+        conv(
+            &mut shapes,
+            &format!("{prefix}.1.pwconv2"),
+            1_024,
+            4_096,
+            None,
+        );
+    }
+    shapes
+}
+
+fn validate_codec_decoder_lengths<'a>(
+    tensors: impl IntoIterator<Item = (&'a str, usize)>,
+) -> Result<(), CheckpointError> {
+    let mut missing = codec_decoder_shapes();
+    for (name, actual) in tensors {
+        let shape = missing.remove(name).ok_or_else(|| {
+            artifact_tensor_error(
+                Path::new("staged://codec"),
+                name,
+                "unexpected decoder tensor",
+            )
+        })?;
+        let expected = shape.iter().product();
+        if actual != expected {
+            return Err(CheckpointError::TensorShape {
+                tensor: name.to_owned(),
+                expected,
+                actual,
+            });
+        }
+    }
+    if let Some((name, _)) = missing.into_iter().next() {
+        return Err(CheckpointError::MissingTensor {
+            path: PathBuf::from("staged://codec"),
+            tensor: name,
+        });
+    }
+    Ok(())
+}
+
 /// Tensors the caller widened already, handed over one at a time.
 ///
 /// The browser fills this as it streams the codec: each tensor is widened on arrival and its
@@ -2213,8 +2404,8 @@ impl WidenedTensors {
     ///
     /// # Errors
     ///
-    /// When the byte count is not a whole number of f32 — a truncated push, which must not be
-    /// rounded down into a silently short tensor.
+    /// When the byte count is not a whole number of f32, a value is non-finite, or the
+    /// same tensor is pushed twice. A rejected push does not change the stored tensors.
     pub fn insert_f32_le(&self, name: &str, bytes: &[u8]) -> Result<(), CheckpointError> {
         if !bytes.len().is_multiple_of(4) {
             return Err(CheckpointError::TensorShape {
@@ -2227,12 +2418,32 @@ impl WidenedTensors {
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect();
-        self.tensors
-            .lock()
-            .expect("widened tensor map poisoned")
-            .insert(name.to_owned(), values);
+            .enumerate()
+            .map(|(index, chunk)| {
+                let value = f32::from_le_bytes(*chunk);
+                if !value.is_finite() {
+                    return Err(artifact_tensor_error(
+                        Path::new("staged://codec"),
+                        name,
+                        format!("non-finite value at element {index}"),
+                    ));
+                }
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tensors = self.tensors.lock().expect("widened tensor map poisoned");
+        match tensors.entry(name.to_owned()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(values);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(artifact_tensor_error(
+                    Path::new("staged://codec"),
+                    name,
+                    "tensor was already staged",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -2249,6 +2460,21 @@ impl WidenedTensors {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Check the complete pinned decoder inventory before hydration takes any ownership.
+    ///
+    /// # Errors
+    ///
+    /// When a required tensor is missing, an unexpected tensor is present, or a payload
+    /// has the wrong element count. Finiteness was already checked at insertion.
+    pub fn validate_codec_decoder(&self) -> Result<(), CheckpointError> {
+        let tensors = self.tensors.lock().expect("widened tensor map poisoned");
+        validate_codec_decoder_lengths(
+            tensors
+                .iter()
+                .map(|(name, values)| (name.as_str(), values.len())),
+        )
     }
 }
 
@@ -3109,6 +3335,127 @@ mod tests {
     use super::*;
     use ftts_artifacts::fttsq::{AccessClass, FttsqWriter, TensorEntry};
     use std::io::Write as _;
+
+    #[test]
+    fn staged_codec_layout_matches_the_complete_pinned_inventory() {
+        let inventory: serde_json::Value =
+            serde_json::from_str(include_str!("../../ftts-cli/pinned/TENSOR_INVENTORY.json"))
+                .unwrap();
+        let expected: std::collections::BTreeMap<_, _> = inventory["tensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tensor| {
+                tensor["source"] == "speech_tokenizer/model.safetensors"
+                    && tensor["name"].as_str().unwrap().starts_with("decoder.")
+            })
+            .map(|tensor| {
+                assert_eq!(tensor["dtype"], "F32");
+                (
+                    tensor["name"].as_str().unwrap().to_owned(),
+                    tensor["shape"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|dimension| dimension.as_u64().unwrap() as usize)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let actual = codec_decoder_shapes();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 271);
+        assert_eq!(
+            actual
+                .values()
+                .map(|shape| shape.iter().product::<usize>() * 4)
+                .sum::<usize>(),
+            457_292_548
+        );
+    }
+
+    #[test]
+    fn staged_codec_inventory_refuses_missing_extra_and_wrong_length_before_consumption() {
+        let lengths: Vec<_> = codec_decoder_shapes()
+            .into_iter()
+            .map(|(name, shape)| (name, shape.iter().product::<usize>()))
+            .collect();
+        let validate = |lengths: &[(String, usize)]| {
+            validate_codec_decoder_lengths(
+                lengths
+                    .iter()
+                    .map(|(name, length)| (name.as_str(), *length)),
+            )
+        };
+        validate(&lengths).unwrap();
+        assert!(validate(&lengths[1..]).is_err());
+        let mut wrong = lengths.clone();
+        wrong[0].1 -= 1;
+        assert!(validate(&wrong).is_err());
+        let mut extra = lengths.clone();
+        extra.push(("decoder.unknown".to_owned(), 1));
+        assert!(validate(&extra).is_err());
+        let store = WidenedTensors::new();
+        store
+            .insert_f32_le("decoder.decoder.6.conv.bias", &1.0_f32.to_le_bytes())
+            .unwrap();
+        assert!(store.validate_codec_decoder().is_err());
+        assert_eq!(
+            store.len(),
+            1,
+            "failed validation must not consume staged weights"
+        );
+    }
+
+    #[test]
+    fn staged_codec_f32_preserves_bits_and_moves_each_tensor_once() {
+        let bits = [0, 0x8000_0000, 1, 0x0080_0000, 0x3f80_0001, 0xc050_0000];
+        let bytes: Vec<_> = bits
+            .iter()
+            .flat_map(|bits: &u32| bits.to_le_bytes())
+            .collect();
+        let store = WidenedTensors::new();
+        store.insert_f32_le("decoder.fixture", &bytes).unwrap();
+        assert!(store.insert_f32_le("decoder.fixture", &bytes).is_err());
+        assert_eq!(store.len(), 1, "duplicate pushes cannot replace a tensor");
+        let values = store
+            .take_widened(Path::new("fixture"), "decoder.fixture")
+            .unwrap();
+        assert_eq!(
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            bits
+        );
+        assert!(
+            store.is_empty(),
+            "checkpoint takes ownership, without a retained copy"
+        );
+        assert!(
+            store
+                .take_widened(Path::new("fixture"), "decoder.fixture")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn staged_codec_refuses_nonfinite_and_partial_f32_without_mutating_store() {
+        let store = WidenedTensors::new();
+        for bits in [
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            0x7fc0_0001,
+        ] {
+            let mut bytes = 1.0_f32.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&bits.to_le_bytes());
+            let error = store.insert_f32_le("decoder.bad", &bytes).unwrap_err();
+            assert!(error.to_string().contains("non-finite value at element 1"));
+            assert!(store.is_empty());
+        }
+        assert!(store.insert_f32_le("decoder.short", &[0, 0, 0]).is_err());
+        assert!(store.is_empty());
+    }
 
     fn codec_fixture(
         name: &str,

@@ -2590,7 +2590,10 @@ impl ResidualBatchScratch {
         let coarse = &mut self.layer.qkv;
         coarse.resize(rows.len() * RESIDUAL_VOCAB, 0.0);
         quant_linear(mode, inputs, head, None, rows.len(), coarse);
-        for (row, scores) in rows.iter_mut().zip(coarse.chunks_exact(RESIDUAL_VOCAB)) {
+        for (row, scores) in rows
+            .iter_mut()
+            .zip(coarse.as_chunks::<RESIDUAL_VOCAB>().0.iter())
+        {
             let scratch = &mut row.scratch;
             scratch.logits_buf.copy_from_slice(scores);
             refine_head_logits(

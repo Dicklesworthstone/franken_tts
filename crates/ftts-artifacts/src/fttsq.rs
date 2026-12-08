@@ -2649,6 +2649,78 @@ impl FttsqWriter {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn bundled_codec_tail_is_deferred_without_staging_or_rewriting_its_f32_bytes() {
+        let decoder: Vec<_> = [0x8000_0000_u32, 1, 0x3f80_0001]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let make = |codec_first: bool| {
+            let writer = FttsqWriter::new("bundle-prefix", "a".repeat(64)).license_notice(NOTICE);
+            let writer = if codec_first {
+                writer.section("decoder", AccessClass::HotCodecDecoder, decoder.clone())
+            } else {
+                writer
+            };
+            let writer = writer
+                .section("talker", AccessClass::HotRecurrentTalker, vec![7; 16])
+                .section("speaker", AccessClass::EnrollmentSpeakerEncoder, vec![8; 8])
+                .section("cold", AccessClass::ColdTextEmbedding, vec![9; 32]);
+            let writer = if codec_first {
+                writer
+            } else {
+                writer.section("decoder", AccessClass::HotCodecDecoder, decoder.clone())
+            };
+            writer
+                .section("encoder", AccessClass::EnrollmentCodecEncoder, vec![10; 8])
+                .tensor(TensorEntry {
+                    name: "decoder.fixture".to_owned(),
+                    section: "decoder".to_owned(),
+                    dtype: StoredDtype::F32,
+                    shape: vec![3],
+                    offset: 0,
+                    length: decoder.len() as u64,
+                    scales: None,
+                })
+                .finish()
+                .unwrap()
+        };
+        let deferred = [
+            AccessClass::ColdTextEmbedding,
+            AccessClass::HotCodecDecoder,
+            AccessClass::EnrollmentCodecEncoder,
+        ];
+        let bytes = make(false);
+        let reader = FttsqReader::open(&bytes).unwrap();
+        let cut = reader.prefix_len_omitting(&deferred).unwrap();
+        assert_eq!(cut, reader.section("cold").unwrap().offset);
+        assert_eq!(
+            reader.absent_sections_in_prefix(cut).unwrap(),
+            ["cold", "decoder", "encoder"]
+        );
+        let prefix = &bytes[..cut as usize];
+        let partial = FttsqReader::parse_directory_of_prefix(prefix, bytes.len() as u64).unwrap();
+        partial.verify_digests_of_present(prefix).unwrap();
+        assert!(partial.tensor_bytes("decoder.fixture", prefix).is_err());
+        assert_eq!(
+            reader.tensor_bytes("decoder.fixture", &bytes).unwrap(),
+            decoder
+        );
+        assert!(
+            reader
+                .prefix_len_omitting(&[AccessClass::ColdTextEmbedding])
+                .is_none()
+        );
+        let legacy = make(true);
+        assert!(
+            FttsqReader::open(&legacy)
+                .unwrap()
+                .prefix_len_omitting(&deferred)
+                .is_none()
+        );
+    }
+
     #[test]
     fn digest_progress_sink_receives_monotonic_per_section_coverage() {
         // Unique section names: a parallel test installing its own sink (or

@@ -2171,11 +2171,10 @@ fn pinned_main_conversion_plan(
             .license_notice(pinned_license_notice())
             .model_config(model_config)
             .quantization_manifest(quantization_manifest);
-    // Keep the cold text table last, so a browser can still retain a verified prefix and
-    // fetch its text rows separately. Appending codec sections after it would break that layout.
-    for policy in codec_policies {
-        plan = plan.tensor(policy);
-    }
+    // The browser hydrates and releases the talker prefix before streaming codec tensors.
+    // Keep the codec after the main recipe's cold text table so all three deferred classes
+    // form a trailing suffix. Putting codec first retains a second, unused codec copy while
+    // the talker builds its execution weights. Native mappings accept either section order.
     for spec in specs {
         let conversion = match spec.storage {
             TensorStoragePolicy::Verbatim => {
@@ -2189,6 +2188,9 @@ fn pinned_main_conversion_plan(
             }
         };
         plan = plan.tensor(conversion);
+    }
+    for policy in codec_policies {
+        plan = plan.tensor(policy);
     }
     Ok((manifest, plan))
 }

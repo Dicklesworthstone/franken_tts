@@ -919,6 +919,9 @@ pub struct ModelStaging {
     /// the real artifact rather than the bytes in hand — the elided section runs past the prefix
     /// by construction, so bounding by what is present rejects every prefix outright.
     cold_elided: Option<u64>,
+    /// A combined artifact defers its trailing codec sections along with the cold table.
+    /// They are streamed tensor-by-tensor only after the talker prefix has been released.
+    codec_elided: bool,
     /// Bytes freed by `finish_codec`, so `filled` can keep reporting monotonic download progress
     /// after the source it was counting has gone away.
     codec_retired: usize,
@@ -950,6 +953,7 @@ impl ModelStaging {
             #[cfg(not(unix))]
             hydrated: None,
             cold_elided: None,
+            codec_elided: false,
             codec_retired: 0,
         }
     }
@@ -987,7 +991,11 @@ impl ModelStaging {
         // `take` moves the bytes out, so the staging buffer is not a second owner keeping the
         // payload alive past the release this whole step exists to perform.
         let fttsq = std::mem::take(&mut self.fttsq);
-        self.hydrated = Some(HydratedArtifact::build(fttsq, self.cold_elided)?);
+        self.hydrated = Some(HydratedArtifact::build(
+            fttsq,
+            self.cold_elided,
+            self.codec_elided,
+        )?);
         Ok(())
     }
 
@@ -1000,8 +1008,8 @@ impl ModelStaging {
     ///
     /// # Errors
     ///
-    /// Throws once the codec is hydrated, or when the byte count is not a whole number of f32 —
-    /// a truncated push, which must not be rounded down into a silently short tensor.
+    /// Throws once the codec is hydrated, for duplicate tensor names, non-finite values,
+    /// or when the byte count is not a whole number of f32.
     pub fn push_codec_tensor(&mut self, name: &str, bytes: &[u8]) -> Result<(), JsValue> {
         if self.codec.is_some() {
             return Err(js_error(
@@ -1041,6 +1049,9 @@ impl ModelStaging {
                 "push_codec_tensor before finish_codec",
             ));
         }
+        self.codec_tensors
+            .validate_codec_decoder()
+            .map_err(|error| js_error("codec inventory rejected", error))?;
         self.codec_retired = self.codec_filled;
         // Each tensor is MOVED out of the store as the checkpoint claims it, so the two never
         // hold the same weights at once. A name the checkpoint asks for and the caller never
@@ -1080,6 +1091,19 @@ impl ModelStaging {
     ///
     /// When the reservation fails.
     pub fn reserve_fttsq(&mut self, fttsq_bytes: usize) -> Result<(), JsValue> {
+        if fttsq_bytes == 0 || self.fttsq.capacity() != 0 || self.cold_elided.is_some() {
+            return Err(js_error(
+                "artifact reservation rejected",
+                "reserve one nonempty artifact once",
+            ));
+        }
+        #[cfg(not(unix))]
+        if self.hydrated.is_some() {
+            return Err(js_error(
+                "artifact already hydrated",
+                "reservation after finish_artifact",
+            ));
+        }
         self.fttsq
             .try_reserve_exact(fttsq_bytes)
             .map_err(|_| js_error("cannot reserve model memory (bytes)", fttsq_bytes))
@@ -1105,8 +1129,34 @@ impl ModelStaging {
         hot_bytes: usize,
         full_bytes: u64,
     ) -> Result<(), JsValue> {
+        if hot_bytes as u64 >= full_bytes {
+            return Err(js_error(
+                "invalid artifact prefix length",
+                "prefix must be shorter than the full artifact",
+            ));
+        }
+        self.reserve_fttsq(hot_bytes)?;
         self.cold_elided = Some(full_bytes);
-        self.reserve_fttsq(hot_bytes)
+        self.codec_elided = false;
+        Ok(())
+    }
+
+    /// Reserve the talker/speaker prefix of a combined artifact. The cold text table and
+    /// both codec classes must form a trailing suffix; legacy codec-first bundles are refused.
+    /// The caller verifies deferred sections and streams the exact F32 decoder tensors only
+    /// after [`ModelStaging::finish_artifact`] has released this prefix.
+    ///
+    /// # Errors
+    ///
+    /// As [`ModelStaging::reserve_fttsq_hot_prefix`]. The directory is rechecked by hydration.
+    pub fn reserve_fttsq_bundle_prefix(
+        &mut self,
+        hot_bytes: usize,
+        full_bytes: u64,
+    ) -> Result<(), JsValue> {
+        self.reserve_fttsq_hot_prefix(hot_bytes, full_bytes)?;
+        self.codec_elided = true;
+        Ok(())
     }
 
     /// Append one slice of the artifact, in order.
@@ -1273,7 +1323,7 @@ impl WasmEngine {
         // The whole-buffer path: run the artifact phase and the codec phase back to back. It
         // carries a higher peak than the streaming path by construction, because both raw files
         // are already in hand; see `ModelStaging` for the ordering that a phone needs.
-        let mut hydrated = HydratedArtifact::build(fttsq, cold_elided)?;
+        let mut hydrated = HydratedArtifact::build(fttsq, cold_elided, false)?;
         let tokenizer = QwenTokenizer::from_files_using_environment(TokenizerFiles {
             vocab_json,
             merges_txt,
@@ -1311,7 +1361,11 @@ struct HydratedArtifact {
 
 #[cfg(not(unix))]
 impl HydratedArtifact {
-    fn build(fttsq: Vec<u8>, cold_elided: Option<u64>) -> Result<Self, JsValue> {
+    fn build(
+        fttsq: Vec<u8>,
+        cold_elided: Option<u64>,
+        codec_elided: bool,
+    ) -> Result<Self, JsValue> {
         let staged_bytes = fttsq.len() as u64;
         let artifact = Arc::new(match cold_elided {
             Some(full_bytes) => {
@@ -1330,9 +1384,41 @@ impl HydratedArtifact {
         // retained section after the cold one, which turns a silent 622 MB regression into a
         // refusal to load.
         if cold_elided.is_some() {
-            let expected = artifact
-                .reader()
-                .prefix_len_omitting(&[ftts_artifacts::fttsq::AccessClass::ColdTextEmbedding]);
+            use ftts_artifacts::fttsq::AccessClass;
+            let reader = artifact.reader();
+            let has_codec = reader.sections().iter().any(|section| {
+                matches!(
+                    section.access_class,
+                    AccessClass::HotCodecDecoder | AccessClass::EnrollmentCodecEncoder
+                )
+            });
+            if has_codec && !codec_elided {
+                return Err(js_error(
+                    "embedded codec requires bundled-prefix staging",
+                    "reserve_fttsq_bundle_prefix before finish_artifact",
+                ));
+            }
+            if codec_elided
+                && !reader
+                    .sections()
+                    .iter()
+                    .any(|section| section.access_class == AccessClass::HotCodecDecoder)
+            {
+                return Err(js_error(
+                    "combined artifact has no codec decoder",
+                    "missing section",
+                ));
+            }
+            let omitted = if codec_elided {
+                &[
+                    AccessClass::ColdTextEmbedding,
+                    AccessClass::HotCodecDecoder,
+                    AccessClass::EnrollmentCodecEncoder,
+                ][..]
+            } else {
+                &[AccessClass::ColdTextEmbedding][..]
+            };
+            let expected = reader.prefix_len_omitting(omitted);
             match expected {
                 Some(len) if len == staged_bytes => {}
                 Some(len) => {
@@ -1343,8 +1429,8 @@ impl HydratedArtifact {
                 }
                 None => {
                     return Err(js_error(
-                        "artifact layout does not permit eliding the cold text embedding",
-                        "a retained section starts after the cold section",
+                        "artifact layout does not permit eliding its deferred sections",
+                        "a retained section starts after a deferred section; reconvert codec-first bundles",
                     ));
                 }
             }
