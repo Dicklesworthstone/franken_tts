@@ -9,7 +9,8 @@ copying the request's reference transcript. A separate recognizer must already h
    "recognized_transcript": "<independently recognized words>",
    "confidence": 0.95, "alignment_confidence": 0.91}
 
-The alignment field is optional; omit it if the recognizer did not measure alignment.
+An empty recognized transcript records that the recognizer found no words. The audio hash
+and confidence are still required. Omit alignment confidence if the recognizer did not measure it.
 The optional sidecar `schema_version`, if present, must be 1. Confidence values are finite
 numbers in [0, 1], supplied by the recognizer rather than invented by this adapter. The source
 hash binds the sidecar to the recording; it does not authenticate who produced the recognition
@@ -91,12 +92,12 @@ def _version(value: object, description: str) -> None:
         raise VerificationError(f"{description} schema_version must be {SCHEMA_VERSION}")
 
 
-def _transcript(value: object, description: str) -> str:
+def _transcript(value: object, description: str, *, allow_empty: bool = False) -> str:
     if not isinstance(value, str):
         raise VerificationError(f"{description} must be a string")
     if len(value.encode("utf-8")) > MAX_TRANSCRIPT_BYTES:
         raise VerificationError(f"{description} exceeds {MAX_TRANSCRIPT_BYTES} UTF-8 bytes")
-    if not value.strip():
+    if not allow_empty and not value.strip():
         raise VerificationError(f"{description} is empty")
     return value
 
@@ -153,7 +154,9 @@ def verify_request(request: dict, recognition_json: Path | None = None) -> dict:
         raise VerificationError("ASR sidecar audio_sha256 must be 64 lowercase hexadecimal digits")
     response = {
         "schema_version": SCHEMA_VERSION,
-        "recognized_transcript": _transcript(sidecar["recognized_transcript"], "recognized transcript"),
+        "recognized_transcript": _transcript(
+            sidecar["recognized_transcript"], "recognized transcript", allow_empty=True
+        ),
         "confidence": _confidence(sidecar["confidence"], "recognition confidence"),
     }
     alignment = sidecar.get("alignment_confidence")
@@ -217,6 +220,30 @@ def _self_test() -> int:
             self.audio.write_bytes(b"changed audio")
             with self.assertRaisesRegex(VerificationError, "does not match"):
                 verify_request(self.request)
+
+        def test_audio_only_subprocess_preserves_an_empty_recognition_and_checks_its_hash(self):
+            self.request["transcript"] = ""
+            self.evidence["recognized_transcript"] = ""
+            self.evidence["confidence"] = 0.0
+            self.sidecar.write_text(json.dumps(self.evidence), encoding="utf-8")
+
+            def transcribe():
+                return subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve())],
+                    input=json.dumps(self.request).encode("utf-8"),
+                    capture_output=True, check=False, timeout=10,
+                )
+
+            result = transcribe()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                "schema_version": 1, "recognized_transcript": "", "confidence": 0.0,
+            })
+            self.audio.write_bytes(b"different waveform")
+            result = transcribe()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"does not match", result.stderr)
 
         def test_explicit_sidecar_path_and_clean_stdout_contract(self):
             result = subprocess.run(

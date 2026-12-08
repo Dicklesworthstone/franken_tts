@@ -8,6 +8,7 @@
 //! The caller explicitly chooses a directory, and nothing is overwritten or deleted.
 
 mod identity;
+mod transcript_score;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -73,7 +74,7 @@ pub(crate) struct AuditionArgs {
     mode: AuditionMode,
 
     /// Local recognizer executable using the enrollment verifier JSON protocol.
-    /// Required by --mode quality; receives a private WAV for each exact candidate.
+    /// QUALITY recognizes each reference excerpt. --score-transcript recognizes the rendered WAVs.
     #[arg(long, value_name = "EXECUTABLE")]
     transcript_verifier: Option<PathBuf>,
 
@@ -121,6 +122,11 @@ pub(crate) struct AuditionArgs {
     /// Adds a cosine-similarity ranking to auditions.json. Listen to judge naturalness.
     #[arg(long)]
     score_identity: bool,
+
+    /// Compare a local recognizer's transcription of each generated WAV to the probe text.
+    /// Records substitutions, insertions, deletions and the error rate in auditions.json.
+    #[arg(long, requires = "transcript_verifier")]
+    score_transcript: bool,
 
     /// Score all generated WAVs against one separate WAV/FLAC take of the same speaker.
     /// Implies --score-identity. Supply a consented recording up to 30 seconds long.
@@ -194,10 +200,12 @@ impl AuditionArgs {
                 ));
             }
             AuditionMode::Quick
-                if self.transcript_verifier.is_some() || self.verifier_timeout_ms.is_some() =>
+                if !self.score_transcript
+                    && (self.transcript_verifier.is_some()
+                        || self.verifier_timeout_ms.is_some()) =>
             {
                 return Err(FttsError::Usage(
-                    "--transcript-verifier requires --mode quality for voice auditions".into(),
+                    "--transcript-verifier requires --mode quality or --score-transcript for voice auditions".into(),
                 ));
             }
             _ => {}
@@ -260,6 +268,17 @@ impl AuditionArgs {
                     "audition probe text must contain non-whitespace text".into(),
                 ));
             }
+        }
+        if self.score_transcript
+            && ftts_core::transcript::TranscriptComparison::between(
+                self.probe_text.as_deref().unwrap_or(PROBE_TEXT),
+                "",
+            )
+            .is_none()
+        {
+            return Err(FttsError::Usage(
+                "--score-transcript needs a probe with 1–2048 comparison units (words or CJK characters)".into(),
+            ));
         }
         Ok(())
     }
@@ -886,6 +905,15 @@ pub(crate) fn run(
             require_report_schema(&mut report, 8);
             report["source_selections"] = json!(quality_selections);
         }
+    }
+    if args.score_transcript {
+        transcript_score::add_comparison(
+            &mut report,
+            args,
+            &request,
+            &cancellation,
+            enroll_stage_budget,
+        )?;
     }
     check_cancelled(&cancellation)?;
     let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
@@ -2040,6 +2068,87 @@ mod tests {
         parse_args(&[]).probe_request()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn probe_scorer_ranks_published_wavs_including_mean_without_revealing_probe_text() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = scratch_directory("probe-recognition");
+        let helper = dir.join("recognizer.sh");
+        fs::write(
+            &helper,
+            r#"#!/bin/sh
+read -r request
+case "$request" in *'"transcript":""'*) ;; *) exit 1 ;; esac
+case "$request" in *'"language":"french"'*) ;; *) exit 2 ;; esac
+case "$request" in *'"sample_count":1920'*) ;; *) exit 3 ;; esac
+case "$request" in
+    *'mean.audition.wav'*) heard="bonjour tout le monde" ;;
+    *'candidate-2.audition.wav'*) heard="bonjour monde" ;;
+    *) exit 4 ;;
+esac
+printf '{"schema_version":1,"recognized_transcript":"%s","confidence":0.94}\n' "$heard"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut args = parse_args(&[
+            "--score-transcript",
+            "--transcript-verifier",
+            helper.to_str().unwrap(),
+            "--reference-language",
+            "german",
+            "--probe-language",
+            "fr",
+            "--probe-text",
+            "Bonjour tout le monde!",
+        ]);
+        args.validate().unwrap();
+        args.output_dir = dir.clone();
+        let probe = args.probe_request();
+        let pack = prepared(VoiceProfile::Private, false);
+        let mean_pack = pack.pack.clone();
+        let rendered = || complete_probe(rendered(StopReason::EndOfSpeech)).unwrap();
+        let entry = publish_candidate(&dir, pack, rendered()).unwrap();
+        let mean = publish_mean(&dir, &[1, 2], &mean_pack, rendered(), None).unwrap();
+        let mut report =
+            json!({"schema_version": 9, "candidates": [entry], "mean_comparison": mean});
+        let cancellation = CancelState::new();
+        transcript_score::add_comparison(
+            &mut report,
+            &args,
+            &probe,
+            &cancellation,
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        assert_eq!(report["schema_version"], 11);
+        let ranking = &report["transcript_comparison"]["ranked_probes"];
+        assert_eq!(ranking[0]["file"], "mean.audition.wav");
+        assert_eq!(ranking[0]["unit_error_rate"], 0.0);
+        assert_eq!(ranking[1]["deletions"], 2);
+        assert_eq!(ranking[1]["unit_error_rate"], 0.5);
+        assert_eq!(
+            ranking[1]["sha256"],
+            report["candidates"][0]["audition"]["sha256"]
+        );
+        // A replaced rendering cannot inherit the score of its original artifact.
+        fs::write(dir.join("candidate-2.audition.wav"), b"different").unwrap();
+        assert!(
+            transcript_score::add_comparison(
+                &mut report,
+                &args,
+                &probe,
+                &cancellation,
+                Duration::from_secs(4),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("changed since synthesis")
+        );
+    }
+
     #[test]
     fn custom_probe_language_is_independent_of_reference_language_and_normalization() {
         let text = "朝の光が部屋いっぱいに広がりました。次の文を読んでください。";
@@ -3007,6 +3116,7 @@ mod tests {
             consent_attest: false,
             export_references: false,
             score_identity: false,
+            score_transcript: false,
             identity_reference: None,
             compare_mean: false,
             batch_size: 1,

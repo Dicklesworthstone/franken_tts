@@ -170,6 +170,20 @@ impl TranscriptReport {
     }
 }
 
+impl TranscriptComparison {
+    /// Align expected and recognized speech using the same bounded Unicode units as
+    /// enrollment. An empty recognition counts as missing every expected unit.
+    /// Returns `None` for an empty reference or if either input exceeds the limits.
+    #[must_use]
+    pub fn between(expected: &str, recognized: &str) -> Option<Self> {
+        let expected = comparison_units(expected)?;
+        if expected.is_empty() {
+            return None;
+        }
+        Some(compare_units(&expected, &comparison_units(recognized)?))
+    }
+}
+
 /// Assess reference text before expensive speaker/codec inference.
 ///
 /// `speech_duration_s` should be the duration of detected speech, excluding long silent margins.

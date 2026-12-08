@@ -940,6 +940,22 @@ candidate IDs and cosine values in descending order under `identity_comparison.r
 A larger value means the two embeddings are closer. Listen for resemblance, intelligibility
 and naturalness when choosing your pack. Scoring adds one speaker-encoder pass per probe.
 
+To compare how accurately the voices read the probe, pass a local speech recognizer:
+
+```bash
+ftts voice audition studio.wav office.wav --output-dir clarity --consent-attest \
+  --score-transcript --transcript-verifier /path/to/local-recognizer
+```
+
+The recognizer receives each finished PCM16 audition WAV and the probe language.
+It transcribes the audio without seeing the expected words. In `auditions.json`,
+`transcript_comparison.ranked_probes` orders recordings by insertions, deletions and
+substitutions per expected unit, counting normalized words and individual CJK characters.
+An empty recognition counts as a deletion of every expected unit. Extra recognized
+words can bring the rate above 1. Each entry includes confidence and the WAV hash.
+QUICK and QUALITY both support this comparison, including whole-recording controls
+and the optional QUICK mean. Recognition errors can affect the ranking.
+
 Add `--whole-recording-baseline` to hear the same probe from a pack enrolled in the selected mode
 from each complete recording. If discovery already chose the entire recording, its
 candidate doubles as the control. The schema v4 report maps each `source_id` to its
