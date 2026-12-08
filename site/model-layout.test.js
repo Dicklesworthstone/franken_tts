@@ -190,6 +190,31 @@ async function exerciseModelLayoutContract(workerSource) {
     check((await api.readColdRows(st.root, layout, [])).length === 0, "empty selection needs no allocation");
     if (!syncMode) check(st.stats.files === 2, "one File snapshot per parser/row operation");
 
+    // Contiguous runs in a large prompt are coalesced. A missing ID splits
+    // the read even if the neighboring tokens would fit in the same chunk.
+    const denseIds = Array.from({ length: 160 }, (_, i) => i + (i < 80 ? 0 : 1));
+    const beforeRun = st.stats.reads.length;
+    const dense = await api.readColdRows(st.root, layout, denseIds);
+    const spans = st.stats.reads.slice(beforeRun);
+    check(spans.length === 4 && spans.every(read => read.requested <= 64 * layout.rowBytes),
+      "contiguous BF16 reads are bounded and split at holes");
+    check(dense.every((byte, i) =>
+      byte === (layout.rowBase + denseIds[Math.floor(i / layout.rowBytes)] * layout.rowBytes + i % layout.rowBytes) % 251),
+      "coalescing preserves every selected byte");
+
+    const controller = new AbortController();
+    const stopped = makeRoot({ model: fttsq }, syncMode, () => {
+      if (!stopped.stats.reads.length) setTimeout(() => controller.abort(), 0);
+      return false;
+    });
+    const stop = await refuses(() => api.readColdRows(stopped.root, layout, denseIds, controller.signal),
+      "Stop interrupts cold rows after the read has started");
+    check(stop.name === "AbortError" && stopped.stats.reads.length === 1,
+      "Stop is observed at the first bounded yield, even with sync OPFS");
+    check(stopped.stats.opens === stopped.stats.closes, "Stop releases the exclusive handle");
+    const afterStop = await api.readColdRows(stopped.root, layout, [7]);
+    check(afterStop.length === layout.rowBytes, "next utterance reacquires the file");
+
     for (const ids of [[-1], [151936], [1.5], [1, 1], [2, 1], [NaN]]) {
       const before = st.stats.reads.length;
       await refuses(() => api.readColdRows(st.root, layout, ids), "invalid row ids refused");
@@ -303,7 +328,7 @@ async function exerciseModelLayoutContract(workerSource) {
     for (const sync of [true, false]) {
       const st = makeRoot({ model: artifact(d, 8192 + d.sections[1].length) }, sync);
       const layout = await api.readColdLayout(st.root, "model");
-      const ids = [4, 139, 151935];
+      const ids = [4, 5, 6, 139, 151935];
       const packed = await api.readColdRows(st.root, layout, ids);
       const scaleBytes = groups * 4;
       check(packed.length === ids.length * (2048 + scaleBytes), "compact Q8 transfer");

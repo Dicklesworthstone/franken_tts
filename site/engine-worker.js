@@ -557,7 +557,8 @@ async function readColdLayout(root, asset, verifyCold) {
 }
 
 /// Read distinct rows in ascending order. Q8 carries all selected values followed by all selected scales.
-async function readColdRows(root, layout, ids) {
+async function readColdRows(root, layout, ids, signal) {
+  signal?.throwIfAborted();
   modelInteger(layout.rowBase, "cold row base");
   modelInteger(layout.rowBytes, "cold row stride");
   modelInteger(layout.rowCount, "cold row count");
@@ -583,18 +584,35 @@ async function readColdRows(root, layout, ids) {
   if (ids.length === 0) return new Uint8Array();
   const file = await openModelFile(root, layout.asset);
   try {
+    signal?.throwIfAborted();
     modelRange(layout.rowBase, layout.rowCount * layout.rowBytes, file.size, "cold embedding");
     if (scaleRowBytes) {
       modelRange(layout.scaleBase, layout.rowCount * scaleRowBytes, file.size, "cold embedding scales");
     }
     const out = new Uint8Array(byteLength);
-    for (let index = 0; index < ids.length; index += 1) {
-      const at = layout.rowBase + ids[index] * layout.rowBytes;
-      await file.readInto(at, out.subarray(index * layout.rowBytes, (index + 1) * layout.rowBytes));
-      if (scaleRowBytes) {
-        const start = valueBytes + index * scaleRowBytes;
-        await file.readInto(layout.scaleBase + ids[index] * scaleRowBytes, out.subarray(start, start + scaleRowBytes));
+    // Read adjacent token IDs together, never the gaps between them. Limit each
+    // group to 64 rows so Blob fallback scratch and sync-handle work stay bounded.
+    // Resolved sync reads only yield microtasks; Stop arrives as a worker task.
+    const rowsPerTurn = 64;
+    let checkpoint = rowsPerTurn;
+    let yieldAt = performance.now() + 16;
+    for (let index = 0; index < ids.length;) {
+      if (index >= checkpoint || (signal && performance.now() >= yieldAt)) {
+        if (signal) await modelLoadCheckpoint(signal);
+        checkpoint = index + rowsPerTurn;
+        yieldAt = performance.now() + 16;
       }
+      let end = index + 1;
+      while (end < Math.min(ids.length, checkpoint) && ids[end] === ids[end - 1] + 1) end++;
+      const at = layout.rowBase + ids[index] * layout.rowBytes;
+      await file.readInto(at, out.subarray(index * layout.rowBytes, end * layout.rowBytes));
+      signal?.throwIfAborted();
+      if (scaleRowBytes) {
+        await file.readInto(layout.scaleBase + ids[index] * scaleRowBytes,
+          out.subarray(valueBytes + index * scaleRowBytes, valueBytes + end * scaleRowBytes));
+        signal?.throwIfAborted();
+      }
+      index = end;
     }
     return out;
   } finally {
@@ -1168,11 +1186,12 @@ async function handleMessage({ data }) {
         // Release the cache lock as soon as the selected rows are copied.
         // CPU synthesis owns no OPFS handles and must not block another tab's
         // download, hydration, or explicit cache removal.
+        const rowSignal = current.cacheWait?.signal;
         const rows = localColdRoot
-          ? await readColdRows(localColdRoot, coldLayout, rowIds)
+          ? await readColdRows(localColdRoot, coldLayout, rowIds, rowSignal)
           : await withModelCacheLock(async () => readColdRows(
-              await navigator.storage.getDirectory(), coldLayout, rowIds,
-            ), current.cacheWait?.signal);
+              await navigator.storage.getDirectory(), coldLayout, rowIds, rowSignal,
+            ), rowSignal);
         if (current.cancelled) throw new DOMException("Synthesis stopped.", "AbortError");
         // Synthesis has its own high-water mark, separate from hydration's, and it is now the one
         // that matters: a phone that reaches "ready to speak" and dies on the first press is being
