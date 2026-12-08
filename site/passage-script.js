@@ -76,7 +76,21 @@ export function preparePassageScript(source, dictionary, defaultLanguage, suppor
 
 // Resolve only roles this script actually uses. A library ID retains its recipe
 // across renames. Resume owns the snapshot even if the saved voice is later deleted.
-export async function loadPassageVoices(sections, library, checkPack, signal) {
+export async function loadPassageVoices(sections, library, checkPack, signal, defaultPack) {
+  async function admit(pack, group, label) {
+    signal.throwIfAborted();
+    try {
+      await checkPack(pack, group.map(({ text, language }) => ({ text, language })));
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new Error(`Cannot read as ${label}: ${error.message}`);
+    }
+    signal.throwIfAborted();
+  }
+  if (defaultPack) {
+    const inherited = sections.filter(section => !section.voice);
+    if (inherited.length) await admit(defaultPack, inherited, "the selected default voice");
+  }
   const groups = new Map();
   for (const section of sections) {
     if (!section.savedVoiceId) continue;
@@ -90,16 +104,7 @@ export async function loadPassageVoices(sections, library, checkPack, signal) {
     signal.throwIfAborted();
     const saved = voices.find(voice => voice.id === id);
     if (!saved) throw new Error(`The saved voice for role "${group[0].voice}" was removed. Assign a new voice before reading.`);
-    if (saved.pack) {
-      // Admission includes the reference transcript and codec prefix. A late
-      // invalid role must fail before audio from the first passage is played.
-      try {
-        await checkPack(saved.pack, group.map(({ text, language }) => ({ text, language })));
-      } catch (error) {
-        signal.throwIfAborted();
-        throw new Error(`Cannot read as "${group[0].voice}": ${error.message}`);
-      }
-    }
+    if (saved.pack) await admit(saved.pack, group, `"${group[0].voice}"`);
     recipes.set(id, saved.pack ? { voicePack: saved.pack } : { voiceVector: saved.vector });
   }
   signal.throwIfAborted();

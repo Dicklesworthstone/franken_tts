@@ -1740,24 +1740,26 @@ async function synthesizeReading(retry = null) {
     const payload = retry?.payload ?? {
       text: spokenText,
       seed: Number.parseInt(ui.seed.value, 10) || 0,
-      language: requireSynthesisLanguage(ui.language.value, supportedLanguages),
+      language: passageScript?.sections[0].language ?? requireSynthesisLanguage(ui.language.value, supportedLanguages),
     };
     if (!retry) {
-      if (ui.voice.value === "__cloned__" && clonedVector) {
-        payload.voiceVector = clonedVector;
-        payload.voicePack = clonedPack;
-      } else {
-        payload.voiceName = ui.voice.value;
+      if (!passageScript || passageScript.sections.some(section => !section.voice)) {
+        if (ui.voice.value === "__cloned__" && clonedVector) {
+          payload.voiceVector = clonedVector;
+          payload.voicePack = clonedPack;
+        } else {
+          payload.voiceName = ui.voice.value;
+        }
       }
       if (Number.isFinite(globalThis.__fttsPacketFrames)) payload.packetFrames = globalThis.__fttsPacketFrames;
       if (globalThis.__fttsDebugTaps) payload.debugTaps = true;
       if (globalThis.__fttsCanonicalNorm) payload.canonicalNorm = true;
     }
     let castVoices = retry?.castVoices;
-    if (!retry && passageScript?.sections.some(section => section.savedVoiceId)) {
+    if (!retry && passageScript && (payload.voicePack || passageScript.sections.some(section => section.savedVoiceId))) {
       ui.synthStatus.textContent = "Checking the voices assigned to this reading…";
       castVoices = await loadPassageVoices(passageScript.sections, voiceLibrary,
-        (voicePack, sections) => call("checkPassageVoice", { voicePack, sections }), readingController.signal);
+        (voicePack, sections) => call("checkPassageVoice", { voicePack, sections }), readingController.signal, payload.voicePack);
     }
     if (!retry) unfinishedReading = null;
     const result = reading || streaming

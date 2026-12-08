@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { readSections, readingSections, readingSrt, SPEECH_SAMPLE_LIMIT } from "./reading.js";
+import { requireSynthesisLanguage } from "./languages.js";
 import { preparePronunciation } from "./pronunciation.js";
 import { preparePassageScript, loadPassageVoices, assignCastRole } from "./passage-script.js";
 
@@ -859,10 +860,10 @@ test(`resume preserves the ${mode} through failed retries and edited settings`, 
     ui[id] = { style: {}, classList: { add: noop, remove: noop }, addEventListener(type, fn) { this[type] = fn; } };
   }
   Object.assign(ui.player, { pause: noop, load: noop, play: assert.fail });
-  const source = local ? '{"text":"1.","language":"fr","voice":"leo"}\n{"text":"2.","voice":"Guide"}'
+  const source = local ? '{"text":"1.","language":"fr","voice":"leo"}\n{"text":"2.","voice":"Guide","language":"ja"}'
     : scriptMode ? '{"text":"1.","language":"fr","voice":"leo"}\n{"text":"2."}' : "1. 2.";
   Object.assign(ui.text, { value: source, maxLength: 6000 });
-  ui.language.value = "japanese";
+  ui.language.value = local ? "korean" : "japanese"; // The local script overrides every language.
   ui.voice.value = "__cloned__";
   ui.seed.value = "23";
   ui.readSections.checked = true;
@@ -880,19 +881,22 @@ test(`resume preserves the ${mode} through failed retries and edited settings`, 
   const pack = Uint8Array.of(1, 2);
   const vector = new Float32Array(1024).fill(0.125);
   const voices = [{ id: "first-voice", vector }, { id: "second-voice", pack }];
-  const run = synthesisHandler("ui", "readSections", "call", "noop", "setWavBlob", "globalThis", "castBindings", "voiceLibrary",
+  const run = synthesisHandler("ui", "readSections", "call", "noop", "setWavBlob", "globalThis", "castBindings", "voiceLibrary", "requireSynthesisLanguage", "showError",
     `const clonedPack = "test-quality-pack", clonedVector = [0.75];
     const engineReady = true, engineOccupied = () => false, engineThreads = 1, engineStreaming = true,
-      clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop, showError = noop,
-      requireSynthesisLanguage = (v) => v, supportedLanguages = ["french", "japanese"], wavObjectUrl = () => "blob:reading",
+      clearError = noop, updateEngineControls = noop, stopPreview = noop, drawWaveform = noop,
+      supportedLanguages = ["french", "japanese"], wavObjectUrl = () => "blob:reading",
       pcmToWavBlob = (s) => [...s];
     let unfinishedReading = null, readingController, engineBusy, lastSamples, lastSampleRate, lastMp3Blob;` +
     app.slice(start, end) + "\nreturn () => unfinishedReading;");
   const globals = {};
+  const errors = [];
+  let refuseDefaultPack = mode === "preset cast";
   const checkpoint = run(ui, (opts) => readSections({ ...opts, createContext: silentPlayback }), async (_type, p, _transfer, emit) => {
     if (_type === "checkPassageVoice") {
-      assert.deepEqual(p, { voicePack: pack, sections: [{ text: "Two.", language: "japanese" }] });
+      assert.deepEqual(p, { voicePack: local ? pack : "test-quality-pack", sections: [{ text: "Two.", language: "japanese" }] });
       assert.equal(requests.length, 0);
+      if (refuseDefaultPack) throw new Error("ICL prompt exceeds context");
       return;
     }
     requests.push([p.text, p.language, p.seed, p.voiceName, p.voiceVector, p.voicePack]);
@@ -902,7 +906,17 @@ test(`resume preserves the ${mode} through failed retries and edited settings`, 
       throw new Error("interrupted");
     }
     return packet(p.text === "One." ? 0.25 : 0.5);
-  }, noop, (samples) => published.push(samples), globals, castBindings, { list: async () => ({ voices }) });
+  }, noop, (samples) => published.push(samples), globals, castBindings, { list: async () => {
+    assert.ok(local, "an inherited default voice does not require access to the saved library");
+    return { voices };
+  } }, requireSynthesisLanguage, error => errors.push(error.message));
+  if (refuseDefaultPack) {
+    await ui.speak.click();
+    assert.deepEqual(requests, []);
+    assert.equal(checkpoint(), null);
+    assert.match(errors.at(-1), /selected default voice.*ICL prompt exceeds context/);
+    refuseDefaultPack = false;
+  }
   await ui.speak.click();
   const saved = checkpoint();
   assert.equal(saved.from.sections, 1);
