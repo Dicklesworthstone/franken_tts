@@ -4,7 +4,7 @@
 
 use super::{
     EMBEDDING_BYTES, FtVoiceError, Provenance, SPEAKER_EMBEDDING_LEN, VOICE_MAGIC, VoicePack,
-    parse_voice_pack, serialize_voice_pack,
+    read_voice_pack, serialize_voice_pack,
 };
 
 const MAX_MEMBERS: usize = 3;
@@ -172,7 +172,10 @@ pub(super) fn encode(pack: &VoicePack) -> Result<Vec<u8>, FtVoiceError> {
     Ok(payload)
 }
 
-pub(super) fn decode(mut bytes: &[u8]) -> Result<Vec<VoicePack>, FtVoiceError> {
+pub(super) fn decode(
+    mut bytes: &[u8],
+    retain_recordings: bool,
+) -> Result<Vec<VoicePack>, FtVoiceError> {
     let mut members = Vec::new();
     while !bytes.is_empty() {
         if members.len() >= MAX_MEMBERS {
@@ -191,7 +194,7 @@ pub(super) fn decode(mut bytes: &[u8]) -> Result<Vec<VoicePack>, FtVoiceError> {
         if !member.starts_with(VOICE_MAGIC) || member[8..12] != 1u32.to_le_bytes() {
             return Err(invalid("a version 1 single-reference pack in each record"));
         }
-        members.push(parse_voice_pack(member)?);
+        members.push(read_voice_pack(member, retain_recordings)?);
         bytes = remaining;
     }
     Ok(members)

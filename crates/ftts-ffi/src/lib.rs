@@ -3533,6 +3533,39 @@ mod tests {
     }
 
     #[test]
+    fn native_voice_open_enforces_reference_integrity_before_any_model_is_loaded() {
+        use ftts_artifacts::voice::serialize_voice_pack;
+
+        let mut pack = portable_voice_fixture(true);
+        for (transcript, code_count, expected) in [
+            (None, 16, "nonempty reference transcript"),
+            (Some("  \n"), 16, "nonempty reference transcript"),
+            (Some("Reference"), 0, "complete, nonempty"),
+            (Some("Reference"), 17, "complete, nonempty"),
+            (
+                Some("Reference"),
+                16 * ftts_core::admission::MAX_CONTEXT_TOKENS as usize,
+                "model context limit",
+            ),
+        ] {
+            pack.transcript = transcript.map(str::to_owned);
+            pack.codec_codes = Some(vec![7; code_count]);
+            let bytes = serialize_voice_pack(&pack).unwrap();
+            // SAFETY: the complete buffer stays live throughout the model-free import.
+            assert!(unsafe { ftts_voice_from_bytes(bytes.as_ptr(), bytes.len()) }.is_null());
+            assert!(last_error().contains(expected), "{}", last_error());
+        }
+        pack.codec_codes = None;
+        let bytes = serialize_voice_pack(&pack).unwrap();
+        assert!(
+            FttsVoice::from_bytes(&bytes)
+                .unwrap()
+                .conditioning
+                .is_xvector()
+        );
+    }
+
+    #[test]
     fn portable_voice_import_preserves_icl_and_owns_conditioning_without_a_model() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<FttsVoice>();

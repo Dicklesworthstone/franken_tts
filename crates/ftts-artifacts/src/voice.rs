@@ -881,6 +881,28 @@ fn verify_section_digest(
     Ok(())
 }
 
+/// Identity fields needed to condition synthesis with a verified voice pack.
+pub struct VoiceFeatures {
+    /// Finite ECAPA embedding of the selected voice or the validated mean.
+    pub embedding: Vec<f32>,
+    /// Verbatim transcript, also permitted as metadata on embedding-only voices.
+    pub transcript: Option<String>,
+    /// Reference codes in frame-major order, when retained by enrollment.
+    pub codec_codes: Option<Vec<u32>>,
+}
+
+/// Read the synthesis features while verifying the same digests, consent records,
+/// privacy rules and member identities as [`parse_voice_pack`]. Recordings are
+/// checked in place, including those archived inside multi-reference voices.
+pub fn parse_voice_features(bytes: &[u8]) -> Result<VoiceFeatures, FtVoiceError> {
+    let pack = read_voice_pack(bytes, false)?;
+    Ok(VoiceFeatures {
+        embedding: pack.embedding,
+        transcript: pack.transcript,
+        codec_codes: pack.codec_codes,
+    })
+}
+
 /// Parses and fully verifies a `.ftvoice` pack from its complete bytes.
 ///
 /// Verification order: header, directory bounds, JSON structure, profile/privacy consistency,
@@ -891,6 +913,10 @@ fn verify_section_digest(
 ///
 /// See [`FtVoiceError`] — every failure mode is a named variant.
 pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
+    read_voice_pack(bytes, true)
+}
+
+fn read_voice_pack(bytes: &[u8], retain_recordings: bool) -> Result<VoicePack, FtVoiceError> {
     if bytes.len() < HEADER_PREFIX_BYTES as usize {
         return Err(FtVoiceError::TooShort {
             length: bytes.len(),
@@ -1237,13 +1263,20 @@ pub fn parse_voice_pack(bytes: &[u8]) -> Result<VoicePack, FtVoiceError> {
             Some(codes)
         }
     };
-    let reference_audio = sections
-        .get("reference_audio")
-        .map(|&(offset, length, _)| bytes[offset as usize..(offset + length) as usize].to_vec());
-    let mean_members = match sections.get("mean_members") {
-        Some(&(offset, length, _)) => {
-            mean::decode(&bytes[offset as usize..(offset + length) as usize])?
+    let reference_audio = sections.get("reference_audio").map(|&(offset, length, _)| {
+        if retain_recordings {
+            bytes[offset as usize..(offset + length) as usize].to_vec()
+        } else {
+            // Keep section presence for aggregate validation. Only the features
+            // leave this read path, so no caller can mistake this for a recording.
+            Vec::new()
         }
+    });
+    let mean_members = match sections.get("mean_members") {
+        Some(&(offset, length, _)) => mean::decode(
+            &bytes[offset as usize..(offset + length) as usize],
+            retain_recordings,
+        )?,
         None => Vec::new(),
     };
     let pack = VoicePack {
@@ -1881,6 +1914,37 @@ mod tests {
     }
 
     #[test]
+    fn synthesis_reader_validates_every_archived_recording_without_copying_it() {
+        let mut single = sample_pack(VoiceProfile::Portable);
+        single.reference_audio = Some(vec![0x42; 2_000_000]);
+        let mean = VoicePack::from_mean_members(vec![
+            mean_source(VoiceProfile::Portable, "a", 0.25),
+            mean_source(VoiceProfile::Portable, "b", 0.5),
+        ])
+        .unwrap();
+        for original in [single, mean] {
+            let mut bytes = serialize_voice_pack(&original).unwrap();
+            let features = parse_voice_features(&bytes).unwrap();
+            assert_eq!(features.embedding, original.embedding);
+            assert_eq!(features.transcript, original.transcript);
+            assert_eq!(features.codec_codes, original.codec_codes);
+            let compact = read_voice_pack(&bytes, false).unwrap();
+            assert_eq!(
+                compact.reference_audio.as_ref().map(Vec::len),
+                original.reference_audio.as_ref().map(|_| 0)
+            );
+            for member in compact.mean_members {
+                assert_eq!(member.reference_audio.as_ref().map(Vec::len), Some(0));
+            }
+            *bytes.last_mut().unwrap() ^= 1;
+            assert!(matches!(
+                parse_voice_features(&bytes),
+                Err(FtVoiceError::DigestMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn profile_export_preserves_icl_in_private_and_strips_minimal_metadata() {
         let original = sample_pack(VoiceProfile::Portable);
         let original_bytes = serialize_voice_pack(&original).unwrap();
@@ -2011,11 +2075,11 @@ mod tests {
         let bytes = serialize_voice_pack(&pack).unwrap();
         let mut record = (bytes.len() as u32).to_le_bytes().to_vec();
         record.extend_from_slice(&bytes);
-        assert!(mean::decode(&record[..3]).is_err());
-        assert!(mean::decode(&record[..record.len() - 1]).is_err());
-        assert!(mean::decode(&record.repeat(4)).is_err());
+        assert!(mean::decode(&record[..3], true).is_err());
+        assert!(mean::decode(&record[..record.len() - 1], true).is_err());
+        assert!(mean::decode(&record.repeat(4), true).is_err());
         record[12..16].copy_from_slice(&2u32.to_le_bytes());
-        assert!(mean::decode(&record).is_err());
+        assert!(mean::decode(&record, true).is_err());
     }
 
     #[test]

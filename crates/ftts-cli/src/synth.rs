@@ -710,27 +710,42 @@ impl VoiceConditioning {
     ///
     /// Refuses malformed, corrupt, or unsupported packs through the shared artifact reader.
     pub fn from_voice_pack(bytes: &[u8]) -> Result<Self, FttsError> {
-        let pack = ftts_artifacts::voice::parse_voice_pack(bytes)
+        let features = ftts_artifacts::voice::parse_voice_features(bytes)
             .map_err(|error| FttsError::Input(error.to_string()))?;
-        Self::from_parsed_pack(pack)
+        Self::from_features(features)
     }
 
-    fn from_parsed_pack(pack: ftts_artifacts::voice::VoicePack) -> Result<Self, FttsError> {
-        if let (Some(codes), Some(transcript)) = (pack.codec_codes, pack.transcript) {
-            let codec_codes = codes
-                .into_iter()
-                .map(u16::try_from)
-                .collect::<Result<Vec<u16>, _>>()
-                .map_err(|error| {
-                    FttsError::ArtifactFormat(format!("pack codec code out of u16 range: {error}"))
-                })?;
-            return Ok(Self::Icl {
-                transcript,
-                codec_codes,
-                embedding: pack.embedding,
-            });
+    fn from_features(features: ftts_artifacts::voice::VoiceFeatures) -> Result<Self, FttsError> {
+        let Some(codes) = features.codec_codes else {
+            // QUICK packs can carry an optional transcript as provenance.
+            return Ok(Self::XVector(features.embedding));
+        };
+        let transcript = features
+            .transcript
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                FttsError::ArtifactFormat(
+                    "reference codec codes require a nonempty reference transcript".to_owned(),
+                )
+            })?;
+        let groups = ftts_model_qwen::codec::CODEC_GROUPS;
+        if codes.is_empty() || !codes.len().is_multiple_of(groups) {
+            return Err(FttsError::ArtifactFormat(format!(
+                "reference codes must contain complete, nonempty {groups}-code frames"
+            )));
         }
-        Ok(Self::XVector(pack.embedding))
+        if codes.len() / groups >= ftts_core::admission::MAX_CONTEXT_TOKENS as usize {
+            return Err(FttsError::BudgetTimeout(
+                "reference codec frames exceed the model context limit".to_owned(),
+            ));
+        }
+        // The verified artifact reader accepts only codebook values below 2,048.
+        let codec_codes = codes.into_iter().map(|code| code as u16).collect();
+        Ok(Self::Icl {
+            transcript,
+            codec_codes,
+            embedding: features.embedding,
+        })
     }
 
     /// Tokenize the same reference wrapper for admission and synthesis.
@@ -778,7 +793,7 @@ impl VoiceConditioning {
 // Reference recordings can be much larger than either an embedding or a pack.
 // Only containers that need an in-memory artifact parser are read in full here.
 enum VoiceSource {
-    Pack(ftts_artifacts::voice::VoicePack),
+    Pack(ftts_artifacts::voice::VoiceFeatures),
     Embedding(Vec<f32>),
     Audio,
 }
@@ -808,7 +823,7 @@ impl VoiceSource {
             .map_err(input_error)?;
         if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
             reader.read_to_end(&mut bytes).map_err(input_error)?;
-            let pack = ftts_artifacts::voice::parse_voice_pack(&bytes).map_err(|error| {
+            let pack = ftts_artifacts::voice::parse_voice_features(&bytes).map_err(|error| {
                 FttsError::Input(format!(
                     "voice pack {} cannot be used: {error}",
                     path.display()
@@ -912,7 +927,7 @@ pub fn say_voice_conditioning(
     denoise_report: Option<&mut Option<DenoiseReport>>,
 ) -> Result<VoiceConditioning, FttsError> {
     match VoiceSource::open(path)? {
-        VoiceSource::Pack(pack) => VoiceConditioning::from_parsed_pack(pack),
+        VoiceSource::Pack(pack) => VoiceConditioning::from_features(pack),
         source => source
             .into_embedding(
                 bundle,
