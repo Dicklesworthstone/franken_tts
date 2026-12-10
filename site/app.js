@@ -417,12 +417,18 @@ function handleWorkerMessage({ data }) {
   if (!entry) return;
   pending.delete(matched);
   const modelFailure = /^(download|cachedModel|load)$/.test(data.type) && !data.ok && !data.cancelled;
-  if (data.type === "load" && !data.ok && (data.previousEngineReady === true || data.retrySerialQ8 === true)) {
-    const error = data.cancelled
+  if (data.type === "load" && !data.ok && (data.previousEngineReady === true ||
+      data.retrySerialQ8 === true || data.retryFreshWorker === true)) {
+    // A handoff is a control reply, not a failed validation. Stop remains
+    // authoritative if the worker posted that reply just before cancellation.
+    const cancelledHandoff = entry.abortReason &&
+      (data.retrySerialQ8 === true || data.retryFreshWorker === true);
+    const error = data.cancelled || cancelledHandoff
       ? entry.abortReason ?? new DOMException("Model loading stopped.", "AbortError")
       : new Error(data.error);
     error.previousEngineReady = data.previousEngineReady === true;
     error.retrySerialQ8 = data.retrySerialQ8 === true && !data.cancelled && !entry.abortReason;
+    error.retryFreshWorker = data.retryFreshWorker === true && !data.cancelled && !entry.abortReason;
     entry.reject(error);
   } else if (modelFailure) {
     // A transactional writer can fail while closing after Stop. Report that
@@ -566,11 +572,40 @@ function checkModelLoading() {
   if (modelLoadCancelled) throw new DOMException("Model loading stopped.", "AbortError");
 }
 
-function modelLoadingFailed(error, retry) {
+function readyLocalModel() {
+  // Standard-cache repair may replace OPFS bytes. A local engine instead owns
+  // immutable File snapshots, so its cold rows remain usable throughout repair.
+  return engineReady && activeLocalModel && worker ? {
+    worker, source: activeLocalModel, width: ui.dlBar.style.width,
+  } : null;
+}
+
+function modelLoadingFailed(error, retry, previous = null, hydrationStarted = false) {
+  const keptPrevious = previous && worker === previous.worker &&
+    (!hydrationStarted || error.previousEngineReady === true);
+  if (keptPrevious) {
+    engineReady = true;
+    ui.dlBar.style.width = previous.width;
+    const stopped = modelLoadCancelled || error.name === "AbortError";
+    ui.dlStatus.textContent = `${stopped ? "Model switch stopped." : "Replacement model was not loaded."} ` +
+      `Local model · ${previous.source.name} is still ready to speak.`;
+    resumeModelLoad = stopped && error.name === "AbortError" ? retry : null;
+    ui.loadModel.textContent = resumeModelLoad ? "Resume switch to standard model" : "Use standard model…";
+    ui.loadModel.classList.remove("hidden");
+    clearStage();
+    if (error.name !== "AbortError") showError(error);
+    return;
+  }
+  engineReady = false;
+  if (hydrationStarted) {
+    // Once replacement starts, only an explicit worker receipt can prove that
+    // the former engine still exists. Never revive it from stale page metadata.
+    retireWorker(error);
+  }
   if (modelLoadCancelled || error.name === "AbortError") {
     // A partially hydrated/armed engine must not survive cancellation. The
     // download's terminal reply has already closed its owned OPFS handles.
-    retireWorker(error);
+    if (!hydrationStarted) retireWorker(error);
     clearStage();
     if (error.name === "AbortError") {
       resumeModelLoad = retry;
@@ -1027,7 +1062,6 @@ async function getModelFiles(requestType, onProgress) {
   // The worker owns the OPFS sync handle. It can flush each completed range
   // without copying the whole file into a replacement writable on every chunk.
   const fullVerify = new URLSearchParams(location.search).has("fullverify");
-  if (workerSerialMode === "q8-compatibility") retireWorker(new DOMException("Restoring standard engine selection.", "AbortError"));
   await initializeWorker();
   checkModelLoading();
   const { files } = await call(requestType, { fullVerify }, [], onProgress);
@@ -1038,9 +1072,40 @@ async function getModelFiles(requestType, onProgress) {
 async function hydrateModel(files, local = null) {
   ui.dlStatus.textContent = local ? `Loading local model · ${local.name}…` : "Hydrating the engine (this takes a minute at wasm speed)…";
   hydrateTotalBytes = (files.codec?.bytes ?? 0) + files.fttsq.bytes;
-  const loaded = await call("load", {
-    fttsq: files.fttsq, codec: files.codec, vocab: files.vocab, merges: files.merges, tokenizerConfig: files.tokenizerConfig,
-  });
+  let loaded;
+  let restarted = false;
+  let retriedSerial = false;
+  for (;;) {
+    checkModelLoading();
+    try {
+      loaded = await call("load", {
+        fttsq: files.fttsq, codec: files.codec, vocab: files.vocab, merges: files.merges, tokenizerConfig: files.tokenizerConfig,
+        // Restore the standard route only after the current worker validates
+        // its replacement. Download or layout failures keep the local engine.
+        freshWorker: !local && workerSerialMode === "q8-compatibility",
+      });
+      break;
+    } catch (error) {
+      if (modelLoadCancelled || error.name === "AbortError") throw error;
+      if (error.retryFreshWorker === true && !restarted) {
+        restarted = true;
+        const keepSerial = Boolean(local && workerSerialMode === "q8-compatibility");
+        retireWorker(error);
+        ui.dlStatus.textContent = "Preparing a fresh engine for the verified model…";
+        await initializeWorker(keepSerial);
+      } else if (error.retrySerialQ8 === true && local && !workerSerialMode && !retriedSerial) {
+        retriedSerial = true;
+        retireWorker(error);
+        ui.dlStatus.textContent = "Starting the serial engine for this model's Q8 text embeddings…";
+        await initializeWorker(true);
+      } else {
+        throw error;
+      }
+      // Retry the same verified File snapshots and tokenizer strings. No
+      // download, source reselection, or unbounded worker-restart loop occurs.
+      checkModelLoading();
+    }
+  }
   checkModelLoading();
   if (local !== lastModelSource) {
     // A partial reading and a synthesized preview belong to the old artifact.
@@ -1061,6 +1126,11 @@ async function hydrateModel(files, local = null) {
   if (local) {
     ui.loadModel.textContent = "Use standard model…";
     ui.loadModel.classList.remove("hidden");
+  } else {
+    localCandidate = null;
+    resumeModelLoad = null;
+    ui.loadModel.textContent = "Download & load model…";
+    ui.loadModel.classList.add("hidden");
   }
 }
 
@@ -1094,18 +1164,7 @@ async function loadLocalModel(selection) {
     await initializeWorker();
     checkModelLoading();
     loadingEngine = true;
-    try {
-      await hydrateModel(files, selection);
-    } catch (error) {
-      if (error.retrySerialQ8 !== true || workerSerialMode || modelLoadCancelled) throw error;
-      // Only a known rejection from a genuinely threaded package authorizes this
-      // retry. Keep the exact verified snapshots and the tokenizer strings.
-      retireWorker(error);
-      ui.dlStatus.textContent = "Starting the serial engine for this model's Q8 text embeddings…";
-      await initializeWorker(true);
-      checkModelLoading();
-      await hydrateModel(files, selection);
-    }
+    await hydrateModel(files, selection);
   } catch (error) {
     const keptPrevious = error.previousEngineReady && previousReady && worker === previousWorker;
     if (loadingEngine && !keptPrevious) {
@@ -1131,9 +1190,11 @@ async function loadLocalModel(selection) {
 
 async function loadFromStore() {
   if (engineOccupied()) return;
+  const previous = readyLocalModel();
+  let hydrationStarted = false;
   modelLoading = true;
   modelLoadCancelled = false;
-  engineReady = false;
+  if (!previous) engineReady = false;
   updateEngineControls();
   releasePageMemoryForEngine();
   ui.loadModel.classList.add("hidden");
@@ -1142,9 +1203,10 @@ async function loadFromStore() {
       ui.dlBar.style.width = `${((bytesDone / bytesTotal) * 100).toFixed(1)}%`;
       ui.dlStatus.textContent = `${phase} ${asset ?? ""}: ${gigabytes(bytesDone)} / ${gigabytes(bytesTotal)} GB`;
     });
+    hydrationStarted = true;
     await hydrateModel(files);
   } catch (error) {
-    modelLoadingFailed(error, loadFromStore);
+    modelLoadingFailed(error, loadFromStore, previous, hydrationStarted);
   } finally {
     modelLoading = false;
     updateEngineControls();
@@ -1616,18 +1678,15 @@ ui.consentNo.addEventListener("click", () => {
 ui.consentYes.addEventListener("click", downloadAndLoadModel);
 async function downloadAndLoadModel() {
   if (engineOccupied()) return;
+  const previous = readyLocalModel();
+  let hydrationStarted = false;
   modelLoading = true;
   modelLoadCancelled = false;
-  engineReady = false;
+  if (!previous) engineReady = false;
   updateEngineControls();
   releasePageMemoryForEngine();
   ui.consent.classList.add("hidden");
-  if (activeLocalModel) {
-    retireWorker(new DOMException("Switching to the standard model.", "AbortError"));
-    ui.loadModel.classList.add("hidden");
-    ui.loadModel.textContent = "Download & load model…";
-  }
-  localCandidate = null;
+  ui.loadModel.classList.add("hidden");
   const samples = [];
   const eta = (bytesDone, bytesTotal) => {
     const now = performance.now();
@@ -1648,9 +1707,10 @@ async function downloadAndLoadModel() {
       const tail = phase === "downloading" ? eta(bytesDone, bytesTotal) : "";
       ui.dlStatus.textContent = `${phase} ${asset ?? ""}: ${gigabytes(bytesDone)} / ${gigabytes(bytesTotal)} GB${tail}`;
     });
+    hydrationStarted = true;
     await hydrateModel(files);
   } catch (error) {
-    modelLoadingFailed(error, downloadAndLoadModel);
+    modelLoadingFailed(error, downloadAndLoadModel, previous, hydrationStarted);
   } finally {
     modelLoading = false;
     updateEngineControls();

@@ -144,6 +144,12 @@ let wasmMemory = null;
 /// See the note in the "init" case: arming first deadlocks shared-memory growth.
 let teamPending = null;
 
+// The Rust team is installed once for the lifetime of this Wasm memory. Freeing
+// a model does not stop its parked kernel Workers, and hydration may grow shared
+// memory, which cannot safely happen while those Workers remain parked. Retain
+// the actual armed width even if a later load is cancelled and discards engine.
+let armedTeamWidth = 1;
+
 /// Spawns the kernel Workers and arms the team with however many actually parked.
 ///
 /// The order matters and is the whole reason this is not one call: the control block is published
@@ -161,22 +167,33 @@ async function startTeam(module, memory) {
   const parked = await Promise.all(
     Array.from({ length: desired - 1 }, (_, slot) => {
       const index = slot + 1;
-      const worker = new Worker(new URL("./kernel-worker.js?v=@SITEV@", import.meta.url), {
-        type: "module",
-      });
+      let worker;
+      try {
+        worker = new Worker(new URL("./kernel-worker.js?v=@SITEV@", import.meta.url), {
+          type: "module",
+        });
+      } catch {
+        // Resource limits can reject a later constructor after earlier workers
+        // already started. Keep that failure in the all-or-nothing cleanup path.
+        return false;
+      }
       workers.push(worker);
       return new Promise((resolve) => {
         // A Worker that never answers must not hang startup; it costs its partition instead.
-        const timer = setTimeout(() => resolve(false), 5000);
-        worker.onmessage = ({ data }) => {
+        const finish = (ready) => {
           clearTimeout(timer);
-          resolve(Boolean(data.ready));
+          resolve(ready);
         };
-        worker.onerror = () => {
-          clearTimeout(timer);
-          resolve(false);
-        };
-        worker.postMessage({ module, memory, index });
+        const timer = setTimeout(() => finish(false), 5000);
+        worker.onmessage = ({ data }) => finish(Boolean(data.ready));
+        worker.onerror = () => finish(false);
+        try {
+          worker.postMessage({ module, memory, index });
+        } catch {
+          // A failed structured clone must release its startup timer and retire
+          // every spawned worker before any serial fallback can use the memory.
+          finish(false);
+        }
       });
     }),
   );
@@ -206,11 +223,13 @@ async function startTeam(module, memory) {
       };
     }
     arm_worker_team(desired);
-    return worker_team_width();
+    armedTeamWidth = worker_team_width();
+    return armedTeamWidth;
   }
   for (const worker of workers) worker.terminate();
   arm_worker_team(1);
-  return 1;
+  armedTeamWidth = worker_team_width();
+  return armedTeamWidth;
 }
 
 function reply(type, payload, transfer = []) {
@@ -872,6 +891,7 @@ async function handleMessage({ data }, speechSignal) {
   let synthesisCancellationProbe = null;
   let replacingEngine = false;
   let retrySerialQ8 = false;
+  let retryFreshWorker = false;
   const modelController = modelRequestTypes.has(data.type)
     ? (modelRequests.get(data.requestId) ?? new AbortController()) : null;
   if (modelController) modelRequests.set(data.requestId, modelController);
@@ -986,6 +1006,13 @@ async function handleMessage({ data }, speechSignal) {
           const codecPlan = nextLayout.codecPlan ?? await planCodecDecoderOnly(root, data.codec.asset);
           const codecMeta = nextLayout.codecPlan ? data.fttsq : data.codec;
           await modelLoadCheckpoint(modelSignal);
+          if (armedTeamWidth > 1 || data.freshWorker === true) {
+            // Finish source validation before asking the page to retire a usable
+            // engine. The retry must use these same files in a fresh worker: the
+            // OnceLock-backed Rust team cannot be disarmed or resized in place.
+            retryFreshWorker = true;
+            throw new Error("Loading this model requires a fresh engine worker.");
+          }
           replacingEngine = true;
           // A superseded engine's wasm-side buffers (~2 GB) must not wait for the
           // FinalizationRegistry: a second load alongside the orphan doubles peak memory,
@@ -1216,7 +1243,7 @@ async function handleMessage({ data }, speechSignal) {
         }, modelSignal);
         await modelLoadCheckpoint(modelSignal);
         // Now that linear memory has finished growing, it is safe to park worker threads on it.
-        let threads = 1;
+        let threads = armedTeamWidth;
         if (teamPending) {
           const shared =
             typeof SharedArrayBuffer !== "undefined" &&
@@ -1416,6 +1443,7 @@ async function handleMessage({ data }, speechSignal) {
     if (data.type === "synthesize") activeSynthesis = null;
     reply(data.type, { ok: false, error: String(error), cancelled, requestId: data.requestId,
       ...(retrySerialQ8 && !cancelled ? { retrySerialQ8: true } : {}),
+      ...(retryFreshWorker && !cancelled ? { retryFreshWorker: true } : {}),
       ...(data.type === "load" && engine ? { previousEngineReady: true } : {}),
     });
   } finally {
