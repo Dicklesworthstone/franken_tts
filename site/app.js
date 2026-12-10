@@ -41,6 +41,7 @@ const ui = Object.fromEntries(
     "voice-preview",
     "voice-character",
     "record",
+    "cancel-enrollment",
     "clone-recording",
     "recording-file",
     "choose-wav-excerpt",
@@ -143,6 +144,7 @@ function updateEngineControls() {
   if (unfinishedReading) ui.resumeReading.textContent = `Resume previous reading at section ${unfinishedReading.from.sections + 1}`;
   ui.playWhileGenerating.disabled = !engineReady || !engineStreaming || occupied;
   ui.record.disabled = recordingState === "recording" ? false : !engineReady || occupied;
+  ui.cancelEnrollment.classList.toggle("hidden", recordingState === "idle" || recordingState === "disposed");
   ui.cloneRecording.disabled = !engineReady || occupied;
   ui.importVoice.disabled = occupied;
   ui.loadModel.disabled = occupied;
@@ -1940,25 +1942,36 @@ async function chooseWavInterval(file, info, signal) {
   }
 }
 
+// Each recorder owns its callbacks. Cancellation can release the controls before
+// a microphone prompt or file read settles, so an old owner must not publish a
+// voice, clear a new operation's busy state, or replace its status afterward.
+let voiceRecorderGeneration = 0;
+
 function makeVoiceRecorder() {
+  const generation = ++voiceRecorderGeneration;
+  const current = () => generation === voiceRecorderGeneration;
   return createVoiceRecorder({
-    isReady: () => engineReady && !engineBusy && !modelLoading && !cacheClearing,
+    isReady: () => current() && engineReady && !engineBusy && !modelLoading && !cacheClearing,
     getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
     createAudioContext: (options) => new AudioContext(options),
     readRecording: (file, { signal }) => readReferenceWav(file, {
       signal, chooseInterval: (info) => chooseWavInterval(file, info, signal),
     }),
     enroll: async (pcm) => {
+      if (!current()) throw new DOMException("Voice cloning cancelled.", "AbortError");
       engineBusy = true;
       updateEngineControls();
       try {
         return await call("enroll", { pcm: pcm.buffer }, [pcm.buffer]);
       } finally {
-        engineBusy = false;
-        updateEngineControls();
+        if (current()) {
+          engineBusy = false;
+          updateEngineControls();
+        }
       }
     },
     onState: (state) => {
+      if (!current()) return;
       recordingState = state;
       ui.scriptWrap.classList.toggle("hidden", state !== "recording");
       if (state === "recording") {
@@ -1983,14 +1996,17 @@ function makeVoiceRecorder() {
       updateEngineControls();
     },
     onProgress: (seconds) => {
+      if (!current()) return;
       ui.recordStatus.textContent =
         `recording… ${Math.floor(seconds)}s / 60s. Read the script aloud, then press Stop.`;
     },
     onComplete: ({ vector, warnings = [] }, recordingName) => {
+      if (!current()) return;
       selectClonedVoice(new Float32Array(vector), ui.cloneName.value.trim() || recordingName || "my voice");
       ui.recordStatus.textContent = [`Cloned “${clonedName}”.`, ...warnings].join(" ");
     },
     onError: (error) => {
+      if (!current()) return;
       ui.recordStatus.textContent = "";
       showError(error);
     },
@@ -1998,6 +2014,39 @@ function makeVoiceRecorder() {
 }
 
 let voiceRecorder = makeVoiceRecorder();
+
+function cancelVoiceEnrollment(recreate = true) {
+  const active = recordingState !== "idle" && recordingState !== "disposed";
+  if (recreate && !active) return;
+  const previous = voiceRecorder;
+  const enrolling = [...pending.keys()].some(key => key.startsWith("enroll:"));
+  const reason = new DOMException("Voice cloning cancelled.", "AbortError");
+  ++voiceRecorderGeneration;
+  // The shipped encoder is synchronous and has no cooperative enrollment
+  // checkpoint. Terminating its worker is the only bounded way to stop it.
+  // Permission prompts, recording, and file preparation need no model reset.
+  if (enrolling) {
+    retireWorker(reason);
+    engineBusy = false;
+    clearStage();
+    ui.dlStatus.textContent = "Model unloaded. Load it again to speak.";
+  }
+  // dispose owns both live tracks and a permission result arriving later.
+  // Do not let a slow AudioContext.close() hold the page controls hostage.
+  void previous.dispose().catch(() => {});
+  recordingState = recreate ? "idle" : "disposed";
+  if (recreate) voiceRecorder = makeVoiceRecorder();
+  ui.scriptWrap.classList.add("hidden");
+  ui.record.textContent = "🎙 Record & clone my voice";
+  updateEngineControls();
+  if (active) {
+    ui.recordStatus.textContent = enrolling
+      ? "Voice cloning cancelled. Load the model again when you are ready."
+      : "Voice cloning cancelled.";
+  }
+}
+
+ui.cancelEnrollment.addEventListener("click", () => cancelVoiceEnrollment());
 ui.record.addEventListener("click", () => {
   clearError();
   if (voiceRecorder.state === "recording") void voiceRecorder.stop();
@@ -2016,7 +2065,7 @@ ui.recordingFile.addEventListener("change", () => {
 window.addEventListener("pagehide", () => {
   stopSynthesis();
   stopModelLoading();
-  void voiceRecorder.dispose();
+  cancelVoiceEnrollment(false);
 });
 window.addEventListener("pageshow", () => {
   if (voiceRecorder.state !== "disposed") return;

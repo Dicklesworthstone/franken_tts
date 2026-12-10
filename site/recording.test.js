@@ -453,7 +453,7 @@ function element() {
 
 function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
-    "speak", "resumeReading", "playWhileGenerating", "record", "cloneRecording", "importVoice", "loadModel", "cancelModelLoad", "clearCache", "consentYes",
+    "speak", "resumeReading", "playWhileGenerating", "record", "cancelEnrollment", "cloneRecording", "importVoice", "loadModel", "cancelModelLoad", "clearCache", "consentYes",
     "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent", "consentNo",
     "chooseLocalModel", "modelFolder", "retryLocalModel", "localModelStatus",
     "voice", "saveVoice", "savedVoices", "renameSavedVoice", "deleteSavedVoice",
@@ -855,7 +855,7 @@ test("the selected voice keeps nonfatal enrollment warnings visible", () => {
   const ui = { cloneName: { value: "" }, recordStatus: {} };
   const selected = [];
   const events = new Function("createVoiceRecorder", "ui", "selectClonedVoice", "clonedName",
-    appSection("function makeVoiceRecorder()", "let voiceRecorder = makeVoiceRecorder();") +
+    appSection("let voiceRecorderGeneration =", "let voiceRecorder = makeVoiceRecorder();") +
     "\nreturn makeVoiceRecorder();",
   )(hooks => hooks, ui, (_vector, name) => selected.push(name), "Local voice");
   const vector = new Float32Array(1024).buffer;
@@ -984,12 +984,31 @@ test("only a typed threaded Q8 rejection retries serial once, reuses verified fi
   assert.equal(f.errors.length, 0);
 
   const standard = f.ui.consentYes.click();
+  assert.equal(serial.terminated, false, "the local engine survives replacement acquisition");
+  assert.equal(f.workers.length, 2);
+  await messageTurn();
+  const download = serial.messages.at(-1);
+  assert.equal(download.type, "download");
+  serial.reply(download, { files: modelFiles }); await messageTurn();
+  const preflight = serial.messages.at(-1);
+  assert.equal(preflight.type, "load");
+  assert.equal(preflight.freshWorker, true, "restore the normal route only after replacement validation");
+  assert.equal(serial.terminated, false);
+  assert.equal(f.active(), selection);
+  serial.reply(preflight, { ok: false, retryFreshWorker: true, previousEngineReady: true,
+    error: "Loading this model requires a fresh engine worker." });
+  await messageTurn();
   assert.equal(serial.terminated, true);
   const restored = f.workers[2]; assert.doesNotMatch(restored.url, /serial=1/);
   restored.reply(restored.messages[0]); await messageTurn();
-  assert.equal(restored.messages[1].type, "download");
-  restored.reply(restored.messages[1], { files: modelFiles }); await messageTurn();
-  restored.reply(restored.messages[2], { threads: 4 }); await standard;
+  const hydration = restored.messages[1];
+  assert.equal(hydration.type, "load", "a fresh-worker handoff must not download again");
+  assert.equal(hydration.freshWorker, false);
+  for (const key of ["fttsq", "codec", "vocab", "merges", "tokenizerConfig"]) {
+    assert.equal(hydration[key], preflight[key], "reuse the already selected replacement data");
+  }
+  restored.reply(hydration, { threads: 4 }); await standard;
+  assert.equal(f.workers.flatMap(w => w.messages).filter(m => m.type === "download").length, 1);
   assert.equal(f.active(), null);
   assert.match(f.ui.dlStatus.textContent, /4 kernel threads/);
   assert.doesNotMatch(f.ui.dlStatus.textContent, /Serial Q8/);
