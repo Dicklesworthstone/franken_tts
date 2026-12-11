@@ -91,7 +91,7 @@ export function createVoiceRecorder({
       if (!isReady()) {
         throw new Error("The model is no longer ready; load it again before recording a voice.");
       }
-      const result = await enroll(pcm);
+      const result = await enroll(pcm, { signal: value.abort.signal });
       if (!current(value)) return false;
       onComplete(result, value.name);
       return true;
@@ -126,6 +126,7 @@ export function createVoiceRecorder({
     const value = {
       stream: null, context: null, source: null, node: null,
       timer: null, finishing: null, chunks: [], samples: 0,
+      abort: new AbortController(),
     };
     session = value;
     changeState("acquiring");

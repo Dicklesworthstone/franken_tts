@@ -2559,7 +2559,7 @@ fn quick_reference_digest(
                 "voice enrollment cancelled".to_owned(),
             ));
         }
-        for (sample, target) in samples.iter().zip(bytes.chunks_exact_mut(4)) {
+        for (sample, target) in samples.iter().zip(bytes.as_chunks_mut::<4>().0) {
             target.copy_from_slice(&sample.to_le_bytes());
         }
         digest.update(&bytes[..samples.len() * 4]);
@@ -2600,6 +2600,8 @@ fn quick_voice_artifact(
 /// # Safety
 /// Every non-null output slot is writable and all slots are disjoint. The builder
 /// returns independently owned, validated conditioning and its serialized recipe.
+// SAFETY: the caller supplies writable, disjoint slots; only complete, independently
+// owned allocations are published after validation and the final cancellation check.
 #[allow(unsafe_code)] // checked, final ownership transfer only
 unsafe fn publish_quick_voice(
     out_voice: *mut *mut FttsVoice,

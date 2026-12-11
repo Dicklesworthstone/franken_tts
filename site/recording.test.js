@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { createVoiceLibrary } from "./voice-library.js";
+import { encodeSpeakerVector, MAX_VOICE_FILE_BYTES } from "./voices.js";
 import {
   createVoiceRecorder,
   RECORDING_SAMPLE_RATE,
@@ -453,11 +454,12 @@ function element() {
 function appFixture(clearCache = async () => {}) {
   const ui = Object.fromEntries([
     "speak", "resumeReading", "playWhileGenerating", "record", "cancelEnrollment", "cloneRecording", "importVoice", "loadModel", "cancelModelLoad", "clearCache", "consentYes",
-    "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent", "consentNo",
+    "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent", "consentNo", "cloneConsent",
     "chooseLocalModel", "modelFolder", "retryLocalModel", "localModelStatus",
     "voice", "saveVoice", "savedVoices", "renameSavedVoice", "deleteSavedVoice",
     "exportVoice", "voiceExportProfile", "voiceExportNote", "voiceExportStatus",
   ].map((key) => [key, element()]));
+  ui.cloneConsent.checked = true;
   const errors = [];
   const api = new Function("ui", "clearCache", "clearError", "showError", "createVoiceLibrary",
     [controlsSource, workerState, retireSource, clearSource].join("\n") + "\n" +
@@ -854,17 +856,18 @@ test("short WAVs retain direct cloning while long WAVs and explicit review use t
 });
 
 test("the selected voice keeps nonfatal enrollment warnings visible", () => {
-  const ui = { cloneName: { value: "" }, recordStatus: {} };
+  const ui = { cloneName: { value: "" }, cloneConsent: { checked: true }, recordStatus: {} };
   const selected = [];
-  const events = new Function("createVoiceRecorder", "ui", "selectClonedVoice", "clonedName",
+  const events = new Function("createVoiceRecorder", "ui", "selectClonedVoice", "clonedName", "encodeSpeakerVector", "MAX_VOICE_FILE_BYTES",
     appSection("let voiceRecorderGeneration =", "let voiceRecorder = makeVoiceRecorder();") +
     "\nreturn makeVoiceRecorder();",
-  )(hooks => hooks, ui, (_vector, name) => selected.push(name), "Local voice");
+  )(hooks => hooks, ui, (_vector, name) => selected.push(name), "Local voice", encodeSpeakerVector, MAX_VOICE_FILE_BYTES);
   const vector = new Float32Array(1024).buffer;
-  events.onComplete({ vector, warnings: ["The recording is clipped."] }, "Local voice");
+  const voicePack = Uint8Array.of(70, 84, 86, 67, 69).buffer;
+  events.onComplete({ vector, voicePack, warnings: ["The recording is clipped."] }, "Local voice");
   assert.deepEqual(selected, ["Local voice"]);
   assert.match(ui.recordStatus.textContent, /clipped/);
-  events.onComplete({ vector }, "Local voice");
+  events.onComplete({ vector, voicePack }, "Local voice");
   assert.equal(ui.recordStatus.textContent.includes("clipped"), false, "a clean clone clears the old warning");
 });
 

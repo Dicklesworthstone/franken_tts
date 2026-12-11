@@ -233,6 +233,15 @@ model ready, while cancelling in-engine work unloads the model and asks you to
 load it again. Browser-generated clones remain voiceprint-only; use native
 transcript-backed enrollment and import a `.ftvoice` pack for QUALITY conditioning.
 
+New microphone and WAV clones are retained as **private QUICK `.ftvoice` packs**.
+Confirm permission before recording or choosing a WAV. The resulting pack retains
+that answer, the exact speaker embedding, and a SHA-256 fingerprint and sample count
+of the mono 24 kHz PCM supplied to enrollment before cleanup. Its provenance names
+that PCM representation explicitly; the fingerprint does not identify the original
+WAV container. No recording, transcript, or invented diagnostic measurements are
+stored. Cancelling recipe creation after encoding preserves the warm model and the
+previously selected voice; a failed recipe is never published as a partial clone.
+
 The playground also imports portable **`.ftvoice` packs**, including transcript-backed
 QUALITY voices created with native enrollment:
 
@@ -253,14 +262,15 @@ to download without changing the selected voice or its saved original:
   and speech codes for QUALITY cloning.
 - **Minimal** keeps the voiceprint, consent and provenance, removing recordings,
   transcripts and speech codes. It uses QUICK cloning.
-- **Original** returns the exact imported bytes, including any embedded recording.
+- **Original** returns the exact retained bytes, including any recording in an imported pack.
 
 Profile export verifies the original pack using a small independent artifact converter;
 it downloads neither the inference runtime nor model weights. An already loaded model
 remains available after export. Imports and
 exports are limited to 64 MiB, reference transcripts to 1 MiB, and saved packs to 64 MiB
 total; the model's context and memory limits still apply. Existing `.spk` files and
-microphone clones remain supported and export as `.spk`. Share a QUALITY voice using
+previously saved bare voiceprints remain supported and export as `.spk`, without
+invented consent or provenance. Share a QUALITY voice using
 a Private or Original pack: a vector-only share link cannot carry its reference
 conditioning.
 

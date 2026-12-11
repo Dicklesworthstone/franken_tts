@@ -802,6 +802,23 @@ async function modelLoadCheckpoint(signal) {
   signal.throwIfAborted();
 }
 
+// Identify exactly the mono 24 kHz input passed to enrollment, before cleanup.
+// This is explicitly PCM provenance, not a claim about the original WAV file.
+// A fixed scratch block also makes f32 little-endian encoding independent of
+// the JavaScript host's typed-array byte order without copying the recording.
+async function quickEnrollmentSource(pcm) {
+  const { Sha256 } = await import("./sha256.js?v=@SITEV@");
+  const hash = new Sha256();
+  const bytes = new Uint8Array(4096);
+  const data = new DataView(bytes.buffer);
+  for (let offset = 0; offset < pcm.length; offset += 1024) {
+    const count = Math.min(1024, pcm.length - offset);
+    for (let index = 0; index < count; index++) data.setFloat32(index * 4, pcm[offset + index], true);
+    hash.update(bytes.subarray(0, count * 4));
+  }
+  return { sourcePcmSha256: hash.hex(), sourceFrames: pcm.length };
+}
+
 // Match the CLI enrollment gates in diagnostics.rs: 30 ms RMS frames on a
 // 10 ms hop, a 10th-percentile floor, and hysteresis for speech activity.
 // Run before denoising so cleanup cannot hide a bad recording from its owner.
@@ -1416,11 +1433,12 @@ async function handleMessage({ data }, speechSignal) {
         }
         const pcm = new Float32Array(data.pcm);
         const warnings = enrollmentWarnings(pcm);
+        const source = await quickEnrollmentSource(pcm);
         const vector = engine.enroll(pcm);
         if (!(vector instanceof Float32Array) || vector.length !== 1024 || !vector.every(Number.isFinite)) {
           throw new Error("The speaker encoder returned an invalid voice vector. Try another recording.");
         }
-        reply("enroll", { ok: true, vector: vector.buffer, warnings, requestId: data.requestId }, [
+        reply("enroll", { ok: true, vector: vector.buffer, warnings, ...source, requestId: data.requestId }, [
           vector.buffer,
         ]);
         break;

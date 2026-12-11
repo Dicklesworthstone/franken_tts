@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { Worker as ThreadWorker } from "node:worker_threads";
+import { createHash } from "node:crypto";
+import * as hashing from "./sha256.js";
 import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js";
 import { normalizeSynthesisSeed } from "./synthesis-seed.js";
 import { joinSpeech } from "./reading.js";
@@ -12,6 +14,7 @@ const workerSource = readFileSync(new URL("./engine-worker.js", import.meta.url)
   .replace('import { normalizeSynthesisSeed } from "./synthesis-seed.js?v=@SITEV@";', "")
   .replace('import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";', "")
   .replace("} = await import(PKG);", "} = dependencies;")
+  .replaceAll('await import("./sha256.js?v=@SITEV@")', "hashing")
   .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -124,7 +127,7 @@ async function workerFixture(generate, locks, {
   };
   const evaluate = new AsyncFunction(
     "dependencies", "self", "navigator", "WebAssembly", "fetch", "URL", "performance", "console",
-    "engineSynthesisLanguages", "requireSynthesisLanguage", "normalizeSynthesisSeed", "setTimeout", "clearTimeout",
+    "engineSynthesisLanguages", "requireSynthesisLanguage", "normalizeSynthesisSeed", "setTimeout", "clearTimeout", "hashing",
     workerSource + `
       engine = new WasmEngine();
       coldLayout = { asset: "test.fttsq", rowBase: 0, rowBytes: 4, rowCount: 8 };
@@ -152,7 +155,7 @@ async function workerFixture(generate, locks, {
   }, (timer) => {
     if (typeof timer?.fn === "function") timer.active = false;
     else clearTimeout(timer);
-  });
+  }, hashing);
   await worker.request({ type: "init", requestId: 0 });
   assert.equal(replies.find((reply) => reply.type === "init").streaming, true);
   return {
@@ -363,6 +366,7 @@ test("an atomic Stop crosses a synchronously blocked real worker and keeps its e
     (async () => {
       const { engineSynthesisLanguages, requireSynthesisLanguage } = await import(workerData.languages);
       const { normalizeSynthesisSeed } = await import(workerData.seeds);
+      const hashing = await import(workerData.hashing);
       const workerFixture = ${workerFixture.toString()};
       const worker = await workerFixture(async (text, emit, engine) => {
         assert.equal(engine.shouldCancel(), false);
@@ -396,6 +400,7 @@ test("an atomic Stop crosses a synchronously blocked real worker and keeps its e
     source: workerSource,
     languages: new URL("./languages.js", import.meta.url).href,
     seeds: new URL("./synthesis-seed.js", import.meta.url).href,
+    hashing: new URL("./sha256.js", import.meta.url).href,
     firstFlag: firstFlag.buffer, nextFlag,
   } });
   t.after(() => thread.terminate());
@@ -806,6 +811,10 @@ test("enrollment rejects unusable audio and validates encoder output before retu
   assert.equal(accepted.ok, true);
   assert.deepEqual(accepted.warnings, []);
   assert.equal(new Float32Array(accepted.vector).length, 1024);
+  const sourceBytes = Buffer.alloc(quiet.length * 4);
+  for (let index = 0; index < quiet.length; index++) sourceBytes.writeFloatLE(quiet[index], index * 4);
+  assert.equal(accepted.sourceFrames, quiet.length);
+  assert.equal(accepted.sourcePcmSha256, createHash("sha256").update(sourceBytes).digest("hex"));
 
   const noisy = Float32Array.from({ length }, (_, i) => i % 12000 < 8000 ? 0.04 : 0.01);
   const noise = await enroll(noisy);
@@ -823,4 +832,22 @@ test("enrollment rejects unusable audio and validates encoder output before retu
     assert.equal(result.vector, undefined);
   }
   assert.equal(calls, 5);
+});
+
+test("enrollment provenance identifies input PCM before an encoder modifies its view", async () => {
+  const pcm = Float32Array.from({ length: 72001 }, (_, i) =>
+    i % 12000 < 8000 ? 0.001 * Math.sin(i * Math.PI / 20) : -0);
+  const bytes = Buffer.alloc(pcm.length * 4);
+  for (let i = 0; i < pcm.length; i++) bytes.writeFloatLE(pcm[i], i * 4);
+  const expected = createHash("sha256").update(bytes).digest("hex");
+  const worker = await workerFixture(assert.fail, undefined, { encodeVoice(input) {
+    input.fill(0);
+    return new Float32Array(1024).fill(0.25);
+  } });
+  await worker.request({ type: "enroll", requestId: 91, pcm: pcm.buffer });
+  const result = worker.replies.find(reply => reply.type === "enroll" && reply.requestId === 91);
+  assert.equal(result.ok, true);
+  assert.equal(result.sourceFrames, 72001);
+  assert.equal(result.sourcePcmSha256, expected);
+  assert.ok(pcm.every(value => value === 0));
 });

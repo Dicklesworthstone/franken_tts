@@ -185,3 +185,59 @@ test("the independent converter rejects invalid profiles, corrupt sections, unsu
       "a .spk cannot be given invented provenance through profile export");
   }
 });
+
+test("fresh Quick recipes import with exact embeddings and retain source identity through privacy export", async () => {
+  const { converter, wasm, runtime } = await loadBindings();
+  assert.equal(typeof converter.create_quick_voice, "function", "rebuild the voice converter bindings");
+  assert.equal(typeof wasm.create_quick_voice, "function", "rebuild the voice converter binary");
+  const vector = new Float32Array(1024).fill(0.25);
+  vector[0] = -0;
+  const original = new Uint8Array(vector.buffer).slice();
+  const hash = "0123456789abcdef".repeat(4);
+  for (const consent of [true, false]) {
+    const bytes = converter.create_quick_voice(vector, hash, 72001, consent);
+    const directory = voiceDirectory(bytes);
+    assert.equal(directory.profile, "private");
+    assert.deepEqual(directory.consent, { attested: consent, method: "interactive",
+      statement_id: "frankentts-consent-v1" });
+    assert.equal(directory.provenance.source_audio_sha256, hash);
+    assert.equal(directory.provenance.source_frames, 72001);
+    assert.match(directory.provenance.engine, /^ftts-browser .*; source=pcm-f32le-mono-24000$/);
+    assert.equal(directory.transcript, null);
+    assert.equal(directory.language, null);
+    assert.equal(directory.diagnostics, null);
+    assert.equal(directory.preprocessing, null);
+    assert.deepEqual(directory.sections.map(section => section.name), ["speaker_embedding"]);
+    assert.deepEqual(converter.create_quick_voice(vector, hash, 72001, consent), bytes);
+    for (const profile of ["private", "minimal"]) {
+      const exported = converter.export_voice_profile(bytes, profile);
+      const output = voiceDirectory(exported);
+      assert.deepEqual(output.consent, directory.consent);
+      assert.deepEqual(output.provenance, directory.provenance);
+      assert.deepEqual(output.sections.map(section => section.name), ["speaker_embedding"]);
+      const voice = new runtime.WasmVoice(exported);
+      try {
+        assert.equal(voice.uses_reference(), false);
+        const imported = voice.speaker_vector();
+        assert.deepEqual(new Uint8Array(imported.buffer), original);
+      } finally { voice.free(); }
+    }
+    assert.deepEqual(new Uint8Array(vector.buffer), original);
+  }
+});
+
+test("the real Quick converter refuses malformed source identity and speaker values", async () => {
+  const { converter } = await loadBindings();
+  const vector = new Float32Array(1024).fill(0.25);
+  const invalid = [
+    [new Float32Array(1023), "a".repeat(64), 72000],
+    [new Float32Array(1024).fill(NaN), "a".repeat(64), 72000],
+    [new Float32Array(1024).fill(Infinity), "a".repeat(64), 72000],
+    [vector, "z".repeat(64), 72000], [vector, "a".repeat(63), 72000],
+    ...[0, 384, 1440001, 72000.5, NaN, Infinity].map(frames => [vector, "a".repeat(64), frames]),
+  ];
+  for (const [embedding, hash, frames] of invalid) {
+    assert.throws(() => converter.create_quick_voice(embedding, hash, frames, true),
+      error => /quick voice rejected/.test(String(error)));
+  }
+});

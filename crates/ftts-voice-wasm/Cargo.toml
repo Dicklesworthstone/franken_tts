@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
-description = "Model-independent franken_tts voice profile conversion for browser workers"
+description = "Model-independent franken_tts voice creation and profile conversion for browser workers"
 publish = false
 
 [lib]

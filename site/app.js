@@ -12,7 +12,7 @@ import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
 import { chooseReferenceInterval } from "./reference-chooser.js?v=@SITEV@";
 import { createReferenceAuditioner } from "./reference-audition.js?v=@SITEV@";
 import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
-import { exportVoiceProfile } from "./voice-export.js?v=@SITEV@";
+import { createQuickVoicePack, exportVoiceProfile } from "./voice-export.js?v=@SITEV@";
 import {
   PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readVoiceFile, MAX_VOICE_FILE_BYTES,
 } from "./voices.js?v=@SITEV@";
@@ -69,6 +69,7 @@ const ui = Object.fromEntries(
     "script",
     "script-wrap",
     "clone-name",
+    "clone-consent",
     "import-voice",
     "voice-file",
     "export-voice",
@@ -164,9 +165,10 @@ function updateEngineControls() {
   ui.resumeReading.disabled = !engineReady || occupied;
   if (unfinishedReading) ui.resumeReading.textContent = `Resume previous reading at section ${unfinishedReading.from.sections + 1}`;
   ui.playWhileGenerating.disabled = !engineReady || !engineStreaming || occupied;
-  ui.record.disabled = recordingState === "recording" ? false : !engineReady || occupied;
+  ui.record.disabled = recordingState === "recording" ? false : !engineReady || occupied || !ui.cloneConsent.checked;
   ui.cancelEnrollment.classList.toggle("hidden", recordingState === "idle" || recordingState === "disposed");
-  ui.cloneRecording.disabled = !engineReady || occupied;
+  ui.cloneRecording.disabled = !engineReady || occupied || !ui.cloneConsent.checked;
+  ui.cloneConsent.disabled = occupied;
   ui.importVoice.disabled = occupied;
   ui.loadModel.disabled = occupied;
   ui.chooseLocalModel.disabled = occupied;
@@ -1291,8 +1293,9 @@ function updateSavedVoiceControls() {
   ui.voiceExportNote.textContent = !selectedClone ? "Select a cloned or imported voice to export it."
     : !clonedPack ? "This voice exports a 4 KB voiceprint with no recording."
     : ui.voiceExportProfile.value === "minimal" ? "Minimal keeps the voiceprint, consent and provenance. It removes recordings, transcripts and speech codes, so it uses QUICK cloning."
-    : ui.voiceExportProfile.value === "original" ? "Original exports the exact imported file, including any reference recording it contains."
-    : "Private removes reference recordings while keeping transcripts and speech codes for quality cloning. Your saved original stays unchanged.";
+    : ui.voiceExportProfile.value === "original" ? "Original exports the exact retained file, including any reference recording it contains."
+    : clonedUsesReference ? "Private removes reference recordings while keeping transcripts and speech codes for quality cloning. Your saved original stays unchanged."
+    : "Private keeps your QUICK voiceprint, consent and source identity without a reference recording. Your saved original stays unchanged.";
   const blocked = !voiceLibraryReady || occupied;
   const hasClone = voiceLibraryReady && selectedClone;
   ui.saveVoice.disabled = blocked || !hasClone;
@@ -2048,6 +2051,7 @@ let referenceAudition = null;
 function makeVoiceRecorder() {
   const generation = ++voiceRecorderGeneration;
   const current = () => generation === voiceRecorderGeneration;
+  let consentAttested = ui.cloneConsent.checked === true;
   return createVoiceRecorder({
     isReady: () => current() && engineReady && !engineBusy && !modelLoading && !cacheClearing,
     getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
@@ -2055,12 +2059,22 @@ function makeVoiceRecorder() {
     readRecording: (file, { signal }) => readReferenceWav(file, {
       signal, chooseInterval: (info) => chooseWavInterval(file, info, signal),
     }),
-    enroll: async (pcm) => {
+    enroll: async (pcm, { signal } = {}) => {
       if (!current()) throw new DOMException("Voice cloning cancelled.", "AbortError");
+      signal?.throwIfAborted();
+      if (!consentAttested) throw new Error("Confirm that you have permission to clone this voice.");
       engineBusy = true;
       updateEngineControls();
       try {
-        return await call("enroll", { pcm: pcm.buffer }, [pcm.buffer]);
+        const result = await call("enroll", { pcm: pcm.buffer }, [pcm.buffer]);
+        signal?.throwIfAborted();
+        if (!current()) throw new DOMException("Voice cloning cancelled.", "AbortError");
+        ui.recordStatus.textContent = "Saving your private voice recipe…";
+        const { voicePack } = await createQuickVoicePack(new Float32Array(result.vector),
+          result.sourcePcmSha256, result.sourceFrames, consentAttested, { signal });
+        signal?.throwIfAborted();
+        if (!current()) throw new DOMException("Voice cloning cancelled.", "AbortError");
+        return { ...result, voicePack };
       } finally {
         if (current()) {
           engineBusy = false;
@@ -2070,6 +2084,7 @@ function makeVoiceRecorder() {
     },
     onState: (state) => {
       if (!current()) return;
+      if (state === "acquiring" || state === "reading") consentAttested = ui.cloneConsent.checked === true;
       recordingState = state;
       ui.scriptWrap.classList.toggle("hidden", state !== "recording");
       if (state === "recording") {
@@ -2098,10 +2113,16 @@ function makeVoiceRecorder() {
       ui.recordStatus.textContent =
         `recording… ${Math.floor(seconds)}s / 60s. Read the script aloud, then press Stop.`;
     },
-    onComplete: ({ vector, warnings = [] }, recordingName) => {
+    onComplete: ({ vector, voicePack, warnings = [] }, recordingName) => {
       if (!current()) return;
-      selectClonedVoice(new Float32Array(vector), ui.cloneName.value.trim() || recordingName || "my voice");
-      ui.recordStatus.textContent = [`Cloned “${clonedName}”.`, ...warnings].join(" ");
+      const speaker = new Float32Array(vector);
+      encodeSpeakerVector(speaker);
+      if (!(voicePack instanceof ArrayBuffer) || !voicePack.byteLength || voicePack.byteLength > MAX_VOICE_FILE_BYTES) {
+        throw new Error("The converter returned an invalid private voice recipe.");
+      }
+      selectClonedVoice(speaker, ui.cloneName.value.trim() || recordingName || "my voice",
+        { pack: new Uint8Array(voicePack), usesReference: false });
+      ui.recordStatus.textContent = [`Cloned “${clonedName}” · QUICK private voice pack.`, ...warnings].join(" ");
     },
     onError: (error) => {
       if (!current()) return;
@@ -2132,7 +2153,7 @@ function cancelVoiceEnrollment(recreate = true) {
     clearStage();
     ui.dlStatus.textContent = "Model unloaded. Load it again to speak.";
   }
-  if (enrolling || auditioning) engineBusy = false;
+  if (active || enrolling || auditioning) engineBusy = false;
   // dispose owns both live tracks and a permission result arriving later.
   // Do not let a slow AudioContext.close() hold the page controls hostage.
   void previous.dispose().catch(() => {});
@@ -2149,17 +2170,26 @@ function cancelVoiceEnrollment(recreate = true) {
 }
 
 ui.cancelEnrollment.addEventListener("click", () => cancelVoiceEnrollment());
+ui.cloneConsent.addEventListener("change", updateEngineControls);
 ui.record.addEventListener("click", () => {
   clearError();
   if (voiceRecorder.state === "recording") void voiceRecorder.stop();
-  else void voiceRecorder.start();
+  else if (ui.cloneConsent.checked) void voiceRecorder.start();
+  else showError(new Error("Confirm that you have permission to clone this voice."));
 });
-ui.cloneRecording.addEventListener("click", () => ui.recordingFile.click());
+ui.cloneRecording.addEventListener("click", () => {
+  if (ui.cloneConsent.checked) ui.recordingFile.click();
+  else showError(new Error("Confirm that you have permission to clone this voice."));
+});
 ui.recordingFile.addEventListener("change", () => {
   const file = ui.recordingFile.files[0];
   ui.recordingFile.value = "";
   if (!file || engineOccupied()) return;
   clearError();
+  if (!ui.cloneConsent.checked) {
+    showError(new Error("Confirm that you have permission to clone this voice."));
+    return;
+  }
   void voiceRecorder.importFile(file);
 });
 // A permission prompt can resolve after navigation. Dispose owns that late

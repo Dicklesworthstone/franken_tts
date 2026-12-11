@@ -20,28 +20,41 @@ export function installVoiceExportWorker(scope, {
   // Install synchronously, before importing or initializing anything. A message
   // posted immediately after Worker construction must always find its listener.
   scope.onmessage = async ({ data }) => {
-    const reply = { type: "exportVoice", requestId: data?.requestId };
+    const creating = data?.type === "createQuickVoice";
+    const reply = { type: creating ? "createQuickVoice" : "exportVoice", requestId: data?.requestId };
     if (busy) {
       scope.postMessage({ ...reply, ok: false, error: "A voice export is already in progress." });
       return;
     }
     try {
-      if (data?.type !== "exportVoice" || !Number.isSafeInteger(data.requestId) || data.requestId < 1) {
+      if ((!creating && data?.type !== "exportVoice") || !Number.isSafeInteger(data.requestId) || data.requestId < 1) {
         throw new Error("Invalid voice export request.");
       }
-      if (!(data.voicePack instanceof Uint8Array) || !data.voicePack.byteLength || data.voicePack.byteLength > MAX_VOICE_FILE_BYTES) {
-        throw new Error("Choose a .ftvoice pack no larger than 64 MiB.");
-      }
-      if (data.profile !== "private" && data.profile !== "minimal") {
-        throw new Error("Voice export profile must be private or minimal.");
+      if (creating) {
+        if (!(data.vector instanceof Float32Array) || data.vector.length !== 1024 || !data.vector.every(Number.isFinite) ||
+            typeof data.sourcePcmSha256 !== "string" || !/^[0-9a-f]{64}$/.test(data.sourcePcmSha256) ||
+            !Number.isSafeInteger(data.sourceFrames) || data.sourceFrames < 3 * 24000 || data.sourceFrames > 60 * 24000 ||
+            typeof data.consentAttested !== "boolean" || data.profile !== "private") {
+          throw new Error("Invalid Quick enrollment recipe.");
+        }
+      } else {
+        if (!(data.voicePack instanceof Uint8Array) || !data.voicePack.byteLength || data.voicePack.byteLength > MAX_VOICE_FILE_BYTES) {
+          throw new Error("Choose a .ftvoice pack no larger than 64 MiB.");
+        }
+        if (data.profile !== "private" && data.profile !== "minimal") {
+          throw new Error("Voice export profile must be private or minimal.");
+        }
       }
       busy = true;
       const bindings = await loadBindings(bindingsUrl);
-      if (typeof bindings?.default !== "function" || typeof bindings.export_voice_profile !== "function") {
+      const convert = creating ? bindings?.create_quick_voice : bindings?.export_voice_profile;
+      if (typeof bindings?.default !== "function" || typeof convert !== "function") {
         throw new Error("The voice converter is unavailable. Reload the page to update it. Self-hosted copies need a rebuilt voice Wasm package.");
       }
       await bindings.default({ module_or_path: wasmUrl });
-      const bytes = bindings.export_voice_profile(data.voicePack, data.profile);
+      const bytes = creating
+        ? convert(data.vector, data.sourcePcmSha256, data.sourceFrames, data.consentAttested)
+        : convert(data.voicePack, data.profile);
       if (!(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > MAX_VOICE_FILE_BYTES) {
         throw new Error("The converter returned an invalid voice export.");
       }

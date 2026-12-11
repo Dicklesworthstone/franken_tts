@@ -10,8 +10,8 @@ const request = (requestId = 1, profile = "private") => ({
 });
 
 function fixture({ workerUrl = "https://example.test/tts/voice-export-worker.js?v=version%2B1&serial=0",
-  initialize = async () => {}, convert = () => Uint8Array.of(1, 2, 3), load } = {}) {
-  const imports = [], initializations = [], conversions = [], replies = [], transfers = [];
+  initialize = async () => {}, convert = () => Uint8Array.of(1, 2, 3), create = () => Uint8Array.of(4, 5, 6), load } = {}) {
+  const imports = [], initializations = [], conversions = [], creations = [], replies = [], transfers = [];
   const scope = {
     postMessage(message, transfer = []) {
       transfers.push(transfer);
@@ -21,6 +21,10 @@ function fixture({ workerUrl = "https://example.test/tts/voice-export-worker.js?
   const bindings = {
     async default(options) { initializations.push(options); await initialize(options); },
     export_voice_profile(bytes, profile) { conversions.push({ bytes, profile }); return convert(bytes, profile); },
+    create_quick_voice(vector, hash, frames, consent) {
+      creations.push({ vector, hash, frames, consent });
+      return create(vector, hash, frames, consent);
+    },
   };
   const dispatch = installVoiceExportWorker(scope, { workerUrl, loadBindings: async url => {
     imports.push(url);
@@ -28,7 +32,7 @@ function fixture({ workerUrl = "https://example.test/tts/voice-export-worker.js?
   } });
   assert.equal(dispatch, scope.onmessage);
   assert.equal(imports.length, 0, "the listener is installed before any Wasm work");
-  return { scope, imports, initializations, conversions, replies, transfers,
+  return { scope, imports, initializations, conversions, creations, replies, transfers,
     send: data => scope.onmessage({ data }) };
 }
 
@@ -52,6 +56,58 @@ test("private and minimal exports use only artifact bindings and preserve the wo
     assert.equal(f.transfers[0][0].byteLength, 0, "the dedicated output was transferred");
     assert.deepEqual(data.voicePack, request().voicePack);
   }
+});
+
+const quickRequest = (overrides = {}) => ({
+  type: "createQuickVoice", requestId: 13, vector: new Float32Array(1024).fill(0.25),
+  sourcePcmSha256: "a".repeat(64), sourceFrames: 72000, consentAttested: true, profile: "private", ...overrides,
+});
+
+test("fresh Quick creation passes exact source identity and consent to the artifact-only bindings", async () => {
+  const f = fixture();
+  const data = quickRequest({ consentAttested: false, sourceFrames: 72001 });
+  await f.send(data);
+  assert.deepEqual(f.creations, [{ vector: data.vector, hash: data.sourcePcmSha256,
+    frames: 72001, consent: false }]);
+  assert.equal(f.conversions.length, 0);
+  assert.equal(f.initializations.length, 1);
+  assert.deepEqual({ ...f.replies[0], voicePack: [...new Uint8Array(f.replies[0].voicePack)] },
+    { type: "createQuickVoice", requestId: 13, ok: true, profile: "private", voicePack: [4, 5, 6] });
+  assert.equal(data.vector.byteLength, 4096);
+  assert.equal(f.transfers[0][0].byteLength, 0);
+});
+
+test("malformed Quick identity, consent and vectors are refused before loading any bindings", async () => {
+  const f = fixture();
+  for (const changes of [
+    { vector: new Float32Array(1023) }, { vector: new Float32Array(1024).fill(Infinity) },
+    { vector: new ArrayBuffer(4096) }, { sourcePcmSha256: "b".repeat(63) },
+    { sourcePcmSha256: "B".repeat(64) }, { consentAttested: 1 }, { consentAttested: undefined },
+    { sourceFrames: 71999 }, { sourceFrames: 1440001 }, { sourceFrames: 72000.5 },
+    { sourceFrames: NaN }, { profile: "portable" },
+  ]) {
+    await f.send(quickRequest(changes));
+    assert.equal(f.replies.at(-1).type, "createQuickVoice");
+    assert.equal(f.replies.at(-1).ok, false);
+    assert.match(f.replies.at(-1).error, /Invalid Quick/);
+  }
+  assert.equal(f.imports.length, 0);
+  assert.equal(f.creations.length, 0);
+  await f.send(quickRequest());
+  assert.equal(f.replies.at(-1).ok, true);
+});
+
+test("missing Quick bindings and malformed creation output cannot publish a partial recipe", async () => {
+  const missing = fixture({ load(_url, bindings) { return { default: bindings.default,
+    export_voice_profile: bindings.export_voice_profile }; } });
+  await missing.send(quickRequest());
+  assert.equal(missing.replies[0].ok, false);
+  assert.match(missing.replies[0].error, /rebuilt voice Wasm package/);
+  assert.equal(missing.initializations.length, 0);
+  const broken = fixture({ create: () => new Uint8Array() });
+  await broken.send(quickRequest());
+  assert.equal(broken.replies[0].ok, false);
+  assert.equal(broken.transfers[0].length, 0);
 });
 
 test("an unversioned worker keeps both artifact resource URLs unversioned", async () => {

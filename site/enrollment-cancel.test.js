@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { encodeSpeakerVector, MAX_VOICE_FILE_BYTES } from "./voices.js";
 import {
   createVoiceRecorder as realCreateVoiceRecorder, MIN_RECORDING_SAMPLES, RECORDING_SAMPLE_RATE,
 } from "./recording.js";
@@ -17,7 +18,7 @@ function section(start, end) {
   return app.slice(first, last);
 }
 
-function fixture({ closePending = false, recorderFactory = null } = {}) {
+function fixture({ closePending = false, recorderFactory = null, createPack } = {}) {
   const listeners = new Map();
   const nodes = new Map();
   const ui = new Proxy({}, { get(_target, key) {
@@ -38,6 +39,13 @@ function fixture({ closePending = false, recorderFactory = null } = {}) {
     return nodes.get(key);
   } });
   ui.cloneName.value = "My existing voice";
+  ui.cloneConsent.checked = true;
+  const packs = [];
+  const createQuickVoicePack = async (vector, hash, frames, consent, options) => {
+    packs.push({ vector, hash, frames, consent, signal: options.signal });
+    return createPack ? createPack(vector, hash, frames, consent, options)
+      : { voicePack: Uint8Array.of(70, 84, 86, 67, 69).buffer, profile: "private" };
+  };
   const recorders = [];
   const createVoiceRecorder = callbacks => {
     const recorder = recorderFactory ? recorderFactory(callbacks) : {
@@ -78,7 +86,7 @@ function fixture({ closePending = false, recorderFactory = null } = {}) {
     const showError = error => errors.push(error);
     const stopSynthesis = () => {};
     const stopModelLoading = () => {};
-    const selectClonedVoice = (vector, name) => { clonedName = name; voices.push({vector, name}); };
+    const selectClonedVoice = (vector, name, options) => { clonedName = name; voices.push({vector, name, ...options}); };
     ${section("function engineOccupied()", "updateEngineControls();")}
     ${section("const CALL_CEILINGS_MS", "// Used by streaming packets")}
     ${section("function handleWorkerMessage(", "// A worker that dies")}
@@ -95,15 +103,16 @@ function fixture({ closePending = false, recorderFactory = null } = {}) {
         const key = [...pending.keys()].find(key => key.startsWith("enroll:"));
         assert.ok(key, "an enrollment must own the result");
         handleWorkerMessage({ data: { type: "enroll", requestId: pending.get(key).requestId,
-          ok: true, vector: vector.buffer } });
+          ok: true, vector: vector.buffer, sourcePcmSha256: "a".repeat(64), sourceFrames: 72000 } });
       },
     };
   `;
-  const run = new Function("ui", "createVoiceRecorder", "window", "assert", body);
+  const run = new Function("ui", "createVoiceRecorder", "window", "assert", "createQuickVoicePack",
+    "encodeSpeakerVector", "MAX_VOICE_FILE_BYTES", body);
   const api = run(ui, createVoiceRecorder, {
     addEventListener: (event, listener) => listeners.set(event, listener),
-  }, assert);
-  return { api, ui, recorders, listeners };
+  }, assert, createQuickVoicePack, encodeSpeakerVector, MAX_VOICE_FILE_BYTES);
+  return { api, ui, recorders, listeners, packs };
 }
 
 for (const stage of ["acquiring", "recording", "reading"]) {
@@ -414,8 +423,89 @@ test("real recorder completes a fresh enrollment after cancelling a stalled work
   assert.equal(f.api.state.engineReady, true);
   assert.equal(f.api.state.engineBusy, false);
   assert.equal(f.api.state.pending, 0);
-  assert.deepEqual(f.api.voices, [{ vector, name: "Recovered voice" }]);
-  assert.equal(f.ui.recordStatus.textContent, "Cloned “Recovered voice”.");
+  assert.deepEqual(f.api.voices, [{ vector, name: "Recovered voice",
+    pack: Uint8Array.of(70, 84, 86, 67, 69), usesReference: false }]);
+  assert.equal(f.ui.recordStatus.textContent, "Cloned “Recovered voice” · QUICK private voice pack.");
   assert.equal(f.ui.speak.disabled, false);
   assert.deepEqual(f.api.errors, []);
+});
+
+test("recording permission is explicit and captured before asynchronous enrollment", async () => {
+  const devices = recorderDevices();
+  const f = fixture({ recorderFactory: devices.factory });
+  f.ui.cloneConsent.checked = false;
+  f.ui.record.click();
+  assert.equal(devices.permissions.length, 0);
+  assert.match(f.api.errors.at(-1).message, /permission to clone/);
+  f.ui.cloneConsent.checked = true;
+  const pending = f.api.state.recorder.importFile({ name: "reference.wav" });
+  assert.equal(f.ui.cloneConsent.disabled, true);
+  // Even a programmatic change cannot replace the answer captured at start.
+  f.ui.cloneConsent.checked = false;
+  devices.reads[0].resolve(preparedRecording());
+  await new Promise(setImmediate);
+  f.api.complete(new Float32Array(1024).fill(0.25));
+  assert.equal(await pending, true);
+  assert.equal(f.packs[0].consent, true);
+  assert.equal(f.packs[0].hash, "a".repeat(64));
+  assert.equal(f.packs[0].frames, 72000);
+  assert.equal(f.api.voices[0].usesReference, false);
+  assert.ok(f.api.voices[0].pack instanceof Uint8Array);
+});
+
+test("cancelling after encoding aborts recipe creation while preserving the warm engine and old voice", async () => {
+  const devices = recorderDevices();
+  const packing = deferred();
+  const f = fixture({ recorderFactory: devices.factory, createPack(_vector, _hash, _frames, _consent, { signal }) {
+    return new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      packing.promise.then(resolve, reject);
+    });
+  } });
+  const pending = f.api.state.recorder.importFile({ name: "reference.wav" });
+  devices.reads[0].resolve(preparedRecording());
+  await new Promise(setImmediate);
+  f.api.complete(new Float32Array(1024).fill(0.25));
+  await new Promise(setImmediate);
+  assert.equal(f.packs.length, 1);
+  assert.equal(f.api.state.pending, 0, "the encoder has already returned");
+  assert.equal(f.api.state.engineBusy, true, "the recipe still owns enrollment");
+  f.ui.cancelEnrollment.click();
+  assert.equal(f.packs[0].signal.aborted, true);
+  assert.equal(await pending, false);
+  assert.equal(f.api.state.engineReady, true);
+  assert.equal(f.api.state.terminated, 0);
+  assert.equal(f.api.state.engineBusy, false);
+  assert.equal(f.api.state.clonedName, "My existing voice");
+  assert.equal(f.api.voices.length, 0);
+  packing.resolve({ voicePack: Uint8Array.of(1, 2, 3).buffer });
+  await new Promise(setImmediate);
+  assert.equal(f.api.voices.length, 0, "late creation cannot publish the cancelled voice");
+});
+
+test("recipe failure cannot replace the selected voice and a retry can publish a complete pack", async () => {
+  const devices = recorderDevices();
+  let fail = true;
+  const f = fixture({ recorderFactory: devices.factory, createPack() {
+    if (fail) throw new Error("artifact module failed");
+    return { voicePack: Uint8Array.of(70, 84, 86, 67, 69).buffer };
+  } });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pending = f.api.state.recorder.importFile({ name: "reference.wav" });
+    devices.reads[attempt].resolve(preparedRecording());
+    await new Promise(setImmediate);
+    f.api.complete(new Float32Array(1024).fill(0.25));
+    assert.equal(await pending, !fail);
+    assert.equal(f.api.state.engineReady, true);
+    assert.equal(f.api.state.engineBusy, false);
+    if (fail) {
+      assert.equal(f.api.voices.length, 0);
+      assert.equal(f.api.state.clonedName, "My existing voice");
+      assert.match(f.api.errors.at(-1).message, /artifact module failed/);
+    } else {
+      assert.equal(f.api.voices.length, 1);
+      assert.ok(f.api.voices[0].pack instanceof Uint8Array);
+    }
+    fail = false;
+  }
 });

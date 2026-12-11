@@ -7,7 +7,7 @@ import test from "node:test";
 import { createReferenceAuditioner as realCreateReferenceAuditioner } from "./reference-audition.js";
 import { readReferenceWav } from "./reference-audio.js";
 import { joinSpeech, SPEECH_SAMPLE_LIMIT } from "./reading.js";
-import { PREVIEW_SENTENCE } from "./voices.js";
+import { PREVIEW_SENTENCE, encodeSpeakerVector, MAX_VOICE_FILE_BYTES } from "./voices.js";
 import { DEFAULT_SYNTHESIS_LANGUAGE } from "./languages.js";
 
 const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
@@ -75,6 +75,7 @@ function fixture({ read, streaming = true } = {}) {
     return nodes.get(key);
   } });
   ui.chooseWavExcerpt.checked = true;
+  ui.cloneConsent.checked = true;
   ui.cloneName.value = "Existing voice";
   ui.voice.value = "__cloned__";
   ui.savedVoices.value = "saved-original";
@@ -150,9 +151,9 @@ function fixture({ read, streaming = true } = {}) {
     const showError = error => errors.push(error);
     const stopSynthesis = () => {};
     const stopModelLoading = () => {};
-    const selectClonedVoice = (vector, name) => {
+    const selectClonedVoice = (vector, name, options) => {
       clonedVector = vector; clonedName = name; activeSavedVoiceId = null;
-      voices.push({ vector, name });
+      voices.push({ vector, name, ...options });
     };
     ${section("function engineOccupied()", "updateEngineControls();")}
     ${section("const CALL_CEILINGS_MS", "// Used by streaming packets")}
@@ -175,7 +176,7 @@ function fixture({ read, streaming = true } = {}) {
       completeEnroll(vector) {
         const request = this.request("enroll");
         handleWorkerMessage({ data: { type: "enroll", requestId: request.requestId,
-          ok: true, vector: vector.buffer } });
+          ok: true, vector: vector.buffer, sourcePcmSha256: "a".repeat(64), sourceFrames: 72000 } });
       },
       async completeSynthesis(value = 0.2) {
         const request = this.request("synthesize");
@@ -199,10 +200,12 @@ function fixture({ read, streaming = true } = {}) {
   `;
   const run = new Function("ui", "createVoiceRecorder", "chooseReferenceInterval", "createReferenceAuditioner",
     "readReferenceWav", "window", "assert", "preserved", "streaming", "PREVIEW_SENTENCE",
-    "DEFAULT_SYNTHESIS_LANGUAGE", "joinSpeech", "SPEECH_SAMPLE_LIMIT", "RATE", body);
+    "DEFAULT_SYNTHESIS_LANGUAGE", "joinSpeech", "SPEECH_SAMPLE_LIMIT", "RATE", "createQuickVoicePack",
+    "encodeSpeakerVector", "MAX_VOICE_FILE_BYTES", body);
   const api = run(ui, createVoiceRecorder, chooseReferenceInterval, createReferenceAuditioner,
     readReferenceWav, { addEventListener: (event, listener) => listeners.set(event, listener) },
-    assert, preserved, streaming, PREVIEW_SENTENCE, DEFAULT_SYNTHESIS_LANGUAGE, joinSpeech, SPEECH_SAMPLE_LIMIT, RATE);
+    assert, preserved, streaming, PREVIEW_SENTENCE, DEFAULT_SYNTHESIS_LANGUAGE, joinSpeech, SPEECH_SAMPLE_LIMIT, RATE,
+    async () => ({ voicePack: Uint8Array.of(70, 84, 86, 67, 69).buffer }), encodeSpeakerVector, MAX_VOICE_FILE_BYTES);
   return { api, ui, preserved, helpers, sessions, listeners,
     open(input = reference()) {
       const controller = new AbortController();
@@ -295,6 +298,8 @@ test("only ordinary final enrollment publishes the chosen voice", async t => {
   recorder.callbacks.onComplete(await finalEnrollment, "chosen reference");
   assert.equal(f.api.voices.length, 1);
   assert.deepEqual(f.api.voices[0].vector, vector);
+  assert.ok(f.api.voices[0].pack instanceof Uint8Array);
+  assert.equal(f.api.voices[0].usesReference, false);
   assert.equal(f.api.state.engineBusy, false);
   assert.equal(f.api.state.lastWavBlob, f.preserved.wav);
   assert.equal(f.api.state.unfinishedReading, f.preserved.unfinished);

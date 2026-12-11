@@ -3,12 +3,13 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { encodeSpeakerVector } from "./voices.js";
 
-const { exportVoiceProfile } = await import("./voice-export.js?v=export-test%2B1");
+const { createQuickVoicePack, exportVoiceProfile } = await import("./voice-export.js?v=export-test%2B1");
 const MAX_VOICE_FILE_BYTES = 64 * 1024 * 1024;
 
-function clientFixture({ createError, postError, scheduleError } = {}) {
+function clientFixture({ createError, postError, scheduleError, signal } = {}) {
   const workers = [], timers = [];
   const options = {
+    signal,
     timeoutMs: 37,
     createWorker(url, config) {
       if (createError) throw createError;
@@ -39,6 +40,8 @@ function clientFixture({ createError, postError, scheduleError } = {}) {
   return {
     workers, timers,
     start: (...args) => exportVoiceProfile(args.length ? args[0] : Uint8Array.of(1, 2, 3), args.length > 1 ? args[1] : "private", options),
+    startQuick: (vector = new Float32Array(1024).fill(0.25), hash = "a".repeat(64), frames = 72000, consent = true) =>
+      createQuickVoicePack(vector, hash, frames, consent, options),
     reply(data = {}, index = workers.length - 1) {
       workers[index].onmessage({ data: { type: "exportVoice", requestId: 1, ok: true,
         voicePack: Uint8Array.of(5, 6).buffer, profile: "private", ...data } });
@@ -75,6 +78,60 @@ test("client transfers only its owned snapshot and creates a versioned module wo
   assert.deepEqual([...new Uint8Array(result.voicePack)], [5, 6]);
   assert.equal(result.profile, "private");
   assertCleaned(f);
+});
+
+test("fresh Quick voices retain their vector while an owned snapshot creates a private recipe", async () => {
+  const vector = new Float32Array(1024).fill(0.25);
+  vector[0] = -0;
+  const f = clientFixture();
+  const pending = f.startQuick(vector, "b".repeat(64), 96001, false);
+  const posted = f.workers[0].posted;
+  assert.equal(posted.type, "createQuickVoice");
+  assert.equal(posted.profile, "private");
+  assert.equal(posted.sourcePcmSha256, "b".repeat(64));
+  assert.equal(posted.sourceFrames, 96001);
+  assert.equal(posted.consentAttested, false, "false is preserved rather than promoted to attested");
+  assert.deepEqual(posted.vector, vector);
+  assert.equal(vector.byteLength, 4096, "the original encoder output was not transferred");
+  assert.equal(f.workers[0].transfer[0].byteLength, 0);
+  f.reply({ type: "createQuickVoice" });
+  assert.equal((await pending).profile, "private");
+  assert.deepEqual(vector, posted.vector);
+  assertCleaned(f);
+});
+
+test("Quick artifact input is validated before worker construction", async () => {
+  const vector = new Float32Array(1024).fill(0.25);
+  const invalid = [
+    [new Float32Array(1023), "a".repeat(64), 72000, true],
+    [new Float32Array(1024).fill(NaN), "a".repeat(64), 72000, true],
+    [vector, "A".repeat(64), 72000, true],
+    [vector, "a".repeat(63), 72000, true],
+    ...[71999, 1440001, 72000.5, NaN, Infinity].map(frames => [vector, "a".repeat(64), frames, true]),
+    [vector, "a".repeat(64), 72000, 1],
+  ];
+  for (const args of invalid) {
+    const f = clientFixture();
+    await assert.rejects(f.startQuick(...args), /finite speaker|recording identity|consent record/);
+    assert.equal(f.workers.length, 0);
+    assert.equal(vector.byteLength, 4096);
+  }
+});
+
+test("cancelling artifact creation terminates its worker and ignores a late result", async () => {
+  const cancellation = new AbortController();
+  const f = clientFixture({ signal: cancellation.signal });
+  const pending = f.startQuick();
+  const late = f.workers[0].onmessage;
+  cancellation.abort(new DOMException("Stop cloning", "AbortError"));
+  await assert.rejects(pending, { name: "AbortError" });
+  assertCleaned(f);
+  late({ data: { type: "createQuickVoice", requestId: 1, ok: true,
+    voicePack: Uint8Array.of(9).buffer, profile: "private" } });
+  assert.equal(f.workers[0].terminated, 1);
+  const cancelled = clientFixture({ signal: cancellation.signal });
+  await assert.rejects(cancelled.startQuick(), { name: "AbortError" });
+  assert.equal(cancelled.workers.length, 0);
 });
 
 test("client copies subviews and shared backing before transfer", async () => {
