@@ -4,10 +4,12 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { Worker as ThreadWorker } from "node:worker_threads";
 import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js";
+import { normalizeSynthesisSeed } from "./synthesis-seed.js";
 import { joinSpeech } from "./reading.js";
 
 const workerSource = readFileSync(new URL("./engine-worker.js", import.meta.url), "utf8")
   .replace('import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";', "")
+  .replace('import { normalizeSynthesisSeed } from "./synthesis-seed.js?v=@SITEV@";', "")
   .replace('import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";', "")
   .replace("} = await import(PKG);", "} = dependencies;")
   .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
@@ -66,7 +68,7 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
       calls++;
       assert.equal(rows.length, 4);
       assert.equal(language, "english");
-      return generate(text, emit, this);
+      return generate(text, emit, this, seed);
     }
     async synthesize_voice_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
       calls++;
@@ -74,7 +76,7 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
       assert.equal(rows.length, 8, "reference and target cold rows must both be fetched");
       assert.equal(language, "english");
       assert.equal(voice.freed, false);
-      try { await generate(text, emit, this); }
+      try { await generate(text, emit, this, seed); }
       finally { assert.equal(voice.freed, false, "the voice must outlive the pending synthesis"); }
     }
     synthesize_voice_with_text_rows(text, voice, seed, cap, rows) {
@@ -99,7 +101,7 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
   };
   const evaluate = new AsyncFunction(
     "dependencies", "self", "navigator", "WebAssembly", "fetch", "URL", "performance", "console",
-    "engineSynthesisLanguages", "requireSynthesisLanguage", "setTimeout", "clearTimeout",
+    "engineSynthesisLanguages", "requireSynthesisLanguage", "normalizeSynthesisSeed", "setTimeout", "clearTimeout",
     workerSource + `
       engine = new WasmEngine();
       coldLayout = { asset: "test.fttsq", rowBase: 0, rowBytes: 4, rowCount: 8 };
@@ -115,7 +117,7 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
     presets: () => "[]", preset_vector: () => new Float32Array(1024),
     int8_route: () => "test", synthesis_languages: () => '["english"]',
   }, self, navigator, { compileStreaming: async () => ({}) }, async () => ({}), URL,
-  performance, { error() {} }, engineSynthesisLanguages, requireSynthesisLanguage,
+  performance, { error() {} }, engineSynthesisLanguages, requireSynthesisLanguage, normalizeSynthesisSeed,
   (fn, ms) => {
     if (ms < 60_000) return setTimeout(fn, ms);
     const timer = { fn, ms, active: true };
@@ -142,6 +144,23 @@ const ack = (id, index, ok = true) => ({ type: "synthesisAck", requestId: id, pa
 const packetFor = (id, index) => (reply) => reply.type === "synthesisChunk" &&
   reply.requestId === id && reply.packetIndex === index;
 const resultFor = (worker, id) => worker.replies.find((reply) => reply.type === "synthesize" && reply.requestId === id);
+
+test("streaming preserves every u64 seed bit for preset and quality voices", async () => {
+  const seeds = [];
+  const worker = await workerFixture(async (_text, emit, _engine, seed) => {
+    seeds.push(seed);
+    await emit(Float32Array.of(0.25));
+  });
+  for (const [index, voicePack] of [undefined, Uint8Array.of(1)].entries()) {
+    const id = index + 1;
+    const finished = worker.request({ ...request(id), seed: "18446744073709551615", voicePack });
+    await worker.waitFor(packetFor(id, 0));
+    worker.send(ack(id, 0));
+    await finished;
+    assert.equal(resultFor(worker, id).ok, true);
+  }
+  assert.deepEqual(seeds, [18446744073709551615n, 18446744073709551615n]);
+});
 
 test("worker delivers the first packet early and waits for each exact acknowledgement including the tail", async () => {
   let reached = 0;
@@ -249,6 +268,7 @@ test("an atomic Stop crosses a synchronously blocked real worker and keeps its e
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     (async () => {
       const { engineSynthesisLanguages, requireSynthesisLanguage } = await import(workerData.languages);
+      const { normalizeSynthesisSeed } = await import(workerData.seeds);
       const workerFixture = ${workerFixture.toString()};
       const worker = await workerFixture(async (text, emit, engine) => {
         assert.equal(engine.shouldCancel(), false);
@@ -281,6 +301,7 @@ test("an atomic Stop crosses a synchronously blocked real worker and keeps its e
   `, { eval: true, workerData: {
     source: workerSource,
     languages: new URL("./languages.js", import.meta.url).href,
+    seeds: new URL("./synthesis-seed.js", import.meta.url).href,
     firstFlag: firstFlag.buffer, nextFlag,
   } });
   t.after(() => thread.terminate());

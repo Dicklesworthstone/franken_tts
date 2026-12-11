@@ -6,11 +6,13 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { CODEC_DECODER_SHAPES } from "./codec-layout.js";
 import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js";
+import { normalizeSynthesisSeed } from "./synthesis-seed.js";
 
 const source = readFileSync(new URL("./engine-worker.js", import.meta.url), "utf8");
 const executable = source
   .replace('import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";', "")
   .replace('import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";', "")
+  .replace('import { normalizeSynthesisSeed } from "./synthesis-seed.js?v=@SITEV@";', "")
   .replace("} = await import(PKG);", "} = dependencies;")
   .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -156,14 +158,14 @@ async function makeWorker({ threaded = true, shared = threaded, failedWorker = 0
   };
   const evaluate = new AsyncFunction(
     "dependencies", "self", "navigator", "WebAssembly", "Worker", "fetch", "console",
-    "engineSynthesisLanguages", "requireSynthesisLanguage", "CODEC_DECODER_SHAPES",
+    "engineSynthesisLanguages", "requireSynthesisLanguage", "CODEC_DECODER_SHAPES", "normalizeSynthesisSeed",
     executable + "\nreturn data => { self.onmessage({ data }); return queue; };",
   );
   const dispatch = await evaluate(
     dependencies, self, navigator,
     { compileStreaming: async () => ({}), Memory: class { constructor() { this.buffer = new SharedArrayBuffer(64); } } },
     KernelWorker, async () => ({}), { error() {} },
-    engineSynthesisLanguages, requireSynthesisLanguage, CODEC_DECODER_SHAPES,
+    engineSynthesisLanguages, requireSynthesisLanguage, CODEC_DECODER_SHAPES, normalizeSynthesisSeed,
   );
   const request = async (data) => {
     requestId++;

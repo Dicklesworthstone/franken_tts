@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { preparePronunciation } from "./pronunciation.js";
 import { preparePassageScript } from "./passage-script.js";
+import { normalizeSynthesisSeed } from "./synthesis-seed.js";
 
 const fixtures = JSON.parse(readFileSync(new URL(
   "../crates/ftts-model-qwen/tests/fixtures/pronunciation.json", import.meta.url), "utf8"));
@@ -46,26 +47,29 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   const handlers = app.slice(app.indexOf("function base64UrlEncode("), app.indexOf('ui.clearCache.addEventListener("click"'));
   const ui = {
     voice: { value: "matt" }, text: { value: "GPU is fast.", maxLength: 600 }, language: { value: "english" },
-    seed: { value: "17" }, readSections: { checked: false }, readingFormat: { value: "text" }, pronunciationEditor: {}, synthStatus: {}, dlStatus: {},
+    seed: { value: "18446744073709551615" }, readSections: { checked: false }, readingFormat: { value: "text" }, pronunciationEditor: {}, synthStatus: {}, dlStatus: {},
     share: { addEventListener() {} }, pronunciations: { value: "GPU=gee pee you\nprivate name=unused secret" },
   };
   const location = { origin: "https://example.test", pathname: "/playground", hash: "" };
   const errors = [];
   const castBindings = new Map();
-  const api = new Function("ui", "location", "preparePronunciation", "preparePassageScript", "castBindings", "showError",
+  const api = new Function("ui", "location", "preparePronunciation", "preparePassageScript", "normalizeSynthesisSeed", "castBindings", "showError",
     "let activeLocalModel = null, sharedLocalSource = false; const READING_TEXT_LIMIT = 6000, normalizeSynthesisLanguage = l => l ?? 'english', updateReadingLimit = () => {}, updateVoiceCharacter = () => {};\n" +
     handlers + boot + "\nconst reportPreviousCrash = () => null, clearStage = () => {}, initializeWorker = () => { throw Error('unexpected standard model initialization'); };" +
-    "\nreturn { buildShareUrl, applySharedFragment, boot, setLocal: model => { activeLocalModel = model; } };")(ui, location, preparePronunciation, preparePassageScript, castBindings, e => errors.push(e));
+    "\nreturn { buildShareUrl, applySharedFragment, boot, setLocal: model => { activeLocalModel = model; } };")(ui, location, preparePronunciation, preparePassageScript, normalizeSynthesisSeed, castBindings, e => errors.push(e));
   const url = new URL(api.buildShareUrl());
   assert.ok(url.hash.startsWith("#v=1&"));
   assert.equal(new URLSearchParams(url.hash.slice(1)).get("pron"), "GPU=gee pee you");
+  assert.equal(new URLSearchParams(url.hash.slice(1)).get("s"), "18446744073709551615");
   assert.doesNotMatch(decodeURIComponent(url.hash), /private|unused|secret/);
   ui.text.value = "edited";
   ui.pronunciations.value = "";
+  ui.seed.value = "3";
   location.hash = url.hash;
   api.applySharedFragment();
   assert.deepEqual(errors, []);
   assert.equal(ui.text.value, "GPU is fast.");
+  assert.equal(ui.seed.value, "18446744073709551615", "share links retain all 64 seed bits");
   assert.equal(preparePronunciation(ui.text.value, ui.pronunciations.value, 600).text, "gee pee you is fast.");
   assert.ok(ui.pronunciationEditor.open);
   location.hash = "#v=1&t=WA&pron=bad";
@@ -73,10 +77,21 @@ test("shared pronunciations reproduce speech, omit unused names, and reject malf
   assert.match(errors[0], /Cannot load.*line 1/);
   assert.equal(ui.text.value, "GPU is fast.");
   assert.equal(ui.pronunciations.value, "GPU=gee pee you");
+  for (const seed of ["18446744073709551616", "-1", "2e3", "17oops"]) {
+    location.hash = "#v=1&t=WA&voice=aria&lang=french&read=1&s=" + seed;
+    api.applySharedFragment();
+    assert.match(errors.at(-1), /Cannot load.*Seed must/);
+    assert.equal(ui.text.value, "GPU is fast.");
+    assert.equal(ui.seed.value, "18446744073709551615");
+    assert.equal(ui.voice.value, "matt");
+    assert.equal(ui.language.value, "english");
+    assert.equal(ui.readSections.checked, false);
+  }
   location.hash = "#v=1&t=V1NBTA";
   api.applySharedFragment();
   assert.equal(ui.pronunciations.value, "");
   assert.equal(ui.text.value, "WSAL");
+  assert.equal(ui.seed.value, "0", "older links with no seed retain the default");
 
   const script = '{"text":"Bonjour GPU.","language":"fr","voice":"aria"}\n{"text":"GPU is fast."}';
   ui.text.value = script;

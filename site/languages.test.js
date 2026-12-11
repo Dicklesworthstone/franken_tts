@@ -4,6 +4,7 @@
 // certify browser loading, generated Wasm, multilingual audio, or listening quality.
 import { readFileSync } from "node:fs";
 import * as languageApi from "./languages.js";
+import { normalizeSynthesisSeed } from "./synthesis-seed.js";
 
 async function exerciseLanguageContract(api, workerSource, coreSource) {
   let checks = 0;
@@ -57,6 +58,7 @@ async function exerciseLanguageContract(api, workerSource, coreSource) {
   check(workerSource.split("} = await import(PKG);").length === 2, "one generated-Wasm import");
   const executable = workerSource
     .replace(importLine, "")
+    .replace('import { normalizeSynthesisSeed } from "./synthesis-seed.js?v=@SITEV@";', "")
     .replace('import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";', "")
     .replace("} = await import(PKG);", "} = dependencies;")
     .replaceAll("import.meta.url", '"https://worker.test/engine-worker.js"');
@@ -101,7 +103,7 @@ async function exerciseLanguageContract(api, workerSource, coreSource) {
     };
     const evaluate = new AsyncFunction(
       "dependencies", "self", "navigator", "WebAssembly", "fetch", "URL", "performance", "console",
-      "engineSynthesisLanguages", "requireSynthesisLanguage",
+      "engineSynthesisLanguages", "requireSynthesisLanguage", "normalizeSynthesisSeed",
       executable + `
 return {
   setEngine(value) {
@@ -116,7 +118,7 @@ return {
       { compileStreaming: async () => ({}) }, async () => ({}),
       class { constructor(value) { this.href = value; } },
       { now: () => 1 }, { error() {} },
-      api.engineSynthesisLanguages, api.requireSynthesisLanguage,
+      api.engineSynthesisLanguages, api.requireSynthesisLanguage, normalizeSynthesisSeed,
     );
     await worker.request({ type: "init", requestId: 1 });
     worker.setEngine(fakeEngine);
@@ -151,6 +153,22 @@ return {
     check(reply.ok === false && reply.error.includes("Unsupported speech language"), "worker refuses invalid request");
   }
   check(JSON.stringify(current.counters) === JSON.stringify(before), "refusals precede tokenization and OPFS");
+
+  for (const [index, seed] of ["9007199254740993", "18446744073709551615"].entries()) {
+    await current.worker.request({ type: "synthesize", requestId: 60 + index, text: "exact seed", seed });
+    check(current.calls.at(-1)[2] === BigInt(seed), "all 64 seed bits reach buffered Wasm synthesis");
+    check(current.replies.at(-1).ok === true, "the full u64 range remains usable");
+  }
+  const beforeSeeds = { ...current.counters };
+  for (const [index, seed] of ["-1", "12oops", "1e3", "18446744073709551616", 9007199254740992].entries()) {
+    await current.worker.request({ type: "synthesize", requestId: 70 + index, text: "invalid seed", seed });
+    check(current.replies.at(-1).ok === false && current.replies.at(-1).error.includes("Seed must"),
+      "worker rejects invalid or already-rounded seeds instead of silently changing them");
+  }
+  check(JSON.stringify(current.counters) === JSON.stringify(beforeSeeds), "invalid seeds precede tokenization and OPFS");
+  await current.worker.request({ type: "synthesize", requestId: 80, text: "after invalid seeds", seed: "0" });
+  check(current.replies.at(-1).ok === true && current.calls.at(-1)[2] === 0n,
+    "invalid seeds do not poison the worker inbox");
 
   const old = await makeWorker(undefined);
   const oldHello = old.replies.find((reply) => reply.type === "init");

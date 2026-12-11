@@ -3,13 +3,14 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { readSections, readingSections, readingSrt, SPEECH_SAMPLE_LIMIT } from "./reading.js";
 import { requireSynthesisLanguage } from "./languages.js";
+import { normalizeSynthesisSeed } from "./synthesis-seed.js";
 import { preparePronunciation } from "./pronunciation.js";
 import { preparePassageScript, loadPassageVoices, assignCastRole } from "./passage-script.js";
 
 // Exercise the production click handlers with their actual text preparer.
 function synthesisHandler(...parameters) {
-  return new Function("preparePronunciation", "preparePassageScript", "loadPassageVoices", "setReadingCaptions", ...parameters)
-    .bind(null, preparePronunciation, preparePassageScript, loadPassageVoices, () => {});
+  return new Function("preparePronunciation", "preparePassageScript", "loadPassageVoices", "setReadingCaptions", "normalizeSynthesisSeed", ...parameters)
+    .bind(null, preparePronunciation, preparePassageScript, loadPassageVoices, () => {}, normalizeSynthesisSeed);
 }
 
 function deferred() {
@@ -297,7 +298,7 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
   ui.text.maxLength = 6000;
   ui.language.value = "french";
   ui.voice.value = qualityVoice ? "__cloned__" : "matt";
-  ui.seed.value = "17";
+  ui.seed.value = "18446744073709551615";
   ui.player.pause = noop;
   let replays = 0;
   ui.player.play = async () => { replays++; };
@@ -330,8 +331,8 @@ test(`the page snapshots ${qualityVoice ? "a full quality voice" : "a preset"}, 
   await click;
   assert.deepEqual(errors, []);
   assert.deepEqual(requests.map((r) => [r.type,r.text,r.voiceName,r.language,r.seed]), [
-    ["synthesize","First.",qualityVoice ? undefined : "matt","french",17],
-    ["synthesize","Second.",qualityVoice ? undefined : "matt","french",17],
+    ["synthesize","First.",qualityVoice ? undefined : "matt","french","18446744073709551615"],
+    ["synthesize","Second.",qualityVoice ? undefined : "matt","french","18446744073709551615"],
   ]);
   for (const request of requests) {
     assert.equal(request.voiceVector, qualityVoice ? vector : undefined);
@@ -951,7 +952,7 @@ test(`resume preserves the ${mode} through failed retries and edited settings`, 
   assert.equal(checkpoint(), null);
   assert.deepEqual(published[1], [0.25, 0.5]);
   assert.deepEqual(requests, ["One.", "Two.", "Two.", "Two."].map((s, i) =>
-    [s, scriptMode && i === 0 ? "french" : "japanese", 23, ...(local ? i === 0 ? [undefined, vector, undefined] : [undefined, undefined, pack]
+    [s, scriptMode && i === 0 ? "french" : "japanese", "23", ...(local ? i === 0 ? [undefined, vector, undefined] : [undefined, undefined, pack]
       : scriptMode && i === 0 ? ["leo", undefined, undefined] : [undefined, [0.75], "test-quality-pack"])]));
   assert.deepEqual(globals.__fttsLastRequestedLanguages, scriptMode ? ["french", "japanese"] : ["japanese"]);
   assert.equal(globals.__fttsLastLanguage, scriptMode ? null : "japanese");

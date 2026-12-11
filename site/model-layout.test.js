@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { digestBlob as realDigestBlob } from "./sha256.js";
 import { CODEC_DECODER_SHAPES } from "./codec-layout.js";
+import { normalizeSynthesisSeed } from "./synthesis-seed.js";
 
 async function exerciseModelLayoutContract(workerSource) {
   let checks = 0;
@@ -147,6 +148,7 @@ async function exerciseModelLayoutContract(workerSource) {
   check(workerSource.split(loaderImport).length === 2, "one loader import boundary");
   const executable = workerSource
     .replace(importLine, "")
+    .replace('import { normalizeSynthesisSeed } from "./synthesis-seed.js?v=@SITEV@";', "")
     .replace('import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";', "")
     .replace("} = await import(PKG);", "} = dependencies;")
     .replace(loaderImport, "const { ensureModel } = loader;")
@@ -154,7 +156,7 @@ async function exerciseModelLayoutContract(workerSource) {
     .replaceAll("import.meta.url", "workerUrl");
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const evaluate = new AsyncFunction("dependencies", "self", "navigator", "console", "TextDecoder",
-    "requireSynthesisLanguage", "performance", "loader", "hashing", "workerUrl", "CODEC_DECODER_SHAPES",
+    "requireSynthesisLanguage", "performance", "loader", "hashing", "workerUrl", "CODEC_DECODER_SHAPES", "normalizeSynthesisSeed",
     executable + "\nreturn { planCodecDecoderOnly, readColdLayout, readColdRows, handleMessage, " +
     "verifyArtifactSections, send(data) { self.onmessage({ data }); return queue; } };");
   function makeWorker(root, { locks, onHydration = () => {}, onSynthesis = () => {},
@@ -192,7 +194,7 @@ async function exerciseModelLayoutContract(workerSource) {
       { error() {} }, TextDecoder, (language = "english") => language,
       { now: () => 0 }, { ensureModel }, { digestBlob },
       "https://worker.test/engine-worker.js" + (forceSerial ? "?serial=1" : ""),
-      CODEC_DECODER_SHAPES,
+      CODEC_DECODER_SHAPES, normalizeSynthesisSeed,
     ).then((api) => ({ api, replies, staging }));
   }
   const { api } = await makeWorker({});

@@ -3,6 +3,7 @@
 // {type, ...}; replies mirror the request type with `ok` or `error`.
 
 import { engineSynthesisLanguages, requireSynthesisLanguage } from "./languages.js?v=@SITEV@";
+import { normalizeSynthesisSeed } from "./synthesis-seed.js?v=@SITEV@";
 import { CODEC_DECODER_SHAPES } from "./codec-layout.js?v=@SITEV@";
 
 /// Whether this engine may use the THREADED build, whose memory is shared and imported.
@@ -1293,6 +1294,7 @@ async function handleMessage({ data }, speechSignal) {
         // Validate before tokenization and OPFS reads, and capture the choice once
         // before any await. It belongs to this utterance, never the shared engine.
         const language = requireSynthesisLanguage(data.language, supportedLanguages);
+        const seed = BigInt(normalizeSynthesisSeed(data.seed));
         if (data.stream && typeof engine.synthesize_stream !== "function") {
           throw new Error("This engine does not support streaming. Reload the page to update it.");
         }
@@ -1361,7 +1363,7 @@ async function handleMessage({ data }, speechSignal) {
         const args = [
           data.text,
           voice,
-          BigInt(data.seed ?? 0),
+          seed,
           maxFrames,
           rows,
           data.packetFrames ?? 0,

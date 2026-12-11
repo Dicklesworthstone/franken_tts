@@ -6,6 +6,7 @@ import { TOTAL_BYTES } from "./model-manifest.js?v=@SITEV@";
 import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readingSrt, readSections } from "./reading.js?v=@SITEV@";
 import { PASSAGE_SOURCE_LIMIT, assignCastRole, loadPassageVoices, preparePassageScript } from "./passage-script.js?v=@SITEV@";
 import { preparePronunciation } from "./pronunciation.js?v=@SITEV@";
+import { normalizeSynthesisSeed } from "./synthesis-seed.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
 import { chooseReferenceInterval } from "./reference-chooser.js?v=@SITEV@";
@@ -1827,7 +1828,7 @@ async function synthesizeReading(retry = null) {
   try {
     const payload = retry?.payload ?? {
       text: spokenText,
-      seed: Number.parseInt(ui.seed.value, 10) || 0,
+      seed: normalizeSynthesisSeed(ui.seed.value),
       language: passageScript?.sections[0].language ?? requireSynthesisLanguage(ui.language.value, supportedLanguages),
     };
     if (!retry) {
@@ -2216,7 +2217,7 @@ function buildShareUrl() {
   // A dictionary can contain private names unrelated to the shared passage.
   if (draft.matches.length) params.set("pron", draft.matches.map(({ line }) => line).join("\n"));
   params.set("t", base64UrlEncode(new TextEncoder().encode(ui.text.value)));
-  params.set("s", String(Number.parseInt(ui.seed.value, 10) || 0));
+  params.set("s", normalizeSynthesisSeed(ui.seed.value));
   params.set("lang", normalizeSynthesisLanguage(ui.language.value));
   if (ui.readSections.checked) params.set("read", "1");
   if (!usesSelectedVoice) {
@@ -2248,6 +2249,7 @@ function applySharedFragment() {
     // Old links retain English. Reject invalid language values before applying any
     // part of a shared utterance, rather than silently speaking it in English.
     const language = normalizeSynthesisLanguage(params.get("lang"));
+    const seed = normalizeSynthesisSeed(params.get("s"));
     const vec = params.get("vec");
     const sharedVector = vec === null ? null : decodeSpeakerVector(base64UrlDecode(vec));
     const sharedName = sharedVector ? decodeURIComponent(params.get("name") ?? "shared voice") : "";
@@ -2266,7 +2268,7 @@ function applySharedFragment() {
     ui.readSections.checked = reading;
     ui.language.value = language;
     updateReadingLimit();
-    if (params.get("s")) ui.seed.value = params.get("s");
+    ui.seed.value = seed;
     if (sharedVector) {
       selectClonedVoice(sharedVector, sharedName);
     } else if (params.get("voice")) {
