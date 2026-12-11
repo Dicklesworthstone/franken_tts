@@ -1047,6 +1047,23 @@ Rust callers that construct a single-reference `VoicePack` with a struct literal
 should add `mean_members: Vec::new()`. Use `VoicePack::from_mean_members` for
 an aggregate. Parsing and serializing a mean pack preserves its member recipes.
 
+### Inspect a voice from scripts
+
+Inspect a `.ftvoice` pack or legacy `.spk` without loading the model:
+
+```bash
+ftts voice inspect shared.ftvoice --json
+ftts voice inspect shared.ftvoice --robot
+ftts voice inspect shared.ftvoice > voice-info.ndjson
+```
+
+Redirected output and either explicit flag produce one JSON event with no human
+decoration. Interactive inspection also displays a readable summary. Pack events
+report the privacy profile, consent, reference features, diagnostics and source
+members. Inspection, profile export and member extraction cap input at 64 MiB;
+inspection rejects non-finite values in legacy speaker vectors before reporting
+success.
+
 ### Export a voice with a different privacy profile
 
 Export an existing voice without loading the model or repeating enrollment.

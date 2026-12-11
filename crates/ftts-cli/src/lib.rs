@@ -1079,7 +1079,13 @@ struct VoiceArgs {
 #[derive(Debug, Subcommand)]
 enum VoiceCommand {
     /// Inspect a .ftvoice header without synthesizing.
-    Inspect { path: PathBuf },
+    Inspect {
+        path: PathBuf,
+        /// Emit only one JSON record, including when stdout is a terminal.
+        /// Redirected output is always JSON.
+        #[arg(long, alias = "robot")]
+        json: bool,
+    },
     /// Export an enrolled .ftvoice using --voice-pack private (default), minimal, or portable.
     /// Private retains ICL features; minimal keeps embeddings and source provenance.
     Export {
@@ -1659,8 +1665,8 @@ fn dispatch(
             capabilities,
         ),
         Command::Voice(VoiceArgs {
-            command: VoiceCommand::Inspect { path },
-        }) => run_voice_inspect(path, stdout),
+            command: VoiceCommand::Inspect { path, json },
+        }) => run_voice_inspect(path, stdout, capabilities.human_output && !*json),
         Command::Voice(VoiceArgs {
             command: VoiceCommand::Export { path, output },
         }) => run_voice_export(
@@ -5847,17 +5853,29 @@ fn list_preset_voices(stdout: &mut dyn Write, human: bool) -> Result<(), FttsErr
     .map_err(output_error)
 }
 
-fn read_voice_pack(path: &Path) -> Result<ftts_artifacts::voice::VoicePack, FttsError> {
+fn read_voice_file_bytes(path: &Path) -> Result<Vec<u8>, FttsError> {
     const MAX_INPUT: u64 = 64 * 1024 * 1024;
+    let file = std::fs::File::open(path)
+        .map_err(|error| FttsError::Input(format!("cannot read {}: {error}", path.display())))?;
+    let too_large = || FttsError::Input("voice file exceeds the 64 MiB input limit".into());
+    let metadata = file
+        .metadata()
+        .map_err(|error| FttsError::Input(format!("cannot inspect {}: {error}", path.display())))?;
+    if metadata.len() > MAX_INPUT {
+        return Err(too_large());
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_INPUT + 1).read_to_end(&mut bytes))
+    file.take(MAX_INPUT + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| FttsError::Input(format!("cannot read {}: {error}", path.display())))?;
     if bytes.len() as u64 > MAX_INPUT {
-        return Err(FttsError::Input(
-            "voice pack exceeds the 64 MiB input limit".into(),
-        ));
+        return Err(too_large());
     }
+    Ok(bytes)
+}
+
+fn read_voice_pack(path: &Path) -> Result<ftts_artifacts::voice::VoicePack, FttsError> {
+    let bytes = read_voice_file_bytes(path)?;
     ftts_artifacts::voice::parse_voice_pack(&bytes)
         .map_err(|error| FttsError::ArtifactFormat(error.to_string()))
 }
@@ -5925,10 +5943,13 @@ fn run_voice_extract_member(
     )
 }
 
-fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsError> {
+fn run_voice_inspect(
+    path: &Path,
+    stdout: &mut dyn Write,
+    human_output: bool,
+) -> Result<(), FttsError> {
     let path = resolve_existing_file(path, "voice pack")?;
-    let bytes = std::fs::read(path)
-        .map_err(|error| FttsError::Input(format!("cannot read {}: {error}", path.display())))?;
+    let bytes = read_voice_file_bytes(path)?;
     if bytes.starts_with(ftts_artifacts::voice::VOICE_MAGIC) {
         let pack = ftts_artifacts::voice::parse_voice_pack(&bytes).map_err(|error| {
             FttsError::Input(format!(
@@ -5936,21 +5957,23 @@ fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsErro
                 path.display()
             ))
         })?;
-        style::ok(
-            stdout,
-            &format!(
-                "{} — {} voice pack",
-                style::emphasis(&path.display().to_string()),
-                pack.profile.as_str(),
-            ),
-        )
-        .map_err(|error| FttsError::Generic(error.to_string()))?;
+        if human_output {
+            style::ok(
+                stdout,
+                &format!(
+                    "{} — {} voice pack",
+                    style::emphasis(&path.display().to_string()),
+                    pack.profile.as_str(),
+                ),
+            )
+            .map_err(output_error)?;
+        }
         let has_audio = pack.reference_audio.is_some()
             || pack
                 .mean_members
                 .iter()
                 .any(|member| member.reference_audio.is_some());
-        if !pack.mean_members.is_empty() {
+        if human_output && !pack.mean_members.is_empty() {
             style::info(
                 stdout,
                 &format!(
@@ -5960,36 +5983,37 @@ fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsErro
             )
             .map_err(output_error)?;
         }
-        let consent = if pack.consent.attested {
-            format!("attested ({})", pack.consent.method.as_str())
-        } else {
-            "NOT ATTESTED".to_owned()
-        };
-        style::info(
-            stdout,
-            &format!(
-                "consent {consent} · embedding {} f32 · transcript {} · codec tokens {} · audio {}",
-                pack.embedding.len(),
-                if pack.transcript.is_some() {
-                    "yes"
-                } else {
-                    "no"
-                },
-                match pack.codec_codes.as_deref() {
-                    Some(codes) => format!(
-                        "{} frames",
-                        codes.len() / ftts_model_qwen::codec::CODEC_GROUPS
-                    ),
-                    None => "none".to_owned(),
-                },
-                if has_audio { "embedded" } else { "absent" },
-            ),
-        )
-        .map_err(|error| FttsError::Generic(error.to_string()))?;
-        if let Some(dx) = &pack.diagnostics {
-            for warning in dx_warnings(dx) {
-                style::warn(stdout, &warning)
-                    .map_err(|error| FttsError::Generic(error.to_string()))?;
+        if human_output {
+            let consent = if pack.consent.attested {
+                format!("attested ({})", pack.consent.method.as_str())
+            } else {
+                "NOT ATTESTED".to_owned()
+            };
+            style::info(
+                stdout,
+                &format!(
+                    "consent {consent} · embedding {} f32 · transcript {} · codec tokens {} · audio {}",
+                    pack.embedding.len(),
+                    if pack.transcript.is_some() {
+                        "yes"
+                    } else {
+                        "no"
+                    },
+                    match pack.codec_codes.as_deref() {
+                        Some(codes) => format!(
+                            "{} frames",
+                            codes.len() / ftts_model_qwen::codec::CODEC_GROUPS
+                        ),
+                        None => "none".to_owned(),
+                    },
+                    if has_audio { "embedded" } else { "absent" },
+                ),
+            )
+            .map_err(output_error)?;
+            if let Some(dx) = &pack.diagnostics {
+                for warning in dx_warnings(dx) {
+                    style::warn(stdout, &warning).map_err(output_error)?;
+                }
             }
         }
         write_json_line(
@@ -6039,6 +6063,14 @@ fn run_voice_inspect(path: &Path, stdout: &mut dyn Write) -> Result<(), FttsErro
             }),
         )
     } else if bytes.len() == synth::SPEAKER_VECTOR_BYTES {
+        for (index, sample) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            if !f32::from_le_bytes(*sample).is_finite() {
+                return Err(FttsError::Input(format!(
+                    "{} contains a non-finite speaker value at index {index}",
+                    path.display()
+                )));
+            }
+        }
         write_json_line(
             stdout,
             &json!({
@@ -9855,8 +9887,12 @@ mod tests {
         )
         .expect("inspect succeeds");
         let text = String::from_utf8(stdout).expect("utf-8 output");
-        let event_line = text.lines().last().expect("at least one output line");
-        let event: serde_json::Value = serde_json::from_str(event_line).expect("json event");
+        assert_eq!(
+            text.lines().count(),
+            1,
+            "redirected output must be pure NDJSON"
+        );
+        let event: serde_json::Value = serde_json::from_str(&text).expect("json event");
         assert_eq!(event["event"], "voice_inspect");
         assert_eq!(event["status"], "ok");
         assert_eq!(event["profile"], "portable");
@@ -9874,6 +9910,36 @@ mod tests {
             event["recipe_hash"].as_str().is_some_and(|h| h.len() == 64),
             "recipe hash must be a sha256 hex digest"
         );
+
+        // Explicit machine flags win on terminals too. Human inspection retains
+        // its summary and the exact same final structured record.
+        for human_output in [false, true] {
+            for flag in [None, Some("--json"), Some("--robot")] {
+                let mut arguments = vec!["ftts", "voice", "inspect", path.to_str().unwrap()];
+                if let Some(flag) = flag {
+                    arguments.push(flag);
+                }
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                dispatch(
+                    Cli::parse_from(arguments),
+                    environment(),
+                    &mut &[][..],
+                    &mut stdout,
+                    &mut stderr,
+                    IoCapabilities {
+                        human_output,
+                        can_confirm: false,
+                    },
+                )
+                .unwrap();
+                let text = String::from_utf8(stdout).unwrap();
+                assert_eq!(text.lines().count() == 1, !human_output || flag.is_some());
+                let actual: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+                assert_eq!(actual, event);
+                assert!(stderr.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -9911,9 +9977,59 @@ mod tests {
         )
         .expect("inspect of a legacy vector still succeeds");
         let text = String::from_utf8(stdout).expect("utf-8 output");
-        let event: serde_json::Value =
-            serde_json::from_str(text.lines().last().expect("line")).expect("json");
+        assert_eq!(text.lines().count(), 1);
+        let event: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert_eq!(event["status"], "legacy_speaker_vector");
+    }
+
+    #[test]
+    fn voice_file_readers_preserve_missing_input_error_kinds() {
+        let dir = voice_writer_test_dir("missing-voice-input");
+        let path = dir.join("missing.ftvoice");
+        let output = dir.join("must-not-exist.ftvoice");
+        let mut receipts = Vec::new();
+        assert!(matches!(read_voice_pack(&path), Err(FttsError::Input(_))));
+        assert!(matches!(
+            run_voice_export(&path, &output, VoicePackProfile::Private, &mut receipts),
+            Err(FttsError::Input(_))
+        ));
+        assert!(matches!(
+            run_voice_extract_member(&path, 1, &output, &mut receipts),
+            Err(FttsError::Input(_))
+        ));
+        assert!(matches!(
+            run_voice_inspect(&path, &mut receipts, false),
+            Err(FttsError::ModelNotFound(_))
+        ));
+        assert!(receipts.is_empty());
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn voice_inspect_rejects_oversized_files_and_non_finite_legacy_vectors() {
+        let dir = voice_writer_test_dir("inspect-input-limits");
+        let path = dir.join("oversized.ftvoice");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        let mut output = Vec::new();
+        let error = run_voice_inspect(&path, &mut output, false).unwrap_err();
+        assert!(matches!(error, FttsError::Input(_)));
+        assert!(error.to_string().contains("64 MiB"));
+        assert!(output.is_empty());
+        assert!(matches!(read_voice_pack(&path), Err(FttsError::Input(_))));
+
+        let path = dir.join("non-finite.spk");
+        let mut bytes = vec![0; synth::SPEAKER_VECTOR_BYTES];
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            bytes[28..32].copy_from_slice(&invalid.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            let error = run_voice_inspect(&path, &mut output, false).unwrap_err();
+            assert!(matches!(error, FttsError::Input(_)));
+            assert!(error.to_string().contains("index 7"));
+            assert!(output.is_empty());
+        }
     }
 
     #[test]
