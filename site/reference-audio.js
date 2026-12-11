@@ -77,7 +77,9 @@ export function referenceInterval(startSeconds, endSeconds, { frames, sampleRate
   return { start, end };
 }
 
-export async function readReferenceWav(file, { signal, chooseInterval } = {}) {
+// Index headers without reading audio payloads. The index itself is bounded by
+// the chunk limit, including recordings with many separate data chunks.
+export async function inspectReferenceWav(file, { signal } = {}) {
   if (!Number.isSafeInteger(file.size) || file.size < 12 || file.size > MAX_REFERENCE_FILE_BYTES) {
     throw new Error("Choose a RIFF WAV recording up to 4 GiB.");
   }
@@ -115,16 +117,24 @@ export async function readReferenceWav(file, { signal, chooseInterval } = {}) {
   if (samples < MIN_REFERENCE_SECONDS * format.sampleRate) {
     throw new Error("Choose a 3–60 second recording or excerpt of one speaker.");
   }
-  const info = { frames: samples, sampleRate: format.sampleRate };
-  const duration = samples / format.sampleRate;
-  const choice = chooseInterval ? await chooseInterval(info) : { startSeconds: 0, endSeconds: duration };
+  return { info: { frames: samples, sampleRate: format.sampleRate, channels: format.channels }, format, audio };
+}
+
+// Each yielded view is borrowed until the next iteration. Clipping is measured
+// in the source channels before downmixing, so cancellation or extra quiet
+// channels cannot hide a saturated channel from reference discovery.
+export async function* readReferenceBlocks(file, layout, range, { signal, includeClipping = false } = {}) {
   signal?.throwIfAborted();
-  const range = referenceInterval(choice.startSeconds, choice.endSeconds, info);
-  const pcm = new Float32Array(range.end - range.start);
+  const { format, audio, info } = layout;
+  if (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) ||
+      range.start < 0 || range.end < range.start || range.end > info.frames) {
+    throw new Error("The WAV sample interval is invalid.");
+  }
   const readSample = sampleReader(format);
   const step = format.bits / 8;
   const blockBytes = Math.floor(READ_BYTES / format.blockAlign) * format.blockAlign;
-  let output = 0;
+  const pcm = new Float32Array(blockBytes / format.blockAlign);
+  const clipping = includeClipping ? new Uint8Array(pcm.length) : null;
   let firstFrame = 0;
   for (const { start, size } of audio) {
     // Timeline coordinates span every data chunk; metadata and padding between
@@ -132,19 +142,39 @@ export async function readReferenceWav(file, { signal, chooseInterval } = {}) {
     const nextFrame = firstFrame + size / format.blockAlign;
     const from = Math.max(range.start, firstFrame) - firstFrame;
     const to = Math.min(range.end, nextFrame) - firstFrame;
-    firstFrame = nextFrame;
     for (let offset = from * format.blockAlign; offset < to * format.blockAlign; offset += blockBytes) {
       const data = await readExactly(file, start + offset, Math.min(blockBytes, to * format.blockAlign - offset), signal);
+      let output = 0;
       for (let frame = 0; frame < data.byteLength; frame += format.blockAlign) {
         let sum = 0;
+        let rails = 0;
         for (let channel = 0; channel < format.channels; channel++) {
           const value = readSample(data, frame + channel * step);
           if (!Number.isFinite(value)) throw new Error("The WAV recording contains a non-finite audio sample.");
           sum += value;
+          if (includeClipping && Math.abs(value) >= 0.985) rails |= 1 << channel;
         }
+        if (clipping) clipping[output] = rails;
         pcm[output++] = sum / format.channels;
       }
+      yield { pcm: pcm.subarray(0, output), clipping: clipping?.subarray(0, output),
+        firstFrame: firstFrame + offset / format.blockAlign };
     }
+    firstFrame = nextFrame;
   }
-  return { pcm, sampleRate: format.sampleRate };
+}
+
+export async function readReferenceWav(file, { signal, chooseInterval } = {}) {
+  const layout = await inspectReferenceWav(file, { signal });
+  // Keep the existing chooser contract independent of the internal WAV index.
+  const info = { frames: layout.info.frames, sampleRate: layout.info.sampleRate };
+  const duration = info.frames / info.sampleRate;
+  const choice = chooseInterval ? await chooseInterval(info) : { startSeconds: 0, endSeconds: duration };
+  signal?.throwIfAborted();
+  const range = referenceInterval(choice.startSeconds, choice.endSeconds, info);
+  const pcm = new Float32Array(range.end - range.start);
+  for await (const block of readReferenceBlocks(file, layout, range, { signal })) {
+    pcm.set(block.pcm, block.firstFrame - range.start);
+  }
+  return { pcm, sampleRate: info.sampleRate };
 }

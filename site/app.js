@@ -7,7 +7,8 @@ import { READING_TEXT_LIMIT, SPEECH_SAMPLE_LIMIT, joinSpeech, readingSrt, readSe
 import { PASSAGE_SOURCE_LIMIT, assignCastRole, loadPassageVoices, preparePassageScript } from "./passage-script.js?v=@SITEV@";
 import { preparePronunciation } from "./pronunciation.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
-import { readReferenceWav, referenceInterval } from "./reference-audio.js?v=@SITEV@";
+import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
+import { chooseReferenceInterval } from "./reference-chooser.js?v=@SITEV@";
 import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
 import {
   PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readVoiceFile,
@@ -53,6 +54,10 @@ const ui = Object.fromEntries(
     "wav-use",
     "wav-cancel",
     "wav-error",
+    "wav-find",
+    "wav-scan-status",
+    "wav-candidates",
+    "wav-listen",
     "record-status",
     "script",
     "script-wrap",
@@ -796,6 +801,11 @@ previewAudio.addEventListener("error", () => {
 ui.player.addEventListener("play", () => {
   if (readingController) stopSynthesis();
   stopPreview();
+  ui.wavPreview.pause();
+});
+ui.wavPreview.addEventListener("play", () => {
+  stopPreview();
+  ui.player.pause();
 });
 
 /// The cloned voice's preview URL, synthesizing it on first use and caching it per clone. The
@@ -1904,42 +1914,7 @@ const ENROLLMENT_SCRIPT =
 async function chooseWavInterval(file, info, signal) {
   const duration = info.frames / info.sampleRate;
   if (duration <= 60 && !ui.chooseWavExcerpt.checked) return { startSeconds: 0, endSeconds: duration };
-  signal.throwIfAborted();
-  const listeners = new AbortController();
-  const options = { signal: listeners.signal };
-  const url = URL.createObjectURL(file);
-  try {
-    ui.wavPreview.src = url;
-    ui.wavDuration.textContent = `${file.name} · ${duration.toFixed(2)} seconds. Choose 3–60 seconds with one speaker.`;
-    ui.wavStart.value = "0";
-    ui.wavEnd.value = String(Math.min(30, duration));
-    ui.wavStart.max = ui.wavEnd.max = String(duration);
-    ui.wavError.textContent = "";
-    ui.wavExcerpt.classList.remove("hidden");
-    ui.wavStart.focus();
-    return await new Promise((resolve, reject) => {
-      const cancel = () => reject(new DOMException("Recording selection cancelled.", "AbortError"));
-      signal.addEventListener("abort", cancel, options);
-      ui.wavCancel.addEventListener("click", cancel, options);
-      ui.wavUse.addEventListener("click", () => {
-        const startSeconds = ui.wavStart.valueAsNumber;
-        const endSeconds = ui.wavEnd.valueAsNumber;
-        try {
-          referenceInterval(startSeconds, endSeconds, info);
-          resolve({ startSeconds, endSeconds });
-        } catch (error) {
-          ui.wavError.textContent = error.message;
-        }
-      }, options);
-    });
-  } finally {
-    listeners.abort();
-    ui.wavExcerpt.classList.add("hidden");
-    ui.wavPreview.pause();
-    ui.wavPreview.removeAttribute("src");
-    ui.wavPreview.load();
-    URL.revokeObjectURL(url);
-  }
+  return chooseReferenceInterval(file, info, { signal, ui });
 }
 
 // Each recorder owns its callbacks. Cancellation can release the controls before

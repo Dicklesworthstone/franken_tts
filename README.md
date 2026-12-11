@@ -209,6 +209,18 @@ playback resumes only when you press Play. After at least one section finishes,
 text, voice, language and seed. It keeps the completed audio and replaces the partial
 section when the retry succeeds. Closing or reloading the tab clears this progress.
 
+**Clone from WAV** can suggest reference excerpts from longer recordings. Long files
+open the excerpt chooser automatically; enable **Review WAV excerpts** to compare
+passages in a shorter recording too. The scan offers up to five nonoverlapping,
+signal-ranked excerpts, favoring six seconds of active, unclipped audio and falling
+back to shorter clean passages. Choose a suggestion or enter exact start/end times,
+then use **Listen to excerpt** before **Clone excerpt**. Only the selected interval
+is decoded for playback. Scanning is bounded to the first ten minutes, 32 million
+source frames or 256 MiB of audio data, whichever comes first; the chooser reports
+when that limit leaves part of the recording unexamined. Manual selection remains
+available anywhere in the file. Signal ranking does not identify speakers, exclude
+music or certify clone quality; listen for one clear speaker yourself.
+
 The playground also imports portable **`.ftvoice` packs**, including transcript-backed
 QUALITY voices created with native enrollment:
 

@@ -345,7 +345,7 @@
               <button id="clone-recording" type="button" class="pg-btn" disabled>Clone from WAV</button>
               <button id="cancel-enrollment" type="button" class="pg-btn hidden">Cancel cloning</button>
               <input id="recording-file" type="file" accept=".wav,audio/wav,audio/x-wav" hidden />
-              <label class="pg-note"><input type="checkbox" id="choose-wav-excerpt" /> Choose WAV excerpt</label>
+              <label class="pg-note"><input type="checkbox" id="choose-wav-excerpt" /> Review WAV excerpts</label>
               <button id="import-voice" type="button" class="pg-btn">Import voice file</button>
               <input id="voice-file" type="file" accept=".spk,.ftvoice" hidden />
               <button id="export-voice" type="button" class="pg-btn" disabled>Export .spk voice</button>
@@ -354,10 +354,15 @@
             <fieldset id="wav-excerpt" class="hidden mb-3 rounded-xl border border-white/10 p-4">
               <legend class="pg-label">Choose a recording excerpt</legend>
               <p id="wav-duration" class="pg-note mb-2"></p>
-              <audio id="wav-preview" controls preload="none" class="mb-2" aria-label="Original WAV recording"></audio>
+              <p class="pg-note mb-2">Suggestions rank activity, silence and clipping in the audio. Listen for a clear, natural passage of one speaker; the scan cannot identify speakers or rule out music and overlapping voices. Your current voice stays selected until you clone an excerpt.</p>
+              <button type="button" id="wav-find" class="pg-btn mb-2">Find excerpts</button>
+              <p id="wav-scan-status" class="pg-status mb-2" role="status" aria-live="polite"></p>
+              <div id="wav-candidates" class="flex flex-wrap items-center gap-2 mb-2" role="group" aria-label="Suggested recording excerpts"></div>
+              <audio id="wav-preview" controls preload="none" class="mb-2" aria-label="Selected recording excerpt"></audio>
               <div class="flex flex-wrap items-center gap-2">
                 <label class="pg-note">Start (s) <input id="wav-start" class="pg-input" style="width: 7em" type="number" min="0" step="any" /></label>
                 <label class="pg-note">End (s) <input id="wav-end" class="pg-input" style="width: 7em" type="number" min="0" step="any" /></label>
+                <button type="button" id="wav-listen" class="pg-btn">Listen to excerpt</button>
                 <button type="button" id="wav-use" class="pg-btn primary">Clone excerpt</button>
                 <button type="button" id="wav-cancel" class="pg-btn">Cancel</button>
               </div>
