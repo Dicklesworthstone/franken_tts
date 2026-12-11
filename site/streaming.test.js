@@ -22,9 +22,12 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function workerFixture(generate, locks, { voicePacks = true, cancellationProbe = true, encodeVoice, onCheck } = {}) {
+async function workerFixture(generate, locks, {
+  voicePacks = true, cancellationProbe = true, encodeVoice, onCheck, expectedMaxFrames = 0,
+} = {}) {
   const replies = [], waiting = [], timers = [];
   const voices = [], probes = [];
+  const observed = { rowLookups: [], synthesis: [], presetLookups: 0, storageOpens: 0 };
   let calls = 0;
   const self = {
     crossOriginIsolated: false,
@@ -54,24 +57,32 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
       probes.push(probe);
     }
     enroll(pcm) { return encodeVoice(pcm); }
-    text_row_ids() { return [7]; }
+    text_row_ids(text) {
+      observed.rowLookups.push({ route: "quick", text });
+      return [7];
+    }
     text_row_ids_for_voice(text, voice, language, maxFrames) {
+      observed.rowLookups.push({ route: "quality", text, maxFrames });
       onCheck?.(text);
       assert.ok(voice instanceof Voice);
       assert.equal(voice.freed, false);
       assert.equal(language, "english");
-      assert.equal(maxFrames, 0);
+      assert.equal(maxFrames, expectedMaxFrames);
       if (text === "oversized reference") throw new Error("ICL prompt exceeds memory budget");
       return [3, 7];
     }
     async synthesize_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
       calls++;
+      observed.synthesis.push({ route: "quick-stream", maxFrames: cap });
+      assert.equal(cap, expectedMaxFrames);
       assert.equal(rows.length, 4);
       assert.equal(language, "english");
       return generate(text, emit, this, seed);
     }
     async synthesize_voice_stream(text, voice, seed, cap, rows, packetFrames, language, emit) {
       calls++;
+      observed.synthesis.push({ route: "quality-stream", maxFrames: cap });
+      assert.equal(cap, expectedMaxFrames);
       assert.ok(voice instanceof Voice);
       assert.equal(rows.length, 8, "reference and target cold rows must both be fetched");
       assert.equal(language, "english");
@@ -79,11 +90,22 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
       try { await generate(text, emit, this, seed); }
       finally { assert.equal(voice.freed, false, "the voice must outlive the pending synthesis"); }
     }
-    synthesize_voice_with_text_rows(text, voice, seed, cap, rows) {
+    synthesize_with_text_rows(text, voice, seed, cap, rows, packetFrames, language) {
       calls++;
+      observed.synthesis.push({ route: "quick-buffered", maxFrames: cap });
+      assert.equal(cap, expectedMaxFrames);
+      assert.equal(rows.length, 4);
+      assert.equal(language, "english");
+      return Float32Array.of(0.125, -0.25);
+    }
+    synthesize_voice_with_text_rows(text, voice, seed, cap, rows, packetFrames, language) {
+      calls++;
+      observed.synthesis.push({ route: "quality-buffered", maxFrames: cap });
+      assert.equal(cap, expectedMaxFrames);
       assert.ok(voice instanceof Voice);
       assert.equal(voice.freed, false);
       assert.equal(rows.length, 8);
+      assert.equal(language, "english");
       return Float32Array.of(0.125, -0.25);
     }
   }
@@ -92,6 +114,7 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
     userAgent: "serial-worker-test",
     locks,
     storage: { async getDirectory() {
+      observed.storageOpens++;
       return { async getFileHandle() {
         return { async createSyncAccessHandle() {
           return { getSize: () => 32, read: (view) => view.length, close() {} };
@@ -114,7 +137,10 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
     WasmEngine: Engine,
     WasmVoice: voicePacks ? Voice : undefined,
     default: async () => ({ memory: { buffer: new ArrayBuffer(8) } }),
-    presets: () => "[]", preset_vector: () => new Float32Array(1024),
+    presets: () => "[]", preset_vector: () => {
+      observed.presetLookups++;
+      return new Float32Array(1024);
+    },
     int8_route: () => "test", synthesis_languages: () => '["english"]',
   }, self, navigator, { compileStreaming: async () => ({}) }, async () => ({}), URL,
   performance, { error() {} }, engineSynthesisLanguages, requireSynthesisLanguage, normalizeSynthesisSeed,
@@ -130,7 +156,7 @@ async function workerFixture(generate, locks, { voicePacks = true, cancellationP
   await worker.request({ type: "init", requestId: 0 });
   assert.equal(replies.find((reply) => reply.type === "init").streaming, true);
   return {
-    ...worker, replies, timers, voices, probes, get calls() { return calls; },
+    ...worker, replies, timers, voices, probes, observed, get calls() { return calls; },
     waitFor(matches) {
       const received = replies.find(matches);
       if (received) return Promise.resolve(received);
@@ -160,6 +186,74 @@ test("streaming preserves every u64 seed bit for preset and quality voices", asy
     assert.equal(resultFor(worker, id).ok, true);
   }
   assert.deepEqual(seeds, [18446744073709551615n, 18446744073709551615n]);
+});
+
+test("omitted and zero frame limits preserve default admission for every synthesis route", async () => {
+  for (const maxFrames of [undefined, 0]) {
+    for (const stream of [false, true]) {
+      for (const quality of [false, true]) {
+        const worker = await workerFixture(async () => {});
+        const data = { ...request(1), stream };
+        if (maxFrames !== undefined) data.maxFrames = maxFrames;
+        if (quality) data.voicePack = Uint8Array.of(1);
+        await worker.request(data);
+        assert.equal(resultFor(worker, 1).ok, true);
+        assert.deepEqual(worker.observed.synthesis, [{
+          route: `${quality ? "quality" : "quick"}-${stream ? "stream" : "buffered"}`,
+          maxFrames: 0,
+        }]);
+        assert.deepEqual(worker.observed.rowLookups, [quality
+          ? { route: "quality", text: "test", maxFrames: 0 }
+          : { route: "quick", text: "test" }]);
+        assert.equal(worker.calls, 1);
+        assert.ok(worker.voices.every(voice => voice.freed));
+      }
+    }
+  }
+});
+
+test("explicit frame limits reach QUICK and QUALITY generation and the matching QUALITY admission", async () => {
+  for (const maxFrames of [1, 375, 3750]) {
+    for (const stream of [false, true]) {
+      for (const quality of [false, true]) {
+        const worker = await workerFixture(async () => {}, undefined, { expectedMaxFrames: maxFrames });
+        const data = { ...request(1), stream, maxFrames };
+        if (quality) data.voicePack = Uint8Array.of(1);
+        await worker.request(data);
+        assert.equal(resultFor(worker, 1).ok, true);
+        assert.deepEqual(worker.observed.synthesis, [{
+          route: `${quality ? "quality" : "quick"}-${stream ? "stream" : "buffered"}`,
+          maxFrames,
+        }]);
+        assert.deepEqual(worker.observed.rowLookups, [quality
+          ? { route: "quality", text: "test", maxFrames }
+          : { route: "quick", text: "test" }]);
+        assert.equal(worker.calls, 1);
+        assert.ok(worker.voices.every(voice => voice.freed));
+      }
+    }
+  }
+});
+
+test("invalid frame limits fail before voice import, tokenization, cold-row reads or generation", async () => {
+  for (const maxFrames of [-1, 0.5, NaN, Infinity, "375", null, 3751]) {
+    const worker = await workerFixture(() => assert.fail("invalid budgets cannot start generation"));
+    let id = 0;
+    for (const stream of [false, true]) {
+      for (const quality of [false, true]) {
+        const data = { ...request(++id), stream, maxFrames };
+        if (quality) data.voicePack = Uint8Array.of(1);
+        await worker.request(data);
+        assert.equal(resultFor(worker, id).ok, false);
+        assert.match(resultFor(worker, id).error, /maxFrames.*integer.*0.*3750/);
+      }
+    }
+    assert.deepEqual(worker.observed, {
+      rowLookups: [], synthesis: [], presetLookups: 0, storageOpens: 0,
+    });
+    assert.equal(worker.voices.length, 0);
+    assert.equal(worker.calls, 0);
+  }
 });
 
 test("worker delivers the first packet early and waits for each exact acknowledgement including the tail", async () => {

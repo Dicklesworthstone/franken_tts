@@ -1291,6 +1291,14 @@ async function handleMessage({ data }, speechSignal) {
         if (teamDead) {
           throw new Error(`${teamDead}; reload the page to rebuild the worker team`);
         }
+        // Zero retains the engine's default. An explicit cap belongs to this
+        // utterance and must match QUALITY admission and the generation call.
+        // Reject malformed budgets before importing a voice or reading weights.
+        // 3750 codec frames match the page's five-minute ceiling at 12.5 Hz.
+        const maxFrames = data.maxFrames === undefined ? 0 : data.maxFrames;
+        if (!Number.isInteger(maxFrames) || maxFrames < 0 || maxFrames > 3750) {
+          throw new Error("maxFrames must be an integer from 0 to 3750.");
+        }
         // Validate before tokenization and OPFS reads, and capture the choice once
         // before any await. It belongs to this utterance, never the shared engine.
         const language = requireSynthesisLanguage(data.language, supportedLanguages);
@@ -1330,7 +1338,6 @@ async function handleMessage({ data }, speechSignal) {
         // The cold embedding rows this utterance needs, read on demand from OPFS. The ids come
         // from the engine's own tokenizer rather than from anything here: the two sides must agree
         // exactly, and asking the tokenizer that will actually run is the only way to be sure.
-        const maxFrames = 0; // The same default admission policy applies to row lookup and synthesis.
         const rowIds = hasPack ? engine.text_row_ids_for_voice(data.text, voice, language, maxFrames) :
           engine.text_row_ids(data.text);
         // Release the cache lock as soon as the selected rows are copied.

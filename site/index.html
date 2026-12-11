@@ -366,6 +366,12 @@
                 <button type="button" id="wav-use" class="pg-btn primary">Clone excerpt</button>
                 <button type="button" id="wav-cancel" class="pg-btn">Cancel</button>
               </div>
+              <div id="wav-audition-group" class="mt-3">
+                <p class="pg-note mb-2">Compare the cloned voices before choosing: each excerpt speaks the same English sentence with the same settings. These samples use voiceprint-only cloning; transcript-backed QUALITY packs can still be imported separately.</p>
+                <button type="button" id="wav-audition" class="pg-btn">Hear cloned sample</button>
+                <p id="wav-audition-status" class="pg-status mt-2" role="status" aria-live="polite"></p>
+                <audio id="wav-audition-preview" controls preload="none" class="mt-2" aria-label="Cloned voice comparison sample"></audio>
+              </div>
               <p id="wav-error" class="pg-status" role="alert"></p>
             </fieldset>
             <div class="flex flex-wrap items-center gap-3 mb-2" role="group" aria-label="Saved voices">

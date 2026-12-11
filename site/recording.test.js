@@ -814,13 +814,18 @@ test("an OPFS commit failure racing Stop is surfaced to the user", async () => {
 test("short WAVs retain direct cloning while long WAVs and explicit review use the reference chooser", async () => {
   const ui = { chooseWavExcerpt: { checked: false } };
   const delegated = [];
+  const auditioners = [];
   const selection = { startSeconds: 17, endSeconds: 21.125 };
-  const choose = new Function("ui", "chooseReferenceInterval",
+  const choose = new Function("ui", "chooseReferenceInterval", "createReferenceAuditioner",
     appSection("async function chooseWavInterval(", "function makeVoiceRecorder(") + "\nreturn chooseWavInterval;",
   )(ui, async (file, info, options) => {
     delegated.push({ file, info, options });
     options.signal.throwIfAborted();
     return selection;
+  }, hooks => {
+    const owner = { hooks, disposed: 0, dispose() { this.disposed++; } };
+    auditioners.push(owner);
+    return owner;
   });
   const file = { name: "voice.wav" };
   const short = { frames: 96000, sampleRate: 24000 };
@@ -830,12 +835,16 @@ test("short WAVs retain direct cloning while long WAVs and explicit review use t
   assert.deepEqual(await choose(file, short, active.signal), { startSeconds: 0, endSeconds: 4 });
   assert.deepEqual(await choose(file, sixty, active.signal), { startSeconds: 0, endSeconds: 60 });
   assert.equal(delegated.length, 0);
+  assert.equal(auditioners.length, 0);
   assert.equal(await choose(file, long, active.signal), selection);
   assert.equal(delegated.length, 1);
   assert.equal(delegated[0].file, file);
   assert.equal(delegated[0].info, long);
   assert.equal(delegated[0].options.ui, ui);
   assert.equal(delegated[0].options.signal, active.signal);
+  assert.equal(typeof delegated[0].options.audition, "function");
+  assert.equal(typeof delegated[0].options.onCancel, "function");
+  assert.equal(auditioners[0].disposed, 1);
 
   ui.chooseWavExcerpt.checked = true;
   assert.equal(await choose(file, short, active.signal), selection);

@@ -36,6 +36,8 @@ export function referencePreviewWav({ pcm, sampleRate }) {
 
 export async function chooseReferenceInterval(file, info, {
   signal, ui,
+  audition,
+  onCancel,
   analyze = analyzeReferenceWav,
   read = readReferenceWav,
   createObjectURL = (blob) => URL.createObjectURL(blob),
@@ -48,13 +50,40 @@ export async function chooseReferenceInterval(file, info, {
   let active = true;
   let scan = null;
   let preview = null;
+  let previewLoading = false;
   let previewUrl = null;
   let buttons = [];
+  let auditionBusy = false;
+  let auditionWork = null;
+  let auditionUrl = null;
+
+  function setAuditionBusy(busy) {
+    auditionBusy = busy;
+    ui.wavStart.disabled = ui.wavEnd.disabled = ui.wavUse.disabled = busy;
+    ui.wavListen.disabled = busy || previewLoading;
+    if (audition) {
+      ui.wavAudition.disabled = busy;
+      ui.wavAudition.textContent = busy ? "Preparing cloned sample…" : "Hear cloned sample";
+    }
+    for (const button of buttons) button.disabled = busy;
+  }
+
+  function clearAuditionPreview() {
+    if (!audition) return;
+    auditionWork = null;
+    ui.wavAuditionPreview.pause();
+    ui.wavAuditionPreview.removeAttribute("src");
+    ui.wavAuditionPreview.load();
+    if (auditionUrl) revokeObjectURL(auditionUrl);
+    auditionUrl = null;
+    ui.wavAuditionStatus.textContent = "";
+  }
 
   function clearPreview() {
     preview?.abort();
     preview = null;
-    ui.wavListen.disabled = false;
+    previewLoading = false;
+    ui.wavListen.disabled = auditionBusy;
     ui.wavListen.textContent = "Listen to excerpt";
     ui.wavPreview.pause();
     ui.wavPreview.removeAttribute("src");
@@ -71,21 +100,26 @@ export async function chooseReferenceInterval(file, info, {
   }
 
   function changed() {
+    if (auditionBusy) return;
     clearPreview();
+    clearAuditionPreview();
     ui.wavError.textContent = "";
     for (const button of buttons) button.setAttribute("aria-pressed", "false");
   }
 
   async function listen() {
+    if (auditionBusy) return;
     let choice;
     try { choice = interval(); }
     catch (error) { ui.wavError.textContent = error.message; return; }
     clearPreview();
     const owner = new AbortController();
     preview = owner;
+    previewLoading = true;
     ui.wavError.textContent = "";
     ui.wavListen.disabled = true;
     ui.wavListen.textContent = "Preparing excerpt…";
+    if (audition) ui.wavAuditionPreview.pause();
     try {
       // Reading just this interval also bounds the browser's audio decoder.
       // A URL for the full source would let it decode a multi-hour recording.
@@ -101,8 +135,45 @@ export async function chooseReferenceInterval(file, info, {
       }
     } finally {
       if (active && preview === owner) {
-        ui.wavListen.disabled = false;
+        previewLoading = false;
+        ui.wavListen.disabled = auditionBusy;
         ui.wavListen.textContent = "Listen to excerpt";
+      }
+    }
+  }
+
+  async function hearClone() {
+    if (!audition || auditionBusy) return;
+    let choice;
+    try { choice = interval(); }
+    catch (error) { ui.wavError.textContent = error.message; return; }
+    // Retire pending source reads before starting an engine operation. The
+    // source player remains available again once the comparison is ready.
+    clearPreview();
+    clearAuditionPreview();
+    const owner = {};
+    auditionWork = owner;
+    setAuditionBusy(true);
+    ui.wavError.textContent = "";
+    ui.wavAuditionStatus.textContent = "Preparing this excerpt's cloned sample…";
+    try {
+      const audio = await audition(choice);
+      if (!active || auditionWork !== owner) return;
+      auditionUrl = createObjectURL(referencePreviewWav(audio));
+      ui.wavAuditionPreview.src = auditionUrl;
+      ui.wavAuditionStatus.textContent = `Cloned sample from ${choice.startSeconds.toFixed(2)}–${choice.endSeconds.toFixed(2)} s. Compare another excerpt, or choose Clone excerpt to keep this voice.`;
+      setAuditionBusy(false);
+      await ui.wavAuditionPreview.play();
+    } catch (error) {
+      if (active && auditionWork === owner && error.name !== "AbortError") {
+        ui.wavAuditionStatus.textContent = auditionUrl
+          ? `Cloned sample ready. Press Play to listen: ${error.message}`
+          : `Could not prepare the cloned sample: ${error.message}`;
+      }
+    } finally {
+      if (active && auditionWork === owner) {
+        auditionWork = null;
+        setAuditionBusy(false);
       }
     }
   }
@@ -131,10 +202,11 @@ export async function chooseReferenceInterval(file, info, {
         const button = ui.wavCandidates.ownerDocument.createElement("button");
         button.type = "button";
         button.className = "pg-btn";
+        button.disabled = auditionBusy;
         button.textContent = `${index + 1} · ${candidate.startSeconds.toFixed(2)}–${candidate.endSeconds.toFixed(2)} s`;
         button.setAttribute("aria-pressed", "false");
         button.addEventListener("click", () => {
-          if (!active || scan !== owner) return;
+          if (!active || scan !== owner || auditionBusy) return;
           changed();
           // Display rounding belongs in the label, never in the source bounds.
           ui.wavStart.value = String(candidate.startSeconds);
@@ -160,6 +232,9 @@ export async function chooseReferenceInterval(file, info, {
 
   try {
     clearPreview();
+    clearAuditionPreview();
+    setAuditionBusy(false);
+    ui.wavAuditionGroup?.classList.toggle("hidden", !audition);
     ui.wavDuration.textContent = `${file.name} · ${duration.toFixed(2)} seconds. Choose 3–60 seconds with one speaker.`;
     ui.wavStart.value = "0";
     ui.wavEnd.value = String(Math.min(30, duration));
@@ -171,8 +246,12 @@ export async function chooseReferenceInterval(file, info, {
     return await new Promise((resolve, reject) => {
       const cancel = () => reject(new DOMException("Recording selection cancelled.", "AbortError"));
       signal?.addEventListener("abort", cancel, options);
-      ui.wavCancel.addEventListener("click", cancel, options);
+      ui.wavCancel.addEventListener("click", () => {
+        try { onCancel?.(); cancel(); }
+        catch (error) { reject(error); }
+      }, options);
       ui.wavUse.addEventListener("click", () => {
+        if (auditionBusy) return;
         try { resolve(interval()); }
         catch (error) { ui.wavError.textContent = error.message; }
       }, options);
@@ -180,13 +259,25 @@ export async function chooseReferenceInterval(file, info, {
       ui.wavEnd.addEventListener("input", changed, options);
       ui.wavListen.addEventListener("click", () => { void listen(); }, options);
       ui.wavFind.addEventListener("click", () => { void findExcerpts(); }, options);
+      if (audition) {
+        ui.wavAudition.addEventListener("click", () => { void hearClone(); }, options);
+        ui.wavPreview.addEventListener("play", () => {
+          if (!ui.wavPreview.paused) ui.wavAuditionPreview.pause();
+        }, options);
+        ui.wavAuditionPreview.addEventListener("play", () => {
+          if (!ui.wavAuditionPreview.paused) ui.wavPreview.pause();
+        }, options);
+      }
       void findExcerpts();
     });
   } finally {
     active = false;
+    auditionWork = null;
     listeners.abort();
     scan?.abort();
     clearPreview();
+    clearAuditionPreview();
+    setAuditionBusy(false);
     ui.wavCandidates.replaceChildren();
     ui.wavExcerpt.classList.add("hidden");
   }

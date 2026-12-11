@@ -55,7 +55,7 @@ class Element extends EventTarget {
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
   pause() { this.paused = true; this.pauseCalls++; }
-  play() { this.paused = false; this.playCalls++; return Promise.resolve(); }
+  play() { this.paused = false; this.playCalls++; this.dispatchEvent(new Event("play")); return Promise.resolve(); }
   load() { this.loadCalls++; }
 }
 
@@ -75,13 +75,14 @@ function candidate(start = 18.125, end = 24.125) {
   };
 }
 
-function fixture({ duration = 120, analyze, read } = {}) {
+function fixture({ duration = 120, analyze, read, audition, onCancel } = {}) {
   const names = [
     "wavExcerpt", "wavDuration", "wavPreview", "wavStart", "wavEnd",
     "wavUse", "wavCancel", "wavError", "wavFind", "wavScanStatus",
     "wavCandidates", "wavListen",
+    "wavAudition", "wavAuditionGroup", "wavAuditionPreview", "wavAuditionStatus",
   ];
-  const ui = Object.fromEntries(names.map((name) => [name, new Element(name === "wavPreview" ? "audio" : "div")]));
+  const ui = Object.fromEntries(names.map((name) => [name, new Element(name.endsWith("Preview") ? "audio" : "div")]));
   ui.wavExcerpt.classList.add("hidden");
   const file = { name: "my-recording.wav", size: 44 + duration * 24000 * 2 };
   const info = { frames: duration * 24000, sampleRate: 24000, channels: 1 };
@@ -93,6 +94,8 @@ function fixture({ duration = 120, analyze, read } = {}) {
   const result = chooseReferenceInterval(file, info, {
     signal: controller.signal,
     ui,
+    audition,
+    onCancel,
     analyze: async (source, options) => {
       const pending = deferred();
       scans.push({ file: source, ...options, pending });
@@ -349,4 +352,126 @@ test("closing detaches old listeners from reusable chooser controls", async () =
   assert.equal(f.scans.length, 1);
   assert.equal(f.reads.length, 0);
   assert.equal(f.urls.length, 0);
+});
+
+test("cloned auditions lock the chosen interval until generation settles, including late scan results", async () => {
+  const pending = deferred();
+  const choices = [];
+  const f = fixture({ audition: (choice) => { choices.push(choice); return pending.promise; } });
+  await settled();
+  f.setInterval(9.125, 15.125);
+  f.ui.wavAudition.click();
+  assert.equal(f.ui.wavStart.disabled, true);
+  assert.equal(f.ui.wavEnd.disabled, true);
+  assert.equal(f.ui.wavUse.disabled, true);
+  assert.equal(f.ui.wavCancel.disabled, false);
+  f.scans[0].pending.resolve(f.scanResult([candidate(60, 66)]));
+  await settled();
+  const suggestion = f.ui.wavCandidates.children[0];
+  assert.equal(suggestion.disabled, true);
+  suggestion.dispatchEvent(new Event("click"));
+  f.ui.wavUse.dispatchEvent(new Event("click"));
+  f.ui.wavAudition.dispatchEvent(new Event("click"));
+  assert.equal(f.completed(), false);
+  assert.equal(choices.length, 1);
+  assert.equal(f.ui.wavStart.valueAsNumber, 9.125);
+  pending.resolve({ pcm: new Float32Array(24000), sampleRate: 24000 });
+  await settled();
+  assert.equal(f.ui.wavAuditionPreview.playCalls, 1);
+  assert.equal(f.ui.wavUse.disabled, false);
+  assert.equal(suggestion.disabled, false);
+  assert.match(f.ui.wavAuditionStatus.textContent, /9\.13.*15\.13/);
+  assert.equal(f.completed(), false, "hearing an audition never accepts its voice");
+  const oldUrl = f.ui.wavAuditionPreview.src;
+  suggestion.click();
+  assert.ok(f.revoked.includes(oldUrl));
+  assert.equal(f.ui.wavAuditionStatus.textContent, "");
+  f.ui.wavUse.click();
+  assert.deepEqual(await f.result, { startSeconds: 60, endSeconds: 66 });
+});
+
+test("a failed cloned audition leaves the same interval available for correction or explicit cloning", async () => {
+  const f = fixture({ audition: async () => { throw new Error("No speech activity detected."); } });
+  await settled();
+  f.setInterval(12, 18);
+  f.ui.wavAudition.click();
+  await settled();
+  assert.match(f.ui.wavAuditionStatus.textContent, /No speech activity/);
+  assert.equal(f.ui.wavAudition.disabled, false);
+  assert.equal(f.ui.wavStart.disabled, false);
+  assert.equal(f.urls.length, 0);
+  f.ui.wavUse.click();
+  assert.deepEqual(await f.result, { startSeconds: 12, endSeconds: 18 });
+});
+
+test("Cancel releases audition controls and quarantines a late generated sample", async () => {
+  const pending = deferred();
+  let cancelled = 0;
+  const f = fixture({ audition: () => pending.promise, onCancel: () => { cancelled++; } });
+  await settled();
+  f.ui.wavAudition.click();
+  await f.close();
+  assert.equal(cancelled, 1);
+  assert.equal(f.ui.wavUse.disabled, false);
+  pending.resolve({ pcm: new Float32Array(24000), sampleRate: 24000 });
+  await settled();
+  assert.equal(f.urls.length, 0);
+  assert.equal(f.ui.wavAuditionPreview.playCalls, 0);
+  assert.equal(f.ui.wavAuditionStatus.textContent, "");
+  f.ui.wavAudition.click();
+  assert.equal(cancelled, 1, "closed controls cannot invoke their old owner");
+});
+
+test("source and cloned playback are separate bounded players and pause one another", async () => {
+  const f = fixture({ audition: async () => ({ pcm: new Float32Array(48000), sampleRate: 24000 }) });
+  await settled();
+  f.setInterval(42, 48);
+  f.ui.wavAudition.click();
+  await settled();
+  assert.equal(f.ui.wavAuditionPreview.paused, false);
+  const cloneUrl = f.ui.wavAuditionPreview.src;
+  f.ui.wavListen.click();
+  await settled();
+  assert.equal(f.ui.wavAuditionPreview.paused, true);
+  assert.equal(f.ui.wavPreview.paused, false);
+  assert.equal(f.ui.wavAuditionPreview.src, cloneUrl);
+  f.ui.wavAuditionPreview.dispatchEvent(new Event("play"));
+  assert.equal(f.ui.wavPreview.paused, false, "a queued event from the old paused clone cannot stop the source");
+  await f.ui.wavAuditionPreview.play();
+  assert.equal(f.ui.wavPreview.paused, true);
+  f.ui.wavPreview.dispatchEvent(new Event("play"));
+  assert.equal(f.ui.wavAuditionPreview.paused, false, "a queued event from the old paused source cannot stop the clone");
+  assert.equal(f.urls.length, 2);
+  await f.close();
+  assert.deepEqual(new Set(f.revoked), new Set(f.urls.map(({ url }) => url)));
+});
+
+test("pending autoplay does not lock a completed audition and its late failure cannot label another interval", async () => {
+  const playing = deferred();
+  const f = fixture({ audition: async () => ({ pcm: new Float32Array(24000), sampleRate: 24000 }) });
+  f.ui.wavAuditionPreview.play = () => playing.promise;
+  await settled();
+  f.setInterval(15, 21);
+  f.ui.wavAudition.click();
+  await settled();
+  assert.equal(f.ui.wavUse.disabled, false);
+  assert.equal(f.ui.wavStart.disabled, false);
+  f.setInterval(75, 81);
+  playing.reject(new Error("Playback interrupted."));
+  await settled();
+  assert.equal(f.ui.wavAuditionStatus.textContent, "");
+  f.ui.wavUse.click();
+  assert.deepEqual(await f.result, { startSeconds: 75, endSeconds: 81 });
+});
+
+test("autoplay refusal retains the generated sample for explicit Play and keeps cloning available", async () => {
+  const f = fixture({ audition: async () => ({ pcm: new Float32Array(24000), sampleRate: 24000 }) });
+  f.ui.wavAuditionPreview.play = async () => { throw new Error("Playback permission is required."); };
+  await settled();
+  f.ui.wavAudition.click();
+  await settled();
+  assert.match(f.ui.wavAuditionStatus.textContent, /sample ready.*Press Play/);
+  assert.equal(f.ui.wavAuditionPreview.src, f.urls[0].url);
+  assert.equal(f.ui.wavUse.disabled, false);
+  await f.close();
 });

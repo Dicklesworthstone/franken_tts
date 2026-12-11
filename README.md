@@ -221,6 +221,18 @@ when that limit leaves part of the recording unexamined. Manual selection remain
 available anywhere in the file. Signal ranking does not identify speakers, exclude
 music or certify clone quality; listen for one clear speaker yourself.
 
+Use **Hear cloned sample** to compare the generated voices from different excerpts
+before choosing one. Every sample uses the same English comparison sentence and
+seed, with the normal recording cleanup and speaker encoder. The previous voice,
+saved selection, main recording and resumable reading stay intact until you press
+**Clone excerpt**. Recent samples are cached by exact excerpt within this chooser;
+they are discarded when it closes. Generation has a thirty-second ceiling, and a
+sample that reaches that ceiling is refused rather than presented as complete.
+**Cancel cloning** also stops an audition: cancelling file preparation keeps the
+model ready, while cancelling in-engine work unloads the model and asks you to
+load it again. Browser-generated clones remain voiceprint-only; use native
+transcript-backed enrollment and import a `.ftvoice` pack for QUALITY conditioning.
+
 The playground also imports portable **`.ftvoice` packs**, including transcript-backed
 QUALITY voices created with native enrollment:
 

@@ -10,6 +10,7 @@ import { normalizeSynthesisSeed } from "./synthesis-seed.js?v=@SITEV@";
 import { createVoiceRecorder } from "./recording.js?v=@SITEV@";
 import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
 import { chooseReferenceInterval } from "./reference-chooser.js?v=@SITEV@";
+import { createReferenceAuditioner } from "./reference-audition.js?v=@SITEV@";
 import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
 import {
   PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readVoiceFile,
@@ -59,6 +60,10 @@ const ui = Object.fromEntries(
     "wav-scan-status",
     "wav-candidates",
     "wav-listen",
+    "wav-audition",
+    "wav-audition-group",
+    "wav-audition-preview",
+    "wav-audition-status",
     "record-status",
     "script",
     "script-wrap",
@@ -798,13 +803,26 @@ previewAudio.addEventListener("error", () => {
   // A missing or unplayable clip: reset the control; play()'s rejection reports the cause.
   if (activePreview?.playing) stopPreview();
 });
+previewAudio.addEventListener("play", () => {
+  if (previewAudio.paused) return;
+  ui.wavPreview.pause();
+  ui.wavAuditionPreview.pause();
+});
 // The main player and a preview never talk over each other, in either direction.
 ui.player.addEventListener("play", () => {
+  if (ui.player.paused) return;
   if (readingController) stopSynthesis();
   stopPreview();
   ui.wavPreview.pause();
+  ui.wavAuditionPreview.pause();
 });
 ui.wavPreview.addEventListener("play", () => {
+  if (ui.wavPreview.paused) return;
+  stopPreview();
+  ui.player.pause();
+});
+ui.wavAuditionPreview.addEventListener("play", () => {
+  if (ui.wavAuditionPreview.paused) return;
   stopPreview();
   ui.player.pause();
 });
@@ -1915,13 +1933,72 @@ const ENROLLMENT_SCRIPT =
 async function chooseWavInterval(file, info, signal) {
   const duration = info.frames / info.sampleRate;
   if (duration <= 60 && !ui.chooseWavExcerpt.checked) return { startSeconds: 0, endSeconds: duration };
-  return chooseReferenceInterval(file, info, { signal, ui });
+  const generation = voiceRecorderGeneration;
+  const current = () => generation === voiceRecorderGeneration && !signal.aborted;
+  const check = () => {
+    signal.throwIfAborted();
+    if (!current()) throw new DOMException("Voice cloning cancelled.", "AbortError");
+  };
+  const auditioner = createReferenceAuditioner({
+    file, info, signal,
+    // The outer recorder owns the page and this audition owns engineBusy.
+    // Rechecking the generic idle predicate here would reject our own work.
+    isReady: () => current() && engineReady && !modelLoading && !cacheClearing,
+    enroll: (pcm, operationSignal) => {
+      operationSignal.throwIfAborted();
+      check();
+      return call("enroll", { pcm: pcm.buffer }, [pcm.buffer]);
+    },
+    synthesize: (voiceVector, operationSignal) => {
+      operationSignal.throwIfAborted();
+      check();
+      return call("synthesize", {
+        text: PREVIEW_SENTENCE, language: DEFAULT_SYNTHESIS_LANGUAGE,
+        seed: 0, voiceVector, maxFrames: 375,
+      });
+    },
+    onState: (state) => {
+      const message = {
+        reading: "Preparing the selected excerpt…",
+        enrolling: "Cloning this excerpt…",
+        synthesizing: "Generating the comparison sentence…",
+      }[state];
+      if (current() && message) ui.wavAuditionStatus.textContent = message;
+    },
+  });
+  try {
+    return await chooseReferenceInterval(file, info, {
+      signal, ui,
+      onCancel: () => cancelVoiceEnrollment(),
+      audition: async (interval) => {
+        check();
+        if (referenceAudition || engineBusy) throw new Error("Wait for the current voice operation to finish.");
+        const owner = { generation };
+        referenceAudition = owner;
+        engineBusy = true;
+        updateEngineControls();
+        try { return await auditioner.audition(interval); }
+        finally {
+          if (referenceAudition === owner) {
+            referenceAudition = null;
+            if (current()) {
+              engineBusy = false;
+              updateEngineControls();
+            }
+          }
+        }
+      },
+    });
+  } finally {
+    auditioner.dispose();
+  }
 }
 
 // Each recorder owns its callbacks. Cancellation can release the controls before
 // a microphone prompt or file read settles, so an old owner must not publish a
 // voice, clear a new operation's busy state, or replace its status afterward.
 let voiceRecorderGeneration = 0;
+let referenceAudition = null;
 
 function makeVoiceRecorder() {
   const generation = ++voiceRecorderGeneration;
@@ -1995,18 +2072,22 @@ function cancelVoiceEnrollment(recreate = true) {
   const active = recordingState !== "idle" && recordingState !== "disposed";
   if (recreate && !active) return;
   const previous = voiceRecorder;
-  const enrolling = [...pending.keys()].some(key => key.startsWith("enroll:"));
+  const auditioning = referenceAudition !== null;
+  const enrolling = [...pending.keys()].some(key => key.startsWith("enroll:") ||
+    (auditioning && key.startsWith("synthesize:")));
   const reason = new DOMException("Voice cloning cancelled.", "AbortError");
   ++voiceRecorderGeneration;
+  referenceAudition = null;
   // The shipped encoder is synchronous and has no cooperative enrollment
   // checkpoint. Terminating its worker is the only bounded way to stop it.
-  // Permission prompts, recording, and file preparation need no model reset.
+  // An audition keeps that ownership through synthesis. Retire in-engine work
+  // before releasing it; permission, recording and file preparation stay warm.
   if (enrolling) {
     retireWorker(reason);
-    engineBusy = false;
     clearStage();
     ui.dlStatus.textContent = "Model unloaded. Load it again to speak.";
   }
+  if (enrolling || auditioning) engineBusy = false;
   // dispose owns both live tracks and a permission result arriving later.
   // Do not let a slow AudioContext.close() hold the page controls hostage.
   void previous.dispose().catch(() => {});
