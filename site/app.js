@@ -12,8 +12,9 @@ import { readReferenceWav } from "./reference-audio.js?v=@SITEV@";
 import { chooseReferenceInterval } from "./reference-chooser.js?v=@SITEV@";
 import { createReferenceAuditioner } from "./reference-audition.js?v=@SITEV@";
 import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
+import { exportVoiceProfile } from "./voice-export.js?v=@SITEV@";
 import {
-  PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readVoiceFile,
+  PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readVoiceFile, MAX_VOICE_FILE_BYTES,
 } from "./voices.js?v=@SITEV@";
 import {
   SYNTHESIS_LANGUAGES,
@@ -71,6 +72,9 @@ const ui = Object.fromEntries(
     "import-voice",
     "voice-file",
     "export-voice",
+    "voice-export-profile",
+    "voice-export-note",
+    "voice-export-status",
     "save-voice",
     "saved-voices",
     "rename-saved-voice",
@@ -141,10 +145,16 @@ let castVoiceNames = new Map();
 let voiceLibraryReady = false;
 let voiceLibraryBusy = false;
 let activeSavedVoiceId = null;
+let clonedVector = null;
+let clonedPack = null;
+let clonedUsesReference = false;
+let clonedName = "my voice";
+let voiceSelectionRevision = 0;
+let voiceExportBusy = false;
 const RECORDING_NEEDS_MODEL = "Load the model before recording your voice.";
 
 function engineOccupied() {
-  return engineBusy || modelLoading || cacheClearing || recordingState !== "idle";
+  return engineBusy || modelLoading || cacheClearing || voiceExportBusy || recordingState !== "idle";
 }
 
 function updateEngineControls() {
@@ -644,11 +654,6 @@ const gigabytes = (bytes) => (bytes / 1024 ** 3).toFixed(2);
 // PRESETS (the built-in roster) lives in voices.js, imported above, so the Node tests can
 // hold it against the wasm module's table without a DOM.
 
-let clonedVector = null;
-let clonedPack = null;
-let clonedUsesReference = false;
-let clonedName = "my voice";
-let voiceSelectionRevision = 0;
 let lastWavBlob = null;
 let lastWavUrl = null;
 let lastSamples = null; // Float32Array of the latest synthesis, for MP3 encoding
@@ -1246,8 +1251,6 @@ async function loadFromStore() {
 
 function updateVoiceCharacter() {
   voiceSelectionRevision++;
-  ui.exportVoice.disabled = ui.voice.value !== "__cloned__" || !clonedVector;
-  ui.exportVoice.textContent = clonedPack ? "Export .ftvoice pack" : "Export .spk voice";
   const preset = PRESETS.find((p) => p.name === ui.voice.value);
   ui.voiceCharacter.textContent =
     ui.voice.value === "__cloned__" ? clonedName + (clonedUsesReference ? " · transcript-backed cloning" : "") : (preset?.character ?? "");
@@ -1280,9 +1283,18 @@ function selectClonedVoice(vector, name, { savedId = null, remember = true, pack
 }
 
 function updateSavedVoiceControls() {
-  const blocked = !voiceLibraryReady || voiceLibraryBusy || engineOccupied();
-  // Called during initial page setup, before the in-memory voice declarations run.
-  const hasClone = voiceLibraryReady && ui.voice.value === "__cloned__" && Boolean(clonedVector);
+  const occupied = voiceLibraryBusy || engineOccupied();
+  const selectedClone = ui.voice.value === "__cloned__" && Boolean(clonedVector);
+  ui.exportVoice.disabled = occupied || !selectedClone;
+  ui.exportVoice.textContent = voiceExportBusy ? "Exporting voice…" : clonedPack ? "Export .ftvoice pack" : "Export .spk voice";
+  ui.voiceExportProfile.disabled = occupied || !selectedClone || !clonedPack;
+  ui.voiceExportNote.textContent = !selectedClone ? "Select a cloned or imported voice to export it."
+    : !clonedPack ? "This voice exports a 4 KB voiceprint with no recording."
+    : ui.voiceExportProfile.value === "minimal" ? "Minimal keeps the voiceprint, consent and provenance. It removes recordings, transcripts and speech codes, so it uses QUICK cloning."
+    : ui.voiceExportProfile.value === "original" ? "Original exports the exact imported file, including any reference recording it contains."
+    : "Private removes reference recordings while keeping transcripts and speech codes for quality cloning. Your saved original stays unchanged.";
+  const blocked = !voiceLibraryReady || occupied;
+  const hasClone = voiceLibraryReady && selectedClone;
   ui.saveVoice.disabled = blocked || !hasClone;
   ui.savedVoices.disabled = blocked || ui.savedVoices.options.length < 2;
   ui.renameSavedVoice.disabled = blocked || !hasClone || !activeSavedVoiceId;
@@ -1478,18 +1490,51 @@ ui.voiceFile.addEventListener("change", async () => {
   }
 });
 
-ui.exportVoice.addEventListener("click", () => {
-  if (ui.voice.value !== "__cloned__" || !clonedVector) return;
+ui.voiceExportProfile.addEventListener("change", updateSavedVoiceControls);
+ui.exportVoice.addEventListener("click", async () => {
+  if (engineOccupied() || voiceLibraryBusy || ui.voice.value !== "__cloned__" || !clonedVector) return;
+  clearError();
+  const revision = voiceSelectionRevision;
+  const name = clonedName;
+  const packed = Boolean(clonedPack);
+  const profile = packed ? ui.voiceExportProfile.value : "original";
   try {
-    const blob = new Blob([clonedPack ?? encodeSpeakerVector(clonedVector)], { type: "application/octet-stream" });
+    if (packed && (!(clonedPack instanceof Uint8Array) || !clonedPack.byteLength || clonedPack.byteLength > MAX_VOICE_FILE_BYTES)) {
+      throw new Error("Choose a .ftvoice pack no larger than 64 MiB.");
+    }
+    if (!["private", "minimal", "original"].includes(profile)) throw new Error("Choose Private, Minimal or Original for the voice export.");
+    // Snapshot before any await. Transfer only this owned copy: the selected voice
+    // and saved library must retain the complete original recipe for synthesis.
+    let bytes = packed ? clonedPack.slice() : encodeSpeakerVector(clonedVector);
+    voiceExportBusy = true;
+    updateEngineControls();
+    ui.voiceExportStatus.textContent = `Preparing “${name}” for export…`;
+    if (packed && profile !== "original") {
+      const exported = await exportVoiceProfile(bytes, profile);
+      if (!(exported.voicePack instanceof ArrayBuffer) || !exported.voicePack.byteLength || exported.voicePack.byteLength > MAX_VOICE_FILE_BYTES) {
+        throw new Error("The converter returned an invalid voice export.");
+      }
+      bytes = new Uint8Array(exported.voicePack);
+    }
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
     const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = (clonedName.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "voice") + (clonedPack ? ".ftvoice" : ".spk");
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    try {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = (name.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "voice") +
+        (packed && profile !== "original" ? `-${profile}` : "") + (packed ? ".ftvoice" : ".spk");
+      link.click();
+    }
+    finally { setTimeout(() => URL.revokeObjectURL(url), 10_000); }
+    ui.voiceExportStatus.textContent = `Exported “${name}”${packed ? ` · ${profile} profile` : ""}. Your current voice and saved original are unchanged.`;
   } catch (error) {
-    showError(error);
+    ui.voiceExportStatus.textContent = `Could not export “${name}”. Your original voice is unchanged.`;
+    if (revision === voiceSelectionRevision) {
+      showError(error);
+    }
+  } finally {
+    voiceExportBusy = false;
+    updateEngineControls();
   }
 });
 

@@ -348,9 +348,19 @@
               <label class="pg-note"><input type="checkbox" id="choose-wav-excerpt" /> Review WAV excerpts</label>
               <button id="import-voice" type="button" class="pg-btn">Import voice file</button>
               <input id="voice-file" type="file" accept=".spk,.ftvoice" hidden />
-              <button id="export-voice" type="button" class="pg-btn" disabled>Export .spk voice</button>
               <span id="record-status" class="pg-status"></span>
             </div>
+            <div class="flex flex-wrap items-center gap-3 mb-2" role="group" aria-label="Export voice">
+              <label for="voice-export-profile" class="pg-status">Export profile</label>
+              <select id="voice-export-profile" class="pg-input" style="max-width: 240px" aria-describedby="voice-export-note" disabled>
+                <option value="private" selected>Private · no recordings</option>
+                <option value="minimal">Minimal · voiceprint</option>
+                <option value="original">Original · complete file</option>
+              </select>
+              <button id="export-voice" type="button" class="pg-btn" disabled>Export .spk voice</button>
+            </div>
+            <p id="voice-export-note" class="pg-note mb-2">Select a cloned or imported voice to export it.</p>
+            <p id="voice-export-status" class="pg-status mb-2" role="status" aria-live="polite"></p>
             <fieldset id="wav-excerpt" class="hidden mb-3 rounded-xl border border-white/10 p-4">
               <legend class="pg-label">Choose a recording excerpt</legend>
               <p id="wav-duration" class="pg-note mb-2"></p>

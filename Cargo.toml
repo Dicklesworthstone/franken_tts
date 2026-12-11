@@ -9,6 +9,7 @@ members = [
     "crates/ftts-voicecard",
     "crates/ftts-conformance",
     "crates/ftts-wasm",
+    "crates/ftts-voice-wasm",
     "crates/ftts-ffi",
 ]
 resolver = "3"

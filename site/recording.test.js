@@ -456,10 +456,10 @@ function appFixture(clearCache = async () => {}) {
     "recordStatus", "dlStatus", "dlBar", "synthStatus", "consent", "consentNo",
     "chooseLocalModel", "modelFolder", "retryLocalModel", "localModelStatus",
     "voice", "saveVoice", "savedVoices", "renameSavedVoice", "deleteSavedVoice",
+    "exportVoice", "voiceExportProfile", "voiceExportNote", "voiceExportStatus",
   ].map((key) => [key, element()]));
   const errors = [];
   const api = new Function("ui", "clearCache", "clearError", "showError", "createVoiceLibrary",
-    "let clonedVector = null;\n" +
     [controlsSource, workerState, retireSource, clearSource].join("\n") + "\n" +
     "return {" +
     "setReady(value) { engineReady = value; updateEngineControls(); }," +
@@ -547,7 +547,7 @@ test("a preview reply cannot be cached under a replacement clone or revive readi
   const api = new Function("ui", "call", "URL", "pcmToWavBlob",
     "PREVIEW_SENTENCE", "DEFAULT_SYNTHESIS_LANGUAGE", "createVoiceLibrary",
     controlsSource + "\n" +
-    "let clonedVector = new Float32Array([1]), clonedPack = Uint8Array.of(1), clonedPreview = null, clonedName = 'one';\n" +
+    "clonedVector = new Float32Array([1]); clonedPack = Uint8Array.of(1); clonedName = 'one'; let clonedPreview = null;\n" +
     "const activePreview = { synthesizing: false };\n" + previewSource + "\n" +
     "return {" +
     "preview() { return clonedPreviewUrl(activePreview); }," +
@@ -594,7 +594,7 @@ test("a worker watchdog invalidates readiness and late replies cannot revive rec
   const api = new Function("ui", "Worker", "setTimeout", "clearTimeout",
     "recordStage", "clearStage", "updateLanguageChoices", "showError", "createVoiceLibrary",
     [
-      "let clonedVector = null; const SPEECH_SAMPLE_LIMIT = 24_000 * 60 * 5, location = {search: ''};",
+      "const SPEECH_SAMPLE_LIMIT = 24_000 * 60 * 5, location = {search: ''};",
       controlsSource,
       appSection("let worker = null;", "// ── crash breadcrumbs"),
       appSection("function handleWorkerMessage(", "// A worker that dies"),
@@ -662,7 +662,7 @@ function modelLoadingFixture({ selectLocalModelFiles, readLocalModel, clearCache
   }
   const api = new Function("ui", "Worker", "setTimeout", "clearTimeout", "showError", "createVoiceLibrary", "selectLocalModelFiles", "readLocalModel", "clearCache", "pageSearch",
     [
-      "let clonedVector = null, clonedPreview = null, engineRoute = '', engineThreads = 1, hydrateTotalBytes = 0;",
+      "let clonedPreview = null, engineRoute = '', engineThreads = 1, hydrateTotalBytes = 0;",
       "const location = {search: pageSearch};",
       "const recordStage = () => {}, clearStage = () => {}, updateLanguageChoices = () => {};",
       "const clearError = () => {}, releasePageMemoryForEngine = () => {}, gigabytes = (n) => String(n);",

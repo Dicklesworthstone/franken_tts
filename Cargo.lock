@@ -849,6 +849,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ftts-voice-wasm"
+version = "0.1.12"
+dependencies = [
+ "ftts-artifacts",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "ftts-voicecard"
 version = "0.1.12"
 

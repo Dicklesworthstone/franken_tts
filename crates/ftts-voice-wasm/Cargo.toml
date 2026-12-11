@@ -1,0 +1,19 @@
+[package]
+name = "ftts-voice-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Model-independent franken_tts voice profile conversion for browser workers"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ftts-artifacts = { path = "../ftts-artifacts", version = "0.1.12" }
+wasm-bindgen = "0.2"
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the wasm package into site/pkg for local serving or Pages deploy.
+# Builds both inference variants and the artifact converter for serving or deploy.
 #
 # One build serves every browser, and it is a THREADED build: the memory is shared and imported,
 # so the module cannot be instantiated without `SharedArrayBuffer`. That is safe here because
@@ -45,7 +45,7 @@ RUSTFLAGS="-C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals \
   -C link-arg=--export=__tls_size \
   -C link-arg=--export=__tls_align \
   -C link-arg=--export=__wasm_init_tls" \
-  cargo build -p ftts-wasm --target wasm32-unknown-unknown --release \
+  cargo build --locked -p ftts-wasm --target wasm32-unknown-unknown --release \
     -Z build-std=std,panic_abort
 
 wasm-bindgen "$TARGET_DIR/wasm32-unknown-unknown/release/ftts_wasm.wasm" \
@@ -74,14 +74,14 @@ wasm-bindgen "$TARGET_DIR/wasm32-unknown-unknown/release/ftts_wasm.wasm" \
 echo "building the serial (unshared-memory) variant for iOS"
 RUSTFLAGS="-C target-feature=+simd128 \
   -C link-arg=--max-memory=4294967296" \
-  cargo build -p ftts-wasm --target wasm32-unknown-unknown --release
+  cargo build --locked -p ftts-wasm --target wasm32-unknown-unknown --release
 
 wasm-bindgen "$TARGET_DIR/wasm32-unknown-unknown/release/ftts_wasm.wasm" \
   --out-dir site/pkg-serial --out-name ftts_wasm --typescript --target web
-rm -f site/pkg-serial/.gitignore
 
-# wasm-pack writes a .gitignore that would hide the artifacts from Pages' upload.
-rm -f site/pkg/.gitignore
+# Profile export needs only the artifact parser/writer, not an inference runtime.
+# Build it after the serial engine to reuse identical dependency flags and caches.
+bash site/build-voice.sh
 
 # wasm-pack's own wasm-opt pass is conservative. -O4 with SIMD enabled is worth another pass over
 # a module whose hot loop is now hand-written v128: it inlines across the kernel boundary and
@@ -103,7 +103,10 @@ for required in \
   site/pkg/ftts_wasm.js \
   site/pkg/ftts_wasm_bg.wasm \
   site/pkg-serial/ftts_wasm.js \
-  site/pkg-serial/ftts_wasm_bg.wasm; do
+  site/pkg-serial/ftts_wasm_bg.wasm \
+  site/pkg-voice/ftts_voice_wasm.js \
+  site/pkg-voice/ftts_voice_wasm_bg.wasm \
+  site/pkg-voice/ftts_voice_wasm.d.ts; do
   if [[ ! -s "$required" ]]; then
     echo "ERROR: missing required WASM runtime asset: $required" >&2
     exit 1

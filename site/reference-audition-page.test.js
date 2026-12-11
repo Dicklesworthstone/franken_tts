@@ -128,7 +128,7 @@ function fixture({ read, streaming = true } = {}) {
   };
   const body = `
     let engineReady = true, engineBusy = false, engineStreaming = streaming;
-    let modelLoading = false, cacheClearing = false, modelLoadCancelled = false;
+    let modelLoading = false, cacheClearing = false, voiceExportBusy = false, modelLoadCancelled = false;
     let recordingState = "idle", unfinishedReading = preserved.unfinished, localCandidate = null;
     let activeLocalModel = null, workerInitialization = null, workerSerialMode = null;
     let clonedVector = preserved.vector, clonedName = "Existing voice", activeSavedVoiceId = "saved-original";

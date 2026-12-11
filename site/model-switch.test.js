@@ -88,7 +88,7 @@ async function page(t, { mode = null, search = "", warm = true, respond } = {}) 
     let engineReady = false, engineStreaming = false, engineBusy = false, modelLoading = false;
     let modelLoadCancelled = false, resumeModelLoad = null, localVerification = null, loadingLocal = false;
     let activeLocalModel = null, lastModelSource = null, localCandidate = null, sharedLocalSource = false;
-    let cacheClearing = false, recordingState = "idle", unfinishedReading = previousReading;
+    let cacheClearing = false, voiceExportBusy = false, recordingState = "idle", unfinishedReading = previousReading;
     let clonedPreview = previousPreview, engineThreads = 6, engineRoute = "fixture-route";
     let hydrateTotalBytes = 0, requestCounter = 0;
     const pending = new Map();

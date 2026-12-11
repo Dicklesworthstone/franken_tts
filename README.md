@@ -246,12 +246,23 @@ together. It primes the decoder from the reference for each utterance and return
 the newly generated speech. Priming remains cancellable, including in the serial browser
 engine. This needs no speech-encoder download in the browser.
 
-**Save voice** retains the complete pack in this browser; **Export .ftvoice pack** returns
-the original bytes, including an embedded recording if the pack contains one. Imports
-are limited to 64 MiB, reference transcripts to 1 MiB, and saved packs to 64 MiB total;
-the model's context and memory limits still apply. Existing `.spk` files and microphone
-clones remain supported. Share a QUALITY voice by exporting its pack: a vector-only
-share link cannot carry its reference conditioning.
+**Save voice** retains the complete pack in this browser. **Export profile** chooses what
+to download without changing the selected voice or its saved original:
+
+- **Private**, the default, removes embedded recordings and keeps available transcripts
+  and speech codes for QUALITY cloning.
+- **Minimal** keeps the voiceprint, consent and provenance, removing recordings,
+  transcripts and speech codes. It uses QUICK cloning.
+- **Original** returns the exact imported bytes, including any embedded recording.
+
+Profile export verifies the original pack using a small independent artifact converter;
+it downloads neither the inference runtime nor model weights. An already loaded model
+remains available after export. Imports and
+exports are limited to 64 MiB, reference transcripts to 1 MiB, and saved packs to 64 MiB
+total; the model's context and memory limits still apply. Existing `.spk` files and
+microphone clones remain supported and export as `.spk`. Share a QUALITY voice using
+a Private or Original pack: a vector-only share link cannot carry its reference
+conditioning.
 
 ## Status: faster than real time, realtime-capable end to end
 
