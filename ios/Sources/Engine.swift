@@ -1406,6 +1406,41 @@ actor Engine {
         return ImportedVoiceArtifact(data: data, voice: voice, isPack: true)
     }
 
+    /// Create a durable QUICK recipe from this take. Consent is supplied by the
+    /// caller's captured confirmation; an imported .spk never enters this path.
+    func enrollQuick(pcm samples: [Float], consentAttested: Bool) throws -> ImportedVoiceArtifact {
+        guard !Task.isCancelled else { throw EngineError.cancelled }
+        guard consentAttested else { throw EngineError.native("confirm permission to clone this voice") }
+        guard (385...1_440_000).contains(samples.count), samples.allSatisfy(\.isFinite) else {
+            throw EngineError.native("Quick enrollment needs finite mono 24 kHz audio of up to 60 seconds")
+        }
+        guard let handle else { throw EngineError.native("engine not loaded") }
+        let token = try EnrollmentCancellation()
+        try cancellationController.begin(token)
+        defer { cancellationController.end(token) }
+        var native: OpaquePointer?
+        var bytes: UnsafeMutablePointer<UInt8>?
+        var count = 0
+        let status = samples.withUnsafeBufferPointer { input in
+            ftts_enroll_quick_voice(
+                handle, input.baseAddress, input.count, consentAttested ? 1 : 0,
+                token.handle, &native, &bytes, &count)
+        }
+        defer {
+            if let native { ftts_voice_close(native) }
+            if let bytes { ftts_voice_bytes_free(bytes, count) }
+        }
+        if status == FTTS_SYNTH_CANCELLED || Task.isCancelled { throw EngineError.cancelled }
+        guard status == 0, native != nil, let bytes, (1...(64 * 1_024 * 1_024)).contains(count) else {
+            throw EngineError.lastFromNative()
+        }
+        let data = Data(bytes: bytes, count: count)
+        let voice = try PackedVoice(data: data)
+        guard !voice.usesReference else { throw EngineError.native("Quick enrollment returned reference conditioning") }
+        try Task.checkCancellation()
+        return ImportedVoiceArtifact(data: data, voice: voice, isPack: true)
+    }
+
     func enroll(pcm samples: [Float]) throws -> [Float] {
         guard !Task.isCancelled else { throw EngineError.cancelled }
         guard let handle else { throw EngineError.native("engine not loaded") }

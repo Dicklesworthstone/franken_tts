@@ -321,13 +321,56 @@ final class VoiceLibraryTests: XCTestCase {
         XCTAssertNotNil(model.lastError)
     }
 
+    func testQuickEnrollmentRefusesUnconfirmedTakeWithoutReplacingTheSavedVoice() {
+        let model = LabModel()
+        model.store.phase = .ready
+        let original = fixture(name: "Original voice")
+        model.library.installDebugVoices([original])
+        model.enrollmentTarget = original.id
+        model.finishEnrollment(named: "Replacement", selectExcerpt: false, consentAttested: false)
+        XCTAssertFalse(model.isEnrolling)
+        XCTAssertFalse(model.enrollmentSaved)
+        XCTAssertEqual(model.library.voice(id: original.id), original)
+        XCTAssertEqual(model.enrollmentTarget, original.id)
+        XCTAssertTrue(model.lastError?.contains("permission") == true)
+    }
+
+    func testQuickPrivatePackSurvivesReplacementReloadAndEveryExportProfile() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let minimal = try VoicePackExport.minimal.data(from: Self.privateReferenceFixture())
+        let data = try VoicePackExport.privatePack.data(from: minimal)
+        let artifact = ImportedVoiceArtifact(data: data, voice: try PackedVoice(data: data), isPack: true)
+        XCTAssertFalse(artifact.voice.usesReference)
+        let library = VoiceLibrary(directory: directory)
+        let original = try library.add(name: "Legacy", vector: fixture(name: "Legacy").vector)
+        let saved = try library.savePack(name: "Quick pack", artifact: artifact, replacing: original.id)
+        XCTAssertEqual(saved.id, original.id)
+        XCTAssertEqual(saved.pack?.usesReference, false)
+        let reopened = VoiceLibrary(directory: directory)
+        XCTAssertEqual(reopened.voice(id: saved.id), saved)
+        let stored = try XCTUnwrap(reopened.storedArtifact(id: saved.id)).read()
+        XCTAssertEqual(stored.data, data)
+        XCTAssertFalse(stored.voice.usesReference)
+        for profile in VoicePackExport.allCases {
+            let url = try await reopened.exportPack(id: saved.id, profile: profile)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let exported = try ImportedVoiceArtifact.read(from: url)
+            XCTAssertTrue(exported.isPack)
+            XCTAssertFalse(exported.voice.usesReference)
+            XCTAssertEqual(exported.voice.vector, artifact.voice.vector)
+            if profile == .original { XCTAssertEqual(exported.data, data) }
+        }
+        XCTAssertEqual(try XCTUnwrap(reopened.storedArtifact(id: saved.id)).read().data, data)
+    }
+
     func testQuickEnrollmentStopBeforeTheTaskStartsDoesNotLoadOrSave() async throws {
         let model = LabModel()
         model.store.phase = .ready
         let original = fixture(name: "Original voice")
         model.library.installDebugVoices([original])
         model.enrollmentTarget = original.id
-        model.finishEnrollment(named: "Replacement", selectExcerpt: true)
+        model.finishEnrollment(named: "Replacement", selectExcerpt: true, consentAttested: true)
         XCTAssertTrue(model.isEnrolling)
         // This main-actor turn still owns execution, so no native work has begun.
         model.stopQuickEnrollment()
@@ -350,7 +393,7 @@ final class VoiceLibraryTests: XCTestCase {
         let model = LabModel()
         model.store.phase = .ready
         model.isComparingVoices = true
-        model.finishEnrollment(named: "Busy", selectExcerpt: false)
+        model.finishEnrollment(named: "Busy", selectExcerpt: false, consentAttested: true)
         XCTAssertFalse(model.isEnrolling)
         XCTAssertFalse(model.enrollmentSaved)
         XCTAssertNil(model.lastError)

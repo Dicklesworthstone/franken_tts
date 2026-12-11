@@ -17,6 +17,14 @@ quality packs retain their reference transcript and codec frames for ordinary
 synthesis, Voice Lab comparisons, and profiling. Saving, renaming, and reopening
 the app preserve the complete pack; re-recording a voice replaces its conditioning.
 
+Quick recordings also save a private `.ftvoice` now. Confirm permission before
+recording; that captured confirmation, the engine identity, input sample count,
+and SHA-256 of the selected mono 24 kHz PCM are saved with the voiceprint. The hash
+identifies the supplied little-endian float samples before native cleanup, not a
+WAV container. No recording is embedded. These voices can use the same Private,
+Minimal and Original exports as imported packs, including after restarting the app.
+Existing `.spk` imports remain legacy vectors and do not acquire a new consent record.
+
 In the voice card share sheet, choose **Private** to keep available transcript-backed
 conditioning and omit all reference recordings, including those in multi-reference
 packs. **Minimal** keeps each voiceprint, consent and provenance. **Original** shares

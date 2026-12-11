@@ -12,6 +12,10 @@ final class EnrollmentUITests: XCTestCase {
 
         let start = app.buttons["enrollment-start-recording"]
         XCTAssertTrue(start.waitForExistence(timeout: 3))
+        XCTAssertFalse(start.isEnabled, "Recording requires an explicit voice-permission confirmation")
+        let consent = app.switches["enrollment-consent"]
+        XCTAssertTrue(consent.waitForExistence(timeout: 3))
+        consent.tap()
         XCTAssertTrue(start.isEnabled, "Start recording must never be a silent no-op")
 
         let attachment = XCTAttachment(screenshot: app.screenshot())

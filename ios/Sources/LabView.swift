@@ -1449,9 +1449,13 @@ final class LabModel {
         engine.cancelCurrentWork()
     }
 
-    func finishEnrollment(named name: String, selectExcerpt: Bool) {
+    func finishEnrollment(named name: String, selectExcerpt: Bool, consentAttested: Bool) {
         guard !isEnrolling, !isSynthesizing, !isComparingVoices, !isClearingModel,
               !isProfilingBenchmark, store.phase == .ready else { return }
+        guard consentAttested else {
+            lastError = "confirm permission to clone this voice before recording"
+            return
+        }
         let raw = recorder.stop()
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
@@ -1514,19 +1518,13 @@ final class LabModel {
                         "the noise-removal file is missing; it downloads automatically — check the connection, relaunch, and try again")
                 }
                 try Task.checkCancellation()
-                let vector = try await engine.enroll(pcm: pcm)
+                let artifact = try await engine.enrollQuick(pcm: pcm, consentAttested: consentAttested)
                 // Stop may arrive as the native encoder returns. Saving is a
                 // synchronous main-actor commit, fenced after the final await.
                 try Task.checkCancellation()
-                let selected: UUID
-                if let target {
-                    try library.update(id: target, name: trimmedName, vector: vector)
-                    selected = target
-                } else {
-                    selected = try library.add(name: trimmedName, vector: vector).id
-                }
+                let saved = try library.savePack(name: trimmedName, artifact: artifact, replacing: target)
                 enrollmentTarget = nil
-                selectedVoice = "voice:\(selected.uuidString)"
+                selectedVoice = "voice:\(saved.id.uuidString)"
                 enrollmentSaved = true
             } catch EngineError.cancelled, is CancellationError {
                 // No voice is published; the sheet can start a new recording.
@@ -4002,6 +4000,7 @@ struct EnrollmentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var cloneName: String
     @State private var selectExcerpt = false
+    @State private var quickConsentAttested = false
     @State private var usesReference = false
     @State private var hasReferenceTake = false
 
@@ -4049,7 +4048,8 @@ struct EnrollmentSheet: View {
         .interactiveDismissDisabled(model.isEnrolling || model.recorder.isRecording || hasReferenceTake)
         .onChange(of: model.recorder.seconds) { _, seconds in
             if !usesReference, seconds >= 60, model.recorder.isRecording {
-                model.finishEnrollment(named: cloneName, selectExcerpt: selectExcerpt)
+                model.finishEnrollment(
+                    named: cloneName, selectExcerpt: selectExcerpt, consentAttested: quickConsentAttested)
             }
         }
         .onChange(of: model.isEnrolling) { was, now in
@@ -4099,6 +4099,12 @@ struct EnrollmentSheet: View {
             }
             .disabled(model.isEnrolling || model.recorder.isRecording)
             .accessibilityIdentifier("enrollment-select-excerpt")
+            Toggle("I have permission to clone and save this voice", isOn: $quickConsentAttested)
+                .disabled(model.isEnrolling || model.recorder.isRecording)
+                .accessibilityIdentifier("enrollment-consent")
+            Text("Saves a private .ftvoice with your confirmation and the voiceprint. No recording is included.")
+                .font(.system(size: Lab.typeSize(12)))
+                .foregroundStyle(Lab.textSecondary)
             if model.recorder.isRecording {
                 // The live meter is the tell that the microphone is actually hearing
                 // you; a silent bar during the script means stop and fix it now, not
@@ -4130,7 +4136,7 @@ struct EnrollmentSheet: View {
             if model.isEnrolling {
                 HStack(spacing: 10) {
                     ProgressView().tint(Lab.emerald)
-                    Text("computing your voice vector…")
+                    Text("preparing your private voice pack…")
                         .font(.system(size: Lab.typeSize(12), design: .monospaced))
                         .foregroundStyle(Lab.textSecondary)
                 }
@@ -4138,7 +4144,8 @@ struct EnrollmentSheet: View {
             HStack {
                 if model.recorder.isRecording {
                     Button("⏹ Stop & clone") {
-                        model.finishEnrollment(named: cloneName, selectExcerpt: selectExcerpt)
+                        model.finishEnrollment(
+                            named: cloneName, selectExcerpt: selectExcerpt, consentAttested: quickConsentAttested)
                     }
                     .buttonStyle(PrimaryButtonStyle())
                 } else if !model.isEnrolling {
@@ -4158,6 +4165,7 @@ struct EnrollmentSheet: View {
                         }
                     }
                     .buttonStyle(PrimaryButtonStyle())
+                    .disabled(!quickConsentAttested)
                     .accessibilityIdentifier("enrollment-start-recording")
                     .accessibilityHint(
                         "Starts recording immediately. You can edit the suggested voice name first."

@@ -562,7 +562,7 @@ pub unsafe extern "C" fn ftts_voice_from_bytes(bytes: *const u8, len: usize) -> 
 #[allow(unsafe_code)] // audited export, part of the C ABI surface
 #[unsafe(no_mangle)]
 /// # Safety
-/// The voice must be null or an unfreed handle from a successful voice open/import.
+/// The voice must be null or an unfreed handle from a successful import or enrollment.
 /// No call may still borrow it, and each successful handle must be closed once.
 pub unsafe extern "C" fn ftts_voice_close(voice: *mut FttsVoice) {
     if !voice.is_null() {
@@ -2478,6 +2478,193 @@ unsafe fn publish_quick_enrollment(
     0
 }
 
+/// Enroll a reusable QUICK voice and its original private `.ftvoice` together.
+///
+/// `consent_attested` records the host's interactive confirmation (0 or 1). The
+/// recipe identifies the supplied finite mono 24 kHz PCM by its little-endian f32
+/// SHA-256 before cleanup; it contains no recording, transcript or codec codes.
+/// On success the caller owns both the voice and the independently allocated bytes.
+/// Cancellation is cooperative and prevents publication of either result.
+///
+/// # Safety
+/// `engine` is live and externally serialized; `pcm` is readable for `len` floats.
+/// A non-null cancellation handle remains live through return. All three output
+/// slots are writable and disjoint from each other and the inputs. Valid slots are
+/// cleared on every failure. Close the successful voice with [`ftts_voice_close`]
+/// and free the successful bytes with [`ftts_voice_bytes_free`].
+#[allow(unsafe_code)] // audited C entry point: bounded input and all-or-nothing ownership transfer
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_enroll_quick_voice(
+    engine: *mut FttsEngine,
+    pcm: *const f32,
+    len: usize,
+    consent_attested: i32,
+    handle: *const FttsCancellation,
+    out_voice: *mut *mut FttsVoice,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    guarded(1, || {
+        // SAFETY: the optional cancellation handle is live for the entire call.
+        let cancellation = unsafe { handle.as_ref() }
+            .map(|handle| handle.token.clone())
+            .unwrap_or_default();
+        // SAFETY: the caller supplies writable, disjoint output slots. All input
+        // reads stay inside the builder, after its pre-cancellation checkpoint.
+        unsafe {
+            publish_quick_voice(out_voice, out_bytes, out_len, &cancellation, || {
+                if engine.is_null() || pcm.is_null() {
+                    return Err(ftts_cli::FttsError::Input(
+                        "null input to ftts_enroll_quick_voice".to_owned(),
+                    ));
+                }
+                if !matches!(consent_attested, 0 | 1) {
+                    return Err(ftts_cli::FttsError::Input(
+                        "consent_attested must be 0 or 1".to_owned(),
+                    ));
+                }
+                ftts_model_qwen::speaker::validate_reference_length(len)
+                    .map_err(|error| ftts_cli::FttsError::Input(error.to_string()))?;
+                // SAFETY: the checked length fits isize and the caller keeps
+                // this non-null input readable until the synchronous call ends.
+                let pcm = std::slice::from_raw_parts(pcm, len);
+                ftts_model_qwen::speaker::validate_reference_pcm(pcm)
+                    .map_err(|error| ftts_cli::FttsError::Input(error.to_string()))?;
+                let source_hash = quick_reference_digest(pcm, &cancellation)?;
+                // SAFETY: only validated inputs reach the caller-owned engine;
+                // its handle is externally serialized for this complete call.
+                let engine = &mut *engine;
+                let mut denoise_report = None;
+                let cleanup = engine.reference_cleanup(&mut denoise_report);
+                let vector = engine.loaded.speaker_from_reference_pcm_with_checkpoint(
+                    pcm.to_vec(),
+                    cleanup,
+                    &|| cancellation.checkpoint(),
+                )?;
+                quick_voice_artifact(&vector, &source_hash, len as u64, consent_attested == 1)
+            })
+        }
+    })
+}
+
+fn quick_reference_digest(
+    pcm: &[f32],
+    cancellation: &CancellationToken,
+) -> Result<String, ftts_cli::FttsError> {
+    let mut digest = ftts_artifacts::sha256::Sha256::new();
+    let mut bytes = [0_u8; 4 * 1_024];
+    for samples in pcm.chunks(1_024) {
+        if cancellation.is_cancelled() {
+            return Err(ftts_cli::FttsError::Cancelled(
+                "voice enrollment cancelled".to_owned(),
+            ));
+        }
+        for (sample, target) in samples.iter().zip(bytes.chunks_exact_mut(4)) {
+            target.copy_from_slice(&sample.to_le_bytes());
+        }
+        digest.update(&bytes[..samples.len() * 4]);
+    }
+    Ok(ftts_artifacts::sha256::to_hex(&digest.finish()))
+}
+
+fn quick_voice_artifact(
+    vector: &[f32],
+    source_hash: &str,
+    source_frames: u64,
+    consent_attested: bool,
+) -> Result<(FttsVoice, Vec<u8>), ftts_cli::FttsError> {
+    use ftts_artifacts::voice::{
+        ConsentAttestation, ConsentMethod, VoicePack, serialize_voice_pack,
+    };
+
+    let pack = VoicePack::from_quick_enrollment(
+        vector,
+        source_hash,
+        source_frames,
+        ConsentAttestation {
+            attested: consent_attested,
+            method: ConsentMethod::Interactive,
+        },
+        concat!("ftts ", env!("CARGO_PKG_VERSION"), " native QUICK"),
+    )
+    .map_err(|error| ftts_cli::FttsError::ArtifactFormat(error.to_string()))?;
+    let bytes = serialize_voice_pack(&pack)
+        .map_err(|error| ftts_cli::FttsError::ArtifactFormat(error.to_string()))?;
+    let voice = FttsVoice::from_bytes(&bytes).map_err(ftts_cli::FttsError::Input)?;
+    Ok((voice, bytes))
+}
+
+/// Clear every result slot before work, then publish the voice and its recipe at
+/// the same cancellation boundary. A late error never outranks a requested Stop.
+///
+/// # Safety
+/// Every non-null output slot is writable and all slots are disjoint. The builder
+/// returns independently owned, validated conditioning and its serialized recipe.
+#[allow(unsafe_code)] // checked, final ownership transfer only
+unsafe fn publish_quick_voice(
+    out_voice: *mut *mut FttsVoice,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+    cancellation: &CancellationToken,
+    build: impl FnOnce() -> Result<(FttsVoice, Vec<u8>), ftts_cli::FttsError>,
+) -> i32 {
+    // SAFETY: the contract permits initializing every provided slot without
+    // reading its previous value; no result has been published yet.
+    unsafe {
+        if !out_voice.is_null() {
+            out_voice.write(std::ptr::null_mut());
+        }
+        if !out_bytes.is_null() {
+            out_bytes.write(std::ptr::null_mut());
+        }
+        if !out_len.is_null() {
+            out_len.write(0);
+        }
+    }
+    if out_voice.is_null() || out_bytes.is_null() || out_len.is_null() {
+        set_error("null QUICK voice output slot");
+        return 1;
+    }
+    if cancellation.is_cancelled() {
+        set_error("voice enrollment cancelled");
+        return FTTS_SYNTH_CANCELLED;
+    }
+    let result = build();
+    if cancellation.is_cancelled() {
+        set_error("voice enrollment cancelled");
+        return FTTS_SYNTH_CANCELLED;
+    }
+    let (voice, bytes) = match result {
+        Ok(result) => result,
+        Err(ftts_cli::FttsError::Cancelled(message)) => {
+            set_error(message);
+            return FTTS_SYNTH_CANCELLED;
+        }
+        Err(error) => {
+            set_error(error.to_string());
+            return 1;
+        }
+    };
+    if bytes.is_empty() || bytes.len() > FTTS_MAX_VOICE_FILE_BYTES {
+        set_error("invalid QUICK voice artifact length");
+        return 1;
+    }
+    let voice = Box::new(voice);
+    let bytes = bytes.into_boxed_slice();
+    if cancellation.is_cancelled() {
+        set_error("voice enrollment cancelled");
+        return FTTS_SYNTH_CANCELLED;
+    }
+    // SAFETY: both allocations are complete and independently owned. No fallible
+    // operation follows the final checkpoint before the disjoint outputs are set.
+    unsafe {
+        out_len.write(bytes.len());
+        out_bytes.write(Box::into_raw(bytes).cast::<u8>());
+        out_voice.write(Box::into_raw(voice));
+    }
+    0
+}
+
 /// Privacy profiles accepted by [`ftts_voice_export_profile`].
 pub const FTTS_VOICE_PROFILE_PRIVATE: i32 = 1;
 pub const FTTS_VOICE_PROFILE_MINIMAL: i32 = 2;
@@ -3987,6 +4174,266 @@ mod tests {
             });
             assert_eq!(status, FTTS_SYNTH_CANCELLED);
             assert_eq!(vector, [0.125; SPEAKER_WIDTH]);
+        }
+    }
+
+    #[test]
+    fn quick_voice_enrollment_rejects_invalid_inputs_before_model_access() {
+        let oversized = ftts_model_qwen::speaker::MAX_QUICK_REFERENCE_SAMPLES + 1;
+        for (len, consent) in [
+            (0, 1),
+            (384, 1),
+            (oversized, 1),
+            (usize::MAX, 1),
+            (1_920, 2),
+        ] {
+            let mut voice = std::ptr::dangling_mut::<FttsVoice>();
+            let mut bytes = std::ptr::dangling_mut::<u8>();
+            let mut count = 999;
+            // SAFETY: the output slots are real. These invalid scalar inputs
+            // must be rejected before either deliberately dangling input is read.
+            let status = unsafe {
+                ftts_enroll_quick_voice(
+                    std::ptr::dangling_mut(),
+                    std::ptr::dangling(),
+                    len,
+                    consent,
+                    std::ptr::null(),
+                    &raw mut voice,
+                    &raw mut bytes,
+                    &raw mut count,
+                )
+            };
+            assert_ne!(status, 0);
+            assert!(voice.is_null());
+            assert!(bytes.is_null());
+            assert_eq!(count, 0);
+        }
+        for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut pcm = vec![0.25; 1_920];
+            pcm[19] = sample;
+            let mut voice = std::ptr::dangling_mut::<FttsVoice>();
+            let mut bytes = std::ptr::dangling_mut::<u8>();
+            let mut count = 999;
+            // SAFETY: audio and outputs are readable/writable. The non-finite
+            // sample must be refused before borrowing the unusable engine.
+            let status = unsafe {
+                ftts_enroll_quick_voice(
+                    std::ptr::dangling_mut(),
+                    pcm.as_ptr(),
+                    pcm.len(),
+                    1,
+                    std::ptr::null(),
+                    &raw mut voice,
+                    &raw mut bytes,
+                    &raw mut count,
+                )
+            };
+            assert_ne!(status, 0);
+            assert!(last_error().contains("non-finite sample at index 19"));
+            assert!(voice.is_null() && bytes.is_null());
+            assert_eq!(count, 0);
+            assert_eq!(pcm[19].to_bits(), sample.to_bits());
+        }
+    }
+
+    #[test]
+    fn quick_voice_enrollment_clears_each_output_when_another_slot_is_missing() {
+        for missing in 0..3 {
+            let mut voice = std::ptr::dangling_mut::<FttsVoice>();
+            let mut bytes = std::ptr::dangling_mut::<u8>();
+            let mut count = 999;
+            // SAFETY: every provided slot is valid. Output validation precedes
+            // all reads of these deliberately unusable engine/PCM pointers.
+            let status = unsafe {
+                ftts_enroll_quick_voice(
+                    std::ptr::dangling_mut(),
+                    std::ptr::dangling(),
+                    1_920,
+                    1,
+                    std::ptr::null(),
+                    if missing == 0 {
+                        std::ptr::null_mut()
+                    } else {
+                        &raw mut voice
+                    },
+                    if missing == 1 {
+                        std::ptr::null_mut()
+                    } else {
+                        &raw mut bytes
+                    },
+                    if missing == 2 {
+                        std::ptr::null_mut()
+                    } else {
+                        &raw mut count
+                    },
+                )
+            };
+            assert_ne!(status, 0);
+            if missing != 0 {
+                assert!(voice.is_null());
+            }
+            if missing != 1 {
+                assert!(bytes.is_null());
+            }
+            if missing != 2 {
+                assert_eq!(count, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn quick_voice_pre_cancel_never_reads_inputs_and_late_stop_publishes_neither_result() {
+        let token = FttsCancellation {
+            token: CancellationToken::new(),
+        };
+        token.token.cancel();
+        let mut voice = std::ptr::dangling_mut::<FttsVoice>();
+        let mut bytes = std::ptr::dangling_mut::<u8>();
+        let mut count = 999;
+        // SAFETY: valid output slots and cancelled handle; the input pointers
+        // must remain untouched because pre-cancellation wins before model work.
+        assert_eq!(
+            unsafe {
+                ftts_enroll_quick_voice(
+                    std::ptr::dangling_mut(),
+                    std::ptr::dangling(),
+                    1_920,
+                    1,
+                    &token,
+                    &raw mut voice,
+                    &raw mut bytes,
+                    &raw mut count,
+                )
+            },
+            FTTS_SYNTH_CANCELLED
+        );
+        assert!(voice.is_null() && bytes.is_null());
+        assert_eq!(count, 0);
+
+        for failed in [false, true] {
+            let cancellation = CancellationToken::new();
+            voice = std::ptr::dangling_mut();
+            bytes = std::ptr::dangling_mut();
+            count = 999;
+            // SAFETY: publication owns these independent output slots; Stop
+            // occurs while its builder is still producing a result or error.
+            let status = unsafe {
+                publish_quick_voice(
+                    &raw mut voice,
+                    &raw mut bytes,
+                    &raw mut count,
+                    &cancellation,
+                    || {
+                        cancellation.cancel();
+                        if failed {
+                            Err(ftts_cli::FttsError::Generic(
+                                "late encoder error".to_owned(),
+                            ))
+                        } else {
+                            quick_voice_artifact(
+                                &vec![0.25; SPEAKER_WIDTH],
+                                &"a".repeat(64),
+                                1_920,
+                                true,
+                            )
+                        }
+                    },
+                )
+            };
+            assert_eq!(status, FTTS_SYNTH_CANCELLED);
+            assert!(voice.is_null() && bytes.is_null());
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[test]
+    fn quick_voice_artifact_preserves_pcm_identity_and_independent_output_ownership() {
+        use ftts_artifacts::voice::{ConsentMethod, VoiceProfile, parse_voice_pack};
+
+        let pcm: Vec<f32> = (0..2_051)
+            .map(|i| [0.0, -0.0, 0.25, -0.75][i % 4])
+            .collect();
+        let canonical: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let digest = quick_reference_digest(&pcm, &CancellationToken::new()).unwrap();
+        assert_eq!(digest, ftts_artifacts::sha256::hex_digest(&canonical));
+        let vector = vec![0.125; SPEAKER_WIDTH];
+        for consent in [false, true] {
+            let mut voice = std::ptr::null_mut();
+            let mut bytes = std::ptr::null_mut();
+            let mut count = 0;
+            // SAFETY: all output slots are live and disjoint; the successful
+            // handles are retained until their independent ownership checks finish.
+            unsafe {
+                assert_eq!(
+                    publish_quick_voice(
+                        &raw mut voice,
+                        &raw mut bytes,
+                        &raw mut count,
+                        &CancellationToken::new(),
+                        || quick_voice_artifact(&vector, &digest, pcm.len() as u64, consent),
+                    ),
+                    0
+                );
+                assert!(!voice.is_null() && !bytes.is_null());
+                let original = std::slice::from_raw_parts(bytes, count).to_vec();
+                let pack = parse_voice_pack(&original).unwrap();
+                assert_eq!(pack.profile, VoiceProfile::Private);
+                assert_eq!(pack.consent.attested, consent);
+                assert_eq!(pack.consent.method, ConsentMethod::Interactive);
+                assert_eq!(
+                    pack.provenance.source_audio_sha256.as_deref(),
+                    Some(digest.as_str())
+                );
+                assert_eq!(pack.provenance.source_frames, Some(pcm.len() as u64));
+                assert!(
+                    pack.provenance
+                        .engine
+                        .contains("source=pcm-f32le-mono-24000")
+                );
+                assert_eq!(pack.embedding, vector);
+                assert!(pack.reference_audio.is_none());
+                assert!(pack.transcript.is_none() && pack.codec_codes.is_none());
+                assert_eq!(ftts_voice_is_icl(voice), 0);
+                ftts_voice_bytes_free(bytes, count);
+                let mut copied = [0.0; SPEAKER_WIDTH];
+                assert_eq!(ftts_voice_vector(voice, copied.as_mut_ptr()), 0);
+                assert_eq!(copied.as_slice(), vector);
+                ftts_voice_close(voice);
+
+                let imported = FttsVoice::from_bytes(&original).unwrap();
+                assert_eq!(imported.conditioning.embedding(), vector);
+                // Import cannot originate another consent record. Retain the
+                // complete artifact or convert its profile instead.
+                bytes = std::ptr::dangling_mut();
+                count = 999;
+                assert_ne!(
+                    ftts_voice_export_enrolled_private(
+                        &imported,
+                        1,
+                        &raw mut bytes,
+                        &raw mut count,
+                    ),
+                    0
+                );
+                assert!(bytes.is_null());
+                assert_eq!(count, 0);
+                assert_eq!(
+                    ftts_voice_export_profile(
+                        original.as_ptr(),
+                        original.len(),
+                        FTTS_VOICE_PROFILE_MINIMAL,
+                        &raw mut bytes,
+                        &raw mut count,
+                    ),
+                    0
+                );
+                let minimal = parse_voice_pack(std::slice::from_raw_parts(bytes, count)).unwrap();
+                assert_eq!(minimal.provenance, pack.provenance);
+                assert_eq!(minimal.consent, pack.consent);
+                assert_eq!(minimal.embedding, vector);
+                ftts_voice_bytes_free(bytes, count);
+            }
         }
     }
 

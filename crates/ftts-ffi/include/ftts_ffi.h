@@ -358,6 +358,25 @@ int32_t ftts_enroll(FttsEngine *engine, const float *pcm, size_t len, float *out
 int32_t ftts_enroll_with_cancellation(FttsEngine *engine, const float *pcm, size_t len,
                                     float *out, const FttsCancellation *handle);
 
+/* Enroll a reusable QUICK voice and its original private .ftvoice together.
+ * The finite mono 24 kHz input has the same 385..1440000-sample bounds as ftts_enroll.
+ * consent_attested is the host's interactive confirmation: 1 records permission
+ * to clone this voice, 0 records no affirmation; other values are rejected.
+ * The recipe retains the embedding, consent, engine identity, source sample count
+ * and SHA-256 of the supplied little-endian f32 PCM BEFORE native cleanup. This is
+ * a PCM identity, not the hash of an original WAV container. No audio is embedded.
+ *
+ * Success publishes an owned FttsVoice and an independently owned artifact buffer.
+ * Close the voice with ftts_voice_close and free the bytes with ftts_voice_bytes_free.
+ * Keep these original bytes for saving/export; imported legacy vectors are never
+ * upgraded or assigned new consent. All three output slots must be writable and
+ * disjoint from inputs/each other; on failure valid slots are cleared to NULL/0.
+ * A non-NULL cancellation handle remains live through return. Cancellation returns
+ * FTTS_SYNTH_CANCELLED without publishing either result. Engine access stays serialized. */
+int32_t ftts_enroll_quick_voice(FttsEngine *engine, const float *pcm, size_t len,
+                                int32_t consent_attested, const FttsCancellation *handle,
+                                FttsVoice **out_voice, uint8_t **out_bytes, size_t *out_len);
+
 /* Enroll an ICL voice from one caller-selected mono 24 kHz reference (up to
  * 30 seconds) and its verbatim transcript. transcript_len is the exact UTF-8 byte
  * length, 1..65536, excluding any terminator. Both inputs remain readable through

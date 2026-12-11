@@ -93,6 +93,20 @@ pub const SPEAKER_EMBEDDING_LEN: usize = 1_024;
 /// Byte length of the embedding section payload.
 pub const EMBEDDING_BYTES: usize = SPEAKER_EMBEDDING_LEN * 4;
 
+/// Smallest canonical mono 24 kHz input accepted for fresh QUICK enrollment.
+/// The speaker frontend needs more than 384 samples for its reflection padding.
+pub const MIN_QUICK_SOURCE_FRAMES: u64 = 385;
+
+/// Largest canonical mono 24 kHz input accepted for fresh QUICK enrollment: 60 seconds.
+pub const MAX_QUICK_SOURCE_FRAMES: u64 = 60 * 24_000;
+
+/// Byte representation identified by a fresh QUICK pack's source digest.
+/// Every finite mono 24 kHz input sample contributes its exact little-endian `f32` bits,
+/// in order, before enrollment cleanup. No WAV header or other container bytes are hashed.
+pub const QUICK_SOURCE_PCM_FORMAT: &str = "pcm-f32le-mono-24000";
+
+const MAX_QUICK_ENGINE_BYTES: usize = 256;
+
 /// Canonical section order. The writer emits exactly this sequence; the reader accepts any
 /// declaration order but the writer's determinism depends on this one.
 pub const CANONICAL_SECTION_ORDER: [&str; 4] = [
@@ -111,7 +125,7 @@ pub const CONSENT_STATEMENT_ID: &str = "frankentts-consent-v1";
 /// you must remain possible even when synthesis should ask questions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsentMethod {
-    /// Confirmed interactively at the terminal.
+    /// Confirmed interactively in a terminal or user interface.
     Interactive,
     /// Passed explicitly via a flag by a script or agent.
     Flag,
@@ -484,10 +498,15 @@ impl PreprocessingRecipe {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Provenance {
     /// Engine name and version that performed the enrollment, e.g. `ftts 0.1.8`.
+    /// Fresh QUICK packs append `; source=pcm-f32le-mono-24000` to identify the
+    /// canonical input representation without claiming to hash an original WAV file.
     pub engine: String,
     /// SHA-256 of the source recording bytes, when a recording was the input.
+    /// For fresh QUICK packs this hashes the canonical PCM representation declared
+    /// in `engine`, before enrollment cleanup, rather than the source container.
     pub source_audio_sha256: Option<String>,
     /// Length of the source recording in samples at its native rate, when known.
+    /// Fresh QUICK packs count samples in their declared mono 24 kHz representation.
     pub source_frames: Option<u64>,
 }
 
@@ -557,6 +576,87 @@ pub struct VoicePack {
 }
 
 impl VoicePack {
+    /// Retain a newly enrolled QUICK voice as a private, model-independent recipe.
+    ///
+    /// The embedding is copied bit-for-bit, with no normalization. The caller must
+    /// hash the finite mono 24 kHz input as consecutive little-endian `f32` values
+    /// **before** enrollment cleanup and pass that input's sample count. This
+    /// constructor validates the identity's shape; it cannot recompute a digest
+    /// without retaining the recording. The provenance engine descriptor records
+    /// [`QUICK_SOURCE_PCM_FORMAT`] so the hash cannot be confused with WAV bytes.
+    ///
+    /// Consent is preserved exactly as supplied, including a negative attestation.
+    /// Capturing consent and deciding whether to start enrollment remain host duties.
+    /// No transcript, codec tokens, recording, language, diagnostics or preprocessing
+    /// recipe is invented from an embedding. This is for fresh enrollment: imported
+    /// packs must retain their original consent and provenance instead.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-finite or incorrectly sized embeddings, a digest other than 64
+    /// lowercase hexadecimal characters, source counts outside
+    /// [`MIN_QUICK_SOURCE_FRAMES`]..=[`MAX_QUICK_SOURCE_FRAMES`], and empty, control-
+    /// containing or oversized engine labels (more than 256 UTF-8 bytes).
+    pub fn from_quick_enrollment(
+        embedding: &[f32],
+        source_pcm_sha256: &str,
+        source_frames: u64,
+        consent: ConsentAttestation,
+        engine: &str,
+    ) -> Result<Self, FtVoiceError> {
+        validate_embedding(embedding)?;
+        if source_pcm_sha256.len() != 64
+            || !source_pcm_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(FtVoiceError::Field {
+                path: "provenance.source_audio_sha256".to_owned(),
+                expected:
+                    "64 lowercase hexadecimal characters identifying mono 24 kHz f32le input PCM"
+                        .to_owned(),
+            });
+        }
+        if !(MIN_QUICK_SOURCE_FRAMES..=MAX_QUICK_SOURCE_FRAMES).contains(&source_frames) {
+            return Err(FtVoiceError::Field {
+                path: "provenance.source_frames".to_owned(),
+                expected: format!(
+                    "{MIN_QUICK_SOURCE_FRAMES}..={MAX_QUICK_SOURCE_FRAMES} mono 24 kHz input samples"
+                ),
+            });
+        }
+        if engine.trim().is_empty()
+            || engine.len() > MAX_QUICK_ENGINE_BYTES
+            || engine.chars().any(char::is_control)
+        {
+            return Err(FtVoiceError::Field {
+                path: "provenance.engine".to_owned(),
+                expected: format!(
+                    "a nonempty engine label of at most {MAX_QUICK_ENGINE_BYTES} UTF-8 bytes without control characters"
+                ),
+            });
+        }
+        Ok(Self {
+            profile: VoiceProfile::Private,
+            consent,
+            language: None,
+            transcript: None,
+            speech_regions: Vec::new(),
+            diagnostics: None,
+            preprocessing: None,
+            provenance: Provenance {
+                engine: format!("{engine}; source={QUICK_SOURCE_PCM_FORMAT}"),
+                source_audio_sha256: Some(source_pcm_sha256.to_owned()),
+                source_frames: Some(source_frames),
+            },
+            embedding: embedding.to_vec(),
+            codec_codes: None,
+            reference_audio: None,
+            mean_members: Vec::new(),
+            section_digests: BTreeMap::new(),
+        })
+    }
+
     /// Export the retained identity under a chosen privacy profile.
     ///
     /// Private keeps available ICL features while removing recordings. Minimal
@@ -634,6 +734,18 @@ impl VoicePack {
         }
         Ok(hex_digest(&digest(value.to_string().as_bytes())))
     }
+}
+
+fn validate_embedding(embedding: &[f32]) -> Result<(), FtVoiceError> {
+    if embedding.len() != SPEAKER_EMBEDDING_LEN {
+        return Err(FtVoiceError::EmbeddingLength {
+            found: embedding.len() * 4,
+        });
+    }
+    if let Some(index) = embedding.iter().position(|value| !value.is_finite()) {
+        return Err(FtVoiceError::NonFiniteEmbedding { index });
+    }
+    Ok(())
 }
 
 fn f32_le_bytes(values: &[f32]) -> Vec<u8> {
@@ -1313,14 +1425,7 @@ fn read_voice_pack(bytes: &[u8], retain_recordings: bool) -> Result<VoicePack, F
 /// [`FtVoiceError::ProfileViolation`] for structurally invalid packs, so a bad pack cannot be
 /// serialized into existence either.
 pub fn serialize_voice_pack(pack: &VoicePack) -> Result<Vec<u8>, FtVoiceError> {
-    if pack.embedding.len() != SPEAKER_EMBEDDING_LEN {
-        return Err(FtVoiceError::EmbeddingLength {
-            found: pack.embedding.len() * 4,
-        });
-    }
-    if let Some(index) = pack.embedding.iter().position(|value| !value.is_finite()) {
-        return Err(FtVoiceError::NonFiniteEmbedding { index });
-    }
+    validate_embedding(&pack.embedding)?;
     if let Some(recipe) = &pack.preprocessing {
         ReferenceSegment::validate(&recipe.reference_segments)?;
     }
@@ -1911,6 +2016,191 @@ mod tests {
         pack.provenance.source_audio_sha256 = Some(source.repeat(64));
         pack.embedding.fill(value);
         pack
+    }
+
+    #[test]
+    fn quick_enrollment_roundtrips_exact_embedding_and_canonical_input_identity() {
+        let mut embedding = sample_embedding();
+        embedding[..4].copy_from_slice(&[-0.0, f32::from_bits(1), f32::MAX, -f32::MAX]);
+        let embedding_bytes = f32_le_bytes(&embedding);
+        let source = vec![0.125_f32; 48_000];
+        let source_hash = to_hex(&digest(&f32_le_bytes(&source)));
+        let consent = ConsentAttestation {
+            attested: true,
+            method: ConsentMethod::Interactive,
+        };
+        let pack = VoicePack::from_quick_enrollment(
+            &embedding,
+            &source_hash,
+            source.len() as u64,
+            consent,
+            "ftts-browser 0.1.12",
+        )
+        .unwrap();
+        let bytes = serialize_voice_pack(&pack).unwrap();
+        let parsed = parse_voice_pack(&bytes).unwrap();
+        assert_eq!(f32_le_bytes(&parsed.embedding), embedding_bytes);
+        assert_eq!(f32_le_bytes(&embedding), embedding_bytes);
+        assert_eq!(parsed.embedding[0].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(parsed.profile, VoiceProfile::Private);
+        assert_eq!(parsed.consent, consent);
+        assert_eq!(
+            parsed.provenance.engine,
+            "ftts-browser 0.1.12; source=pcm-f32le-mono-24000"
+        );
+        assert_eq!(parsed.provenance.source_audio_sha256, Some(source_hash));
+        assert_eq!(parsed.provenance.source_frames, Some(48_000));
+        assert!(parsed.language.is_none());
+        assert!(parsed.transcript.is_none());
+        assert!(parsed.speech_regions.is_empty());
+        assert!(parsed.diagnostics.is_none());
+        assert!(parsed.preprocessing.is_none());
+        assert!(parsed.codec_codes.is_none());
+        assert!(parsed.reference_audio.is_none());
+        assert!(parsed.mean_members.is_empty());
+        assert_eq!(parsed.section_digests.len(), 1);
+        assert!(parsed.section_digests.contains_key("speaker_embedding"));
+        assert_eq!(serialize_voice_pack(&pack).unwrap(), bytes);
+        assert_eq!(serialize_voice_pack(&parsed).unwrap(), bytes);
+        assert!(bytes.len() < EMBEDDING_BYTES + 2_048);
+    }
+
+    #[test]
+    fn quick_enrollment_preserves_negative_consent_and_provenance_under_privacy_conversion() {
+        let embedding = sample_embedding();
+        let source_hash = "ab".repeat(32);
+        for attested in [false, true] {
+            for method in [
+                ConsentMethod::Interactive,
+                ConsentMethod::Flag,
+                ConsentMethod::Imported,
+            ] {
+                let consent = ConsentAttestation { attested, method };
+                let pack = VoicePack::from_quick_enrollment(
+                    &embedding,
+                    &source_hash,
+                    24_000,
+                    consent,
+                    "ftts-native 0.1.12",
+                )
+                .unwrap();
+                assert!(pack.clone().into_profile(VoiceProfile::Portable).is_err());
+                for profile in [VoiceProfile::Private, VoiceProfile::Minimal] {
+                    let exported = pack.clone().into_profile(profile).unwrap();
+                    let parsed =
+                        parse_voice_pack(&serialize_voice_pack(&exported).unwrap()).unwrap();
+                    assert_eq!(parsed.profile, profile);
+                    assert_eq!(parsed.consent, consent);
+                    assert_eq!(parsed.provenance, pack.provenance);
+                    assert_eq!(parsed.embedding, embedding);
+                    assert_eq!(
+                        parsed.provenance.engine,
+                        "ftts-native 0.1.12; source=pcm-f32le-mono-24000"
+                    );
+                    assert!(parsed.reference_audio.is_none());
+                    assert!(parsed.codec_codes.is_none());
+                    assert!(parsed.transcript.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_enrollment_rejects_invalid_embeddings_before_creating_a_recipe() {
+        let consent = ConsentAttestation {
+            attested: true,
+            method: ConsentMethod::Interactive,
+        };
+        let source_hash = "ab".repeat(32);
+        for width in [0, SPEAKER_EMBEDDING_LEN - 1, SPEAKER_EMBEDDING_LEN + 1] {
+            assert_eq!(
+                VoicePack::from_quick_enrollment(
+                    &vec![0.25; width],
+                    &source_hash,
+                    24_000,
+                    consent,
+                    "ftts test",
+                )
+                .unwrap_err(),
+                FtVoiceError::EmbeddingLength { found: width * 4 }
+            );
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut embedding = sample_embedding();
+            embedding[17] = value;
+            assert_eq!(
+                VoicePack::from_quick_enrollment(
+                    &embedding,
+                    &source_hash,
+                    24_000,
+                    consent,
+                    "ftts test",
+                )
+                .unwrap_err(),
+                FtVoiceError::NonFiniteEmbedding { index: 17 }
+            );
+        }
+    }
+
+    #[test]
+    fn quick_enrollment_enforces_source_identity_and_engine_bounds() {
+        let embedding = sample_embedding();
+        let source_hash = "ab".repeat(32);
+        let consent = ConsentAttestation {
+            attested: false,
+            method: ConsentMethod::Interactive,
+        };
+        for hash in [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "AB".repeat(32),
+            "g".repeat(64),
+            "é".repeat(32),
+            format!("sha256:{source_hash}"),
+        ] {
+            assert!(matches!(
+                VoicePack::from_quick_enrollment(&embedding, &hash, 24_000, consent, "ftts test"),
+                Err(FtVoiceError::Field { path, .. }) if path == "provenance.source_audio_sha256"
+            ));
+        }
+        for count in [
+            0,
+            MIN_QUICK_SOURCE_FRAMES - 1,
+            MAX_QUICK_SOURCE_FRAMES + 1,
+            u64::MAX,
+        ] {
+            assert!(matches!(
+                VoicePack::from_quick_enrollment(&embedding, &source_hash, count, consent, "ftts test"),
+                Err(FtVoiceError::Field { path, .. }) if path == "provenance.source_frames"
+            ));
+        }
+        for engine in [
+            String::new(),
+            "   ".to_owned(),
+            "ftts\nother source".to_owned(),
+            "ftts\0test".to_owned(),
+            "a".repeat(MAX_QUICK_ENGINE_BYTES + 1),
+            "é".repeat(MAX_QUICK_ENGINE_BYTES / 2 + 1),
+        ] {
+            assert!(matches!(
+                VoicePack::from_quick_enrollment(&embedding, &source_hash, 24_000, consent, &engine),
+                Err(FtVoiceError::Field { path, .. }) if path == "provenance.engine"
+            ));
+        }
+        for count in [MIN_QUICK_SOURCE_FRAMES, MAX_QUICK_SOURCE_FRAMES] {
+            let pack = VoicePack::from_quick_enrollment(
+                &embedding,
+                &source_hash,
+                count,
+                consent,
+                &"é".repeat(MAX_QUICK_ENGINE_BYTES / 2),
+            )
+            .unwrap();
+            let parsed = parse_voice_pack(&serialize_voice_pack(&pack).unwrap()).unwrap();
+            assert_eq!(parsed.provenance.source_frames, Some(count));
+            assert_eq!(parsed.consent, consent);
+        }
     }
 
     #[test]

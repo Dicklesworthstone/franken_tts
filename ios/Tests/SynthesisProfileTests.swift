@@ -59,6 +59,43 @@ final class SynthesisProfileTests: XCTestCase {
         XCTAssertFalse(loaded)
     }
 
+    func testQuickPackEnrollmentRefusesCancelledTaskBeforeConsentAudioOrEngineWork() async {
+        let engine = Engine()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                _ = try await engine.enrollQuick(pcm: [], consentAttested: false)
+                XCTFail("cancelled enrollment must not create a voice artifact")
+            } catch EngineError.cancelled {
+                // The queued operation owns neither an engine nor an artifact.
+            } catch {
+                XCTFail("expected cancellation before model access, received \(error)")
+            }
+        }
+        await task.value
+        let loaded = await engine.isLoaded
+        XCTAssertFalse(loaded)
+    }
+
+    func testQuickPackEnrollmentPreflightsConsentAndFiniteAudioBeforeAnEngine() async {
+        let engine = Engine()
+        for (samples, consent, message) in [
+            ([Float](repeating: 0.25, count: 1_920), false, "permission"),
+            ([], true, "finite"),
+            ([Float](repeating: .nan, count: 1_920), true, "finite"),
+            ([Float](repeating: .infinity, count: 1_920), true, "finite"),
+        ] {
+            do {
+                _ = try await engine.enrollQuick(pcm: samples, consentAttested: consent)
+                XCTFail("invalid input must not create a voice artifact")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(message), "\(error)")
+            }
+        }
+        let loaded = await engine.isLoaded
+        XCTAssertFalse(loaded)
+    }
+
     func testLegacyNativeProfileDefaultsNewDiagnosticsWithoutLosingCoreTimings() throws {
         let legacyJSON = Data(
             """
