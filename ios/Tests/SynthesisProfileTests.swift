@@ -41,6 +41,24 @@ final class SynthesisProfileTests: XCTestCase {
         XCTAssertEqual(next.requests, 1)
     }
 
+    func testQuickEnrollmentRefusesCancelledTaskBeforeAccessingAnEngine() async {
+        let engine = Engine()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                _ = try await engine.enroll(pcm: [])
+                XCTFail("cancelled enrollment must not start")
+            } catch EngineError.cancelled {
+                // Cancellation outranks the unloaded engine and empty recording.
+            } catch {
+                XCTFail("expected cancellation before model access, received \(error)")
+            }
+        }
+        await task.value
+        let loaded = await engine.isLoaded
+        XCTAssertFalse(loaded)
+    }
+
     func testLegacyNativeProfileDefaultsNewDiagnosticsWithoutLosingCoreTimings() throws {
         let legacyJSON = Data(
             """

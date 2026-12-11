@@ -520,9 +520,26 @@ impl LoadedModel {
         pcm: Vec<f32>,
         cleanup: ReferenceCleanup<'_>,
     ) -> Result<Vec<f32>, FttsError> {
+        self.speaker_from_reference_pcm_with_checkpoint(pcm, cleanup, &|| Ok(()))
+    }
+
+    /// Enroll against this loaded model while checking the caller's cancellation
+    /// or deadline between cleanup, feature extraction and speaker-encoder stages.
+    /// The verified artifact mapping is reused exactly as in the ordinary entrypoint.
+    /// An individual cleanup operation or kernel is not forcibly interrupted.
+    /// A checkpoint after encoding also rejects a late result or racing backend error.
+    pub fn speaker_from_reference_pcm_with_checkpoint(
+        &self,
+        pcm: Vec<f32>,
+        cleanup: ReferenceCleanup<'_>,
+        checkpoint: &dyn Fn() -> Result<(), EngineError>,
+    ) -> Result<Vec<f32>, FttsError> {
+        checkpoint().map_err(engine_error)?;
         let mut enrollment = ReferenceEnrollment::new(&self.bundle);
         enrollment.artifact = self.artifact.as_deref();
-        enrollment.encode(pcm, cleanup).map(|(vector, _)| vector)
+        let result = enrollment.encode_with_checkpoint(pcm, cleanup, checkpoint);
+        checkpoint().map_err(engine_error)?;
+        result.map(|(vector, _)| vector)
     }
 
     /// Enroll a transcript-backed native voice from a caller-selected mono 24 kHz reference.
@@ -6386,6 +6403,33 @@ mod tests {
         let (fresh, _) =
             enroll_outputs_from_reference_pcm(&bundle, b, ReferenceCleanup::default()).unwrap();
         assert_eq!(second, fresh);
+    }
+
+    #[test]
+    fn quick_enrollment_interrupts_preparation_before_opening_speaker_weights() {
+        let root = model_bundle_fixture("quick-enrollment-cancel", &["model.safetensors"]);
+        let bundle = ModelBundle::resolve(&root).unwrap();
+        for cancel_at in 1..=3 {
+            let mut enrollment = ReferenceEnrollment::new(&bundle);
+            let checkpoints = Cell::new(0);
+            let checkpoint = || {
+                let count = checkpoints.get() + 1;
+                checkpoints.set(count);
+                if count == cancel_at {
+                    Err(EngineError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            };
+            let pcm = (0..2_048)
+                .map(|index| (index as f32 * 0.03).sin() * 0.25)
+                .collect();
+            let result =
+                enrollment.encode_with_checkpoint(pcm, ReferenceCleanup::default(), &checkpoint);
+            assert!(matches!(result, Err(FttsError::Cancelled(_))));
+            assert_eq!(checkpoints.get(), cancel_at);
+            assert!(enrollment.speaker.is_none());
+        }
     }
 
     #[test]

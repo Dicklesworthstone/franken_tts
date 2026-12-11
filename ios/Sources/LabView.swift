@@ -1394,6 +1394,7 @@ final class LabModel {
     var isEnrolling = false
 
     private var referenceEnrollmentTask: Task<Void, Never>?
+    private var quickEnrollmentTask: Task<Void, Never>?
 
     func finishReferenceEnrollment(
         named name: String, samples: [Float], transcript: String, consentAttested: Bool
@@ -1449,35 +1450,52 @@ final class LabModel {
     }
 
     func finishEnrollment(named name: String, selectExcerpt: Bool) {
+        guard !isEnrolling, !isSynthesizing, !isComparingVoices, !isClearingModel,
+              !isProfilingBenchmark, store.phase == .ready else { return }
         let raw = recorder.stop()
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             lastError = "name the voice before saving it"
             return
         }
+        let target = enrollmentTarget
         isEnrolling = true
         enrollmentSaved = false
+        lastError = nil
         let lifecycleToken = nextEngineLifecycleToken()
-        Task {
+        quickEnrollmentTask = Task {
             defer {
+                quickEnrollmentTask = nil
                 isEnrolling = false
                 drainPendingEngineUnloadIfIdle()
             }
             do {
-                let pcm = try await Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                let preparation = Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
                     if selectExcerpt {
                         let excerpt = try Engine.selectReferenceSegment(in: raw)
+                        try Task.checkCancellation()
                         // The ranker accepts two seconds of active speech. Trimming
                         // can leave a ranked window below this app's enrollment minimum.
                         if excerpt.count < raw.count,
                            let conditioned = try? Self.conditioned(excerpt),
                            conditioned.count >= 3 * Int(AudioRecorder.targetRate)
                         {
+                            try Task.checkCancellation()
                             return conditioned
                         }
                     }
-                    return try Self.conditioned(raw)
-                }.value
+                    let conditioned = try Self.conditioned(raw)
+                    try Task.checkCancellation()
+                    return conditioned
+                }
+                let pcm = try await withTaskCancellationHandler {
+                    try await preparation.value
+                } onCancel: {
+                    preparation.cancel()
+                }
+                try Task.checkCancellation()
                 guard pcm.count >= 3 * Int(AudioRecorder.targetRate) else {
                     throw EngineError.native(
                         "recording too short; a few sentences of the script is all it takes")
@@ -1487,6 +1505,7 @@ final class LabModel {
                     lifecycleToken: lifecycleToken
                 )
                 isEngineWarm = true
+                try Task.checkCancellation()
                 // The denoiser is not optional: a profile built from un-denoised audio
                 // carries the recording's noise into every synthesis. Its absence
                 // means the model download is incomplete — refuse and say so.
@@ -1494,9 +1513,13 @@ final class LabModel {
                     throw EngineError.native(
                         "the noise-removal file is missing; it downloads automatically — check the connection, relaunch, and try again")
                 }
+                try Task.checkCancellation()
                 let vector = try await engine.enroll(pcm: pcm)
+                // Stop may arrive as the native encoder returns. Saving is a
+                // synchronous main-actor commit, fenced after the final await.
+                try Task.checkCancellation()
                 let selected: UUID
-                if let target = enrollmentTarget {
+                if let target {
                     try library.update(id: target, name: trimmedName, vector: vector)
                     selected = target
                 } else {
@@ -1505,10 +1528,18 @@ final class LabModel {
                 enrollmentTarget = nil
                 selectedVoice = "voice:\(selected.uuidString)"
                 enrollmentSaved = true
+            } catch EngineError.cancelled, is CancellationError {
+                // No voice is published; the sheet can start a new recording.
             } catch {
-                lastError = error.localizedDescription
+                if !Task.isCancelled { lastError = error.localizedDescription }
             }
         }
+    }
+
+    func stopQuickEnrollment() {
+        guard let quickEnrollmentTask else { return }
+        quickEnrollmentTask.cancel()
+        engine.cancelCurrentWork()
     }
 
     /// Trim edge silence, remove rumble, gently correct microphone coloration, and
@@ -4029,6 +4060,7 @@ struct EnrollmentSheet: View {
             model.enrollmentSaved = false
         }
         .onDisappear {
+            if !usesReference { model.stopQuickEnrollment() }
             if model.recorder.isRecording {
                 _ = model.recorder.stop()
                 model.enrollmentTarget = nil
@@ -4132,13 +4164,16 @@ struct EnrollmentSheet: View {
                     )
                 }
                 Spacer()
-                Button("Cancel") {
-                    _ = model.recorder.stop()
-                    model.enrollmentTarget = nil
-                    dismiss()
+                Button(model.isEnrolling ? "Stop processing" : "Cancel") {
+                    if model.isEnrolling {
+                        model.stopQuickEnrollment()
+                    } else {
+                        _ = model.recorder.stop()
+                        model.enrollmentTarget = nil
+                        dismiss()
+                    }
                 }
                 .buttonStyle(GhostButtonStyle())
-                .disabled(model.isEnrolling)
             }
             if let error = model.lastError, !model.recorder.isRecording, !model.isEnrolling {
                 Text(error).font(.system(size: Lab.typeSize(13))).foregroundStyle(Lab.danger)

@@ -2362,6 +2362,27 @@ pub unsafe extern "C" fn ftts_enroll(
     len: usize,
     out: *mut f32,
 ) -> i32 {
+    // SAFETY: forwards the existing buffer/engine contract with cancellation disabled.
+    unsafe { ftts_enroll_with_cancellation(engine, pcm, len, out, std::ptr::null()) }
+}
+
+/// QUICK enrollment with an optional, caller-owned cancellation handle.
+/// Returns [`FTTS_SYNTH_CANCELLED`] when cancelled, leaving `out` unchanged.
+/// Cancellation is checked before reading PCM, between encoder stages and before
+/// publishing the vector. A running kernel or cleanup operation finishes first.
+///
+/// # Safety
+/// As [`ftts_enroll`]. A non-null `handle` remains live until this call and every
+/// concurrent cancellation request have returned. Engine access stays serialized.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftts_enroll_with_cancellation(
+    engine: *mut FttsEngine,
+    pcm: *const f32,
+    len: usize,
+    out: *mut f32,
+    handle: *const FttsCancellation,
+) -> i32 {
     guarded(1, || {
         if engine.is_null() || pcm.is_null() || out.is_null() {
             set_error("null pointer to ftts_enroll");
@@ -2370,6 +2391,14 @@ pub unsafe extern "C" fn ftts_enroll(
         if let Err(error) = ftts_model_qwen::speaker::validate_reference_length(len) {
             set_error(error.to_string());
             return 1;
+        }
+        // SAFETY: the optional handle is borrowed for this complete synchronous call.
+        let cancellation = unsafe { handle.as_ref() }
+            .map(|handle| handle.token.clone())
+            .unwrap_or_default();
+        if cancellation.is_cancelled() {
+            set_error("voice enrollment cancelled");
+            return FTTS_SYNTH_CANCELLED;
         }
         // SAFETY: the caller supplies a readable buffer for this validated length;
         // its byte count fits isize. The engine and output remain untouched.
@@ -2388,26 +2417,65 @@ pub unsafe extern "C" fn ftts_enroll(
         // is preferred with spectral subtraction as its fallback.
         let mut denoise_report = None;
         let cleanup = engine.reference_cleanup(&mut denoise_report);
-        let vector = match engine
-            .loaded
-            .speaker_from_reference_pcm(pcm.to_vec(), cleanup)
-        {
-            Ok(vector) => vector,
-            Err(error) => {
-                set_error(error.to_string());
-                return 1;
-            }
-        };
-        if vector.len() != SPEAKER_WIDTH {
-            set_error("speaker encoder produced an unexpected vector width");
+        // SAFETY: the caller supplies writable output storage disjoint from the
+        // reference and engine. The helper publishes only a complete accepted vector.
+        unsafe {
+            publish_quick_enrollment(out, &cancellation, || {
+                engine.loaded.speaker_from_reference_pcm_with_checkpoint(
+                    pcm.to_vec(),
+                    cleanup,
+                    &|| cancellation.checkpoint(),
+                )
+            })
+        }
+    })
+}
+
+/// Keep encoding and output publication separate: late cancellation outranks
+/// success and backend failure, and no partial vector reaches the C caller.
+///
+/// # Safety
+/// `out` is writable for `SPEAKER_WIDTH` floats and disjoint from the encoder's inputs.
+#[allow(unsafe_code)] // one checked vector copy; shared by the ABI and publication regressions
+// SAFETY: the caller supplies a complete writable output buffer; the only raw
+// access copies a validated, separately owned vector after the final checkpoint.
+unsafe fn publish_quick_enrollment(
+    out: *mut f32,
+    cancellation: &CancellationToken,
+    encode: impl FnOnce() -> Result<Vec<f32>, ftts_cli::FttsError>,
+) -> i32 {
+    if cancellation.is_cancelled() {
+        set_error("voice enrollment cancelled");
+        return FTTS_SYNTH_CANCELLED;
+    }
+    let result = encode();
+    if cancellation.is_cancelled() {
+        set_error("voice enrollment cancelled");
+        return FTTS_SYNTH_CANCELLED;
+    }
+    let vector = match result {
+        Ok(vector) => vector,
+        Err(ftts_cli::FttsError::Cancelled(message)) => {
+            set_error(message);
+            return FTTS_SYNTH_CANCELLED;
+        }
+        Err(error) => {
+            set_error(error.to_string());
             return 1;
         }
-        // SAFETY: out is aligned and writable for SPEAKER_WIDTH floats, and vector
-        // is a separate owned allocation of exactly that length. Raw copying initializes
-        // caller storage without reading it; all validation and model errors precede it.
-        unsafe { std::ptr::copy_nonoverlapping(vector.as_ptr(), out, SPEAKER_WIDTH) };
-        0
-    })
+    };
+    if vector.len() != SPEAKER_WIDTH {
+        set_error("speaker encoder produced an unexpected vector width");
+        return 1;
+    }
+    if cancellation.is_cancelled() {
+        set_error("voice enrollment cancelled");
+        return FTTS_SYNTH_CANCELLED;
+    }
+    // SAFETY: out is aligned and writable for SPEAKER_WIDTH floats; vector is a
+    // separate complete allocation. This initializes caller storage without reading it.
+    unsafe { std::ptr::copy_nonoverlapping(vector.as_ptr(), out, SPEAKER_WIDTH) };
+    0
 }
 
 /// Privacy profiles accepted by [`ftts_voice_export_profile`].
@@ -3845,6 +3913,80 @@ mod tests {
                 assert_eq!(vector, [0.125; SPEAKER_WIDTH]);
             }
             assert!(last_error().contains("reference has"));
+        }
+    }
+
+    #[test]
+    fn quick_enrollment_pre_cancel_keeps_output_and_never_reads_model_or_pcm() {
+        let handle = FttsCancellation {
+            token: CancellationToken::new(),
+        };
+        handle.token.cancel();
+        let mut vector = [0.125; SPEAKER_WIDTH];
+        // SAFETY: the real cancelled handle and output remain live. The valid
+        // scalar length must reach cancellation before either dangling input is read.
+        let status = unsafe {
+            ftts_enroll_with_cancellation(
+                std::ptr::dangling_mut(),
+                std::ptr::dangling(),
+                1_920,
+                vector.as_mut_ptr(),
+                &handle,
+            )
+        };
+        assert_eq!(status, FTTS_SYNTH_CANCELLED);
+        assert_eq!(vector, [0.125; SPEAKER_WIDTH]);
+        assert!(last_error().contains("enrollment cancelled"));
+        // SAFETY: the output remains a live, complete buffer. Pre-cancellation
+        // must not invoke the closure or write any output.
+        assert_eq!(
+            unsafe {
+                publish_quick_enrollment(vector.as_mut_ptr(), &handle.token, || {
+                    panic!("cancelled work must not start")
+                })
+            },
+            FTTS_SYNTH_CANCELLED,
+        );
+        assert_eq!(vector, [0.125; SPEAKER_WIDTH]);
+    }
+
+    #[test]
+    fn quick_enrollment_rejects_success_and_errors_arriving_after_stop() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for outcome in [
+            Ok(vec![0.25; SPEAKER_WIDTH]),
+            Ok(vec![0.25; SPEAKER_WIDTH - 1]),
+            Err(ftts_cli::FttsError::Generic(
+                "encoder also failed".to_owned(),
+            )),
+        ] {
+            let cancellation = CancellationToken::new();
+            let worker_cancellation = cancellation.clone();
+            let (entered, started) = mpsc::sync_channel(1);
+            let (release, finish) = mpsc::sync_channel(1);
+            let (status, vector) = std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    let mut vector = [0.125; SPEAKER_WIDTH];
+                    // SAFETY: this worker owns writable output storage for the
+                    // entire production publication helper, including cancellation.
+                    let status = unsafe {
+                        publish_quick_enrollment(vector.as_mut_ptr(), &worker_cancellation, || {
+                            entered.send(()).unwrap();
+                            finish.recv_timeout(Duration::from_secs(2)).unwrap();
+                            outcome
+                        })
+                    };
+                    (status, vector)
+                });
+                started.recv_timeout(Duration::from_secs(2)).unwrap();
+                cancellation.cancel();
+                release.send(()).unwrap();
+                worker.join().unwrap()
+            });
+            assert_eq!(status, FTTS_SYNTH_CANCELLED);
+            assert_eq!(vector, [0.125; SPEAKER_WIDTH]);
         }
     }
 

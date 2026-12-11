@@ -1407,13 +1407,19 @@ actor Engine {
     }
 
     func enroll(pcm samples: [Float]) throws -> [Float] {
+        guard !Task.isCancelled else { throw EngineError.cancelled }
         guard let handle else { throw EngineError.native("engine not loaded") }
+        let token = try EnrollmentCancellation()
+        try cancellationController.begin(token)
+        defer { cancellationController.end(token) }
         var out = [Float](repeating: 0, count: Self.speakerWidth)
         let code = samples.withUnsafeBufferPointer { input in
             out.withUnsafeMutableBufferPointer { output in
-                ftts_enroll(handle, input.baseAddress, input.count, output.baseAddress)
+                ftts_enroll_with_cancellation(
+                    handle, input.baseAddress, input.count, output.baseAddress, token.handle)
             }
         }
+        if code == FTTS_SYNTH_CANCELLED || Task.isCancelled { throw EngineError.cancelled }
         guard code == 0 else { throw EngineError.lastFromNative() }
         return out
     }

@@ -23,6 +23,19 @@ packs. **Minimal** keeps each voiceprint, consent and provenance. **Original** s
 the exact saved file, including any recordings it contains. The picture card carries
 the voiceprint only. Every pack export works with the model unloaded.
 
+## Stop voice enrollment
+
+After recording a Quick voice, choose **Stop processing** to cancel preparation,
+model loading or speaker encoding. Cancellation preserves the saved voice being
+replaced and never publishes a partial voiceprint. The enrollment sheet stays open
+so you can start another recording.
+
+Cancellation is cooperative: a running cleanup operation or encoder kernel finishes
+before the next checkpoint. The engine remains owned until that call returns, and
+any pending memory-pressure unload waits for enrollment to finish. Leaving the Quick
+enrollment sheet also cancels its work. Transcript-reference enrollment retains its
+existing Stop control and cancellation handle.
+
 ## Listen while generating
 
 Enable **Listen while generating** before synthesis to hear decoded audio as soon as the

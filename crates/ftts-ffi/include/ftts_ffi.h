@@ -349,6 +349,15 @@ int32_t ftts_select_reference_segment(const float *pcm, size_t len,
  * Returns 0 on success. On failure out is unchanged. */
 int32_t ftts_enroll(FttsEngine *engine, const float *pcm, size_t len, float *out);
 
+/* Same QUICK enrollment and output contract, with optional cooperative cancellation.
+ * A non-NULL handle may be signalled from any thread and stays live through return.
+ * Cancellation is checked before reading PCM, between cleanup/feature/encoder stages,
+ * and before publishing out. A running cleanup operation or kernel finishes first.
+ * Returns FTTS_SYNTH_CANCELLED when cancelled, with out unchanged. Keep engine access
+ * serialized until this call returns, including after requesting cancellation. */
+int32_t ftts_enroll_with_cancellation(FttsEngine *engine, const float *pcm, size_t len,
+                                    float *out, const FttsCancellation *handle);
+
 /* Enroll an ICL voice from one caller-selected mono 24 kHz reference (up to
  * 30 seconds) and its verbatim transcript. transcript_len is the exact UTF-8 byte
  * length, 1..65536, excluding any terminator. Both inputs remain readable through

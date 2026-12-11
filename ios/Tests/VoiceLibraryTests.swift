@@ -321,6 +321,41 @@ final class VoiceLibraryTests: XCTestCase {
         XCTAssertNotNil(model.lastError)
     }
 
+    func testQuickEnrollmentStopBeforeTheTaskStartsDoesNotLoadOrSave() async throws {
+        let model = LabModel()
+        model.store.phase = .ready
+        let original = fixture(name: "Original voice")
+        model.library.installDebugVoices([original])
+        model.enrollmentTarget = original.id
+        model.finishEnrollment(named: "Replacement", selectExcerpt: true)
+        XCTAssertTrue(model.isEnrolling)
+        // This main-actor turn still owns execution, so no native work has begun.
+        model.stopQuickEnrollment()
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while model.isEnrolling && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.isEnrolling)
+        XCTAssertFalse(model.enrollmentSaved)
+        XCTAssertFalse(model.isEngineWarm)
+        XCTAssertNil(model.lastError)
+        XCTAssertEqual(model.library.voice(id: original.id), original)
+        XCTAssertEqual(model.enrollmentTarget, original.id)
+        let loaded = await model.engine.isLoaded
+        XCTAssertFalse(loaded)
+    }
+
+    func testQuickEnrollmentCannotReplaceAnotherEngineOperation() {
+        let model = LabModel()
+        model.store.phase = .ready
+        model.isComparingVoices = true
+        model.finishEnrollment(named: "Busy", selectExcerpt: false)
+        XCTAssertFalse(model.isEnrolling)
+        XCTAssertFalse(model.enrollmentSaved)
+        XCTAssertNil(model.lastError)
+    }
+
     /// Native private v1 pack with one 16-code frame and a finite 1,024-wide
     /// vector. Both payloads are zero-filled and pinned by their SHA-256 digests.
     private static func privateReferenceFixture() -> Data {
