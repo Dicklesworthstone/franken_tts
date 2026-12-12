@@ -423,6 +423,10 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly, signal) {
       // resume cannot do this (the hash state for the existing prefix is gone), so it falls back
       // to reading the finished file once, with yields.
       const live = offset === 0 ? new Sha256() : null;
+      // Preserve the actual download/write failure if closing an already errored
+      // writable also throws (notably WebKit's closed/errored stream exception).
+      // A successful transfer still treats a close/flush failure as fatal.
+      let transferError = null;
       try {
         while (offset < file.bytes) {
           signal?.throwIfAborted();
@@ -441,11 +445,20 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly, signal) {
           live?.update(chunk);
           offset += chunk.byteLength;
         }
+      } catch (error) {
+        transferError = error;
+        throw error;
       } finally {
-        if (sync) {
-          sync.close();
-        } else {
-          await writable.close();
+        try {
+          if (sync) {
+            sync.close();
+          } else {
+            await writable.close();
+          }
+        } catch (closeError) {
+          if (!transferError) throw closeError;
+          // The original transport/OPFS write error is the actionable cause.
+          // A secondary close failure must not overwrite it.
         }
       }
       // The live hash is only valid for a download that started at zero; a resume leaves it null
