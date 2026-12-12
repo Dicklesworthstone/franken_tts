@@ -789,6 +789,7 @@ dependencies = [
 name = "ftts-conformance"
 version = "0.1.12"
 dependencies = [
+ "libm",
  "ftts-artifacts",
  "ftts-cli",
  "ftts-core",
