@@ -1181,6 +1181,14 @@ pub fn canonical_exp_f32(x: f32) -> f32 {
     canonical_exp_wide(f64::from(x)) as f32
 }
 
+/// Portable f32 GELU for normal production mode. The input to erf is rounded
+/// to f32 before evaluation, matching the existing f32 pipeline. The pure-Rust
+/// libm implementation does not require nightly's float_erf feature.
+#[must_use]
+pub fn portable_gelu_f32(x: f32) -> f32 {
+    0.5 * x * (1.0 + libm::erff(x * core::f32::consts::FRAC_1_SQRT_2))
+}
+
 /// Canonical-mode GELU (frankentts-uuac): the erf-based form evaluated through
 /// the pure-Rust `libm` crate so every target executes the same implementation
 /// — std's f32::erf binds the system libm on macOS-native but a pure-Rust port
