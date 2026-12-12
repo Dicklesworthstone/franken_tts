@@ -2054,7 +2054,7 @@ pub fn gelu(x: f32) -> f32 {
         // per-target divergence source; frankentts-uuac).
         return ftts_kernels::f32ref::canonical_gelu_f32(x);
     }
-    0.5 * x * (1.0 + (x * core::f32::consts::FRAC_1_SQRT_2).erf())
+    ftts_kernels::f32ref::portable_gelu_f32(x)
 }
 
 fn causal_depthwise_conv1d(
