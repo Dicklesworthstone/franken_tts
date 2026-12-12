@@ -57,7 +57,6 @@
 //! currently issue.
 
 #![cfg(feature = "ultra-tests")]
-#![feature(float_erf)]
 
 use ftts_artifacts::safetensors::SafetensorsFile;
 use ftts_conformance::npy::NpyArray;
@@ -207,11 +206,11 @@ fn forward(input: &[f32], frames: usize, weights: &ConvNextWeights, variant: &Va
     for value in &mut expanded {
         *value = match variant.gelu {
             Gelu::F32Erf => {
-                0.5 * *value * (1.0 + (*value * core::f32::consts::FRAC_1_SQRT_2).erf())
+                0.5 * *value * (1.0 + libm::erff(*value * core::f32::consts::FRAC_1_SQRT_2))
             }
             Gelu::F64Erf => {
                 let wide = f64::from(*value);
-                (0.5 * wide * (1.0 + (wide * core::f64::consts::FRAC_1_SQRT_2).erf())) as f32
+                (0.5 * wide * (1.0 + libm::erf(wide * core::f64::consts::FRAC_1_SQRT_2))) as f32
             }
         };
     }
