@@ -2834,6 +2834,23 @@ mod tests {
         assert_eq!(c0.to_bits(), 1.0_f32.to_bits());
     }
 
+    /// Stable Rust codec GELU must stay finite across the model's activation
+    /// domain and retain the f32 erf argument rounding of the original path.
+    #[test]
+    fn portable_gelu_f32_matches_erf_reference() {
+        for x in [
+            -12.0_f32, -8.0, -5.0, -3.0, -1.0, -0.5, -0.0,
+            0.0, 0.125, 0.5, 1.0, 1.5, 3.0, 5.0, 8.0, 12.0,
+        ] {
+            let erf_arg = x * core::f32::consts::FRAC_1_SQRT_2;
+            let expected = 0.5 * x * (1.0 + libm::erff(erf_arg));
+            let actual = portable_gelu_f32(x);
+            assert_eq!(actual.to_bits(), expected.to_bits(), "GELU at {x}");
+            assert!(actual.is_finite(), "non-finite GELU at {x}");
+        }
+        assert_eq!(portable_gelu_f32(0.0).to_bits(), 0.0_f32.to_bits());
+    }
+
     /// The inv-freq walk is deterministic and lands within a tight relative
     /// bound of the platform powf across the real head_dim=128 grid.
     #[test]
