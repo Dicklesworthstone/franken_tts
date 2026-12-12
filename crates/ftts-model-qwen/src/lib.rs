@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![feature(float_erf)]
 
 //! Safe Qwen3-TTS model orchestration.
 
