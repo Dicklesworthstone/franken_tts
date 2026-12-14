@@ -2839,8 +2839,8 @@ mod tests {
     #[test]
     fn portable_gelu_f32_matches_erf_reference() {
         for x in [
-            -12.0_f32, -8.0, -5.0, -3.0, -1.0, -0.5, -0.0,
-            0.0, 0.125, 0.5, 1.0, 1.5, 3.0, 5.0, 8.0, 12.0,
+            -12.0_f32, -8.0, -5.0, -3.0, -1.0, -0.5, -0.0, 0.0, 0.125, 0.5, 1.0, 1.5, 3.0, 5.0,
+            8.0, 12.0,
         ] {
             let erf_arg = x * core::f32::consts::FRAC_1_SQRT_2;
             let expected = 0.5 * x * (1.0 + libm::erff(erf_arg));

@@ -516,30 +516,42 @@ enum TalkBackend {
 }
 
 impl TalkBackend {
-    fn load(bundle: &synth::ModelBundle, resident: bool) -> Result<Self, FttsError> {
+    fn load(
+        bundle: &synth::ModelBundle,
+        resident: bool,
+        checkpoint: &(dyn Fn() -> Result<(), ftts_core::EngineError> + Sync),
+    ) -> Result<Self, FttsError> {
+        checkpoint().map_err(synth::engine_error)?;
         if !resident {
-            return LoadedModel::load_with_human_progress(bundle)
+            return LoadedModel::load_with_human_progress_and_checkpoint(bundle, checkpoint)
                 .map(Box::new)
                 .map(Self::Inline);
         }
-        crate::resident::talk_client::validate_configuration(bundle)?;
-        let read = |name: &str| {
-            let path = bundle.root.join(name);
-            std::fs::read_to_string(&path).map_err(|error| {
-                FttsError::ArtifactFormat(format!("cannot read {}: {error}", path.display()))
+        let result = (|| {
+            crate::resident::talk_client::validate_configuration(bundle)?;
+            let read = |name: &str| {
+                checkpoint().map_err(synth::engine_error)?;
+                let path = bundle.root.join(name);
+                let result = std::fs::read_to_string(&path).map_err(|error| {
+                    FttsError::ArtifactFormat(format!("cannot read {}: {error}", path.display()))
+                });
+                checkpoint().map_err(synth::engine_error)?;
+                result
+            };
+            let vocab = read("vocab.json")?;
+            let merges = read("merges.txt")?;
+            let config = read("tokenizer_config.json")?;
+            QwenTokenizer::from_files_using_environment(TokenizerFiles {
+                vocab_json: &vocab,
+                merges_txt: &merges,
+                tokenizer_config_json: &config,
             })
-        };
-        let vocab = read("vocab.json")?;
-        let merges = read("merges.txt")?;
-        let config = read("tokenizer_config.json")?;
-        QwenTokenizer::from_files_using_environment(TokenizerFiles {
-            vocab_json: &vocab,
-            merges_txt: &merges,
-            tokenizer_config_json: &config,
-        })
-        .map(Box::new)
-        .map(Self::Resident)
-        .map_err(|error| FttsError::Input(format!("cannot load talk tokenizer: {error}")))
+            .map(Box::new)
+            .map(Self::Resident)
+            .map_err(|error| FttsError::Input(format!("cannot load talk tokenizer: {error}")))
+        })();
+        checkpoint().map_err(synth::engine_error)?;
+        result
     }
 
     fn tokenizer(&self) -> &QwenTokenizer {
@@ -1140,24 +1152,10 @@ pub(crate) fn run_talk_with_conditioning(
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let audio = open_audio_with_deadline(pcm_out, &transport)?;
-    // Eager model hydration has no transport deadline: no writer owns an outstanding
-    // output yet, and loading a large model is not evidence of an output stall.
-    let backend = TalkBackend::load(bundle, resident)?;
-    let engine = TtsEngine::from_process_environment()
-        .map_err(|error| FttsError::Generic(format!("cannot start the engine: {error}")))?;
-    let sid = session_id();
-
-    let (event_sender, event_rx) = sync_channel(EVENT_QUEUE_LINES);
-    let event_tx = EventSender {
-        sender: event_sender,
-        transport: transport.clone(),
-    };
     let (router_tx, router_rx) = sync_channel::<RouterIn>(ROUTER_QUEUE_MESSAGES);
-    let (pcm_tx, pcm_rx) = sync_channel::<PcmJob>(PCM_QUEUE_PACKETS);
-    let (job_tx, job_rx) = sync_channel::<SpeakJob>(1);
-    // SIGINT bridge: while this session lives, strikes arrive as RouterIn::Sigint
-    // (cancel current utterance, settle receipt, exit 6). Disarmed on drop so a late
-    // strike after teardown force-exits instead of messaging a dead router.
+    // Arm the real router inbox before hydration. Its strike counter also drives
+    // loader checkpoints, so a first SIGINT cannot be lost between cold loading
+    // and session startup. Second strikes keep the process-wide force-exit path.
     *crate::TALK_SIGNAL_INBOX
         .lock()
         .expect("talk signal inbox mutex") = Some(router_tx.clone());
@@ -1170,6 +1168,29 @@ pub(crate) fn run_talk_with_conditioning(
         }
     }
     let _disarm_talk_signals = DisarmTalkSignals;
+    let load_checkpoint = || {
+        if crate::TALK_STRIKES.load(Ordering::Acquire) > 0 {
+            Err(ftts_core::EngineError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    // Eager model hydration has no transport deadline: no writer owns an outstanding
+    // output yet, and loading a large model is not evidence of an output stall.
+    let backend = TalkBackend::load(bundle, resident, &load_checkpoint)?;
+    let engine = TtsEngine::from_process_environment()
+        .map_err(|error| FttsError::Generic(format!("cannot start the engine: {error}")));
+    load_checkpoint().map_err(synth::engine_error)?;
+    let engine = engine?;
+    let sid = session_id();
+
+    let (event_sender, event_rx) = sync_channel(EVENT_QUEUE_LINES);
+    let event_tx = EventSender {
+        sender: event_sender,
+        transport: transport.clone(),
+    };
+    let (pcm_tx, pcm_rx) = sync_channel::<PcmJob>(PCM_QUEUE_PACKETS);
+    let (job_tx, job_rx) = sync_channel::<SpeakJob>(1);
     let ledger = Arc::new(DeliveryLedger::default());
     let seq = Arc::new(AtomicU64::new(0));
     let next_seq = || seq.fetch_add(1, Ordering::Relaxed);
@@ -2587,6 +2608,32 @@ fn settle_utterance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_load_preserves_interruptions_before_source_access() {
+        let bundle = synth::ModelBundle {
+            root: PathBuf::from("/nonexistent/ftts-talk-cancelled-load"),
+            main: PathBuf::from("/nonexistent/ftts-talk-cancelled-load/model.safetensors"),
+            canonical_main: None,
+            codec: PathBuf::from("/nonexistent/ftts-talk-cancelled-load/codec.safetensors"),
+        };
+        for resident in [false, true] {
+            for (interruption, exit_code) in [
+                (ftts_core::EngineError::Cancelled, FttsExitCode::Cancelled),
+                (
+                    ftts_core::EngineError::BudgetExceeded(ftts_core::EngineStage::Synthesis),
+                    FttsExitCode::BudgetTimeout,
+                ),
+            ] {
+                let Err(error) =
+                    TalkBackend::load(&bundle, resident, &|| Err(interruption.clone()))
+                else {
+                    panic!("an interrupted talk startup must not publish a backend");
+                };
+                assert_eq!(error.exit_code(), exit_code, "resident={resident}");
+            }
+        }
+    }
 
     fn test_config() -> ftts_core::EngineConfig {
         let mut config = ftts_core::EngineConfig::default();

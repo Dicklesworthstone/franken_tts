@@ -724,7 +724,8 @@ pub(crate) fn run(
         }
     }
     let mut identity_scores = Vec::new();
-    let loaded = synth::LoadedModel::load(&bundle)?;
+    let loaded =
+        synth::LoadedModel::load_with_checkpoint(&bundle, &|| cancellation.engine_checkpoint())?;
     check_cancelled(&cancellation)?;
     let engine = TtsEngine::from_process_environment()
         .map_err(|error| FttsError::Generic(format!("cannot start audition engine: {error}")))?;

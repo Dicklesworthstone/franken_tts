@@ -21,8 +21,8 @@ use serde_json::Value;
 
 use super::{
     FttsError, ModelBundle, PreparedRequest, RequestRefusal, ResidentModel, SynthesizedAudio,
-    artifact_stamp, audio_header, handle_request, hydrate, prepare_request, read_request,
-    remove_state_if_ours, reply, synthesis_failure,
+    artifact_stamp, audio_header, handle_request, hydrate_with_checkpoint, prepare_request,
+    read_request, remove_state_if_ours, reply, synthesis_failure,
 };
 use crate::synth::{self, BatchSynthesisRequest};
 
@@ -575,6 +575,16 @@ fn send_response_with_deadline(
         });
 }
 
+fn cohort_hydration_checkpoint(
+    cancellations: &[CancellationToken],
+) -> Result<(), ftts_core::EngineError> {
+    if cancellations.iter().any(|token| !token.is_cancelled()) {
+        Ok(())
+    } else {
+        Err(ftts_core::EngineError::Cancelled)
+    }
+}
+
 fn render_cohort(
     clients: Vec<Client>,
     bundle: &ModelBundle,
@@ -590,7 +600,16 @@ fn render_cohort(
     if clients.is_empty() {
         return;
     }
-    if let Err(error) = hydrate(bundle, resident, artifact_stamp(bundle)) {
+    // Hydration belongs to the whole admitted cohort. One disconnected client
+    // must not cancel weights still needed by another; once all have left, stop
+    // hashing/hydration and avoid publishing an abandoned cold model.
+    let cancellations: Vec<_> = clients
+        .iter()
+        .map(|client| client.cancellation.clone())
+        .collect();
+    if let Err(error) = hydrate_with_checkpoint(bundle, resident, artifact_stamp(bundle), &|| {
+        cohort_hydration_checkpoint(&cancellations)
+    }) {
         let record = error.reply();
         for client in clients {
             send_response(client, Response::Record(record.clone()), None);
@@ -747,6 +766,25 @@ fn deliver_outcomes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cohort_hydration_keeps_healthy_clients_until_the_last_cancellation() {
+        let first = CancellationToken::new();
+        let second = CancellationToken::new();
+        let cancellations = [first.clone(), second.clone()];
+        assert_eq!(cohort_hydration_checkpoint(&cancellations), Ok(()));
+        first.cancel();
+        assert_eq!(cohort_hydration_checkpoint(&cancellations), Ok(()));
+        second.cancel();
+        assert_eq!(
+            cohort_hydration_checkpoint(&cancellations),
+            Err(ftts_core::EngineError::Cancelled)
+        );
+        assert_eq!(
+            cohort_hydration_checkpoint(&[]),
+            Err(ftts_core::EngineError::Cancelled)
+        );
+    }
     use crate::synth::VoiceConditioning;
     use ftts_core::admission::{AdmissionPolicy, StopReason};
     use ftts_core::{NormalizationMode, SynthesisLanguage, SynthesisRequest, UtteranceStart};

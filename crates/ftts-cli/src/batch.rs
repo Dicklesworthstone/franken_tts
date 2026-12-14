@@ -401,7 +401,8 @@ fn run_inner(
         .token
         .checkpoint()
         .map_err(synth::engine_error)?;
-    let model = synth::LoadedModel::load(&bundle)?;
+    let model =
+        synth::LoadedModel::load_with_checkpoint(&bundle, &|| cancellation.engine_checkpoint())?;
     cancellation
         .token
         .checkpoint()

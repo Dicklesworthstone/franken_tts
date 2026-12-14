@@ -2395,6 +2395,14 @@ impl CancelState {
     fn was_tripped(&self) -> bool {
         self.tripped.load(std::sync::atomic::Ordering::Relaxed) || self.token.is_cancelled()
     }
+
+    fn engine_checkpoint(&self) -> Result<(), ftts_core::EngineError> {
+        if self.was_tripped() {
+            Err(ftts_core::EngineError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// What one delivered signal means for the run.
@@ -3180,9 +3188,11 @@ fn run_say_events(
             ));
         }
         if output.human_progress && !args.robot && !raw_stream {
-            synth::LoadedModel::load_with_human_progress(&bundle)
+            synth::LoadedModel::load_with_human_progress_and_checkpoint(&bundle, &|| {
+                output.cancel.engine_checkpoint()
+            })
         } else {
-            synth::LoadedModel::load(&bundle)
+            synth::LoadedModel::load_with_checkpoint(&bundle, &|| output.cancel.engine_checkpoint())
         }
     };
     let loaded = if use_resident {

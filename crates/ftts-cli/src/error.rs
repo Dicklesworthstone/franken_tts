@@ -156,6 +156,12 @@ impl fmt::Display for FttsError {
 
 impl std::error::Error for FttsError {}
 
+impl From<ftts_artifacts::fttsq::FttsqError> for FttsError {
+    fn from(error: ftts_artifacts::fttsq::FttsqError) -> Self {
+        Self::ArtifactFormat(error.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::FttsExitCode;

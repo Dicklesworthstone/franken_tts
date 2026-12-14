@@ -72,7 +72,14 @@ pub(super) fn run(
         let loaded = catch_unwind(AssertUnwindSafe(|| {
             let stamp = artifact_stamp(bundle);
             let engine = TtsEngine::from_process_environment().map_err(synth::engine_error)?;
-            let model = LoadedModel::load(bundle)?;
+            let model = LoadedModel::load_with_checkpoint(bundle, &|| {
+                if shared.stopping.load(Ordering::Acquire)
+                    || shared.retiring.load(Ordering::Acquire)
+                {
+                    return Err(ftts_core::EngineError::Cancelled);
+                }
+                first.cancellation.checkpoint()
+            })?;
             Ok::<_, FttsError>(Resident {
                 model,
                 engine,

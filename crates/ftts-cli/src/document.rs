@@ -548,9 +548,13 @@ pub(super) fn run(
         let load_inline = || {
             checkpoint(output.cancel)?;
             let loaded = if output.human_progress && !args.robot && !raw {
-                synth::LoadedModel::load_with_human_progress(&bundle)?
+                synth::LoadedModel::load_with_human_progress_and_checkpoint(&bundle, &|| {
+                    output.cancel.engine_checkpoint()
+                })?
             } else {
-                synth::LoadedModel::load(&bundle)?
+                synth::LoadedModel::load_with_checkpoint(&bundle, &|| {
+                    output.cancel.engine_checkpoint()
+                })?
             };
             let engine = ftts_core::TtsEngine::from_process_environment()
                 .map_err(|error| FttsError::Generic(format!("cannot start the engine: {error}")))?;

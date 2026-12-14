@@ -1291,17 +1291,36 @@ fn hydrate(
     resident: &mut ResidentModel,
     stamp_now: (u64, u64),
 ) -> Result<(), HydrationFailure> {
-    if resident.is_none() {
-        let loaded = LoadedModel::load(bundle).map_err(|error| HydrationFailure {
+    hydrate_with_checkpoint(bundle, resident, stamp_now, &|| Ok(()))
+}
+
+fn hydrate_with_checkpoint(
+    bundle: &ModelBundle,
+    resident: &mut ResidentModel,
+    stamp_now: (u64, u64),
+    checkpoint: &(dyn Fn() -> Result<(), ftts_core::EngineError> + Sync),
+) -> Result<(), HydrationFailure> {
+    let check = || {
+        checkpoint().map_err(|error| HydrationFailure {
             kind: "synthesis",
-            error,
+            error: crate::synth::engine_error(error),
+        })
+    };
+    check()?;
+    if resident.is_none() {
+        let loaded = LoadedModel::load_with_checkpoint(bundle, checkpoint).map_err(|error| {
+            HydrationFailure {
+                kind: "synthesis",
+                error,
+            }
         })?;
         let engine =
             ftts_core::TtsEngine::from_process_environment().map_err(|error| HydrationFailure {
                 kind: "engine",
                 error: FttsError::Generic(format!("engine start failed: {error}")),
-            })?;
-        *resident = Some((loaded, engine, stamp_now));
+            });
+        check()?;
+        *resident = Some((loaded, engine?, stamp_now));
     }
     Ok(())
 }
@@ -1447,6 +1466,37 @@ fn prepare_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_cold_hydration_never_populates_the_resident_cache() {
+        let root = PathBuf::from("/nonexistent/ftts-resident-cancelled-load");
+        let bundle = ModelBundle {
+            main: root.join("model.safetensors"),
+            codec: root.join("codec.safetensors"),
+            canonical_main: None,
+            root,
+        };
+        for (interruption, exit_code) in [
+            (
+                ftts_core::EngineError::Cancelled,
+                crate::FttsExitCode::Cancelled,
+            ),
+            (
+                ftts_core::EngineError::BudgetExceeded(ftts_core::EngineStage::Synthesis),
+                crate::FttsExitCode::BudgetTimeout,
+            ),
+        ] {
+            let mut resident = None;
+            let Err(failure) = hydrate_with_checkpoint(&bundle, &mut resident, (0, 0), &|| {
+                Err(interruption.clone())
+            }) else {
+                panic!("an interrupted cold load must not publish a resident model");
+            };
+            assert!(resident.is_none());
+            assert_eq!(failure.kind, "synthesis");
+            assert_eq!(failure.error.exit_code(), exit_code);
+        }
+    }
     use std::io::BufRead;
 
     fn talk_request() -> (ModelBundle, Value) {

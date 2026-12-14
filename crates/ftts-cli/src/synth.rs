@@ -72,7 +72,10 @@ pub const SPEAKER_VECTOR_BYTES: usize = TALKER_HIDDEN * 4;
 const CANONICAL_MODEL_BASENAME: &str = "qwen3-tts-12hz-0.6b-base.fttsq";
 
 fn checkpoint_error(error: CheckpointError) -> FttsError {
-    FttsError::ArtifactFormat(error.to_string())
+    match error {
+        CheckpointError::Interrupted(error) => engine_error(error),
+        other => FttsError::ArtifactFormat(other.to_string()),
+    }
 }
 
 /// Turns a scoped worker panic into the same typed error channel as every other
@@ -371,7 +374,21 @@ impl LoadedModel {
     ///
     /// If any checkpoint or tokenizer file is unreadable or not the pinned model.
     pub fn load(bundle: &ModelBundle) -> Result<Self, FttsError> {
-        Self::load_inner(bundle)
+        Self::load_with_checkpoint(bundle, &|| Ok(()))
+    }
+
+    /// Load with caller-owned cancellation or deadline checks. Artifact hashing
+    /// checks at most every MiB; hydration checks around individual tensors.
+    /// The callback can run concurrently on loader workers and must be thread
+    /// safe. All workers quiesce before an interrupted load returns.
+    pub fn load_with_checkpoint(
+        bundle: &ModelBundle,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    ) -> Result<Self, FttsError> {
+        checkpoint().map_err(engine_error)?;
+        let result = Self::load_inner(bundle, checkpoint);
+        checkpoint().map_err(engine_error)?;
+        result
     }
 
     /// Hydrate while showing the slow digest pass on a human console.
@@ -380,11 +397,24 @@ impl LoadedModel {
     /// stderr corrupts the strict NDJSON error channel used by `say --robot`, raw
     /// streaming, pipes, and cancellation recovery.
     pub fn load_with_human_progress(bundle: &ModelBundle) -> Result<Self, FttsError> {
-        let _progress = DigestProgressGuard::begin();
-        Self::load_inner(bundle)
+        Self::load_with_human_progress_and_checkpoint(bundle, &|| Ok(()))
     }
 
-    fn load_inner(bundle: &ModelBundle) -> Result<Self, FttsError> {
+    /// Console progress with the same cooperative lifetime contract as
+    /// [`Self::load_with_checkpoint`]. Machine-facing callers use that method.
+    pub fn load_with_human_progress_and_checkpoint(
+        bundle: &ModelBundle,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    ) -> Result<Self, FttsError> {
+        let _progress = DigestProgressGuard::begin();
+        Self::load_with_checkpoint(bundle, checkpoint)
+    }
+
+    fn load_inner(
+        bundle: &ModelBundle,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    ) -> Result<Self, FttsError> {
+        let check = || checkpoint().map_err(engine_error);
         // Digest verification over the multi-GB artifact is the longest silent
         // stretch of a cold run; under heavy ambient load it can run for many
         // minutes (bead frankentts-9dwj). Surface per-section progress on
@@ -407,10 +437,13 @@ impl LoadedModel {
             }
         }));
         let read = |name: &str| -> Result<String, FttsError> {
+            check()?;
             let path = bundle.root.join(name);
-            fs::read_to_string(&path).map_err(|error| {
+            let result = fs::read_to_string(&path).map_err(|error| {
                 FttsError::ArtifactFormat(format!("cannot read {}: {error}", path.display()))
-            })
+            });
+            check()?;
+            result
         };
         let vocab = read("vocab.json")?;
         let merges = read("merges.txt")?;
@@ -420,12 +453,7 @@ impl LoadedModel {
         // pathname replacement cannot pair one talker with another artifact's codec.
         let shared_artifact = if bundle.canonical_main.as_deref() == Some(bundle.codec.as_path()) {
             Some(std::sync::Arc::new(
-                ftts_artifacts::fttsq::MappedFttsq::open(&bundle.codec).map_err(|error| {
-                    FttsError::ArtifactFormat(format!(
-                        "cannot open integrated model {}: {error}",
-                        bundle.codec.display()
-                    ))
-                })?,
+                ftts_artifacts::fttsq::MappedFttsq::open_with_checkpoint(&bundle.codec, &check)?,
             ))
         } else {
             None
@@ -434,45 +462,75 @@ impl LoadedModel {
         // The three heavyweight hydrations are independent, so the codec checkpoint and the
         // tokenizer build overlap the talker load instead of queueing behind it. Each result is
         // computed exactly as it was serially; only wall time changes.
-        let (talker, codec, tokenizer) = std::thread::scope(|scope| -> Result<_, FttsError> {
-            let codec = scope.spawn(|| {
+        let hydration = std::thread::scope(|scope| -> Result<_, FttsError> {
+            let codec = scope.spawn(|| -> Result<_, FttsError> {
+                check()?;
                 if let Some(artifact) = shared_artifact.as_deref() {
-                    CodecCheckpoint::load_fttsq_mapped(artifact, &bundle.codec)
+                    CodecCheckpoint::load_fttsq_mapped_with_checkpoint(
+                        artifact,
+                        &bundle.codec,
+                        checkpoint,
+                    )
+                    .map_err(checkpoint_error)
                 } else if bundle
                     .codec
                     .extension()
                     .and_then(|extension| extension.to_str())
                     == Some("fttsq")
                 {
-                    CodecCheckpoint::load_fttsq(&bundle.codec)
+                    let artifact = ftts_artifacts::fttsq::MappedFttsq::open_with_checkpoint(
+                        &bundle.codec,
+                        &check,
+                    )?;
+                    CodecCheckpoint::load_fttsq_mapped_with_checkpoint(
+                        &artifact,
+                        &bundle.codec,
+                        checkpoint,
+                    )
+                    .map_err(checkpoint_error)
                 } else {
-                    CodecCheckpoint::load(&bundle.codec)
+                    CodecCheckpoint::load_with_checkpoint(&bundle.codec, checkpoint)
+                        .map_err(checkpoint_error)
                 }
             });
-            let tokenizer = scope.spawn(|| {
-                QwenTokenizer::from_files_using_environment(TokenizerFiles {
+            let tokenizer = scope.spawn(|| -> Result<_, FttsError> {
+                check()?;
+                let result = QwenTokenizer::from_files_using_environment(TokenizerFiles {
                     vocab_json: &vocab,
                     merges_txt: &merges,
                     tokenizer_config_json: &config,
                 })
+                .map_err(|error| FttsError::ArtifactFormat(format!("tokenizer unusable: {error}")));
+                check()?;
+                result
             });
-            let talker = match bundle.canonical_main.as_deref() {
-                // The elision mirrors the generator's own hydration decision for this process:
-                // stacks that will run artifact-native int8 skip their dead f32 projections
-                // (~2.5 GB of widening nobody reads).
-                Some(path) => match &shared_artifact {
-                    Some(artifact) => TalkerCheckpoint::load_fttsq_mapped(
-                        std::sync::Arc::clone(artifact),
-                        path,
-                        ftts_model_qwen::generate::hot_elision_from_environment(),
-                    ),
-                    None => TalkerCheckpoint::load_fttsq_elided(
-                        path,
-                        ftts_model_qwen::generate::hot_elision_from_environment(),
-                    ),
-                },
-                None => TalkerCheckpoint::load(&bundle.main),
-            };
+            let talker = (|| -> Result<_, FttsError> {
+                check()?;
+                match bundle.canonical_main.as_deref() {
+                    // The elision mirrors the generator's own hydration decision for this process:
+                    // stacks that will run artifact-native int8 skip their dead f32 projections
+                    // (~2.5 GB of widening nobody reads).
+                    Some(path) => {
+                        let artifact = match &shared_artifact {
+                            Some(artifact) => std::sync::Arc::clone(artifact),
+                            None => std::sync::Arc::new(
+                                ftts_artifacts::fttsq::MappedFttsq::open_with_checkpoint(
+                                    path, &check,
+                                )?,
+                            ),
+                        };
+                        TalkerCheckpoint::load_fttsq_mapped_with_checkpoint(
+                            artifact,
+                            path,
+                            ftts_model_qwen::generate::hot_elision_from_environment(),
+                            checkpoint,
+                        )
+                        .map_err(checkpoint_error)
+                    }
+                    None => TalkerCheckpoint::load_with_checkpoint(&bundle.main, checkpoint)
+                        .map_err(checkpoint_error),
+                }
+            })();
             Ok((
                 talker,
                 codec
@@ -482,10 +540,11 @@ impl LoadedModel {
                     .join()
                     .map_err(|payload| worker_panic_error("tokenizer builder", payload))?,
             ))
-        })?;
-        let tokenizer = tokenizer
-            .map_err(|error| FttsError::ArtifactFormat(format!("tokenizer unusable: {error}")))?;
-        let talker = talker.map_err(checkpoint_error)?;
+        });
+        check()?;
+        let (talker, codec, tokenizer) = hydration?;
+        let tokenizer = tokenizer?;
+        let talker = talker?;
         // Shared, not re-opened: a second MappedFttsq::open would re-verify the whole artifact's
         // digests (~1.3 GB of hashing) for a mapping the checkpoint already carries.
         let artifact = talker.artifact().cloned();
@@ -493,7 +552,7 @@ impl LoadedModel {
             identity: NEXT_LOADED_MODEL_ID.fetch_add(1, Ordering::Relaxed),
             bundle: bundle.clone(),
             talker,
-            codec: codec.map_err(checkpoint_error)?,
+            codec: codec?,
             tokenizer,
             artifact,
             // Runtime-input initializer (needs the hydrated weights + artifact), so OnceLock
@@ -4694,6 +4753,63 @@ pub fn generation_error(message: &str) -> GenerationError {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn cold_load_honors_cancellation_and_deadlines_before_file_access() {
+        let bundle = ModelBundle {
+            root: PathBuf::from("/nonexistent/ftts-cancelled-load"),
+            main: PathBuf::from("/nonexistent/ftts-cancelled-load/model.safetensors"),
+            canonical_main: None,
+            codec: PathBuf::from("/nonexistent/ftts-cancelled-load/codec.safetensors"),
+        };
+        for (interruption, exit_code) in [
+            (EngineError::Cancelled, crate::FttsExitCode::Cancelled),
+            (
+                EngineError::BudgetExceeded(ftts_core::EngineStage::Synthesis),
+                crate::FttsExitCode::BudgetTimeout,
+            ),
+        ] {
+            let Err(error) =
+                LoadedModel::load_with_checkpoint(&bundle, &|| Err(interruption.clone()))
+            else {
+                panic!("a denied model load must not publish a model");
+            };
+            assert_eq!(error.exit_code(), exit_code);
+            let model_error = checkpoint_error(CheckpointError::Interrupted(interruption));
+            assert_eq!(model_error.exit_code(), exit_code);
+        }
+    }
+
+    #[test]
+    fn cold_load_rejects_a_late_result_without_hiding_ordinary_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bundle = ModelBundle {
+            root: PathBuf::from("/nonexistent/ftts-late-load"),
+            main: PathBuf::from("/nonexistent/ftts-late-load/model.safetensors"),
+            canonical_main: None,
+            codec: PathBuf::from("/nonexistent/ftts-late-load/codec.safetensors"),
+        };
+        let calls = AtomicUsize::new(0);
+        let Err(error) = LoadedModel::load_with_checkpoint(&bundle, &|| {
+            // Allow entry and the first sidecar read, then cancel before its
+            // failure can be returned as an artifact-format error.
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Ok(())
+            } else {
+                Err(EngineError::Cancelled)
+            }
+        }) else {
+            panic!("cancelled loading must not return a model");
+        };
+        assert_eq!(error.exit_code(), crate::FttsExitCode::Cancelled);
+
+        let Err(error) = LoadedModel::load_with_checkpoint(&bundle, &|| Ok(())) else {
+            panic!("missing tokenizer files must still fail");
+        };
+        assert_eq!(error.exit_code(), crate::FttsExitCode::ArtifactFormat);
+        assert!(error.to_string().contains("vocab.json"));
+    }
 
     #[test]
     fn voice_source_sniff_leaves_recordings_for_the_decoder() {
