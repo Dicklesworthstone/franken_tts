@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-artifacts"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "bytemuck",
  "ftts-core",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-cli"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "clap",
  "ctrlc",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-conformance"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "libm",
  "ftts-artifacts",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-core"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "asupersync",
  "serde",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-ffi"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "ftts-artifacts",
  "ftts-cli",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-kernels"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "libc",
  "libm",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-model-qwen"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "fancy-regex",
  "ftts-artifacts",
@@ -844,14 +844,14 @@ dependencies = [
 
 [[package]]
 name = "ftts-video"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "fmd-font",
 ]
 
 [[package]]
 name = "ftts-voice-wasm"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "ftts-artifacts",
  "wasm-bindgen",
@@ -859,11 +859,11 @@ dependencies = [
 
 [[package]]
 name = "ftts-voicecard"
-version = "0.1.12"
+version = "0.1.13"
 
 [[package]]
 name = "ftts-wasm"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "ftts-artifacts",
  "ftts-core",

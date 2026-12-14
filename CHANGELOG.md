@@ -1,5 +1,71 @@
 # Changelog
 
+## [0.1.13] - 2026-12-14
+
+This CLI and native binary release covers 308 commits after v0.1.12 before the
+release metadata commit. Browser site archive deployment and Apple application
+versioning/device qualification remain separate from this native binary release.
+
+### Added
+
+- Cooperative cancellation across cold model opening, checkpoint hydration,
+  mapped artifact verification, implicit and Quick voice enrollment, CLI
+  commands, resident clients, and native/Swift FFI callers.
+- Stable pure-Rust `f32` GELU implementation in `ftts-kernels`, removing the
+  nightly `#![feature(float_erf)]` dependency from production `ftts-model-qwen`
+  and ultra-codec GELU conformance bisect (`#14`).
+- In-process streaming PCM APIs in `ftts-core` (`TtsEngine::synthesize_pcm_to`,
+  `synthesize_prepared_pcm_batch_to`, and `LivePcmSession`) plus synchronous
+  synthesis without an owned executor.
+- Explicit target-language conditioning and bounded locale/pronunciation
+  normalization across CLI, resident, native FFI, and browser synthesis.
+- Multi-passage and multilingual document narration with per-passage speaker
+  casts, direct long-document `make-video` synthesis, and timestamped SubRip
+  (`.srt`) subtitle export.
+- Portable private and minimal `.ftvoice` enrollment packs, signal-ranked
+  reference excerpt discovery, diarized multi-speaker auditioning and
+  enrollment, local ASR probe scoring, and bounded machine-readable voice
+  inspection.
+- Resumable model downloads across invocations and mirrors with verified local
+  snapshot reuse and sparse Q8 text-embedding materialization.
+- Browser playground portable `.ftreading` narration projects with private ICL
+  casts, resumable multi-voice readings, and cancellable MP3/voice workflows.
+
+### Changed
+
+- Reused Q8 talker activations and utterance buffers across layers and frames,
+  batched Q8 residual head projections across independent streams, bounded
+  causal prefill and reference encoder convolution memory, and eliminated
+  redundant frame retention between generator and codec delivery.
+- Enforced per-request progress watchdogs, frame/memory/timing deadlines,
+  output-stall bounds, and client-disconnect cancellation across `ftts talk`,
+  resident workers, and finite/live batches.
+- Serialized voice-pack replacement writes with atomic staging and backup
+  preservation so failed or cancelled runs never clobber existing voices.
+
+### Fixed
+
+- Restored speaker conditioning and codec BOS in ICL prompt headers, admitted
+  actual ICL prompt geometry and F32 KV payloads, and verified reference
+  transcripts before selecting ICL.
+- Preserved original OPFS download errors when stream close also fails in the
+  browser loader, preserved exact `u64` synthesis seeds, and validated codec
+  packets before publishing PCM.
+- Protected rendered video and sibling WAV outputs against aliased/hardlinked
+  destination paths and preserved spoken ampersands/angle brackets through
+  subtitle export and enrollment.
+- Initialized caller-owned FFI output storage with raw writes and fixed
+  conversational barge-in settlement without reopening active voices.
+
+### Known open at release
+
+- File-mode SIGINT CPU timing bound ([#8](https://github.com/Dicklesworthstone/franken_tts/issues/8)),
+  non-default Linux scalar CPU-fp32 oracle ratchets ([#9](https://github.com/Dicklesworthstone/franken_tts/issues/9)),
+  and real-browser qualification items ([#7](https://github.com/Dicklesworthstone/franken_tts/issues/7),
+  [#10](https://github.com/Dicklesworthstone/franken_tts/issues/10),
+  [#12](https://github.com/Dicklesworthstone/franken_tts/issues/12)) remain
+  tracked separately.
+
 ## [0.1.12] - 2026-11-21
 
 This CLI, Rust crate, and optional site archive release covers 25 commits after
