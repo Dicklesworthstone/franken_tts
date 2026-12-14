@@ -80,10 +80,21 @@ int32_t ftts_preset_vector(const char *name, float *out);
 /* Opens the engine over a complete model directory. NULL on failure. */
 FttsEngine *ftts_engine_open(const char *model_dir);
 
-/* As above, with truthful coarse load-stage events. Cancellation is checked between
- * bundle resolution, model hydration, and runtime construction. */
+/* As above, with truthful coarse load-stage events. Callbacks run on the calling
+ * thread and may cancel between bundle resolution, hydration, and runtime creation. */
 FttsEngine *ftts_engine_open_with_progress(const char *model_dir,
                                            FttsProgressFn on_progress, void *ctx);
+
+/* As above, with an optional caller-owned cancellation handle. Another thread may
+ * request cancellation during artifact verification or model hydration; workers
+ * observe the token without invoking progress callbacks. A pre-cancelled handle
+ * refuses before reading a non-NULL model_dir. Keep the handle and callback context
+ * alive until this call returns. NULL on failure/observed cancellation, with no
+ * engine or partial model published. A successful handle is caller-owned even if
+ * cancellation races the final return. NULL handle retains callback-only cancellation. */
+FttsEngine *ftts_engine_open_with_cancellation(
+    const char *model_dir, FttsProgressFn on_progress, void *ctx,
+    const FttsCancellation *handle);
 
 /* Releases an engine. NULL is a no-op. */
 void ftts_engine_close(FttsEngine *engine);
@@ -253,12 +264,13 @@ int32_t ftts_synthesize_streaming(FttsEngine *engine, const char *text,
                                   uint64_t seed, size_t packet_frames,
                                   FttsPacketFn on_packet, void *ctx);
 
-/* Optional out-of-band cancellation for streaming. Allocate one handle per call.
- * A request is sticky and safe from any thread, including before synthesis starts.
- * It uses the engine's cooperative checkpoints independently of PCM packet cadence.
- * A packet callback already in flight can complete. Keep the handle and callback
- * context alive until synthesis returns, and free the handle only after all calls
- * referencing it have returned. NULL selects callback-only cancellation. */
+/* Optional out-of-band cancellation for model loading, synthesis, or enrollment.
+ * Allocate one handle per call. A request is sticky and safe from any thread,
+ * including before the operation starts. It uses cooperative checkpoints
+ * independently of progress events and PCM packet cadence. A callback already in
+ * flight can complete. Keep the handle and callback context alive until the
+ * operation returns; free only after all calls referencing it have returned.
+ * NULL selects callback-only cancellation on APIs that support a callback. */
 FttsCancellation *ftts_cancellation_new(void);
 void ftts_cancellation_request(const FttsCancellation *handle);
 void ftts_cancellation_free(FttsCancellation *handle);

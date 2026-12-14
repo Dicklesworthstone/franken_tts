@@ -739,15 +739,51 @@ pub unsafe extern "C" fn ftts_engine_open_with_progress(
     on_progress: Option<FttsProgressFn>,
     ctx: *mut c_void,
 ) -> *mut FttsEngine {
+    // SAFETY: this forwards the identical pointer and callback contracts with no
+    // caller-owned cancellation handle. Callback cancellation remains supported.
+    unsafe { ftts_engine_open_with_cancellation(model_dir, on_progress, ctx, std::ptr::null()) }
+}
+
+/// Opens the engine with cooperative cancellation during verification and hydration.
+///
+/// Progress callbacks run only on this calling thread. Worker checkpoints observe
+/// the shared cancellation token without invoking foreign callbacks. Observed
+/// cancellation publishes no handle and retains no partial model for later reuse.
+#[allow(unsafe_code)] // audited export, part of the C ABI surface
+#[unsafe(no_mangle)]
+/// # Safety
+/// `model_dir`, `on_progress`, and `ctx` follow [`ftts_engine_open_with_progress`].
+/// A non-null `handle` is live through return and may be signalled from another
+/// thread. A pre-cancelled handle refuses before reading a non-null `model_dir`.
+pub unsafe extern "C" fn ftts_engine_open_with_cancellation(
+    model_dir: *const c_char,
+    on_progress: Option<FttsProgressFn>,
+    ctx: *mut c_void,
+    handle: *const FttsCancellation,
+) -> *mut FttsEngine {
     guarded(std::ptr::null_mut(), || {
         if model_dir.is_null() {
             set_error("null model_dir");
             return std::ptr::null_mut();
         }
+        // SAFETY: the optional handle is live for the call; cloning shares only
+        // its atomic cancellation state with model-loading workers.
+        let cancellation = unsafe { handle.as_ref() }
+            .map(|handle| handle.token.clone())
+            .unwrap_or_default();
+        if cancellation.is_cancelled() {
+            set_error("engine open cancelled");
+            return std::ptr::null_mut();
+        }
         let progress = ProgressEmitter {
             callback: on_progress,
             ctx,
-            cancellation: None,
+            cancellation: Some(cancellation.clone()),
+        };
+        let emit = |kind, stage| {
+            !cancellation.is_cancelled()
+                && progress.emit(FttsProgressEvent::new(kind, stage))
+                && !cancellation.is_cancelled()
         };
         // SAFETY: non-null, and the header requires a NUL-terminated UTF-8 path.
         #[allow(unsafe_code)]
@@ -758,66 +794,79 @@ pub unsafe extern "C" fn ftts_engine_open_with_progress(
                 return std::ptr::null_mut();
             }
         };
-        if !progress.emit(FttsProgressEvent::new(
+        if !emit(
             FTTS_PROGRESS_KIND_STAGE_STARTED,
             FTTS_PROGRESS_STAGE_MODEL_BUNDLE,
-        )) {
+        ) {
             set_error("engine open cancelled");
             return std::ptr::null_mut();
         }
         let bundle = match ModelBundle::resolve(Path::new(dir)) {
             Ok(bundle) => bundle,
             Err(error) => {
-                set_error(error.to_string());
+                set_error(if cancellation.is_cancelled() {
+                    "engine open cancelled".to_owned()
+                } else {
+                    error.to_string()
+                });
                 return std::ptr::null_mut();
             }
         };
-        if !progress.emit(FttsProgressEvent::new(
+        if !emit(
             FTTS_PROGRESS_KIND_STAGE_FINISHED,
             FTTS_PROGRESS_STAGE_MODEL_BUNDLE,
-        )) {
+        ) {
             set_error("engine open cancelled");
             return std::ptr::null_mut();
         }
-        if !progress.emit(FttsProgressEvent::new(
+        if !emit(
             FTTS_PROGRESS_KIND_STAGE_STARTED,
             FTTS_PROGRESS_STAGE_MODEL_WEIGHTS,
-        )) {
+        ) {
             set_error("engine open cancelled");
             return std::ptr::null_mut();
         }
-        let loaded = match LoadedModel::load(&bundle) {
+        let loaded = match LoadedModel::load_with_checkpoint(&bundle, &|| cancellation.checkpoint())
+        {
             Ok(loaded) => loaded,
             Err(error) => {
-                set_error(error.to_string());
+                set_error(if cancellation.is_cancelled() {
+                    "engine open cancelled".to_owned()
+                } else {
+                    error.to_string()
+                });
                 return std::ptr::null_mut();
             }
         };
-        if !progress.emit(FttsProgressEvent::new(
+        if !emit(
             FTTS_PROGRESS_KIND_STAGE_FINISHED,
             FTTS_PROGRESS_STAGE_MODEL_WEIGHTS,
-        )) {
+        ) {
             set_error("engine open cancelled");
             return std::ptr::null_mut();
         }
-        if !progress.emit(FttsProgressEvent::new(
+        if !emit(
             FTTS_PROGRESS_KIND_STAGE_STARTED,
             FTTS_PROGRESS_STAGE_RUNTIME,
-        )) {
+        ) {
             set_error("engine open cancelled");
             return std::ptr::null_mut();
         }
         let engine = match TtsEngine::from_process_environment() {
             Ok(engine) => engine,
             Err(error) => {
-                set_error(format!("cannot start the engine: {error}"));
+                set_error(if cancellation.is_cancelled() {
+                    "engine open cancelled".to_owned()
+                } else {
+                    format!("cannot start the engine: {error}")
+                });
                 return std::ptr::null_mut();
             }
         };
-        if !progress.emit(FttsProgressEvent::new(
+        if !emit(
             FTTS_PROGRESS_KIND_STAGE_FINISHED,
             FTTS_PROGRESS_STAGE_RUNTIME,
-        )) {
+        ) {
             set_error("engine open cancelled");
             return std::ptr::null_mut();
         }
@@ -1824,7 +1873,7 @@ pub unsafe extern "C" fn ftts_synthesize_many_batched_with_progress(
     })
 }
 
-/// Opaque, thread-safe cancellation state for one streaming request.
+/// Opaque, thread-safe cancellation state for one engine load, synthesis, or enrollment.
 pub struct FttsCancellation {
     token: CancellationToken,
 }
@@ -1840,7 +1889,7 @@ pub extern "C" fn ftts_cancellation_new() -> *mut FttsCancellation {
     })
 }
 
-/// Requests cooperative cancellation, including before the first PCM packet.
+/// Requests cooperative cancellation, including model loading before any synthesis.
 ///
 /// # Safety
 /// A non-null handle must be live until this call returns. Concurrent requests are safe.
@@ -1853,7 +1902,7 @@ pub unsafe extern "C" fn ftts_cancellation_request(handle: *const FttsCancellati
     }
 }
 
-/// Releases a handle after all synthesis and cancellation calls using it have returned.
+/// Releases a handle after all engine and cancellation calls using it have returned.
 ///
 /// # Safety
 /// A non-null handle must have been returned by `ftts_cancellation_new` and be freed once.
@@ -3299,6 +3348,200 @@ pub unsafe extern "C" fn ftts_video_close(renderer: *mut FttsVideoRenderer) {
 #[allow(unsafe_code)] // tests exercise the C ABI exactly as a caller would
 mod tests {
     use super::*;
+
+    mod engine_loading {
+        use super::*;
+
+        struct BundleFixture(std::path::PathBuf);
+
+        impl BundleFixture {
+            fn new() -> Self {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let directory = std::env::temp_dir().join(format!(
+                    "ftts-ffi-open-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::create_dir_all(directory.join("speech_tokenizer")).unwrap();
+                for file in [
+                    "model.safetensors",
+                    "speech_tokenizer/model.safetensors",
+                    "vocab.json",
+                    "merges.txt",
+                    "tokenizer_config.json",
+                ] {
+                    // Bundle discovery needs these files, but cancellation must
+                    // refuse before attempting to interpret the invalid weights.
+                    std::fs::write(directory.join(file), b"not a model").unwrap();
+                }
+                Self(directory)
+            }
+
+            fn path(&self) -> CString {
+                CString::new(self.0.to_str().unwrap()).unwrap()
+            }
+        }
+
+        impl Drop for BundleFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct Receipt {
+            events: Vec<(u32, u32)>,
+            cancel_at: (u32, u32),
+            handle: *const FttsCancellation,
+            owner: std::thread::ThreadId,
+            wrong_thread: bool,
+        }
+
+        unsafe extern "C" fn progress(ctx: *mut c_void, event: *const FttsProgressEvent) -> i32 {
+            // SAFETY: each test retains its unique receipt and the ABI lends the
+            // event for this synchronous callback on the engine-open caller.
+            let (receipt, event) = unsafe { (&mut *ctx.cast::<Receipt>(), &*event) };
+            receipt.wrong_thread |= std::thread::current().id() != receipt.owner;
+            receipt.events.push((event.kind, event.stage));
+            if (event.kind, event.stage) != receipt.cancel_at {
+                return 0;
+            }
+            if receipt.handle.is_null() {
+                return 1;
+            }
+            // SAFETY: the test keeps this handle live until open and every
+            // cancellation request return. Only its atomic state crosses threads.
+            let handle = unsafe { &*receipt.handle };
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        // SAFETY: the enclosing scope keeps the handle live.
+                        unsafe { ftts_cancellation_request(handle) };
+                    })
+                    .join()
+                    .unwrap();
+            });
+            // The callback itself consents to continuing. Only the out-of-band
+            // token must prevent model hydration and engine publication.
+            0
+        }
+
+        #[test]
+        fn pre_cancelled_open_never_reads_the_path_or_emits_progress() {
+            let handle = ftts_cancellation_new();
+            assert!(!handle.is_null());
+            let mut events = Vec::<FttsProgressEvent>::new();
+            // SAFETY: the live token is cancelled first, so the documented fast
+            // path refuses without dereferencing the intentionally invalid path.
+            let opened = unsafe {
+                ftts_cancellation_request(handle);
+                let opened = ftts_engine_open_with_cancellation(
+                    std::ptr::dangling(),
+                    Some(record_and_cancel_progress),
+                    std::ptr::from_mut(&mut events).cast(),
+                    handle,
+                );
+                ftts_cancellation_free(handle);
+                opened
+            };
+            assert!(opened.is_null());
+            assert!(events.is_empty());
+            assert_eq!(last_error(), "engine open cancelled");
+        }
+
+        #[test]
+        fn legacy_progress_open_cancels_before_each_load_stage_without_publishing_an_engine() {
+            let fixture = BundleFixture::new();
+            let path = fixture.path();
+            let stages = [
+                (
+                    FTTS_PROGRESS_KIND_STAGE_STARTED,
+                    FTTS_PROGRESS_STAGE_MODEL_BUNDLE,
+                ),
+                (
+                    FTTS_PROGRESS_KIND_STAGE_FINISHED,
+                    FTTS_PROGRESS_STAGE_MODEL_BUNDLE,
+                ),
+                (
+                    FTTS_PROGRESS_KIND_STAGE_STARTED,
+                    FTTS_PROGRESS_STAGE_MODEL_WEIGHTS,
+                ),
+            ];
+            for (index, cancel_at) in stages.iter().copied().enumerate() {
+                let mut receipt = Receipt {
+                    events: Vec::new(),
+                    cancel_at,
+                    handle: std::ptr::null(),
+                    owner: std::thread::current().id(),
+                    wrong_thread: false,
+                };
+                // SAFETY: path and callback context remain live for the call.
+                let opened = unsafe {
+                    ftts_engine_open_with_progress(
+                        path.as_ptr(),
+                        Some(progress),
+                        std::ptr::from_mut(&mut receipt).cast(),
+                    )
+                };
+                assert!(opened.is_null());
+                assert_eq!(last_error(), "engine open cancelled");
+                assert_eq!(receipt.events, stages[..=index]);
+                assert!(!receipt.wrong_thread);
+            }
+        }
+
+        #[test]
+        fn another_thread_can_cancel_open_independently_of_callback_verdict() {
+            let fixture = BundleFixture::new();
+            let path = fixture.path();
+            let handle = ftts_cancellation_new();
+            assert!(!handle.is_null());
+            let mut receipt = Receipt {
+                events: Vec::new(),
+                cancel_at: (
+                    FTTS_PROGRESS_KIND_STAGE_STARTED,
+                    FTTS_PROGRESS_STAGE_MODEL_WEIGHTS,
+                ),
+                handle,
+                owner: std::thread::current().id(),
+                wrong_thread: false,
+            };
+            // SAFETY: the handle, path, and receipt outlive the synchronous open;
+            // the callback joins its signalling thread before returning.
+            let opened = unsafe {
+                let opened = ftts_engine_open_with_cancellation(
+                    path.as_ptr(),
+                    Some(progress),
+                    std::ptr::from_mut(&mut receipt).cast(),
+                    handle,
+                );
+                ftts_cancellation_free(handle);
+                opened
+            };
+            assert!(opened.is_null());
+            assert_eq!(last_error(), "engine open cancelled");
+            assert_eq!(receipt.events.len(), 3);
+            assert_eq!(receipt.events.last(), Some(&receipt.cancel_at));
+            assert!(!receipt.wrong_thread);
+
+            // A later operation owns a fresh token. It reaches the malformed
+            // fixture's ordinary load error instead of inheriting the old stop.
+            let next = ftts_cancellation_new();
+            assert!(!next.is_null());
+            // SAFETY: all inputs are live; no callback context is borrowed.
+            let opened = unsafe {
+                let opened = ftts_engine_open_with_cancellation(
+                    path.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    next,
+                );
+                ftts_cancellation_free(next);
+                opened
+            };
+            assert!(opened.is_null());
+            assert!(!last_error().contains("cancelled"));
+        }
+    }
 
     mod batched_comparison {
         use super::*;

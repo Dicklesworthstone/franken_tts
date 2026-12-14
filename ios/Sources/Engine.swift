@@ -392,16 +392,22 @@ private final class ProgressCallbackBox: EngineCancellationTarget, @unchecked Se
     private let stateLock = NSLock()
     private let publicationLock = NSLock()
     private var cancellationRequested = false
+    private let cancellation: NativeCancellation?
     let publish: @Sendable (EngineProgress) -> Void
 
-    init(publish: @escaping @Sendable (EngineProgress) -> Void) {
+    init(
+        publish: @escaping @Sendable (EngineProgress) -> Void,
+        cancellation: NativeCancellation? = nil
+    ) {
         self.publish = publish
+        self.cancellation = cancellation
     }
 
     func requestCancellation() {
         stateLock.lock()
         cancellationRequested = true
         stateLock.unlock()
+        cancellation?.requestCancellation()
     }
 
     func callbackVerdict() -> Int32 {
@@ -450,9 +456,10 @@ final class EngineCancellationController: @unchecked Sendable {
     }
 }
 
-/// Native reference enrollment has no progress callback, so it owns a dedicated
-/// cancellation handle for the entire synchronous encoder call.
-private final class EnrollmentCancellation: EngineCancellationTarget, @unchecked Sendable {
+/// Owns one operation's cancellation handle through its synchronous native call.
+/// Cancellation may arrive while the actor is blocked inside loading or enrollment;
+/// it shares only the thread-safe token and never borrows the actor's engine handle.
+private final class NativeCancellation: EngineCancellationTarget, @unchecked Sendable {
     let handle: OpaquePointer
 
     init() throws {
@@ -888,23 +895,38 @@ actor Engine {
         modelDirectory: URL,
         lifecycleToken: UInt64,
         onProgress: @escaping @Sendable (EngineProgress) -> Void = { _ in }
-    ) throws {
+    ) async throws {
         guard !Task.isCancelled else { throw EngineError.cancelled }
-        guard lifecycleFence.accept(lifecycleToken) else { throw EngineError.cancelled }
-        guard handle == nil else { return }
-        let callback = ProgressCallbackBox(publish: onProgress)
-        try cancellationController.begin(callback)
-        defer { cancellationController.end(callback) }
-        let context = Unmanaged.passUnretained(callback).toOpaque()
-        guard let opened = ftts_engine_open_with_progress(
-            modelDirectory.path,
-            nativeProgressCallback,
-            context
-        ) else {
-            if callback.callbackVerdict() != 0 { throw EngineError.cancelled }
-            throw EngineError.lastFromNative()
+        let cancellation = try NativeCancellation()
+        let callback = ProgressCallbackBox(publish: onProgress, cancellation: cancellation)
+        try await withTaskCancellationHandler {
+            // Recheck ownership inside the operation, after entering the async
+            // cancellation scope, so queued lifecycle changes retain their fence.
+            guard !Task.isCancelled else { throw EngineError.cancelled }
+            guard lifecycleFence.accept(lifecycleToken) else { throw EngineError.cancelled }
+            guard handle == nil else { return }
+            try cancellationController.begin(callback)
+            defer { cancellationController.end(callback) }
+            let context = Unmanaged.passUnretained(callback).toOpaque()
+            guard let opened = ftts_engine_open_with_cancellation(
+                modelDirectory.path,
+                nativeProgressCallback,
+                context,
+                cancellation.handle
+            ) else {
+                if callback.callbackVerdict() != 0 || Task.isCancelled { throw EngineError.cancelled }
+                throw EngineError.lastFromNative()
+            }
+            // Cancellation can race the native success boundary. The owning task
+            // closes any late result before the actor makes it available for reuse.
+            guard callback.callbackVerdict() == 0, !Task.isCancelled else {
+                ftts_engine_close(opened)
+                throw EngineError.cancelled
+            }
+            handle = opened
+        } onCancel: {
+            callback.requestCancellation()
         }
-        handle = opened
     }
 
     /// Drops the model, freeing its ~2.3 GB of heap. Safe to call at any idle moment.
@@ -1381,7 +1403,7 @@ actor Engine {
             throw EngineError.native("reference enrollment needs up to 30 seconds of audio and its transcript")
         }
         guard let handle else { throw EngineError.native("engine not loaded") }
-        let token = try EnrollmentCancellation()
+        let token = try NativeCancellation()
         try cancellationController.begin(token)
         defer { cancellationController.end(token) }
         var native: OpaquePointer?
@@ -1415,7 +1437,7 @@ actor Engine {
             throw EngineError.native("Quick enrollment needs finite mono 24 kHz audio of up to 60 seconds")
         }
         guard let handle else { throw EngineError.native("engine not loaded") }
-        let token = try EnrollmentCancellation()
+        let token = try NativeCancellation()
         try cancellationController.begin(token)
         defer { cancellationController.end(token) }
         var native: OpaquePointer?
@@ -1444,7 +1466,7 @@ actor Engine {
     func enroll(pcm samples: [Float]) throws -> [Float] {
         guard !Task.isCancelled else { throw EngineError.cancelled }
         guard let handle else { throw EngineError.native("engine not loaded") }
-        let token = try EnrollmentCancellation()
+        let token = try NativeCancellation()
         try cancellationController.begin(token)
         defer { cancellationController.end(token) }
         var out = [Float](repeating: 0, count: Self.speakerWidth)

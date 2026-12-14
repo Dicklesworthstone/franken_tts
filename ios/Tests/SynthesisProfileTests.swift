@@ -8,6 +8,127 @@ final class SynthesisProfileTests: XCTestCase {
         func requestCancellation() { requests += 1 }
     }
 
+    private final class LoadProgressProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded: [EngineProgress] = []
+
+        func append(_ event: EngineProgress) {
+            lock.lock()
+            recorded.append(event)
+            lock.unlock()
+        }
+
+        var events: [EngineProgress] {
+            lock.lock()
+            defer { lock.unlock() }
+            return recorded
+        }
+    }
+
+    private func loadFixture() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftts-open-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory.appendingPathComponent("speech_tokenizer", isDirectory: true),
+            withIntermediateDirectories: true)
+        for file in [
+            "model.safetensors", "speech_tokenizer/model.safetensors",
+            "vocab.json", "merges.txt", "tokenizer_config.json",
+        ] {
+            // Resolvable bundle, deliberately invalid weights: these tests require
+            // no downloaded model and must stop before hydration starts.
+            try Data("not a model".utf8).write(to: directory.appendingPathComponent(file))
+        }
+        return directory
+    }
+
+    func testModelLoadRefusesCancelledTaskBeforeBundleAccess() async {
+        let engine = Engine()
+        let progress = LoadProgressProbe()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                try await engine.load(
+                    modelDirectory: URL(fileURLWithPath: "/no-model-required"),
+                    lifecycleToken: 1,
+                    onProgress: { progress.append($0) })
+                XCTFail("cancelled loading must not publish an engine")
+            } catch EngineError.cancelled {
+                // A queued load is refused before native code reads the bundle.
+            } catch {
+                XCTFail("expected cancellation before bundle access, received \(error)")
+            }
+        }
+        await task.value
+        XCTAssertTrue(progress.events.isEmpty)
+        let loaded = await engine.isLoaded
+        XCTAssertFalse(loaded)
+    }
+
+    func testTaskCancellationDuringNativeLoadStopsBeforeTheNextStage() async throws {
+        let directory = try loadFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = Engine()
+        let progress = LoadProgressProbe()
+        let task = Task {
+            do {
+                try await engine.load(modelDirectory: directory, lifecycleToken: 1) { event in
+                    progress.append(event)
+                    if event.kind == .stageStarted, event.stage == .modelBundle {
+                        // Exercise Task.cancel alone, without the UI's explicit
+                        // cancelCurrentWork signal. Native open is still on-stack.
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                }
+                XCTFail("cancelled loading must not publish an engine")
+            } catch EngineError.cancelled {
+                // The task handler reaches the operation-owned native token.
+            } catch {
+                XCTFail("expected cancellation during bundle discovery, received \(error)")
+            }
+        }
+        await task.value
+        XCTAssertEqual(progress.events.map(\.stage), [.modelBundle])
+        XCTAssertEqual(progress.events.map(\.kind), [.stageStarted])
+        let loaded = await engine.isLoaded
+        XCTAssertFalse(loaded)
+    }
+
+    func testStopDuringNativeLoadLeavesNoEngineAndDoesNotCancelTheNextLoad() async throws {
+        let directory = try loadFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = Engine()
+        let progress = LoadProgressProbe()
+        do {
+            try await engine.load(modelDirectory: directory, lifecycleToken: 1) { event in
+                progress.append(event)
+                if event.kind == .stageStarted, event.stage == .modelWeights {
+                    engine.cancelCurrentWork()
+                }
+            }
+            XCTFail("stopped loading must not publish an engine")
+        } catch EngineError.cancelled {
+            // Cancellation occurs after discovery but before invalid weights are read.
+        } catch {
+            XCTFail("expected cancellation before hydration, received \(error)")
+        }
+        XCTAssertEqual(progress.events.map(\.stage), [.modelBundle, .modelBundle, .modelWeights])
+        let loaded = await engine.isLoaded
+        XCTAssertFalse(loaded)
+        do {
+            try await engine.load(modelDirectory: directory, lifecycleToken: 2)
+            XCTFail("invalid fixture weights must fail ordinary loading")
+        } catch EngineError.cancelled {
+            XCTFail("a new load must own a fresh cancellation token")
+        } catch EngineError.native {
+            // The fresh operation reaches the malformed fixture's normal load error.
+        } catch {
+            XCTFail("expected the native fixture error, received \(error)")
+        }
+        let loadedAfterRetry = await engine.isLoaded
+        XCTAssertFalse(loadedAfterRetry)
+    }
+
     func testStopBeforeNativeCallbackRegistrationRefusesQueuedWork() async {
         let controller = EngineCancellationController()
         let queued = Task {
