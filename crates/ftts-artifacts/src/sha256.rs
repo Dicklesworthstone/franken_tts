@@ -295,19 +295,43 @@ pub fn hex_digest_file_with_checkpoint<E>(
     Ok(to_hex(&hasher.finalize().into()))
 }
 
-/// Digests a byte slice, returning lowercase hex.
+/// Digests a byte slice, returning the 32 raw bytes.
 #[must_use]
 pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    digest_with_checkpoint(bytes, &|| Ok::<_, std::convert::Infallible>(()))
+        .unwrap_or_else(|never| match never {})
+}
+
+/// Digest a borrowed byte slice while checking the caller's cancellation or deadline.
+///
+/// Checks before reading the input, after each block of at most 1 MiB, and after
+/// finalization. No payload copy or allocation is needed. This uses the same SHA-256
+/// backend as [`digest`], including native acceleration and the portable fallback.
+///
+/// # Errors
+///
+/// Returns the caller's checkpoint error unchanged. A partial digest is never returned.
+pub fn digest_with_checkpoint<E>(
+    bytes: &[u8],
+    checkpoint: &dyn Fn() -> Result<(), E>,
+) -> Result<[u8; 32], E> {
     // Hardware SHA-256 where the CPU has it, which is every Apple Silicon Mac, every recent x86,
     // and the phones. Verifying a 1.3 GB artifact with this crate's portable implementation
     // measured 3.6 s — pure latency before a single sample, paid on every load.
     //
-    // Only the one-shot path delegates. The streaming writer keeps `Sha256` below, because it
-    // hashes payload as it is produced and never holds the whole section. Both compute SHA-256,
-    // so they agree by definition; `one_shot_matches_the_streaming_implementation` pins that
-    // rather than trusting it.
+    // The streaming writer keeps `Sha256`, independently checked against this backend.
+    // Chunking verification bounds cooperative cancellation without changing hash semantics
+    // or replacing the hardware-backed path with the slower portable writer.
     use sha2::Digest as _;
-    sha2::Sha256::digest(bytes).into()
+    checkpoint()?;
+    let mut hasher = sha2::Sha256::new();
+    for block in bytes.chunks(1 << 20) {
+        hasher.update(block);
+        checkpoint()?;
+    }
+    let result = hasher.finalize().into();
+    checkpoint()?;
+    Ok(result)
 }
 
 /// Lowercase-hex SHA-256 of a complete byte slice.
@@ -333,6 +357,7 @@ pub fn to_hex(digest: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     /// FIPS 180-4 / NIST CAVP known-answer vectors.
     ///
@@ -389,6 +414,87 @@ mod tests {
                 "digest changed with chunk size {chunk_size}"
             );
         }
+    }
+
+    #[test]
+    fn checkpointed_digest_matches_independent_vectors_across_chunk_boundaries() {
+        // Generated independently with Python hashlib/OpenSSL for the byte pattern
+        // below. These fixed answers do not derive their expectation from either
+        // Rust implementation under test.
+        let cases: [(usize, &str); 4] = [
+            (
+                (1 << 20) - 1,
+                "4ddf525d0f1482ae9ed8ff016e61988dfab2707743585ac310be210689ddb8d6",
+            ),
+            (
+                1 << 20,
+                "06b7bbfb7824aa03382051691630eb26de85102d1b08a81e907ec0744cd8a286",
+            ),
+            (
+                (1 << 20) + 1,
+                "0d09f3eabb5c78e5d435c41e3b3755f1c4d038657f739d0be0083c24e71235df",
+            ),
+            (
+                (2 << 20) + 37,
+                "3bd7686d7910af5da161c6020ac9836d4ca81b8b844ab1a71fbe44e34b9dfb7f",
+            ),
+        ];
+        for (size, expected) in cases {
+            let bytes: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
+            let checkpoints = Cell::new(0_usize);
+            let actual = digest_with_checkpoint(&bytes, &|| {
+                checkpoints.set(checkpoints.get() + 1);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+            assert_eq!(to_hex(&actual), expected, "payload length {size}");
+            assert!(
+                checkpoints.get() >= size.div_ceil(1 << 20) + 2,
+                "check before input, at most every MiB, and after finalization"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpointed_digest_preserves_stop_errors_before_during_and_after_hashing() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Stop {
+            Cancelled(u64),
+            Deadline(u64),
+        }
+
+        let bytes = vec![0x5a; (2 << 20) + 37];
+        for (stop_at, expected) in [
+            (1, Stop::Cancelled(17)),
+            (2, Stop::Cancelled(19)),
+            (5, Stop::Deadline(23)),
+        ] {
+            let checkpoints = Cell::new(0);
+            let result = digest_with_checkpoint(&bytes, &|| {
+                checkpoints.set(checkpoints.get() + 1);
+                if checkpoints.get() == stop_at {
+                    Err(expected)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, Err(expected));
+            assert_eq!(checkpoints.get(), stop_at, "must stop at the first refusal");
+        }
+
+        let checkpoints = Cell::new(0);
+        assert_eq!(
+            digest_with_checkpoint(&[], &|| {
+                checkpoints.set(checkpoints.get() + 1);
+                if checkpoints.get() == 2 {
+                    Err(Stop::Deadline(29))
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(Stop::Deadline(29)),
+            "even empty input must check after finalization"
+        );
     }
 
     /// The file path must agree with the in-memory path — it is the same algorithm behind a

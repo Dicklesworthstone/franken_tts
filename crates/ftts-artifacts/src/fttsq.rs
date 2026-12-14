@@ -749,17 +749,43 @@ impl MappedFttsq {
     ///
     /// Returns a named [`FttsqError`] for mapping, structural, or digest-validation failures.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, FttsqError> {
+        Self::open_with_checkpoint(path, &|| Ok(()))
+    }
+
+    /// Map and fully verify an artifact with cooperative cancellation or a deadline.
+    ///
+    /// Checks before opening, around directory parsing and page advice, between digest
+    /// blocks of at most 1 MiB, and before returning the verified mapping. Individual
+    /// filesystem operations and directory parsing are checked when they return.
+    /// On failure this call releases its mapping; no partially verified artifact escapes.
+    ///
+    /// # Errors
+    ///
+    /// Preserves the checkpoint's error type. Mapping and validation failures convert
+    /// from [`FttsqError`]; a checkpoint failure after an operation takes precedence
+    /// over that operation's result.
+    pub fn open_with_checkpoint<E: From<FttsqError>>(
+        path: impl AsRef<std::path::Path>,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        checkpoint()?;
         let path = path.as_ref();
         let mapping = MappedFile::open(path).map_err(|error| FttsqError::Io {
             operation: "memory-map artifact".to_owned(),
             path: path.display().to_string(),
             detail: error.to_string(),
-        })?;
+        });
+        checkpoint()?;
+        let mapping = mapping?;
         // Structural validation bounds each requested range before an OS call. The subsequent
         // digest pass is still mandatory before this mapping can be returned to a caller.
-        let reader = FttsqReader::parse_directory(mapping.as_slice())?;
+        let reader = FttsqReader::parse_directory(mapping.as_slice());
+        checkpoint()?;
+        let reader = reader?;
         let page_advice = apply_page_in_plan(&mapping, &reader);
-        reader.verify_digests(mapping.as_slice())?;
+        checkpoint()?;
+        reader.verify_digests_with_checkpoint(mapping.as_slice(), checkpoint)?;
+        checkpoint()?;
         Ok(Self {
             mapping,
             reader,
@@ -779,10 +805,28 @@ impl MappedFttsq {
     /// Returns the same named [`FttsqError`] classes as [`MappedFttsq::open`].
     #[cfg(not(unix))] // the owned-bytes MappedFile backing (and its from_bytes) exists off-unix
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, FttsqError> {
+        Self::from_bytes_with_checkpoint(bytes, &|| Ok(()))
+    }
+
+    /// [`Self::from_bytes`] with the same cooperative checkpoints as [`Self::open_with_checkpoint`].
+    ///
+    /// # Errors
+    ///
+    /// Preserves checkpoint errors and converts structural or digest failures from [`FttsqError`].
+    #[cfg(not(unix))]
+    pub fn from_bytes_with_checkpoint<E: From<FttsqError>>(
+        bytes: Vec<u8>,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        checkpoint()?;
         let mapping = MappedFile::from_bytes(bytes);
-        let reader = FttsqReader::parse_directory(mapping.as_slice())?;
+        let reader = FttsqReader::parse_directory(mapping.as_slice());
+        checkpoint()?;
+        let reader = reader?;
         let page_advice = apply_page_in_plan(&mapping, &reader);
-        reader.verify_digests(mapping.as_slice())?;
+        checkpoint()?;
+        reader.verify_digests_with_checkpoint(mapping.as_slice(), checkpoint)?;
+        checkpoint()?;
         Ok(Self {
             mapping,
             reader,
@@ -826,15 +870,36 @@ impl MappedFttsq {
     /// partial section cannot be verified, so it is rejected rather than silently trusted.
     #[cfg(not(unix))] // same owned-bytes backing as `from_bytes`; a mapping never needs this
     pub fn from_prefix_bytes(bytes: Vec<u8>, file_len: u64) -> Result<Self, FttsqError> {
+        Self::from_prefix_bytes_with_checkpoint(bytes, file_len, &|| Ok(()))
+    }
+
+    /// [`Self::from_prefix_bytes`] with cooperative checkpoints during verification.
+    /// Only complete present sections are verified, exactly as in the ordinary prefix loader.
+    ///
+    /// # Errors
+    ///
+    /// Preserves checkpoint errors and converts structural or digest failures from [`FttsqError`].
+    #[cfg(not(unix))]
+    pub fn from_prefix_bytes_with_checkpoint<E: From<FttsqError>>(
+        bytes: Vec<u8>,
+        file_len: u64,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        checkpoint()?;
         let mapping = MappedFile::from_bytes(bytes);
         // Against the artifact's REAL length, not the bytes in hand: the elided section runs past
         // the prefix by construction, so bounding by what is present rejects every prefix outright.
-        let reader = FttsqReader::parse_directory_of_prefix(mapping.as_slice(), file_len)?;
+        let reader = FttsqReader::parse_directory_of_prefix(mapping.as_slice(), file_len);
+        checkpoint()?;
+        let reader = reader?;
         let available = mapping.as_slice().len() as u64;
 
         let absent_sections = reader.absent_sections_in_prefix(available)?;
+        checkpoint()?;
         let page_advice = apply_page_in_plan(&mapping, &reader);
-        reader.verify_digests_of_present(mapping.as_slice())?;
+        checkpoint()?;
+        reader.verify_digests_of_present_with_checkpoint(mapping.as_slice(), checkpoint)?;
+        checkpoint()?;
         Ok(Self {
             mapping,
             reader,
@@ -881,7 +946,22 @@ impl MappedFttsq {
     /// Native execution caches call this only for whole-file mappings.
     #[must_use]
     pub fn mapped_sha256(&self) -> String {
-        hex_digest(self.mapping.as_slice())
+        self.mapped_sha256_with_checkpoint(&|| Ok::<_, std::convert::Infallible>(()))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// Hash the retained mapping with checkpoints between blocks of at most 1 MiB.
+    /// Never reopens the pathname, including when the file has since been replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's checkpoint error unchanged; no partial identity is returned.
+    pub fn mapped_sha256_with_checkpoint<E>(
+        &self,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<String, E> {
+        crate::sha256::digest_with_checkpoint(self.mapping.as_slice(), checkpoint)
+            .map(|digest| to_hex(&digest))
     }
 
     /// The artifact's mapped (or fallback-owned) byte length.
@@ -1118,18 +1198,36 @@ impl FttsqReader {
     ///
     /// Returns [`FttsqError::DigestMismatch`] naming the first corrupt section.
     pub fn verify_digests(&self, bytes: &[u8]) -> Result<(), FttsqError> {
+        self.verify_digests_with_checkpoint(bytes, &|| Ok(()))
+    }
+
+    /// Verify all sections with checkpoints before work, between digest blocks of at
+    /// most 1 MiB, after each progress callback, and before reporting success.
+    ///
+    /// # Errors
+    ///
+    /// Preserves checkpoint errors. A corrupt section still returns its named
+    /// [`FttsqError::DigestMismatch`], converted into the caller's error type.
+    pub fn verify_digests_with_checkpoint<E: From<FttsqError>>(
+        &self,
+        bytes: &[u8],
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
+        checkpoint()?;
         let sink = DIGEST_PROGRESS_SINK.get();
         let total: u64 = self.sections.iter().map(|s| s.length).sum();
         let mut done: u64 = 0;
         for section in &self.sections {
+            checkpoint()?;
             let payload = self.section_bytes(section, bytes)?;
-            let actual = to_hex(&crate::sha256::digest(payload));
+            let actual = to_hex(&crate::sha256::digest_with_checkpoint(payload, checkpoint)?);
             if actual != section.sha256 {
                 return Err(FttsqError::DigestMismatch {
                     section: section.name.clone(),
                     expected: section.sha256.clone(),
                     actual,
-                });
+                }
+                .into());
             }
             done += section.length;
             if let Some(sink) = sink {
@@ -1139,28 +1237,46 @@ impl FttsqReader {
                     bytes_total: total,
                 });
             }
+            checkpoint()?;
         }
-        Ok(())
+        checkpoint()
     }
     /// # Errors
     ///
     /// On any present section whose payload does not match its declared digest.
     pub fn verify_digests_of_present(&self, bytes: &[u8]) -> Result<(), FttsqError> {
+        self.verify_digests_of_present_with_checkpoint(bytes, &|| Ok(()))
+    }
+
+    /// [`Self::verify_digests_of_present`] with the same cooperative checkpoints as
+    /// [`Self::verify_digests_with_checkpoint`]. Absent sections remain unverified.
+    ///
+    /// # Errors
+    ///
+    /// Preserves checkpoint errors and converts range or digest failures from [`FttsqError`].
+    pub fn verify_digests_of_present_with_checkpoint<E: From<FttsqError>>(
+        &self,
+        bytes: &[u8],
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
+        checkpoint()?;
         let sink = DIGEST_PROGRESS_SINK.get();
         let mut done: u64 = 0;
         for section in &self.sections {
+            checkpoint()?;
             let Some(end) = section.end() else { continue };
             if end > bytes.len() as u64 {
                 continue;
             }
             let payload = self.section_bytes(section, bytes)?;
-            let actual = to_hex(&crate::sha256::digest(payload));
+            let actual = to_hex(&crate::sha256::digest_with_checkpoint(payload, checkpoint)?);
             if actual != section.sha256 {
                 return Err(FttsqError::DigestMismatch {
                     section: section.name.clone(),
                     expected: section.sha256.clone(),
                     actual,
-                });
+                }
+                .into());
             }
             done += section.length;
             if let Some(sink) = sink {
@@ -1170,8 +1286,9 @@ impl FttsqReader {
                     bytes_total: done.max(bytes.len() as u64),
                 });
             }
+            checkpoint()?;
         }
-        Ok(())
+        checkpoint()
     }
     /// # Errors
     ///
@@ -2648,6 +2765,7 @@ impl FttsqWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::io::Cursor;
 
     #[test]
@@ -2740,10 +2858,12 @@ mod tests {
         let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>> = Default::default();
         let capture = std::sync::Arc::clone(&seen);
         set_digest_progress_sink(Box::new(move |progress| {
-            capture
-                .lock()
-                .expect("capture lock")
-                .push((progress.section.clone(), progress.bytes_done));
+            if matches!(progress.section.as_str(), A | B) {
+                capture
+                    .lock()
+                    .expect("capture lock")
+                    .push((progress.section.clone(), progress.bytes_done));
+            }
         }));
 
         reader.verify_digests(&bytes).expect("fixture verifies");
@@ -2802,6 +2922,211 @@ mod tests {
             })
             .finish()
             .expect("the fixture artifact is writable")
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum LoadStop {
+        Artifact(FttsqError),
+        Cancelled(&'static str),
+        Deadline(u64),
+    }
+
+    impl From<FttsqError> for LoadStop {
+        fn from(error: FttsqError) -> Self {
+            Self::Artifact(error)
+        }
+    }
+
+    fn checkpoint_artifact() -> Vec<u8> {
+        FttsqWriter::new("checkpoint-fixture", "b".repeat(64))
+            .license_notice(NOTICE)
+            .section(
+                "checkpoint_large",
+                AccessClass::HotRecurrentMicrodecoder,
+                vec![0x5a; (2 << 20) + 37],
+            )
+            .section(
+                "checkpoint_cold",
+                AccessClass::ColdTextEmbedding,
+                vec![9; 32],
+            )
+            .finish()
+            .expect("checkpoint fixture")
+    }
+
+    #[test]
+    fn checkpointed_section_verification_cancels_mid_section_and_still_detects_corruption() {
+        let mut bytes = checkpoint_artifact();
+        let reader = FttsqReader::parse_directory(&bytes).unwrap();
+        let section = reader.section("checkpoint_large").unwrap();
+        // Independent Python hashlib/OpenSSL answer for 2 MiB + 37 bytes of 0x5a.
+        assert_eq!(
+            section.sha256,
+            "c9e8ffedab6dba08c498b81ba1255b45047a155abd1ec35a79a037904606ffce"
+        );
+
+        for present_only in [false, true] {
+            let verify = |checkpoint: &dyn Fn() -> Result<(), LoadStop>| {
+                if present_only {
+                    reader.verify_digests_of_present_with_checkpoint(&bytes, checkpoint)
+                } else {
+                    reader.verify_digests_with_checkpoint(&bytes, checkpoint)
+                }
+            };
+            let checkpoints = Cell::new(0);
+            let stopped = verify(&|| {
+                checkpoints.set(checkpoints.get() + 1);
+                // Entry, section, hash entry, first completed MiB. The rest of this
+                // section and the following section must not be verified afterward.
+                if checkpoints.get() == 4 {
+                    Err(LoadStop::Cancelled("owner withdrew admission"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(
+                stopped,
+                Err(LoadStop::Cancelled("owner withdrew admission"))
+            );
+            assert_eq!(checkpoints.get(), 4);
+
+            let checkpoints = Cell::new(0);
+            verify(&|| {
+                checkpoints.set(checkpoints.get() + 1);
+                Ok(())
+            })
+            .expect("an uncancelled retry verifies every section");
+            let final_checkpoint = checkpoints.get();
+            checkpoints.set(0);
+            assert_eq!(
+                verify(&|| {
+                    checkpoints.set(checkpoints.get() + 1);
+                    if checkpoints.get() == final_checkpoint {
+                        Err(LoadStop::Deadline(79))
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Err(LoadStop::Deadline(79)),
+                "a late deadline cannot turn completed verification into success"
+            );
+        }
+
+        let prefix_len = reader.section("checkpoint_cold").unwrap().offset as usize;
+        reader
+            .verify_digests_of_present_with_checkpoint(&bytes[..prefix_len], &|| {
+                Ok::<_, LoadStop>(())
+            })
+            .expect("complete present sections still verify without the cold suffix");
+        bytes[section.offset as usize + (1 << 20) + 9] ^= 1;
+        for result in [
+            reader.verify_digests_with_checkpoint(&bytes, &|| Ok::<_, LoadStop>(())),
+            reader.verify_digests_of_present_with_checkpoint(&bytes[..prefix_len], &|| {
+                Ok::<_, LoadStop>(())
+            }),
+        ] {
+            assert!(matches!(
+                result,
+                Err(LoadStop::Artifact(FttsqError::DigestMismatch { section, .. }))
+                    if section == "checkpoint_large"
+            ));
+        }
+    }
+
+    #[test]
+    fn checkpointed_open_preserves_cancellation_before_and_after_an_io_failure() {
+        let missing = std::env::temp_dir()
+            .join(format!("ftts-cancel-before-open-{}", std::process::id()))
+            .join("not-created.fttsq");
+        assert_eq!(
+            MappedFttsq::open_with_checkpoint(&missing, &|| {
+                Err(LoadStop::Cancelled("before opening"))
+            })
+            .unwrap_err(),
+            LoadStop::Cancelled("before opening")
+        );
+        assert!(matches!(
+            MappedFttsq::open_with_checkpoint(&missing, &|| Ok::<_, LoadStop>(())),
+            Err(LoadStop::Artifact(FttsqError::Io { .. }))
+        ));
+
+        let checkpoints = Cell::new(0);
+        assert_eq!(
+            MappedFttsq::open_with_checkpoint(&missing, &|| {
+                checkpoints.set(checkpoints.get() + 1);
+                if checkpoints.get() == 2 {
+                    Err(LoadStop::Deadline(83))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err(),
+            LoadStop::Deadline(83),
+            "a deadline observed after open wins over its filesystem failure"
+        );
+    }
+
+    #[test]
+    fn checkpointed_mapping_never_returns_a_partial_or_late_load() {
+        let bytes = checkpoint_artifact();
+        let dir =
+            std::env::temp_dir().join(format!("ftts-mapped-checkpoints-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.fttsq");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let checkpoints = Cell::new(0);
+        let mapped = MappedFttsq::open_with_checkpoint(&path, &|| {
+            checkpoints.set(checkpoints.get() + 1);
+            Ok::<_, LoadStop>(())
+        })
+        .unwrap();
+        let final_checkpoint = checkpoints.get();
+        for stop_at in [2, 8, final_checkpoint] {
+            checkpoints.set(0);
+            assert_eq!(
+                MappedFttsq::open_with_checkpoint(&path, &|| {
+                    checkpoints.set(checkpoints.get() + 1);
+                    if checkpoints.get() == stop_at {
+                        Err(LoadStop::Cancelled("loading model"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err(),
+                LoadStop::Cancelled("loading model")
+            );
+            assert_eq!(checkpoints.get(), stop_at);
+        }
+
+        // Compare the full mapped identity against the independent scalar implementation.
+        let mut scalar = Sha256::new();
+        scalar.update(&bytes);
+        assert_eq!(
+            mapped
+                .mapped_sha256_with_checkpoint(&|| Ok::<_, LoadStop>(()))
+                .unwrap(),
+            to_hex(&scalar.finish())
+        );
+        checkpoints.set(0);
+        assert_eq!(
+            mapped.mapped_sha256_with_checkpoint(&|| {
+                checkpoints.set(checkpoints.get() + 1);
+                if checkpoints.get() == 2 {
+                    Err(LoadStop::Deadline(89))
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(LoadStop::Deadline(89)),
+            "execution-cache identity hashing must also remain interruptible"
+        );
+        assert_eq!(
+            mapped.len(),
+            bytes.len(),
+            "failed hashing keeps the owner's mapping valid"
+        );
+        MappedFttsq::open(&path).expect("failed loads leave the source usable");
     }
 
     fn stream_plan() -> FttsqStreamPlan {
