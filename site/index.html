@@ -446,6 +446,14 @@
               <p id="passage-status" role="status"></p>
             </div>
           </div>
+          <div class="flex flex-wrap items-center gap-2" role="group" aria-label="Reading project files">
+            <button id="export-reading-project" type="button" class="pg-btn" disabled>Export reading project</button>
+            <button id="import-reading-project" type="button" class="pg-btn">Open reading project</button>
+            <button id="cancel-reading-project" type="button" class="pg-btn hidden">Cancel project operation</button>
+            <input id="reading-project-file" type="file" accept=".ftreading,application/vnd.franken-tts.reading+json" hidden />
+          </div>
+          <p class="pg-note">Enable section reading to export a .ftreading project with its text, applied pronunciations, seed, languages and cast. Voice packs use Private export: voice identity, consent, provenance, transcripts and speech codes are included, but source recordings are removed. Open projects keep their voices in this tab; your saved voice library is unchanged. The model and generated audio are separate.</p>
+          <p id="reading-project-status" class="pg-status" role="status" aria-live="polite"></p>
           <p class="pg-note">Each sentence starts playing as soon as it is ready. Replay or download the recording when reading finishes. If you stop or synthesis fails, audio already received stays available to replay or download, including the unfinished section. This also works with live playback off. Recordings are limited to five minutes.</p>
           <label class="pg-status"><input id="play-while-generating" type="checkbox" disabled aria-describedby="live-playback-note" /> Play while generating</label>
           <p id="live-playback-note" class="pg-note">Start listening before the sentence finishes generating. You may hear pauses if your device cannot keep up. Leave this off to play each complete sentence smoothly.</p>

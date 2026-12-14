@@ -209,6 +209,21 @@ playback resumes only when you press Play. After at least one section finishes,
 text, voice, language and seed. It keeps the completed audio and replaces the partial
 section when the retry succeeds. Closing or reloading the tab clears this progress.
 
+**Export reading project** saves a portable `.ftreading` file with the original text or
+JSONL script, applied pronunciation entries, language, exact seed and every voice used
+by its cast. **Open reading project** checks the complete file and its embedded voices
+before replacing the draft. Imported voices stay in the current tab and can be assigned
+to roles without adding them to the saved voice library. Cancellation or a concurrent
+edit leaves the current draft intact.
+
+Project voice packs use the **Private** profile: voice identity, consent, provenance,
+reference transcripts and speech codes travel with the file; source recordings are
+removed. Legacy speaker vectors remain explicitly voiceprint-only. Projects contain
+neither model weights nor generated audio, and opening one does not start synthesis.
+The format accepts up to 16 cast roles and 17 distinct embedded recipes, with a 16 MiB
+aggregate recipe budget and a 24 MiB file limit. The browser's existing reading limits
+still apply.
+
 **Clone from WAV** can suggest reference excerpts from longer recordings. Long files
 open the excerpt chooser automatically; enable **Review WAV excerpts** to compare
 passages in a shorter recording too. The scan offers up to five nonoverlapping,

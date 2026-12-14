@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { exportReadingProject, readReadingProject, parseReadingProject } from "./reading-project.js";
 
 const converterDirectory = new URL("./pkg-voice/", import.meta.url);
 let bindingsPromise;
@@ -101,6 +102,68 @@ function assertImportedVoice(runtime, bytes, usesReference) {
     assert.ok(vector.every(value => value === 0.25));
   } finally { voice.free(); }
 }
+
+test("reading projects round-trip real private ICL conditioning through the shipping converter and runtime", async () => {
+  const { converter, runtime } = await loadBindings();
+  const source = portableVoice(), original = Buffer.from(source);
+  const identity = voiceDirectory(source);
+  const privatePack = async bytes => converter.export_voice_profile(bytes, "private");
+  const inspectPack = async bytes => {
+    const voice = new runtime.WasmVoice(bytes);
+    try { return { vector: voice.speaker_vector(), usesReference: voice.uses_reference() }; }
+    finally { voice.free(); }
+  };
+  const input = {
+    format: "jsonl",
+    text: '{"text":"GPU tells the story.","voice":"Narrator","language":"en"}\n{"text":"The same speaker returns."}',
+    pronunciations: "GPU=gee pee you", language: "english", seed: "18446744073709551615", modelSource: "standard",
+    defaultVoice: { recipe: "saved-quality" }, bindings: new Map([["Narrator", "saved-quality"]]),
+  };
+  const blob = await exportReadingProject(input, {
+    privatePack,
+    resolveVoice: async id => {
+      assert.equal(id, "saved-quality");
+      return { name: "Ada", vector: new Float32Array(1024).fill(0.25), pack: source, usesReference: true };
+    },
+  });
+  const document = parseReadingProject(await blob.text());
+  assert.equal(document.voices.length, 1);
+  assert.equal(document.defaultVoice.recipe, document.cast.Narrator);
+  const pack = Buffer.from(document.voices[0].data, "base64"), metadata = voiceDirectory(pack);
+  assert.equal(metadata.profile, "private");
+  assert.deepEqual(metadata.consent, identity.consent);
+  assert.deepEqual(metadata.provenance, identity.provenance);
+  assert.equal(metadata.transcript, identity.transcript);
+  assert.equal(metadata.language, identity.language);
+  assert.deepEqual(metadata.sections.map(section => section.name).sort(), ["reference_codec_codes", "speaker_embedding"]);
+  assertImportedVoice(runtime, pack, true);
+  assert.deepEqual(source, original, "private export never alters the source recording or saved recipe");
+
+  const restored = await readReadingProject(blob, { privatePack, inspectPack });
+  const voice = restored.voices.get(restored.defaultVoice.recipe);
+  assert.equal(voice.usesReference, true);
+  assert.ok(voice.vector.every(value => value === 0.25));
+  assert.deepEqual(Buffer.from(voice.pack), pack, "a validated private recipe is byte-idempotent");
+  const exportedAgain = await exportReadingProject({ ...restored, bindings: restored.cast }, {
+    privatePack, resolveVoice: async id => restored.voices.get(id),
+  });
+  assert.deepEqual(parseReadingProject(await exportedAgain.text()), document);
+
+  const fixture = await readFile(new URL("./harness/fixtures/reading-project-icl-v1.ftreading", import.meta.url));
+  const shared = await readReadingProject(new Blob([fixture]), { privatePack, inspectPack });
+  assert.equal(shared.seed, "18446744073709551615");
+  assert.equal(shared.defaultVoice.recipe, shared.cast.get("Narrator"));
+  const sharedVoice = shared.voices.get(shared.defaultVoice.recipe);
+  assert.equal(sharedVoice.usesReference, true);
+  assertImportedVoice(runtime, sharedVoice.pack, true);
+  assert.equal(voiceDirectory(sharedVoice.pack).transcript, identity.transcript);
+
+  const corrupt = Buffer.from(pack);
+  corrupt[corrupt.length - 1] ^= 1;
+  document.voices[0].data = corrupt.toString("base64");
+  await assert.rejects(readReadingProject(new Blob([JSON.stringify(document)]), { privatePack, inspectPack }),
+    error => /corrupt|digest/.test(String(error)), "a valid manifest never bypasses native artifact integrity");
+});
 
 test("the independent unshared converter preserves v1 identity and exports usable private/minimal voices", async () => {
   const { converter, converterModule, wasm, runtime } = await loadBindings();

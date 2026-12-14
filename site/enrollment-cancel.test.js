@@ -65,7 +65,7 @@ function fixture({ closePending = false, recorderFactory = null, createPack } = 
   };
   const body = `
     let engineReady = true, engineBusy = false, engineStreaming = true;
-    let modelLoading = false, cacheClearing = false, voiceExportBusy = false, modelLoadCancelled = false;
+    let modelLoading = false, cacheClearing = false, voiceExportBusy = false, voiceLibraryBusy = false, modelLoadCancelled = false;
     let recordingState = "idle", unfinishedReading = null, localCandidate = null;
     let activeLocalModel = null, workerInitialization = null, workerSerialMode = null;
     const RECORDING_NEEDS_MODEL = "Load the model before recording your voice.";

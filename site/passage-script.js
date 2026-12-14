@@ -76,7 +76,7 @@ export function preparePassageScript(source, dictionary, defaultLanguage, suppor
 
 // Resolve only roles this script actually uses. A library ID retains its recipe
 // across renames. Resume owns the snapshot even if the saved voice is later deleted.
-export async function loadPassageVoices(sections, library, checkPack, signal, defaultPack) {
+export async function loadPassageVoices(sections, library, checkPack, signal, defaultPack, sessionVoices = new Map()) {
   async function admit(pack, group, label) {
     signal.throwIfAborted();
     try {
@@ -99,10 +99,13 @@ export async function loadPassageVoices(sections, library, checkPack, signal, de
   }
   const recipes = new Map();
   if (!groups.size) return recipes;
-  const { voices } = await library.list();
+  // Imported reading projects own their recipes for this tab. They do not
+  // require IndexedDB permission or silently add voices to a saved library.
+  const { voices } = [...groups.keys()].some(id => !sessionVoices.has(id))
+    ? await library.list() : { voices: [] };
   for (const [id, group] of groups) {
     signal.throwIfAborted();
-    const saved = voices.find(voice => voice.id === id);
+    const saved = sessionVoices.get(id) ?? voices.find(voice => voice.id === id);
     if (!saved) throw new Error(`The saved voice for role "${group[0].voice}" was removed. Assign a new voice before reading.`);
     if (saved.pack) await admit(saved.pack, group, `"${group[0].voice}"`);
     recipes.set(id, saved.pack ? { voicePack: saved.pack } : { voiceVector: saved.vector });

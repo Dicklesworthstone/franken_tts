@@ -13,6 +13,7 @@ import { chooseReferenceInterval } from "./reference-chooser.js?v=@SITEV@";
 import { createReferenceAuditioner } from "./reference-audition.js?v=@SITEV@";
 import { createVoiceLibrary } from "./voice-library.js?v=@SITEV@";
 import { createQuickVoicePack, exportVoiceProfile } from "./voice-export.js?v=@SITEV@";
+import { exportReadingProject, readReadingProject } from "./reading-project.js?v=@SITEV@";
 import {
   PRESETS, PREVIEW_SENTENCE, previewClipUrl, decodeSpeakerVector, encodeSpeakerVector, readVoiceFile, MAX_VOICE_FILE_BYTES,
 } from "./voices.js?v=@SITEV@";
@@ -120,6 +121,11 @@ const ui = Object.fromEntries(
     "reading-transcript",
     "transcript-cues",
     "download-srt",
+    "export-reading-project",
+    "import-reading-project",
+    "reading-project-file",
+    "cancel-reading-project",
+    "reading-project-status",
   ].map((id) => [id.replace(/-([a-z])/g, (_, c) => c.toUpperCase()), document.getElementById(id)]),
 );
 
@@ -142,6 +148,8 @@ let unfinishedReading = null;
 let recordingState = "idle";
 const voiceLibrary = createVoiceLibrary();
 const castBindings = new Map();
+const sessionProjectVoices = new Map();
+let savedCastVoiceNames = new Map();
 let castVoiceNames = new Map();
 let voiceLibraryReady = false;
 let voiceLibraryBusy = false;
@@ -180,6 +188,8 @@ function updateEngineControls() {
   ui.cancelModelLoad.disabled = !modelLoading || modelLoadCancelled;
   ui.clearCache.disabled = occupied;
   ui.consentYes.disabled = occupied;
+  if (ui.exportReadingProject) ui.exportReadingProject.disabled = occupied || voiceLibraryBusy || !ui.readSections.checked;
+  if (ui.importReadingProject) ui.importReadingProject.disabled = occupied || voiceLibraryBusy;
   updateSavedVoiceControls();
   ui.record.title = !engineReady ? RECORDING_NEEDS_MODEL : "Record a reference for your cloned voice";
   if (recordingState === "idle") {
@@ -1324,9 +1334,24 @@ function renderSavedVoices(snapshot) {
     activeSavedVoiceId = null;
   }
   updateSavedVoiceControls();
+  savedCastVoiceNames = new Map(snapshot.voices.map(voice => [voice.id, voice.name]));
+  renderCastVoiceChoices();
+}
+
+function renderCastVoiceChoices() {
   const previousCastVoice = ui.castVoice.value;
-  ui.castVoice.replaceChildren(...[...ui.savedVoices.options].map(option => option.cloneNode(true)));
-  castVoiceNames = new Map(snapshot.voices.map(voice => [voice.id, voice.name]));
+  castVoiceNames = new Map([...savedCastVoiceNames,
+    ...[...sessionProjectVoices].map(([id, voice]) => [id, voice.name])]);
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = castVoiceNames.size ? "Choose a voice…" : "No saved or project voices yet";
+  ui.castVoice.replaceChildren(placeholder);
+  for (const [id, name] of castVoiceNames) {
+    const option = document.createElement("option");
+    option.value = id;
+    option.textContent = name + (sessionProjectVoices.has(id) ? " · project" : "");
+    ui.castVoice.appendChild(option);
+  }
   ui.castVoice.value = castVoiceNames.has(previousCastVoice) ? previousCastVoice : "";
   ui.castVoice.disabled = !castVoiceNames.size;
   ui.castAssign.disabled = !castVoiceNames.size;
@@ -1914,7 +1939,8 @@ async function synthesizeReading(retry = null) {
     if (!retry && passageScript && (payload.voicePack || passageScript.sections.some(section => section.savedVoiceId))) {
       ui.synthStatus.textContent = "Checking the voices assigned to this reading…";
       castVoices = await loadPassageVoices(passageScript.sections, voiceLibrary,
-        (voicePack, sections) => call("checkPassageVoice", { voicePack, sections }), readingController.signal, payload.voicePack);
+        (voicePack, sections) => call("checkPassageVoice", { voicePack, sections }), readingController.signal,
+        payload.voicePack, sessionProjectVoices);
     }
     if (!retry) unfinishedReading = null;
     const result = reading || streaming
@@ -2486,6 +2512,194 @@ function pcmToWavBlob(samples, sampleRate) {
   }
   return new Blob([buffer], { type: "audio/wav" });
 }
+
+// Reading projects are explicit files, not background synthesis history. One
+// owner holds the existing artifact-operation guard; cancelled/stale work can
+// neither replace the draft nor release a newer operation's guard.
+let readingProjectOperation = null;
+let readingProjectSequence = 0;
+
+function readingProjectDraftKey() {
+  return JSON.stringify([ui.text.value, ui.readSections.checked, ui.readingFormat.value,
+    ui.pronunciations.value, ui.language.value, ui.seed.value, ui.voice.value,
+    ui.cloneName.value, [...castBindings]]);
+}
+
+function updateReadingProjectControls() {
+  const blocked = engineOccupied() || voiceLibraryBusy;
+  ui.exportReadingProject.disabled = blocked || !ui.readSections.checked;
+  ui.importReadingProject.disabled = blocked;
+  ui.cancelReadingProject.classList.toggle("hidden", !readingProjectOperation);
+}
+
+function cancelReadingProject(message = "Reading project operation cancelled.") {
+  const owner = readingProjectOperation;
+  if (!owner) return;
+  readingProjectOperation = null;
+  owner.controller.abort(new DOMException(message, "AbortError"));
+  voiceExportBusy = false;
+  ui.readingProjectStatus.textContent = message;
+  updateEngineControls();
+  updateReadingProjectControls();
+}
+
+async function withReadingProject(kind, work) {
+  if (engineOccupied() || voiceLibraryBusy || readingProjectOperation) return;
+  clearError();
+  const owner = { controller: new AbortController(), revision: ++voiceSelectionRevision,
+    draft: readingProjectDraftKey() };
+  const check = () => {
+    owner.controller.signal.throwIfAborted();
+    if (readingProjectOperation !== owner || owner.revision !== voiceSelectionRevision ||
+        owner.draft !== readingProjectDraftKey() || engineBusy || modelLoading || cacheClearing || recordingState !== "idle") {
+      throw new DOMException("The reading changed while the project was being prepared.", "AbortError");
+    }
+  };
+  readingProjectOperation = owner;
+  voiceExportBusy = true;
+  ui.readingProjectStatus.textContent = kind === "export" ? "Preparing the reading and its private voices…" : "Checking the reading project and every voice…";
+  updateEngineControls();
+  updateReadingProjectControls();
+  try {
+    await work(owner.controller.signal, check);
+  } catch (error) {
+    if (readingProjectOperation === owner) {
+      ui.readingProjectStatus.textContent = error.name === "AbortError"
+        ? error.message : `Could not ${kind === "export" ? "export" : "open"} the reading project. Your current reading and voices are unchanged.`;
+      if (error.name !== "AbortError") showError(error);
+    }
+  } finally {
+    if (readingProjectOperation === owner) {
+      readingProjectOperation = null;
+      voiceExportBusy = false;
+      updateEngineControls();
+      updateReadingProjectControls();
+    }
+  }
+}
+
+async function privateReadingVoice(bytes, { signal }) {
+  const result = await exportVoiceProfile(bytes, "private", { signal });
+  return new Uint8Array(result.voicePack);
+}
+
+ui.exportReadingProject.addEventListener("click", () => {
+  if (!ui.readSections.checked) return;
+  return withReadingProject("export", async (signal, check) => {
+    // Capture the selection and cast before the library or converter can yield.
+    // A selected saved voice wins over a concurrently renamed library snapshot.
+    const selected = ui.voice.value === "__cloned__" && clonedVector
+      ? { name: clonedName, vector: clonedVector, pack: clonedPack, usesReference: clonedUsesReference } : null;
+    const selectedId = activeSavedVoiceId ?? [...sessionProjectVoices].find(([, voice]) =>
+      voice.vector === clonedVector && voice.pack === clonedPack)?.[0] ?? "__selected__";
+    const projectVoices = new Map(sessionProjectVoices);
+    let saved;
+    const input = {
+      text: ui.text.value, format: ui.readingFormat.value, pronunciations: ui.pronunciations.value,
+      language: ui.language.value, seed: ui.seed.value,
+      modelSource: activeLocalModel || sharedLocalSource ? "local" : "standard",
+      defaultVoice: selected ? { recipe: selectedId } : { preset: ui.voice.value },
+      bindings: new Map(castBindings),
+    };
+    const blob = await exportReadingProject(input, {
+      signal, privatePack: privateReadingVoice,
+      resolveVoice: async id => {
+        check();
+        if (selected && id === selectedId) return selected;
+        if (projectVoices.has(id)) return projectVoices.get(id);
+        saved ??= voiceLibrary.list();
+        const snapshot = await saved;
+        check();
+        return snapshot.voices.find(voice => voice.id === id);
+      },
+    });
+    check();
+    const url = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "franken_tts.ftreading";
+      link.click();
+    } finally { setTimeout(() => URL.revokeObjectURL(url), 10_000); }
+    ui.readingProjectStatus.textContent = "Reading project exported with its private voice recipes. The file includes voice identity and any reference transcripts or speech codes; it contains no source recordings.";
+  });
+});
+
+function applyReadingProject(project) {
+  // All asynchronous validation has finished. Build the complete new cast
+  // first, then publish it synchronously without writing to the saved library.
+  const prefix = `project-${++readingProjectSequence}-`;
+  const ids = new Map([...project.voices.keys()].map((id, index) => [id, `${prefix}${index}`]));
+  const voices = new Map([...project.voices].map(([id, voice]) => [ids.get(id), voice]));
+  const bindings = new Map([...project.cast].map(([role, id]) => [role, ids.get(id)]));
+  const selected = project.defaultVoice.recipe ? project.voices.get(project.defaultVoice.recipe) : null;
+  stopPreview();
+  sessionProjectVoices.clear();
+  for (const [id, voice] of voices) sessionProjectVoices.set(id, voice);
+  castBindings.clear();
+  for (const [role, id] of bindings) castBindings.set(role, id);
+  ui.text.value = project.text;
+  ui.readingFormat.value = project.format;
+  ui.readSections.checked = true;
+  ui.pronunciations.value = project.pronunciations;
+  ui.pronunciationEditor.open = Boolean(project.pronunciations);
+  ui.language.value = project.language;
+  ui.seed.value = project.seed;
+  sharedLocalSource = project.modelSource === "local";
+  unfinishedReading = null;
+  if (selected) {
+    selectClonedVoice(selected.vector, selected.name, {
+      remember: false, pack: selected.pack, usesReference: selected.usesReference,
+    });
+  } else {
+    ui.voice.value = project.defaultVoice.preset;
+    updateVoiceCharacter();
+  }
+  renderCastVoiceChoices();
+  updateReadingLimit();
+  ui.castStatus.textContent = voices.size
+    ? `${voices.size} project voice${voices.size === 1 ? "" : "s"} available in this tab. Saved voices are unchanged.`
+    : "This project uses built-in voices.";
+  ui.readingProjectStatus.textContent = `Opened the reading project${bindings.size ? ` with ${bindings.size} cast role${bindings.size === 1 ? "" : "s"}` : ""}. ` +
+    (sharedLocalSource ? "Choose the matching local model folder before synthesizing." : "Load the model when you are ready to read.");
+}
+
+ui.importReadingProject.addEventListener("click", () => {
+  if (!engineOccupied() && !voiceLibraryBusy) ui.readingProjectFile.click();
+});
+ui.readingProjectFile.addEventListener("change", () => {
+  const file = ui.readingProjectFile.files[0];
+  ui.readingProjectFile.value = "";
+  if (!file) return;
+  return withReadingProject("import", async (signal, check) => {
+    const project = await readReadingProject(file, {
+      signal, privatePack: privateReadingVoice,
+      inspectPack: async voicePack => {
+        check();
+        await initializeWorker();
+        check();
+        const result = await call("inspectVoice", { voicePack });
+        check();
+        return { vector: new Float32Array(result.vector), usesReference: result.usesReference };
+      },
+    });
+    check();
+    applyReadingProject(project);
+  });
+});
+ui.cancelReadingProject.addEventListener("click", () => cancelReadingProject());
+for (const [element, event] of [
+  [ui.text, "input"], [ui.pronunciations, "input"], [ui.seed, "input"], [ui.cloneName, "input"],
+  [ui.voice, "change"], [ui.language, "change"], [ui.readSections, "change"], [ui.readingFormat, "change"],
+  [ui.castAssign, "click"], [ui.castList, "click"], [ui.dice, "click"], [ui.passageExample, "click"],
+]) {
+  element.addEventListener(event, () => {
+    cancelReadingProject("Project operation cancelled because the reading changed.");
+    updateReadingProjectControls();
+  });
+}
+window.addEventListener("pagehide", () => cancelReadingProject());
+updateReadingProjectControls();
 
 boot().catch((error) => {
   if (error.name !== "AbortError") showError(error);

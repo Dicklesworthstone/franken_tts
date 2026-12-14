@@ -9,8 +9,8 @@ import { preparePassageScript, loadPassageVoices, assignCastRole } from "./passa
 
 // Exercise the production click handlers with their actual text preparer.
 function synthesisHandler(...parameters) {
-  return new Function("preparePronunciation", "preparePassageScript", "loadPassageVoices", "setReadingCaptions", "normalizeSynthesisSeed", ...parameters)
-    .bind(null, preparePronunciation, preparePassageScript, loadPassageVoices, () => {}, normalizeSynthesisSeed);
+  return new Function("preparePronunciation", "preparePassageScript", "loadPassageVoices", "setReadingCaptions", "normalizeSynthesisSeed", "sessionProjectVoices", ...parameters)
+    .bind(null, preparePronunciation, preparePassageScript, loadPassageVoices, () => {}, normalizeSynthesisSeed, new Map());
 }
 
 function deferred() {
