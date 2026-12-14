@@ -50,7 +50,7 @@ use ftts_artifacts::{
     fttsq::{MappedFttsq, StoredDtype},
     safetensors::SafetensorsFile,
 };
-use ftts_core::SynthesisLanguage;
+use ftts_core::{EngineError, SynthesisLanguage};
 use ftts_kernels::int8::QuantizedMatrix;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -168,6 +168,9 @@ const TARGET_SUFFIX_IDS: [u32; 5] = [
 /// A checkpoint that cannot be hydrated into a usable model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckpointError {
+    /// The caller withdrew the load or its work budget expired. No partially
+    /// hydrated checkpoint is published, and scoped workers stop before return.
+    Interrupted(EngineError),
     /// The file could not be opened or mapped.
     Open { path: PathBuf, detail: String },
     /// A required tensor is absent from the checkpoint.
@@ -213,6 +216,7 @@ pub enum CheckpointError {
 impl fmt::Display for CheckpointError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Interrupted(error) => write!(formatter, "checkpoint hydration stopped: {error}"),
             Self::Open { path, detail } => {
                 write!(
                     formatter,
@@ -270,6 +274,18 @@ impl fmt::Display for CheckpointError {
 }
 
 impl std::error::Error for CheckpointError {}
+
+/// Preserve a late interruption even when the same operation also failed. The
+/// callback may run on hydration workers and must not invoke UI callbacks.
+fn hydrate_checked<T>(
+    checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    operation: impl FnOnce() -> Result<T, CheckpointError>,
+) -> Result<T, CheckpointError> {
+    checkpoint().map_err(CheckpointError::Interrupted)?;
+    let result = operation();
+    checkpoint().map_err(CheckpointError::Interrupted)?;
+    result
+}
 
 /// Widen a whole tensor to owned `f32`.
 pub(crate) fn widen(
@@ -1281,14 +1297,26 @@ impl TalkerCheckpoint {
     ///
     /// If the file cannot be opened or a required tensor is missing or misshapen.
     pub fn load(path: &Path) -> Result<Self, CheckpointError> {
-        let file = open(path)?;
-        Self::load_with(
-            path,
-            TextEmbeddingSource::Safetensors,
-            |name| widen(&file, path, name),
-            |_| false,
-            |name| file.view(name).map(|view| view.shape().to_vec()),
-        )
+        Self::load_with_checkpoint(path, &|| Ok(()))
+    }
+
+    /// Hydrate raw weights with cooperative cancellation before and after each
+    /// tensor. A running tensor conversion is allowed to finish; no subsequent
+    /// conversion starts after a checkpoint refuses the load.
+    pub fn load_with_checkpoint(
+        path: &Path,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    ) -> Result<Self, CheckpointError> {
+        hydrate_checked(checkpoint, || {
+            let file = open(path)?;
+            Self::load_with(
+                path,
+                TextEmbeddingSource::Safetensors,
+                |name| hydrate_checked(checkpoint, || widen(&file, path, name)),
+                |_| false,
+                |name| file.view(name).map(|view| view.shape().to_vec()),
+            )
+        })
     }
 
     /// Hydrate the talker and residual-code microdecoder from a canonical `.fttsq` artifact.
@@ -1336,6 +1364,29 @@ impl TalkerCheckpoint {
         artifact: Arc<MappedFttsq>,
         label: &Path,
         elision: HotElision,
+    ) -> Result<Self, CheckpointError> {
+        Self::load_fttsq_mapped_with_checkpoint(artifact, label, elision, &|| Ok(()))
+    }
+
+    /// Hydrate a verified mapping with the same cooperative tensor boundaries
+    /// as [`Self::load_with_checkpoint`]. The mapping remains owned until every
+    /// worker has stopped, including on cancellation or an expired deadline.
+    pub fn load_fttsq_mapped_with_checkpoint(
+        artifact: Arc<MappedFttsq>,
+        label: &Path,
+        elision: HotElision,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    ) -> Result<Self, CheckpointError> {
+        hydrate_checked(checkpoint, || {
+            Self::load_fttsq_mapped_inner(artifact, label, elision, checkpoint)
+        })
+    }
+
+    fn load_fttsq_mapped_inner(
+        artifact: Arc<MappedFttsq>,
+        label: &Path,
+        elision: HotElision,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
     ) -> Result<Self, CheckpointError> {
         let path = label;
         let source = TextEmbeddingSource::Fttsq {
@@ -1402,7 +1453,7 @@ impl TalkerCheckpoint {
         let mut loaded = Self::load_with(
             path,
             source,
-            |name| widen_fttsq(&artifact, path, name),
+            |name| hydrate_checked(checkpoint, || widen_fttsq(&artifact, path, name)),
             elide,
             move |name| {
                 shape_artifact.reader().tensor(name).map(|entry| {
@@ -1420,6 +1471,7 @@ impl TalkerCheckpoint {
             // us, not a mixed form, and it fails the load rather than degrading.
             let heads_q8 = (0..RESIDUAL_DEPTHS)
                 .map(|head| {
+                    checkpoint().map_err(CheckpointError::Interrupted)?;
                     let name = format!("talker.code_predictor.lm_head.{head}.weight");
                     crate::generate::q8_from_artifact(
                         &artifact,
@@ -1444,6 +1496,7 @@ impl TalkerCheckpoint {
             // artifact that changed under us and fails the load.
             let embeddings_q8 = (0..CODE_GROUP_COUNT - 1)
                 .map(|table| {
+                    checkpoint().map_err(CheckpointError::Interrupted)?;
                     let name =
                         format!("talker.code_predictor.model.codec_embedding.{table}.weight");
                     crate::generate::q8_from_artifact(
@@ -2152,6 +2205,17 @@ pub trait TensorStore: Sync {
     fn take_widened(&self, path: &Path, name: &str) -> Result<Vec<f32>, CheckpointError>;
 }
 
+struct CheckedTensorStore<'a> {
+    inner: &'a dyn TensorStore,
+    checkpoint: &'a (dyn Fn() -> Result<(), EngineError> + Sync),
+}
+
+impl TensorStore for CheckedTensorStore<'_> {
+    fn take_widened(&self, path: &Path, name: &str) -> Result<Vec<f32>, CheckpointError> {
+        hydrate_checked(self.checkpoint, || self.inner.take_widened(path, name))
+    }
+}
+
 /// A store over a parsed safetensors file: every take widens a fresh copy, exactly as before.
 pub struct FileStore<'a>(pub &'a SafetensorsFile);
 
@@ -2777,8 +2841,19 @@ impl CodecCheckpoint {
     ///
     /// If the store cannot be opened, a tensor is missing, or a codebook refuses to materialize.
     pub fn load(path: &Path) -> Result<Self, CheckpointError> {
-        let store = open(path)?;
-        Self::load_from_file(&store, path)
+        Self::load_with_checkpoint(path, &|| Ok(()))
+    }
+
+    /// Hydrate raw codec weights, checking cancellation/deadlines around each
+    /// tensor. All scoped hydration workers finish before this call returns.
+    pub fn load_with_checkpoint(
+        path: &Path,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    ) -> Result<Self, CheckpointError> {
+        hydrate_checked(checkpoint, || {
+            let store = open(path)?;
+            Self::load_from_store_with_checkpoint(&FileStore(&store), path, checkpoint)
+        })
     }
 
     /// Hydrate the decoder from a canonical codec artifact or an artifact that
@@ -2807,6 +2882,33 @@ impl CodecCheckpoint {
         label: &Path,
     ) -> Result<Self, CheckpointError> {
         Self::load_from_store(&CodecArtifactStore(artifact), label)
+    }
+
+    /// Hydrate the same verified codec bytes with cooperative tensor boundaries.
+    pub fn load_fttsq_mapped_with_checkpoint(
+        artifact: &MappedFttsq,
+        label: &Path,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    ) -> Result<Self, CheckpointError> {
+        Self::load_from_store_with_checkpoint(&CodecArtifactStore(artifact), label, checkpoint)
+    }
+
+    /// Interruptible hydration from a caller-owned store. Checks also surround
+    /// completion so a late cancellation never publishes a usable checkpoint.
+    pub fn load_from_store_with_checkpoint(
+        store: &dyn TensorStore,
+        label: &Path,
+        checkpoint: &(dyn Fn() -> Result<(), EngineError> + Sync),
+    ) -> Result<Self, CheckpointError> {
+        hydrate_checked(checkpoint, || {
+            Self::load_from_store(
+                &CheckedTensorStore {
+                    inner: store,
+                    checkpoint,
+                },
+                label,
+            )
+        })
     }
 
     /// [`CodecCheckpoint::load`] over an already-parsed checkpoint, for callers with no
@@ -3332,6 +3434,101 @@ fn sum_icl_reference_codec_frames(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancelled_checkpoint_load_does_not_open_any_source() {
+        let missing = std::path::Path::new("/nonexistent/cancelled-model.safetensors");
+        let check = || Err(ftts_core::EngineError::Cancelled);
+        assert!(matches!(
+            super::TalkerCheckpoint::load_with_checkpoint(missing, &check),
+            Err(super::CheckpointError::Interrupted(
+                ftts_core::EngineError::Cancelled
+            ))
+        ));
+        assert!(matches!(
+            super::CodecCheckpoint::load_with_checkpoint(missing, &check),
+            Err(super::CheckpointError::Interrupted(
+                ftts_core::EngineError::Cancelled
+            ))
+        ));
+    }
+
+    #[test]
+    fn codec_store_preserves_deadline_and_never_consumes_denied_tensors() {
+        struct ForbiddenStore;
+        impl super::TensorStore for ForbiddenStore {
+            fn take_widened(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+            ) -> Result<Vec<f32>, super::CheckpointError> {
+                panic!("a denied load must not consume caller-owned tensors")
+            }
+        }
+        let error = ftts_core::EngineError::BudgetExceeded(ftts_core::EngineStage::Synthesis);
+        assert!(matches!(
+            super::CodecCheckpoint::load_from_store_with_checkpoint(
+                &ForbiddenStore,
+                std::path::Path::new("caller-owned"),
+                &|| Err(error.clone()),
+            ),
+            Err(super::CheckpointError::Interrupted(actual)) if actual == error
+        ));
+    }
+
+    #[test]
+    fn tensor_cancellation_rejects_late_success_and_error() {
+        for fail in [false, true] {
+            let cancellation = ftts_core::CancellationToken::new();
+            let result = super::hydrate_checked(&|| cancellation.checkpoint(), || {
+                cancellation.cancel();
+                if fail {
+                    Err(super::CheckpointError::MissingTensor {
+                        path: "fixture".into(),
+                        tensor: "weight".into(),
+                    })
+                } else {
+                    Ok(vec![1.0_f32, 2.0])
+                }
+            });
+            assert_eq!(
+                result,
+                Err(super::CheckpointError::Interrupted(
+                    ftts_core::EngineError::Cancelled
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_parallel_hydration_quiesces_before_return() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cancellation = ftts_core::CancellationToken::new();
+        let active = AtomicUsize::new(0);
+        let names = (0..32)
+            .map(|i| (format!("weight.{i}"), false, super::ShapeSpec::Vector(2)))
+            .collect::<Vec<_>>();
+        let result = super::widen_many(&names, &|_| {
+            super::hydrate_checked(&|| cancellation.checkpoint(), || {
+                active.fetch_add(1, Ordering::SeqCst);
+                cancellation.cancel();
+                std::thread::yield_now();
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(vec![1.0, 2.0])
+            })
+        });
+        assert_eq!(
+            result,
+            Err(super::CheckpointError::Interrupted(
+                ftts_core::EngineError::Cancelled
+            ))
+        );
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            0,
+            "loader workers must settle before mapping ownership can be released"
+        );
+    }
+
     use super::*;
     use ftts_artifacts::fttsq::{AccessClass, FttsqWriter, TensorEntry};
     use std::io::Write as _;
