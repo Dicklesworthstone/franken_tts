@@ -36,8 +36,21 @@ pub const Q8_MAX_ABS: i8 = 127;
 /// this; genuinely small ops don't repay the dispatch handshake.
 const TEAM_WORK_THRESHOLD_BYTES: usize = 512 * 1024;
 
+#[cfg(feature = "host-adapter")]
 static AVX_VNNI_PREFILL: LazyLock<bool> =
     LazyLock::new(|| std::env::var("FTTS_AVX_VNNI_PREFILL").as_deref() == Ok("1"));
+
+#[inline]
+fn avx_vnni_prefill_enabled() -> bool {
+    #[cfg(feature = "host-adapter")]
+    {
+        *AVX_VNNI_PREFILL
+    }
+    #[cfg(not(feature = "host-adapter"))]
+    {
+        false
+    }
+}
 
 /// Quantizes one row (weight output channel or activation row) with the canonical symmetric
 /// Q8 recipe.
@@ -255,6 +268,7 @@ impl Int8Tier {
         if wasm_simd128_available() {
             return Self::WasmSimd128;
         }
+        #[cfg(feature = "host-adapter")]
         if let Ok(name) = std::env::var("FTTS_INT8_TIER")
             && let Some(tier) = Self::from_name(&name)
         {
@@ -386,10 +400,11 @@ pub(crate) fn dot_w8a16(x: &[f32], w: &[i8]) -> f32 {
 /// (the kill-switch check happens before this is consulted).
 #[must_use]
 pub fn quant_mode_from_environment() -> QuantLinearMode {
-    match std::env::var("FTTS_INT8").as_deref() {
-        Ok("w8a16") => QuantLinearMode::W8A16,
-        _ => QuantLinearMode::W8A8(autotuned_plan()),
+    #[cfg(feature = "host-adapter")]
+    if std::env::var("FTTS_INT8").as_deref() == Ok("w8a16") {
+        return QuantLinearMode::W8A16;
     }
+    QuantLinearMode::W8A8(autotuned_plan())
 }
 
 /// Runs one quantized linear in the selected mode; the drop-in used by the armed model paths.
@@ -472,21 +487,17 @@ pub fn plan_source() -> PlanSource {
 static PLAN_STATE: LazyLock<(KernelPlanV0, PlanSource)> = LazyLock::new(decide_plan);
 
 fn decide_plan() -> (KernelPlanV0, PlanSource) {
-    // wasm32 is pinned, never measured: `Instant::now` panics as `unreachable` there (no
-    // monotonic clock in std — exactly how the browser playground's first synthesize died),
-    // and there is nothing to choose between anyway. `dispatch()` names the SIMD128 island
-    // when it is compiled in, which it is for every browser build; an earlier revision of
-    // this pinned `Scalar` on the grounds that no other tier existed on wasm, and that
-    // sentence stopped being true the moment the island landed — leaving the fast kernel
-    // built, dispatchable, and never dispatched.
-    #[cfg(target_arch = "wasm32")]
+    // wasm32 and host-free (`!host-adapter`) builds are pinned without probing or touching disk:
+    // they do not read environment variables, open `$HOME/.cache`, query hardware thread counts,
+    // or consult monotonic host clocks.
+    #[cfg(any(target_arch = "wasm32", not(feature = "host-adapter")))]
     {
         (
             KernelPlanV0::pinned(Int8Tier::dispatch()),
             PlanSource::Pinned,
         )
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
     {
         if std::env::var("FTTS_INT8_TIER").is_ok() {
             return (
@@ -510,7 +521,7 @@ fn decide_plan() -> (KernelPlanV0, PlanSource) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 /// Where the measured plan is cached between runs: the pre-`.fttspack` v0 of the per-machine
 /// execution cache. Losing or corrupting this file only costs a re-measurement.
 fn plan_cache_path() -> Option<std::path::PathBuf> {
@@ -518,7 +529,7 @@ fn plan_cache_path() -> Option<std::path::PathBuf> {
         .map(|home| std::path::PathBuf::from(home).join(".cache/franken_tts/kernel_plan_v0.txt"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 /// The cache key: anything here changing invalidates the measurement.
 fn plan_cache_key() -> String {
     let tiers: Vec<&str> = Int8Tier::available().iter().map(|t| t.as_str()).collect();
@@ -536,7 +547,7 @@ fn plan_cache_key() -> String {
     )
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn load_persisted_plan() -> Option<KernelPlanV0> {
     // A valid plan file is three short lines; reading it bounded keeps a corrupt or hostile
     // multi-gigabyte file at this user-writable path from ballooning the process.
@@ -557,7 +568,7 @@ fn load_persisted_plan() -> Option<KernelPlanV0> {
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn persist_plan(plan: KernelPlanV0) {
     let Some(path) = plan_cache_path() else {
         return;
@@ -577,7 +588,7 @@ fn persist_plan(plan: KernelPlanV0) {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 /// Times every available tier over the given `(m, k, n)` probes; median of three rounds each,
 /// summed across probes, smallest total wins. Ties break toward the earlier tier in
 /// [`Int8Tier::available`] order (scalar first — the simpler route).
@@ -817,7 +828,7 @@ pub(crate) unsafe fn linear_q8_columns(
     if tier.has_blocked_kernel() {
         // Computing the four weight sums costs more than it saves on short 256-bit batches.
         let tile_rows = match tier {
-            Int8Tier::X86AvxVnni if m < 32 || !*AVX_VNNI_PREFILL => None,
+            Int8Tier::X86AvxVnni if m < 32 || !avx_vnni_prefill_enabled() => None,
             _ => batch_tile_rows(tier).filter(|&rows| m >= rows),
         };
         while col + 4 <= columns.end {
@@ -1885,6 +1896,107 @@ pub fn linear_q8_dynamic(
         }
         linear_q8(x_q, x_scales, weight, bias, m, out, tier);
     });
+}
+
+/// Computes a contiguous `[m, stripe_n]` W8A8 output stripe in bounded chunks, calling
+/// `should_abort` before each chunk (and returning `false` immediately if aborted).
+///
+/// Reuses `linear_q8_columns` directly on the local `&mut [f32]` stripe buffer so every element
+/// is bit-identical to [`linear_q8`] without touching any global team or TLS scratch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_q8_stripe_cancellable(
+    x_q: &[i8],
+    x_scales: &[f32],
+    w_data: &[i8],
+    w_scales: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    stripe_n: usize,
+    k: usize,
+    tier: Int8Tier,
+    out: &mut [f32],
+    should_abort: &dyn Fn() -> bool,
+) -> bool {
+    const CHUNK_COLS: usize = 16;
+    assert_eq!(x_q.len(), m * k);
+    assert_eq!(x_scales.len(), m);
+    assert_eq!(w_data.len(), stripe_n * k);
+    assert_eq!(w_scales.len(), stripe_n);
+    assert_eq!(out.len(), m * stripe_n);
+    if let Some(bias) = bias {
+        assert_eq!(bias.len(), stripe_n);
+    }
+    let mut col_start = 0;
+    while col_start < stripe_n {
+        if should_abort() {
+            return false;
+        }
+        let col_end = (col_start + CHUNK_COLS).min(stripe_n);
+        // SAFETY: `out` is an exclusive `&mut [f32]` of length `m * stripe_n`, and
+        // `col_start..col_end` lies within `0..stripe_n`.
+        unsafe {
+            linear_q8_columns(
+                x_q,
+                x_scales,
+                w_data,
+                w_scales,
+                bias,
+                m,
+                stripe_n,
+                k,
+                tier,
+                col_start..col_end,
+                out.as_mut_ptr(),
+            );
+        }
+        col_start = col_end;
+    }
+    !should_abort()
+}
+
+/// Computes a contiguous `[m, stripe_n]` W8A16 output stripe in bounded chunks, calling
+/// `should_abort` before each chunk (and returning `false` immediately if aborted).
+///
+/// Shares [`dot_w8a16`] with [`linear_w8a16`] so every element is bit-identical.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_w8a16_stripe_cancellable(
+    x: &[f32],
+    w_data: &[i8],
+    w_scales: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    stripe_n: usize,
+    k: usize,
+    out: &mut [f32],
+    should_abort: &dyn Fn() -> bool,
+) -> bool {
+    const CHUNK_COLS: usize = 16;
+    assert_eq!(x.len(), m * k);
+    assert_eq!(w_data.len(), stripe_n * k);
+    assert_eq!(w_scales.len(), stripe_n);
+    assert_eq!(out.len(), m * stripe_n);
+    if let Some(bias) = bias {
+        assert_eq!(bias.len(), stripe_n);
+    }
+    let mut col_start = 0;
+    while col_start < stripe_n {
+        if should_abort() {
+            return false;
+        }
+        let col_end = (col_start + CHUNK_COLS).min(stripe_n);
+        for col in col_start..col_end {
+            let w_row = &w_data[col * k..(col + 1) * k];
+            let w_scale = w_scales[col];
+            let bias_term = bias.map(|b| b[col]);
+            for row in 0..m {
+                let x_row = &x[row * k..(row + 1) * k];
+                let value = dot_w8a16(x_row, w_row) * w_scale;
+                out[row * stripe_n + col] = bias_term.map_or(value, |b| value + b);
+            }
+        }
+        col_start = col_end;
+    }
+    !should_abort()
 }
 
 #[cfg(test)]

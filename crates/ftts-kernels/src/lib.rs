@@ -22,12 +22,16 @@
 //! path, codec convolution, verifier, and batched variant extends that same surface before it
 //! may be selected.
 
+pub mod compute;
 pub mod enhance;
 pub mod f32ref;
+#[cfg(feature = "host-adapter")]
+pub mod host;
 pub mod int4;
 pub mod int8;
 pub mod mmap;
 pub mod packed_gemm;
+pub mod profile;
 pub mod route;
 pub mod selftest;
 pub mod sleef;

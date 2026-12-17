@@ -113,15 +113,130 @@ impl F32GemmLevel {
     /// back to the widest). Being bit-identical, the choice costs speed only.
     #[must_use]
     pub fn dispatch() -> Self {
-        static LEVEL: std::sync::OnceLock<F32GemmLevel> = std::sync::OnceLock::new();
-        *LEVEL.get_or_init(|| {
+        #[cfg(feature = "host-adapter")]
+        {
+            static LEVEL: std::sync::OnceLock<F32GemmLevel> = std::sync::OnceLock::new();
+            *LEVEL.get_or_init(|| {
+                let levels = Self::available();
+                let widest = *levels.last().expect("portable is always available");
+                std::env::var("FTTS_F32_GEMM")
+                    .ok()
+                    .and_then(|name| levels.into_iter().find(|level| level.as_str() == name))
+                    .unwrap_or(widest)
+            })
+        }
+        #[cfg(not(feature = "host-adapter"))]
+        {
             let levels = Self::available();
-            let widest = *levels.last().expect("portable is always available");
-            std::env::var("FTTS_F32_GEMM")
-                .ok()
-                .and_then(|name| levels.into_iter().find(|level| level.as_str() == name))
-                .unwrap_or(widest)
-        })
+            *levels.last().expect("portable is always available")
+        }
+    }
+}
+
+/// Number of `f32` scratch elements required for one packed weight panel at `level` and depth `k`.
+#[must_use]
+pub(crate) const fn required_panel_floats(level: F32GemmLevel, k: usize) -> usize {
+    let cols = match level {
+        F32GemmLevel::Portable => NR,
+        F32GemmLevel::X86Avx2 => 16,
+        F32GemmLevel::X86Avx512 => 32,
+    };
+    k.saturating_mul(cols)
+}
+
+/// Bounded, caller-scratch-backed dense f32 GEMM over a local `[m, n]` stripe.
+///
+/// Uses `panel_scratch` (must hold at least [`required_panel_floats`] elements) instead of
+/// thread-local allocation, and checks `should_abort()` between column tiles so cancellation or
+/// mapping revocation stops promptly. Bit-identical to [`linear_packed_at`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_packed_with_scratch(
+    level: F32GemmLevel,
+    x: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+    panel_scratch: &mut [f32],
+    should_abort: &dyn Fn() -> bool,
+) -> bool {
+    assert_eq!(x.len(), m * k, "x must be [m, k]");
+    assert_eq!(weight.len(), n * k, "weight must be [n, k]");
+    assert_eq!(out.len(), m * n, "out must be [m, n]");
+    if let Some(bias) = bias {
+        assert_eq!(bias.len(), n, "bias must be [n]");
+    }
+    assert!(
+        panel_scratch.len() >= required_panel_floats(level, k),
+        "panel scratch too small for packed GEMM"
+    );
+    assert!(
+        F32GemmLevel::available().contains(&level),
+        "{} is not executable on this CPU",
+        level.as_str()
+    );
+    match level {
+        #[cfg(all(target_arch = "x86_64", feature = "x86-f32"))]
+        F32GemmLevel::X86Avx512 => {
+            assert!(std::arch::is_x86_feature_detected!("avx512f"));
+            // SAFETY: `out` is exclusively borrowed for `m * n`, AVX-512F was verified, and
+            // `panel_scratch` holds at least `k * 32` floats.
+            unsafe {
+                range_impl_with_panel::<x86::Avx512Tile>(
+                    x,
+                    weight,
+                    bias,
+                    m,
+                    k,
+                    n,
+                    0,
+                    n,
+                    out.as_mut_ptr(),
+                    panel_scratch,
+                    should_abort,
+                )
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "x86-f32"))]
+        F32GemmLevel::X86Avx2 => {
+            assert!(std::arch::is_x86_feature_detected!("avx2"));
+            // SAFETY: `out` is exclusively borrowed for `m * n`, AVX2 was verified, and
+            // `panel_scratch` holds at least `k * 16` floats.
+            unsafe {
+                range_impl_with_panel::<x86::Avx2Tile>(
+                    x,
+                    weight,
+                    bias,
+                    m,
+                    k,
+                    n,
+                    0,
+                    n,
+                    out.as_mut_ptr(),
+                    panel_scratch,
+                    should_abort,
+                )
+            }
+        }
+        // SAFETY: `out` is exclusively borrowed for `m * n` and `panel_scratch` holds at least
+        // `k * NR` floats; `PortableTile` has no extra CPU preconditions.
+        _ => unsafe {
+            range_impl_with_panel::<PortableTile>(
+                x,
+                weight,
+                bias,
+                m,
+                k,
+                n,
+                0,
+                n,
+                out.as_mut_ptr(),
+                panel_scratch,
+                should_abort,
+            )
+        },
     }
 }
 
@@ -575,6 +690,50 @@ unsafe fn range_impl<T: Tile>(
     col_end: usize,
     out: *mut f32,
 ) {
+    // Taken out of (and later returned to) the thread-local rather than borrowed inside a `with`
+    // closure, so a panic mid-kernel merely drops the buffer instead of poisoning the slot.
+    let mut panel_buffer = PANEL_SCRATCH.with(|scratch| std::mem::take(&mut *scratch.borrow_mut()));
+    if panel_buffer.len() < k * T::COLS {
+        panel_buffer.resize(k * T::COLS, 0.0);
+    }
+    // SAFETY: forwarded verbatim from `range_impl`, with `panel_buffer` sized to at least `k * T::COLS`.
+    let _ = unsafe {
+        range_impl_with_panel::<T>(
+            x,
+            weight,
+            bias,
+            m,
+            k,
+            n,
+            col_start,
+            col_end,
+            out,
+            &mut panel_buffer[..k * T::COLS],
+            &|| false,
+        )
+    };
+    PANEL_SCRATCH.with(|scratch| *scratch.borrow_mut() = panel_buffer);
+}
+
+#[allow(clippy::too_many_arguments)]
+// SAFETY: same buffer + CPU-feature contract as `range_impl`, plus `panel_scratch.len() >= k * T::COLS`.
+unsafe fn range_impl_with_panel<T: Tile>(
+    x: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    k: usize,
+    n: usize,
+    col_start: usize,
+    col_end: usize,
+    out: *mut f32,
+    panel_scratch: &mut [f32],
+    should_abort: &dyn Fn() -> bool,
+) -> bool {
+    if should_abort() {
+        return false;
+    }
+
     // Seed this stripe with the bias so the tile accumulates in place.
     for row in 0..m {
         for column in col_start..col_end {
@@ -586,7 +745,7 @@ unsafe fn range_impl<T: Tile>(
     }
 
     if m == 0 || k == 0 || col_start >= col_end {
-        return; // bias-only result, already written
+        return !should_abort(); // bias-only result, already written
     }
 
     let columns = col_end - col_start;
@@ -601,19 +760,16 @@ unsafe fn range_impl<T: Tile>(
         (fitting / T::COLS).max(1) * T::COLS
     };
 
-    // Taken out of (and later returned to) the thread-local rather than borrowed inside a `with`
-    // closure, so a panic mid-kernel merely drops the buffer instead of poisoning the slot.
-    let mut panel_buffer = PANEL_SCRATCH.with(|scratch| std::mem::take(&mut *scratch.borrow_mut()));
-    if panel_buffer.len() < k * T::COLS {
-        panel_buffer.resize(k * T::COLS, 0.0);
-    }
-    let panel = &mut panel_buffer[..k * T::COLS];
+    let panel = &mut panel_scratch[..k * T::COLS];
 
     let mut jc = col_start;
     while jc < n_full {
         let jc_end = (jc + panel_columns).min(n_full);
         let mut j0 = jc;
         while j0 < jc_end {
+            if should_abort() {
+                return false;
+            }
             // Pack T::COLS weight columns into k-major order.
             //
             // This is the one place the `[n, k]` layout costs something: the reference kernel
@@ -643,6 +799,9 @@ unsafe fn range_impl<T: Tile>(
     // Remainder columns: fewer than a tile left over, so there is no panel to amortize and the
     // plain ascending-k dot is both simplest and exact.
     for row in 0..m {
+        if should_abort() {
+            return false;
+        }
         let x_row = &x[row * k..row * k + k];
         for column in n_full..col_end {
             let w_row = &weight[column * k..column * k + k];
@@ -655,7 +814,7 @@ unsafe fn range_impl<T: Tile>(
         }
     }
 
-    PANEL_SCRATCH.with(|scratch| *scratch.borrow_mut() = panel_buffer);
+    !should_abort()
 }
 
 /// Packs weight rows `j0..j0 + cols` (each `k` long) into the k-major `panel` (`k * cols`).

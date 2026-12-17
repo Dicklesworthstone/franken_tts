@@ -50,25 +50,22 @@
 
 use crate::f32ref::AttentionMask;
 use crate::int8::{Int8Tier, QuantizedMatrix, dot_w8a16};
-use std::sync::{Condvar, Mutex, OnceLock};
+#[cfg(any(feature = "host-adapter", target_arch = "wasm32"))]
+use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex};
 
 /// Ask Apple to schedule the current worker at the user-initiated QoS class.
 ///
 /// Kernel-team workers and the concurrent codec worker both serve a foreground synthesis
-/// request. Keeping the platform call here preserves one audited unsafe boundary instead of
-/// duplicating it in higher-level crates. Other platforms deliberately report `false` and leave
-/// scheduling unchanged.
-#[cfg(target_vendor = "apple")]
+/// request. Host-specific QoS/affinity syscalls live in [`crate::host`] behind `host-adapter`;
+/// portable builds without `host-adapter` and non-Apple targets return `false` without touching
+/// any foreign OS symbols.
+#[cfg(feature = "host-adapter")]
 pub fn request_user_initiated_qos_for_current_thread() -> bool {
-    // SAFETY: this changes only the calling thread's scheduling class. It does not dereference
-    // pointers, transfer ownership, or alter any memory-safety contract.
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) == 0
-    }
+    crate::host::request_user_initiated_qos_for_current_thread()
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(feature = "host-adapter"))]
 pub fn request_user_initiated_qos_for_current_thread() -> bool {
     false
 }
@@ -204,6 +201,7 @@ struct Shared {
 }
 
 impl Shared {
+    #[cfg(any(feature = "host-adapter", target_arch = "wasm32", test))]
     fn new(spin: bool) -> Self {
         Self {
             control: Mutex::new(Control {
@@ -233,7 +231,7 @@ impl Shared {
 /// Apple platforms keep the measured park-immediately behavior (battery, and their dispatch
 /// overhead was never shown to matter); `FTTS_TEAM_SPIN_US` overrides everywhere. Timing only:
 /// which thread computes which partition is unchanged, so no output bit can move.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn spin_window() -> std::time::Duration {
     static WINDOW: OnceLock<std::time::Duration> = OnceLock::new();
     *WINDOW.get_or_init(|| {
@@ -249,9 +247,8 @@ fn spin_window() -> std::time::Duration {
 
 /// Spins until `ready()` or the spin window elapses; returns whether `ready()` became true.
 ///
-/// Never spins for a team built without `spin` (see [`Shared`]). wasm never spins: it has no
-/// monotonic clock to bound the window (`Instant::now` traps), and its Workers already park
-/// cheaply on `atomic.wait`.
+/// Never spins for a team built without `spin` (see [`Shared`]). Portable (`!host-adapter`) and
+/// wasm builds never spin: they do not touch monotonic host clocks or environment variables.
 fn spin_until(shared: &Shared, ready: impl Fn() -> bool) -> bool {
     if ready() {
         return true;
@@ -259,7 +256,7 @@ fn spin_until(shared: &Shared, ready: impl Fn() -> bool) -> bool {
     if !shared.spin {
         return false;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
     {
         let window = spin_window();
         if window.is_zero() {
@@ -278,7 +275,7 @@ fn spin_until(shared: &Shared, ready: impl Fn() -> bool) -> bool {
             }
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(all(feature = "host-adapter", not(target_arch = "wasm32"))))]
     {
         false
     }
@@ -342,14 +339,14 @@ pub fn use_codec_team_on_this_thread() {
 /// Does not arm the team as a side effect, so reporting it costs no threads.
 #[must_use]
 pub fn codec_partitions() -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
     {
         CODEC_TEAM
             .get()
             .and_then(Option::as_ref)
             .map_or(1, |team| team.partitions)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(all(feature = "host-adapter", not(target_arch = "wasm32"))))]
     {
         1
     }
@@ -389,6 +386,10 @@ pub fn armed() -> Option<&'static Team> {
     // team is *installed* from JS once its Workers are up (see `install_wasm_team`) instead of
     // being created on first use, and stays `None` until then — which is also the correct answer
     // for any browser without `SharedArrayBuffer`.
+    //
+    // Likewise, when built without `host-adapter`, `ftts-kernels` NEVER silently acquires a
+    // process-global persistent thread team; callers execute parallel work through injected
+    // `compute::WorkExecutor` grants instead.
     let codec_thread = CODEC_TEAM_THREAD.with(std::cell::Cell::get);
     #[cfg(target_arch = "wasm32")]
     {
@@ -399,11 +400,16 @@ pub fn armed() -> Option<&'static Team> {
             WASM_TEAM.get().and_then(Option::as_ref)
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
     if codec_thread {
         codec_team_native()
     } else {
         armed_native()
+    }
+    #[cfg(all(not(feature = "host-adapter"), not(target_arch = "wasm32")))]
+    {
+        let _ = codec_thread;
+        None
     }
 }
 
@@ -480,7 +486,7 @@ pub fn wasm_worker_loop(worker: usize) {
 /// threads on four cores) was ~10% slower end to end than a 3-way team, because the barrier waits
 /// for whichever worker the scheduler preempted. Apple keeps the measured six — its codec GEMMs go
 /// through Accelerate and it has efficiency cores to spare.
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(any(all(feature = "host-adapter", not(target_arch = "wasm32")), test))]
 fn engine_partitions_default(ceiling: usize) -> usize {
     if cfg!(target_vendor = "apple") {
         6.min(ceiling)
@@ -492,7 +498,7 @@ fn engine_partitions_default(ceiling: usize) -> usize {
 /// The codec team's default partition count: the hardware threads the engine team leaves free,
 /// at most four (the codec's GEMMs are short; wider stripes buy little), and serial on Apple
 /// platforms, whose codec GEMMs go through Accelerate rather than this team.
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(any(all(feature = "host-adapter", not(target_arch = "wasm32")), test))]
 fn codec_partitions_default(ceiling: usize, engine: usize) -> usize {
     if cfg!(target_vendor = "apple") {
         1
@@ -502,7 +508,7 @@ fn codec_partitions_default(ceiling: usize, engine: usize) -> usize {
 }
 
 /// Reads a partition-count override, clamped to `ceiling`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn partitions_from_env(name: &str, default: usize, ceiling: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -511,12 +517,12 @@ fn partitions_from_env(name: &str, default: usize, ceiling: usize) -> usize {
         .min(ceiling)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn hardware_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn engine_partitions() -> usize {
     let ceiling = hardware_threads();
     // Partitioning never changes output bits, so the default applies everywhere, reference
@@ -529,7 +535,7 @@ fn engine_partitions() -> usize {
 }
 
 /// The codec team's configured width (`1` = serial), whether or not a codec thread armed it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn codec_partitions_configured() -> usize {
     let ceiling = hardware_threads();
     partitions_from_env(
@@ -541,12 +547,12 @@ fn codec_partitions_configured() -> usize {
 
 /// Whether both teams together — the codec worker counting as one thread even when serial —
 /// fit the machine's hardware threads, the precondition for spinning (see [`Shared`]).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn teams_undersubscribe() -> bool {
     engine_partitions() + codec_partitions_configured() <= hardware_threads()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn armed_native() -> Option<&'static Team> {
     static TEAM: OnceLock<Option<Team>> = OnceLock::new();
     TEAM.get_or_init(|| spawn_native_team(engine_partitions(), "ftts-int8"))
@@ -554,10 +560,10 @@ fn armed_native() -> Option<&'static Team> {
 }
 
 /// The codec team, armed on first use by a codec thread.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 static CODEC_TEAM: OnceLock<Option<Team>> = OnceLock::new();
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn codec_team_native() -> Option<&'static Team> {
     CODEC_TEAM
         .get_or_init(|| spawn_native_team(codec_partitions_configured(), "ftts-codec"))
@@ -566,7 +572,7 @@ fn codec_team_native() -> Option<&'static Team> {
 
 /// Spawns a `partitions`-way team (`partitions - 1` workers; the dispatcher is partition 0), or
 /// `None` for a serial one.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 fn spawn_native_team(partitions: usize, name: &str) -> Option<Team> {
     if partitions <= 1 {
         return None;
@@ -601,6 +607,7 @@ fn spawn_native_team(partitions: usize, name: &str) -> Option<Team> {
     })
 }
 
+#[cfg(any(feature = "host-adapter", target_arch = "wasm32", test))]
 fn worker_loop(shared: &'static Shared, worker: usize) {
     use std::sync::atomic::Ordering;
     let mut seen = 0_u64;

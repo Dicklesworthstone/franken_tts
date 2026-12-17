@@ -835,7 +835,7 @@ unsafe extern "C" {
 /// [`set_canonical_norm_enabled`]. Default off: every default-route bit is untouched.
 static CANONICAL_NORM_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
 static NATIVE_CANONICAL_NORM: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("FTTS_CANONICAL_NORM").is_some());
 
@@ -848,11 +848,11 @@ pub fn canonical_norm_requested() -> bool {
     if CANONICAL_NORM_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "host-adapter", not(target_arch = "wasm32")))]
     {
         *NATIVE_CANONICAL_NORM
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(all(feature = "host-adapter", not(target_arch = "wasm32"))))]
     false
 }
 /// Qwen3 RMSNorm: `x * rsqrt(mean(x^2) + eps) * weight`, weight-only, no centering.
@@ -1897,6 +1897,85 @@ pub(crate) unsafe fn gqa_attention_head_range_into(
             }
         }
     });
+}
+
+/// Safe, caller-scratch-backed GQA attention over `q_head_range`, writing into a contiguous
+/// local stripe buffer `[query_positions, stripe_heads, head_dim]`.
+///
+/// Shares the exact per-head scoring, softmax, and weighted-sum arithmetic as
+/// [`gqa_attention_head_range_into`], uses `scores_scratch` (length >= `key_positions`) instead
+/// of thread-local allocation, and checks `should_abort()` before each head.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gqa_attention_heads_into_local_with_scratch(
+    queries: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    additive_mask: AttentionMask<'_>,
+    query_positions: usize,
+    key_positions: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    softmax_arithmetic: F32SoftmaxArithmetic,
+    accumulation: F32LinearAccumulation,
+    q_head_range: std::ops::Range<usize>,
+    scores_scratch: &mut [f32],
+    local_out: &mut [f32],
+    should_abort: &dyn Fn() -> bool,
+) -> bool {
+    assert!(q_head_range.end <= q_heads, "head range exceeds q_heads");
+    let stripe_heads = q_head_range.len();
+    assert_eq!(
+        local_out.len(),
+        query_positions * stripe_heads * head_dim,
+        "local attention stripe must hold [query_positions, stripe_heads, head_dim]"
+    );
+    assert!(
+        scores_scratch.len() >= key_positions,
+        "attention scores scratch too small"
+    );
+    let scores = &mut scores_scratch[..key_positions];
+    let scale = (head_dim as f32).sqrt().recip();
+    let kv_group = q_heads / kv_heads;
+    let head_start = q_head_range.start;
+
+    for query_position in 0..query_positions {
+        let mask = additive_mask.row(query_position, query_positions, key_positions);
+        for q_head in q_head_range.clone() {
+            if should_abort() {
+                return false;
+            }
+            let kv_head = q_head / kv_group;
+            let query_base = (query_position * q_heads + q_head) * head_dim;
+            let query = &queries[query_base..query_base + head_dim];
+            if scalar_order(accumulation) {
+                attention_scores_interleaved(
+                    query, keys, kv_head, kv_heads, head_dim, scale, mask, scores,
+                );
+            } else {
+                for (key_position, score) in scores.iter_mut().enumerate() {
+                    let key_base = (key_position * kv_heads + kv_head) * head_dim;
+                    let key = &keys[key_base..key_base + head_dim];
+                    let dot = dot_with_accumulation(query, key, accumulation);
+                    *score = dot * scale + mask[key_position];
+                }
+            }
+            softmax_rows_with_arithmetic(scores, 1, key_positions, softmax_arithmetic);
+
+            let local_base = (query_position * stripe_heads + (q_head - head_start)) * head_dim;
+            let head_out = &mut local_out[local_base..local_base + head_dim];
+            attention_weighted_sum(
+                scores,
+                values,
+                kv_head,
+                kv_heads,
+                head_dim,
+                accumulation,
+                head_out,
+            );
+        }
+    }
+    !should_abort()
 }
 
 /// Executes the two attention matrix products through the exact Apple SGEMM candidate.

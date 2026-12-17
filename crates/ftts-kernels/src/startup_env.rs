@@ -14,10 +14,17 @@
 /// `cli_main` before any engine, team, or runtime construction. Calling this after threads
 /// exist would be the exact hazard `set_var`'s unsafety describes.
 pub fn set_default_if_unset(key: &str, value: &str) {
-    if std::env::var_os(key).is_some() {
-        return;
+    #[cfg(feature = "host-adapter")]
+    {
+        if std::env::var_os(key).is_some() {
+            return;
+        }
+        // SAFETY: per this function's contract the process is still single-threaded, so no
+        // concurrent reader of the environment can exist.
+        unsafe { std::env::set_var(key, value) };
     }
-    // SAFETY: per this function's contract the process is still single-threaded, so no
-    // concurrent reader of the environment can exist.
-    unsafe { std::env::set_var(key, value) };
+    #[cfg(not(feature = "host-adapter"))]
+    {
+        let _ = (key, value);
+    }
 }

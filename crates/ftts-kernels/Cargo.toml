@@ -10,10 +10,25 @@ keywords = ["tts", "speech", "qwen", "voice", "audio"]
 categories = ["multimedia::audio"]
 
 [features]
-default = ["native-mmap", "accelerate-sgemm", "neon-dotprod", "x86-int8", "x86-f32"]
-# The only audited OS-memory interface in this crate. Disabling it preserves correctness through
-# the owned-byte fallback, which is useful for targets without a supported mmap implementation.
-native-mmap = []
+default = [
+    "host-adapter",
+    "native-mmap",
+    "accelerate-sgemm",
+    "neon-dotprod",
+    "x86-int8",
+    "x86-f32",
+]
+# Host-adapter integration: process-global persistent worker teams, bounded owned host worker
+# pools (`host::HostWorkerPool`), Apple thread QoS/affinity hooks, monotonic-clock spin/autotune
+# probing, ambient environment overrides, and on-disk kernel-plan cache I/O.
+# Disabling this feature (or building with `--no-default-features`) isolates `ftts-kernels` to a
+# portable, host-free compute profile with zero `libc` linkage, zero OS thread spawning, and zero
+# filesystem opens; callers inject scratch, worker grants, cancellation, and mapping handles
+# through `crate::compute`.
+host-adapter = ["dep:libc"]
+# The only audited OS-memory interface in this crate. Disabling it removes POSIX mmap/madvise/
+# mincore syscalls while keeping caller-injected in-memory mapping handles available.
+native-mmap = ["dep:libc"]
 # Apple-platform f32 SGEMM backend for the native codec and for reproducing the pinned CPU-fp32
 # Torch backend. The normal safe-Rust reference path remains available as the fallback/oracle.
 accelerate-sgemm = []
@@ -38,5 +53,7 @@ x86-f32 = []
 # libm on macOS-native but a pure-Rust port on wasm32, and the two disagree by
 # f32-visible ulps (frankentts-uuac / DISC-006 seam-B).
 libm = "0.2"
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+# Host OS FFI (`mmap`/`madvise`/`mincore`/`sysconf` and Apple thread QoS), strictly gated behind
+# the opt-in `host-adapter` / `native-mmap` features so `--no-default-features` has zero `libc`
+# dependency.
+libc = { version = "0.2", optional = true }

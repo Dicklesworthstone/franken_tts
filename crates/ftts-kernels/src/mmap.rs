@@ -114,7 +114,7 @@ impl MappedFile {
             Self::open_native(path.as_ref())
         }
 
-        #[cfg(not(all(feature = "native-mmap", unix)))]
+        #[cfg(all(feature = "host-adapter", not(all(feature = "native-mmap", unix))))]
         {
             // This is the bit-identical scalar fallback for targets where the audited POSIX
             // implementation is unavailable. It is deliberately safe and explicit about its
@@ -122,6 +122,15 @@ impl MappedFile {
             Ok(Self {
                 bytes: std::fs::read(path)?,
             })
+        }
+
+        #[cfg(not(any(feature = "host-adapter", all(feature = "native-mmap", unix))))]
+        {
+            let _ = path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "host filesystem mapping is disabled in the portable profile (enable `host-adapter` or `native-mmap`, or inject bytes via `MappedFile::from_bytes` / `compute::MappingHandle`)",
+            ))
         }
     }
 
@@ -430,87 +439,126 @@ fn page_size() -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
-    use std::io::Write as _;
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut path = std::env::temp_dir();
-        path.push(format!("ftts-mmap-{tag}-{}.bin", std::process::id()));
-        path
-    }
-
+    #[cfg(not(all(feature = "native-mmap", unix)))]
     #[test]
-    fn maps_file_contents() {
-        let path = temp_path("contents");
-        let payload: Vec<u8> = (0u8..=255).cycle().take(9000).collect();
-        File::create(&path)
-            .and_then(|mut f| f.write_all(&payload))
-            .expect("write temp file");
-
-        let mapped = MappedFile::open(&path).expect("maps");
+    fn from_bytes_exposes_slice_without_host_filesystem_opens() {
+        let payload: Vec<u8> = (0u8..=255).cycle().take(512).collect();
+        let mapped = MappedFile::from_bytes(payload.clone());
         assert_eq!(mapped.len(), payload.len());
         assert!(!mapped.is_empty());
         assert_eq!(mapped.as_slice(), payload.as_slice());
-        // Deref and AsRef expose the same bytes.
-        assert_eq!(&mapped[..4], &payload[..4]);
-        assert_eq!(AsRef::<[u8]>::as_ref(&mapped).len(), payload.len());
-        assert!(matches!(
+        assert_eq!(
             mapped
-                .advise(1, 32, MemoryAdvice::Random)
+                .advise(0, 64, MemoryAdvice::Random)
                 .expect("in-range advice"),
-            MemoryAdviceOutcome::Applied | MemoryAdviceOutcome::Unsupported
-        ));
-        match mapped
-            .resident_pages(1, 32)
-            .expect("in-range residency observation")
-        {
-            MemoryResidency::Measured {
-                resident_pages,
-                total_pages,
-            } => assert!(resident_pages <= total_pages),
-            MemoryResidency::Unsupported => {}
-        }
-        mapped.advise_random();
-        assert_eq!(mapped[8999], payload[8999]);
-
-        drop(mapped);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn empty_file_maps_to_empty_slice() {
-        let path = temp_path("empty");
-        File::create(&path).expect("create temp file");
-
-        let mapped = MappedFile::open(&path).expect("maps");
-        assert!(mapped.is_empty());
-        assert_eq!(mapped.len(), 0);
-        assert_eq!(mapped.as_slice(), &[] as &[u8]);
-        mapped.advise_random();
-
-        drop(mapped);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn missing_file_is_an_error_not_a_panic() {
-        let path = temp_path("definitely-absent-xyz");
-        let _ = std::fs::remove_file(&path);
-        assert!(MappedFile::open(&path).is_err());
-    }
-
-    #[test]
-    fn advice_refuses_a_range_outside_the_mapping() {
-        let path = temp_path("range");
-        std::fs::write(&path, [1_u8; 32]).expect("write temp file");
-        let mapped = MappedFile::open(&path).expect("maps");
-
-        let error = mapped
-            .advise(31, 2, MemoryAdvice::WillNeed)
+            MemoryAdviceOutcome::Unsupported
+        );
+        assert_eq!(
+            mapped
+                .resident_pages(0, 64)
+                .expect("in-range residency observation"),
+            MemoryResidency::Unsupported
+        );
+        let err = mapped
+            .advise(511, 2, MemoryAdvice::WillNeed)
             .expect_err("range crossing EOF must be refused");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 
-        drop(mapped);
-        let _ = std::fs::remove_file(&path);
+    #[cfg(not(any(feature = "host-adapter", all(feature = "native-mmap", unix))))]
+    #[test]
+    fn open_refuses_host_filesystem_in_portable_profile() {
+        let err = MappedFile::open("nonexistent.fttsq")
+            .expect_err("portable profile must refuse host filesystem opens");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(any(feature = "host-adapter", all(feature = "native-mmap", unix)))]
+    mod host_fs_tests {
+        use super::*;
+        use std::fs::File;
+        use std::io::Write as _;
+
+        fn temp_path(tag: &str) -> std::path::PathBuf {
+            let mut path = std::env::temp_dir();
+            path.push(format!("ftts-mmap-{tag}-{}.bin", std::process::id()));
+            path
+        }
+
+        #[test]
+        fn maps_file_contents() {
+            let path = temp_path("contents");
+            let payload: Vec<u8> = (0u8..=255).cycle().take(9000).collect();
+            File::create(&path)
+                .and_then(|mut f| f.write_all(&payload))
+                .expect("write temp file");
+
+            let mapped = MappedFile::open(&path).expect("maps");
+            assert_eq!(mapped.len(), payload.len());
+            assert!(!mapped.is_empty());
+            assert_eq!(mapped.as_slice(), payload.as_slice());
+            // Deref and AsRef expose the same bytes.
+            assert_eq!(&mapped[..4], &payload[..4]);
+            assert_eq!(AsRef::<[u8]>::as_ref(&mapped).len(), payload.len());
+            assert!(matches!(
+                mapped
+                    .advise(1, 32, MemoryAdvice::Random)
+                    .expect("in-range advice"),
+                MemoryAdviceOutcome::Applied | MemoryAdviceOutcome::Unsupported
+            ));
+            match mapped
+                .resident_pages(1, 32)
+                .expect("in-range residency observation")
+            {
+                MemoryResidency::Measured {
+                    resident_pages,
+                    total_pages,
+                } => assert!(resident_pages <= total_pages),
+                MemoryResidency::Unsupported => {}
+            }
+            mapped.advise_random();
+            assert_eq!(mapped[8999], payload[8999]);
+
+            drop(mapped);
+            let _ = std::fs::remove_file(&path);
+        }
+
+        #[test]
+        fn empty_file_maps_to_empty_slice() {
+            let path = temp_path("empty");
+            File::create(&path).expect("create temp file");
+
+            let mapped = MappedFile::open(&path).expect("maps");
+            assert!(mapped.is_empty());
+            assert_eq!(mapped.len(), 0);
+            assert_eq!(mapped.as_slice(), &[] as &[u8]);
+            mapped.advise_random();
+
+            drop(mapped);
+            let _ = std::fs::remove_file(&path);
+        }
+
+        #[test]
+        fn missing_file_is_an_error_not_a_panic() {
+            let path = temp_path("definitely-absent-xyz");
+            let _ = std::fs::remove_file(&path);
+            assert!(MappedFile::open(&path).is_err());
+        }
+
+        #[test]
+        fn advice_refuses_a_range_outside_the_mapping() {
+            let path = temp_path("range");
+            std::fs::write(&path, [1_u8; 32]).expect("write temp file");
+            let mapped = MappedFile::open(&path).expect("maps");
+
+            let error = mapped
+                .advise(31, 2, MemoryAdvice::WillNeed)
+                .expect_err("range crossing EOF must be refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+            drop(mapped);
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

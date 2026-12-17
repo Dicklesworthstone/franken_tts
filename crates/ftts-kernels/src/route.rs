@@ -41,8 +41,16 @@ pub fn optimized_default(variable: &str) -> bool {
     if reference_pinned() {
         return false;
     }
-    !matches!(
-        std::env::var(variable).as_deref(),
-        Ok("0" | "off" | "false")
-    )
+    #[cfg(feature = "host-adapter")]
+    {
+        !matches!(
+            std::env::var(variable).as_deref(),
+            Ok("0" | "off" | "false")
+        )
+    }
+    #[cfg(not(feature = "host-adapter"))]
+    {
+        let _ = variable;
+        true
+    }
 }
