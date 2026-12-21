@@ -268,11 +268,7 @@ pub fn linear_with_accumulation(
         // work must also be big enough to pay for a dispatch, hence the floor; and a worker thread
         // that is itself inside a kernel must never re-dispatch (`thread_bypassed`).
         const TEAM_FLOOR: usize = 64 * 1024;
-        if m * n >= TEAM_FLOOR
-            && !crate::team::thread_bypassed()
-            && let Some(team) = crate::team::armed()
-        {
-            team.linear_f32(x, weight, bias, m, k, n, out);
+        if m * n >= TEAM_FLOOR && crate::team::dispatch_f32_linear(x, weight, bias, m, k, n, out) {
             return;
         }
         crate::packed_gemm::linear_packed(x, weight, bias, m, k, n, out);
@@ -290,11 +286,7 @@ pub fn linear_with_accumulation(
     // admit one row at any real geometry.
     if m == 1 && packed_preserves_order {
         const GEMV_FLOOR: usize = 64 * 1024;
-        if n * k >= GEMV_FLOOR
-            && !crate::team::thread_bypassed()
-            && let Some(team) = crate::team::armed()
-        {
-            team.linear_f32(x, weight, bias, m, k, n, out);
+        if n * k >= GEMV_FLOOR && crate::team::dispatch_f32_linear(x, weight, bias, m, k, n, out) {
             return;
         }
         // Without a team (the codec worker bypasses it by design), the per-column dot below is
@@ -1690,10 +1682,7 @@ pub fn gqa_attention_masked_with_arithmetic(
             .saturating_mul(key_positions)
             .saturating_mul(head_dim)
             >= TEAM_ATTENTION_FLOOR_MADDS
-        && !crate::team::thread_bypassed()
-        && let Some(team) = crate::team::armed()
-    {
-        team.gqa_attention_masked(
+        && crate::team::dispatch_gqa_attention_masked(
             queries,
             keys,
             values,
@@ -1704,7 +1693,8 @@ pub fn gqa_attention_masked_with_arithmetic(
             kv_heads,
             head_dim,
             out,
-        );
+        )
+    {
         return;
     }
 

@@ -353,10 +353,8 @@ pub fn linear_w8a16(
     // bit-identical per element. Before this gate existed, FTTS_INT8=w8a16 single-cored the
     // whole model while w8a8 ran on the team.
     if n * k >= TEAM_WORK_THRESHOLD_BYTES
-        && !crate::team::thread_bypassed()
-        && let Some(team) = crate::team::armed()
+        && crate::team::dispatch_linear_w8a16(x, weight, bias, m, out)
     {
-        team.linear_w8a16(x, weight, bias, m, out);
         return;
     }
     for col in 0..n {
@@ -1806,10 +1804,8 @@ pub fn linear_q8(
     // result is bit-identical per element, so this is purely a speed dispatch. Small matrices
     // stay serial — the dispatch handshake would cost more than the work.
     if n * k >= TEAM_WORK_THRESHOLD_BYTES
-        && !crate::team::thread_bypassed()
-        && let Some(team) = crate::team::armed()
+        && crate::team::dispatch_linear_q8(x_q, x_scales, weight, bias, m, out, tier)
     {
-        team.linear_q8(x_q, x_scales, weight, bias, m, out, tier);
         return;
     }
 

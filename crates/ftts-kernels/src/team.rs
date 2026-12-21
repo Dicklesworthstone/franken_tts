@@ -48,6 +48,7 @@
 //! show up on a profile — ~430 dispatches per frame at a measured 26–62 µs park/wake round trip
 //! on a 4-vCPU Linux host — which is what promoted the atomic fast path.
 
+use crate::compute::{WorkExecutor, WorkerGrant};
 use crate::f32ref::AttentionMask;
 use crate::int8::{Int8Tier, QuantizedMatrix, dot_w8a16};
 #[cfg(any(feature = "host-adapter", target_arch = "wasm32"))]
@@ -292,10 +293,308 @@ pub struct Team {
     dispatch_gate: Mutex<()>,
 }
 
+type ScopedMaxWorkersFn = unsafe fn(*const ()) -> usize;
+type ScopedExecFn = unsafe fn(
+    *const (),
+    usize,
+    usize,
+    &(dyn Fn(usize) + Sync),
+) -> Result<usize, crate::compute::ComputeError>;
+
+#[derive(Clone, Copy)]
+struct ScopedExecutor {
+    data: *const (),
+    max_workers: ScopedMaxWorkersFn,
+    execute: ScopedExecFn,
+    grant: usize,
+}
+
+unsafe fn scoped_max_workers_trampoline(data: *const ()) -> usize {
+    // SAFETY: `data` points to the live `&dyn WorkExecutor` slot on `with_scoped_executor`'s
+    // stack frame on this thread until `ScopedExecutorReset::drop` runs.
+    let executor: &dyn WorkExecutor = unsafe { *data.cast::<&dyn WorkExecutor>() };
+    executor.max_workers()
+}
+
+unsafe fn scoped_execute_trampoline(
+    data: *const (),
+    grant: usize,
+    partitions: usize,
+    work: &(dyn Fn(usize) + Sync),
+) -> Result<usize, crate::compute::ComputeError> {
+    // SAFETY: `data` points to the live `&dyn WorkExecutor` slot on `with_scoped_executor`'s
+    // stack frame on this thread until `ScopedExecutorReset::drop` runs.
+    let executor: &dyn WorkExecutor = unsafe { *data.cast::<&dyn WorkExecutor>() };
+    executor.execute_partitions(grant, partitions, work)
+}
+
 thread_local! {
     static TEAM_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set on the codec worker: [`armed`] resolves to the codec team instead of the engine team.
     static CODEC_TEAM_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Caller-owned scoped [`WorkExecutor`] and [`WorkerGrant`] installed via
+    /// [`with_scoped_executor`]. Takes precedence over the process-global [`armed`] team so
+    /// callers can bound worker budgets dynamically and join all threads cleanly at teardown.
+    static SCOPED_EXECUTOR: std::cell::Cell<Option<ScopedExecutor>> = const { std::cell::Cell::new(None) };
+}
+
+struct ScopedExecutorReset(Option<ScopedExecutor>);
+
+impl Drop for ScopedExecutorReset {
+    fn drop(&mut self) {
+        SCOPED_EXECUTOR.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Runs `body` on the current thread with all parallel kernel dispatches (`linear_f32`,
+/// `linear_q8`, `linear_w8a16`, `gqa_attention`) routed through the caller-owned `executor`
+/// bounded by `grant`, bypassing the process-global [`armed`] team.
+///
+/// Restores any previous scope on normal return or unwind. When `grant.max_workers() == 1`, all
+/// dispatches execute on the calling thread through `executor` with zero background workers.
+pub fn with_scoped_executor<R>(
+    executor: &dyn WorkExecutor,
+    grant: WorkerGrant,
+    body: impl FnOnce() -> R,
+) -> R {
+    let slot: &dyn WorkExecutor = executor;
+    let data = (&raw const slot).cast::<()>();
+    let previous = SCOPED_EXECUTOR.with(|cell| {
+        cell.replace(Some(ScopedExecutor {
+            data,
+            max_workers: scoped_max_workers_trampoline,
+            execute: scoped_execute_trampoline,
+            grant: grant.max_workers(),
+        }))
+    });
+    let _reset = ScopedExecutorReset(previous);
+    body()
+}
+
+/// Active scoped worker grant on this thread, if [`with_scoped_executor`] is installed.
+#[must_use]
+pub fn scoped_worker_grant() -> Option<usize> {
+    SCOPED_EXECUTOR.with(|cell| cell.get().map(|scope| scope.grant))
+}
+
+fn dispatch_scoped_job(build_job: impl FnOnce(usize) -> Job) -> bool {
+    let Some(scope) = SCOPED_EXECUTOR.with(std::cell::Cell::get) else {
+        return false;
+    };
+    // SAFETY: `scope.data` points to `with_scoped_executor`'s live stack slot on this thread,
+    // which outlives every call inside `body` and is cleared by `ScopedExecutorReset::drop`.
+    let max_workers = unsafe { (scope.max_workers)(scope.data) };
+    let partitions = scope.grant.min(max_workers).max(1);
+    let job = build_job(partitions);
+    let work = |worker: usize| {
+        with_team_bypassed(|| run_partition(&job, worker));
+    };
+    // SAFETY: same stack-frame lifetime invariant as `max_workers` above; `execute_partitions`
+    // joins all workers before returning so `job` and `work` outlive every partition access.
+    let outcome = unsafe { (scope.execute)(scope.data, scope.grant, partitions, &work) };
+    assert!(
+        outcome.is_ok(),
+        "scoped kernel executor dispatch failed under grant {}: {:?}",
+        scope.grant,
+        outcome.err()
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_f32_linear(
+    x: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) -> bool {
+    if thread_bypassed() {
+        return false;
+    }
+    if SCOPED_EXECUTOR.with(|cell| cell.get().is_some()) {
+        assert_eq!(x.len(), m * k, "x must be [m, k]");
+        assert_eq!(weight.len(), n * k, "weight must be [n, k]");
+        assert_eq!(out.len(), m * n, "out must be [m, n]");
+        if let Some(bias) = bias {
+            assert_eq!(bias.len(), n, "bias must be [n]");
+        }
+        return dispatch_scoped_job(|partitions| {
+            Job::F32Linear(F32LinearJob {
+                x: x.as_ptr(),
+                weight: weight.as_ptr(),
+                bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                out: out.as_mut_ptr(),
+                m,
+                k,
+                n,
+                partitions,
+            })
+        });
+    }
+    if let Some(team) = armed() {
+        team.linear_f32(x, weight, bias, m, k, n, out);
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_linear_q8(
+    x_q: &[i8],
+    x_scales: &[f32],
+    weight: &QuantizedMatrix,
+    bias: Option<&[f32]>,
+    m: usize,
+    out: &mut [f32],
+    tier: Int8Tier,
+) -> bool {
+    if thread_bypassed() {
+        return false;
+    }
+    if SCOPED_EXECUTOR.with(|cell| cell.get().is_some()) {
+        let (n, k) = (weight.n, weight.k);
+        assert_eq!(x_q.len(), m * k, "x_q must be [m, k]");
+        assert_eq!(x_scales.len(), m, "x_scales must be [m]");
+        assert_eq!(out.len(), m * n, "out must be [m, n]");
+        if let Some(bias) = bias {
+            assert_eq!(bias.len(), n, "bias must be [n]");
+        }
+        return dispatch_scoped_job(|partitions| {
+            Job::Linear(LinearJob {
+                x_q: x_q.as_ptr(),
+                x_scales: x_scales.as_ptr(),
+                w_data: weight.data.as_ptr(),
+                w_scales: weight.scales.as_ptr(),
+                bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                out: out.as_mut_ptr(),
+                m,
+                n,
+                k,
+                tier,
+                partitions,
+            })
+        });
+    }
+    if let Some(team) = armed() {
+        team.linear_q8(x_q, x_scales, weight, bias, m, out, tier);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn dispatch_linear_w8a16(
+    x: &[f32],
+    weight: &QuantizedMatrix,
+    bias: Option<&[f32]>,
+    m: usize,
+    out: &mut [f32],
+) -> bool {
+    if thread_bypassed() {
+        return false;
+    }
+    if SCOPED_EXECUTOR.with(|cell| cell.get().is_some()) {
+        let (n, k) = (weight.n, weight.k);
+        assert_eq!(x.len(), m * k, "x must be [m, k]");
+        assert_eq!(out.len(), m * n, "out must be [m, n]");
+        if let Some(bias) = bias {
+            assert_eq!(bias.len(), n, "bias must be [n]");
+        }
+        return dispatch_scoped_job(|partitions| {
+            Job::W8A16Linear(W8A16LinearJob {
+                x: x.as_ptr(),
+                w_data: weight.data.as_ptr(),
+                w_scales: weight.scales.as_ptr(),
+                bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                out: out.as_mut_ptr(),
+                m,
+                n,
+                k,
+                partitions,
+            })
+        });
+    }
+    if let Some(team) = armed() {
+        team.linear_w8a16(x, weight, bias, m, out);
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_gqa_attention_masked(
+    queries: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    mask: AttentionMask<'_>,
+    query_positions: usize,
+    key_positions: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) -> bool {
+    if thread_bypassed() {
+        return false;
+    }
+    if SCOPED_EXECUTOR.with(|cell| cell.get().is_some()) {
+        assert!(
+            kv_heads > 0 && q_heads.is_multiple_of(kv_heads),
+            "GQA head geometry"
+        );
+        assert_eq!(
+            queries.len(),
+            query_positions * q_heads * head_dim,
+            "queries shape"
+        );
+        assert_eq!(
+            keys.len(),
+            key_positions * kv_heads * head_dim,
+            "keys shape"
+        );
+        assert_eq!(
+            values.len(),
+            key_positions * kv_heads * head_dim,
+            "values shape"
+        );
+        mask.validate(query_positions, key_positions);
+        assert_eq!(out.len(), query_positions * q_heads * head_dim, "out shape");
+        return dispatch_scoped_job(|partitions| {
+            Job::Attention(AttentionJob {
+                queries: queries.as_ptr(),
+                keys: keys.as_ptr(),
+                values: values.as_ptr(),
+                mask: mask.data().as_ptr(),
+                mask_len: mask.data().len(),
+                causal_mask: matches!(mask, AttentionMask::Causal(_)),
+                query_positions,
+                key_positions,
+                q_heads,
+                kv_heads,
+                head_dim,
+                out: out.as_mut_ptr(),
+                partitions,
+            })
+        });
+    }
+    if let Some(team) = armed() {
+        team.gqa_attention_masked(
+            queries,
+            keys,
+            values,
+            mask,
+            query_positions,
+            key_positions,
+            q_heads,
+            kv_heads,
+            head_dim,
+            out,
+        );
+        return true;
+    }
+    false
 }
 
 struct TeamBypassReset(bool);
@@ -312,6 +611,9 @@ impl Drop for TeamBypassReset {
 /// actually engaged, instead of running serially and looking identical.
 #[must_use]
 pub fn partitions() -> usize {
+    if let Some(grant) = scoped_worker_grant() {
+        return grant;
+    }
     armed().map_or(1, |team| team.partitions)
 }
 
@@ -1536,5 +1838,135 @@ mod tests {
             serial.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             parallel.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn scoped_executor_honors_worker_grants_bit_identically_and_joins_cleanly() {
+        use crate::compute::{SerialExecutor, WorkExecutor, WorkerGrant};
+        use crate::f32ref::{F32LinearAccumulation, linear_with_accumulation};
+
+        let (m, k, n) = (1_usize, 512_usize, 1024_usize);
+        let x = values_of(m * k, 101);
+        let w = values_of(n * k, 202);
+        let bias = values_of(n, 303);
+        let qmat = QuantizedMatrix::quantize(&w, n, k);
+
+        let mut expected_f32 = vec![0.0_f32; m * n];
+        let mut expected_q8 = vec![0.0_f32; m * n];
+        with_team_bypassed(|| {
+            linear_with_accumulation(
+                &x,
+                &w,
+                Some(&bias),
+                m,
+                k,
+                n,
+                F32LinearAccumulation::Scalar,
+                &mut expected_f32,
+            );
+            crate::int8::linear_q8_dynamic(
+                &x,
+                &qmat,
+                Some(&bias),
+                m,
+                &mut expected_q8,
+                Int8Tier::Scalar,
+            );
+        });
+
+        let serial = SerialExecutor::new();
+        let mut got_f32 = vec![0.0_f32; m * n];
+        let mut got_q8 = vec![0.0_f32; m * n];
+        with_scoped_executor(&serial, WorkerGrant::new(1).expect("grant 1"), || {
+            assert_eq!(partitions(), 1);
+            linear_with_accumulation(
+                &x,
+                &w,
+                Some(&bias),
+                m,
+                k,
+                n,
+                F32LinearAccumulation::Scalar,
+                &mut got_f32,
+            );
+            crate::int8::linear_q8_dynamic(
+                &x,
+                &qmat,
+                Some(&bias),
+                m,
+                &mut got_q8,
+                Int8Tier::Scalar,
+            );
+        });
+        assert!(
+            got_f32
+                .iter()
+                .zip(&expected_f32)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(
+            got_q8
+                .iter()
+                .zip(&expected_q8)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        let serial_acc = serial.accounting();
+        assert_eq!(serial_acc.dispatches_completed, 2);
+        assert_eq!(serial_acc.peak_active_workers, 1);
+        assert_eq!(serial_acc.spawned_workers, 0);
+
+        #[cfg(feature = "host-adapter")]
+        {
+            use crate::host::HostWorkerPool;
+
+            for grant_workers in [1_usize, 2, 4] {
+                let pool = HostWorkerPool::new(4).expect("pool");
+                let grant = WorkerGrant::new(grant_workers).expect("grant");
+                let mut par_f32 = vec![0.0_f32; m * n];
+                let mut par_q8 = vec![0.0_f32; m * n];
+                with_scoped_executor(&pool, grant, || {
+                    assert_eq!(partitions(), grant_workers);
+                    linear_with_accumulation(
+                        &x,
+                        &w,
+                        Some(&bias),
+                        m,
+                        k,
+                        n,
+                        F32LinearAccumulation::Scalar,
+                        &mut par_f32,
+                    );
+                    crate::int8::linear_q8_dynamic(
+                        &x,
+                        &qmat,
+                        Some(&bias),
+                        m,
+                        &mut par_q8,
+                        Int8Tier::Scalar,
+                    );
+                });
+                assert!(
+                    par_f32
+                        .iter()
+                        .zip(&expected_f32)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                assert!(
+                    par_q8
+                        .iter()
+                        .zip(&expected_q8)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                let live = pool.accounting();
+                assert_eq!(live.dispatches_completed, 2);
+                assert!(live.peak_active_workers <= grant_workers);
+                assert_eq!(live.active_workers, 0);
+                pool.shutdown();
+                let closed = pool.accounting();
+                assert!(closed.shutdown);
+                assert_eq!(closed.joined_workers, closed.spawned_workers);
+                assert_eq!(closed.active_workers, 0);
+            }
+        }
     }
 }

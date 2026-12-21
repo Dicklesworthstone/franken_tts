@@ -3,6 +3,7 @@
 //! Safe Qwen3-TTS model orchestration.
 
 pub mod af3;
+pub mod certification;
 pub mod checkpoint;
 pub mod codec;
 pub mod drafter_ladder;

@@ -25,7 +25,10 @@ mod work;
 
 pub use batching::PreparedBatchRequest;
 pub use language::SynthesisLanguage;
-pub use live_pcm::{LivePcmCompletion, LivePcmRequest, LivePcmSession};
+pub use live_pcm::{
+    LivePcmCompletion, LivePcmDeliveryOutcome, LivePcmRequest, LivePcmSession,
+    LivePcmStreamTelemetry, LivePcmTelemetryCompletion,
+};
 pub use pcm::{
     CodecDecoder, CodecPacket, PcmSynthesisResult, PreparedCodecBatchRequest,
     PreparedPcmBatchRequest,

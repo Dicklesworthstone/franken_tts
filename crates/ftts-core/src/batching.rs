@@ -92,6 +92,8 @@ pub enum StreamStatus {
     Active,
     /// Stalled awaiting additional streaming text.
     AwaitingText,
+    /// Paused awaiting consumer drain; holds at most one decoded packet without blocking peers.
+    Backpressured,
     /// Reached EOS and finalized all frames.
     Finished,
     /// Reached the admitted frame cap before observing EOS. Completed frames remain available.
@@ -573,6 +575,7 @@ pub struct ContinuousBatchScheduler<G: FrameGenerator> {
     next_stream_id: u64,
     metrics: BatchSchedulerMetrics,
     first_ready_at: Option<Instant>,
+    last_cohort_ids: Vec<StreamId>,
 }
 
 impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
@@ -597,6 +600,7 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             next_stream_id: 1,
             metrics: BatchSchedulerMetrics::default(),
             first_ready_at: None,
+            last_cohort_ids: Vec::new(),
         }
     }
 
@@ -625,6 +629,48 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
             .values()
             .filter(|s| matches!(s.status, StreamStatus::Queued | StreamStatus::Active))
             .count()
+    }
+
+    /// Number of streams currently paused awaiting consumer drain.
+    #[must_use]
+    pub fn backpressured_stream_count(&self) -> usize {
+        self.streams
+            .values()
+            .filter(|s| s.status == StreamStatus::Backpressured)
+            .count()
+    }
+
+    /// Stream IDs that participated in the most recent scheduling quantum.
+    #[must_use]
+    pub fn last_cohort_ids(&self) -> &[StreamId] {
+        &self.last_cohort_ids
+    }
+
+    /// Pauses an active stream awaiting consumer drain without stalling peer cohorts.
+    pub fn pause_backpressured(&mut self, id: StreamId) -> bool {
+        if let Some(stream) = self.streams.get_mut(&id)
+            && matches!(stream.status, StreamStatus::Queued | StreamStatus::Active)
+        {
+            stream.status = StreamStatus::Backpressured;
+            self.ready_queue.retain(|queued| *queued != id);
+            return true;
+        }
+        false
+    }
+
+    /// Resumes a backpressured stream immediately into the ready queue without adding queue delay.
+    pub fn resume_backpressured(&mut self, id: StreamId) -> bool {
+        if let Some(stream) = self.streams.get_mut(&id)
+            && stream.status == StreamStatus::Backpressured
+        {
+            stream.status = StreamStatus::Active;
+            self.first_ready_at = None;
+            if !self.ready_queue.contains(&id) {
+                self.ready_queue.push_back(id);
+            }
+            return true;
+        }
+        false
     }
 
     /// Whether there are no managed streams.
@@ -944,11 +990,13 @@ impl<G: FrameGenerator> ContinuousBatchScheduler<G> {
     ) -> Result<QuantumOutcome, EngineError> {
         self.metrics.total_quanta += 1;
         self.first_ready_at = None;
+        self.last_cohort_ids.clear();
 
         let cohort = self.config.policy.take_cohort(&mut self.ready_queue);
         if cohort.is_empty() {
             return Ok(QuantumOutcome::Idle);
         }
+        self.last_cohort_ids.extend_from_slice(&cohort);
 
         let cohort_size = cohort.len();
         self.metrics.active_quanta += 1;
@@ -1345,7 +1393,11 @@ impl TtsEngine {
                         Some(StreamStatus::FrameCapReached) => {
                             Ok(Some(StopReason::FrameCapReached))
                         }
-                        Some(StreamStatus::Queued | StreamStatus::Active) => Ok(None),
+                        Some(
+                            StreamStatus::Queued
+                            | StreamStatus::Active
+                            | StreamStatus::Backpressured,
+                        ) => Ok(None),
                         Some(StreamStatus::Cancelled) => Err(EngineError::Cancelled),
                         Some(StreamStatus::AwaitingText) => {
                             Err(EngineError::Generation(GenerationError::new(

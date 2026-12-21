@@ -698,6 +698,45 @@ pub fn prepare_int8_route(
     )
 }
 
+/// Prepare a deterministic W8A8 [`Int8Route`] explicitly using the supplied [`ftts_kernels::int8::Int8Tier`],
+/// independent of ambient `FTTS_INT8*` environment variables.
+///
+/// Used by certification and A/B verification harnesses that compare the default optimized W8A8
+/// route against the independent f32 reference route in the same process on identical weights.
+#[must_use]
+pub fn prepare_int8_route_explicit(
+    talker_config: &TalkerConfig,
+    talker_weights: &TalkerWeights<'_>,
+    microdecoder_config: &MicrodecoderConfig,
+    microdecoder_weights: &MicrodecoderWeights<'_>,
+    tier: ftts_kernels::int8::Int8Tier,
+) -> Int8Route {
+    Int8Route {
+        talker: talker_weights
+            .layers
+            .iter()
+            .map(|layer| TalkerLayerQuant::quantize(talker_config, layer))
+            .collect(),
+        micro: microdecoder_weights
+            .layers
+            .iter()
+            .map(|layer| MicroLayerQuant::quantize(microdecoder_config, layer))
+            .collect(),
+        micro_heads: (0..microdecoder_weights.heads.len())
+            .map(|head| {
+                ftts_kernels::int8::QuantizedMatrix::quantize(
+                    microdecoder_weights.heads[head],
+                    RESIDUAL_VOCAB,
+                    microdecoder_config.hidden_size,
+                )
+            })
+            .collect(),
+        mode: ftts_kernels::int8::QuantLinearMode::W8A8(ftts_kernels::int8::KernelPlanV0::pinned(
+            tier,
+        )),
+    }
+}
+
 /// Prepare the route with optional pre-fused microdecoder tables from this exact artifact.
 /// The caller must verify the execution-cache key before handing over the bound tables.
 /// The process arithmetic policy and checkpoint-backed high-precision surfaces are unchanged.

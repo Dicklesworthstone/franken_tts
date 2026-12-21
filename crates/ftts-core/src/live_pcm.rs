@@ -23,7 +23,7 @@ use crate::{
     EngineStage, FrameGenerator, GenerationError, NormalizationTraceSummary, PcmSynthesisResult,
     PreparedText, SynthesisAdmission, SynthesisResult, TtsEngine, UtteranceStart, WorkCheckpoint,
     admission::{AdmissionPlan, AdmissionRejection, StopReason},
-    audio::SAMPLES_PER_FRAME,
+    audio::{SAMPLE_RATE_HZ, SAMPLES_PER_FRAME},
     batching::{
         BatchAdmission, BatchSchedulerConfig, BatchSchedulerMetrics, BatchingPolicy,
         ContinuousBatchScheduler, StreamId, StreamStatus,
@@ -44,6 +44,84 @@ pub struct LivePcmRequest<G: FrameGenerator, D: CodecDecoder> {
     pub cancellation: CancellationToken,
     pub packet_frames: usize,
     pub start_mode: UtteranceStart,
+}
+
+/// Non-blocking outcome returned by a live PCM consumer under bounded backpressure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivePcmDeliveryOutcome {
+    /// Consumer accepted the packet; stream may immediately generate its next packet.
+    Accepted,
+    /// Consumer queue is currently full; retain this one decoded packet and pause ONLY this
+    /// stream's generator while healthy peers continue unobstructed.
+    Backpressured,
+}
+
+/// Per-stream stage latency, playback underrun, and RTF telemetry captured from admission
+/// through first playable audio and terminal completion.
+///
+/// Explicit RTF convention: `rtf = total_wall_time / audio_duration` (lower is faster; `< 1.0`
+/// means faster than real time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LivePcmStreamTelemetry {
+    /// Time waited between caller enqueue timestamp and session admission start.
+    pub queue_time: Duration,
+    /// Time spent in prompt prefill and decoder initialization during admission.
+    pub prefill_time: Duration,
+    /// Attributed wall time spent generating acoustic token frames in cohort steps.
+    pub token_generation_time: Duration,
+    /// Attributed wall time spent in streaming codec packet decode.
+    pub codec_time: Duration,
+    /// Wall time this stream spent paused awaiting consumer drain (backpressure).
+    pub backpressure_wait_time: Duration,
+    /// Wall time spent inside the caller's PCM delivery callback.
+    pub delivery_time: Duration,
+    /// Elapsed wall time from caller enqueue timestamp to delivery of the first playable packet.
+    pub first_audio_latency: Option<Duration>,
+    /// Total elapsed wall time from caller enqueue timestamp to retirement.
+    pub total_wall_time: Duration,
+    /// Total playable mono 24 kHz audio duration delivered to the consumer.
+    pub audio_duration: Duration,
+    /// Count of subsequent packets delivered after the prior audio's 24 kHz playout deadline.
+    pub underrun_count: u64,
+    /// Largest single playback-deadline overrun observed on this stream.
+    pub max_underrun_stall: Duration,
+    /// Cumulative playback-deadline overrun duration observed on this stream.
+    pub total_underrun_stall: Duration,
+    /// Number of quanta on which this stream observed consumer backpressure.
+    pub backpressure_events: u64,
+    /// Frame count carried by packet #0 (first playable packet), if any packet was delivered.
+    pub first_packet_frames: Option<usize>,
+}
+
+impl LivePcmStreamTelemetry {
+    /// Real-time factor (`total_wall_time / audio_duration`; `< 1.0` is faster than real time).
+    #[must_use]
+    pub fn rtf(&self) -> Option<f64> {
+        let audio_secs = self.audio_duration.as_secs_f64();
+        if audio_secs > 0.0 {
+            Some(self.total_wall_time.as_secs_f64() / audio_secs)
+        } else {
+            None
+        }
+    }
+
+    /// Real-time speed multiple (`audio_duration / total_wall_time`; `> 1.0` is faster than real time).
+    #[must_use]
+    pub fn realtime_x(&self) -> Option<f64> {
+        let wall_secs = self.total_wall_time.as_secs_f64();
+        if wall_secs > 0.0 {
+            Some(self.audio_duration.as_secs_f64() / wall_secs)
+        } else {
+            None
+        }
+    }
+}
+
+/// A retired request paired with its complete per-stream stage telemetry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LivePcmTelemetryCompletion {
+    pub completion: LivePcmCompletion,
+    pub telemetry: LivePcmStreamTelemetry,
 }
 
 /// A retired request, including delivery evidence even when its outcome is an error.
@@ -121,20 +199,52 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
     /// Capacity/resource refusal does not change existing requests. Rejected owned
     /// inputs are dropped before this call returns; the session keeps its lease.
     pub fn admit(&mut self, request: LivePcmRequest<G, D>) -> Result<StreamId, EngineError> {
+        self.admit_scheduled(request, Instant::now(), None)
+    }
+
+    /// Admit one request with an explicit enqueue timestamp (for queue-wait instrumentation) and
+    /// an optional `initial_packet_frames` override (`1..=request.packet_frames`) that flushes
+    /// packet #0 early and ramps geometrically (`initial -> 2*initial -> ... -> packet_frames`)
+    /// for lower Time-To-First-Audio without starving packet #1's playout runway under concurrency.
+    ///
+    /// Because the streaming codec is bit-identical across all packet schedules, ramping packet
+    /// sizes changes zero PCM sample bits while reducing first-audio latency and avoiding post-
+    /// packet-0 underruns.
+    pub fn admit_scheduled(
+        &mut self,
+        request: LivePcmRequest<G, D>,
+        enqueued_at: Instant,
+        initial_packet_frames: Option<usize>,
+    ) -> Result<StreamId, EngineError> {
         self.ensure_usable()?;
         self.poisoned = true;
-        let result = self.admit_inner(request);
+        let result = self.admit_inner(request, enqueued_at, initial_packet_frames);
         self.poisoned = false;
         result
     }
 
-    fn admit_inner(&mut self, request: LivePcmRequest<G, D>) -> Result<StreamId, EngineError> {
+    fn admit_inner(
+        &mut self,
+        request: LivePcmRequest<G, D>,
+        enqueued_at: Instant,
+        initial_packet_frames: Option<usize>,
+    ) -> Result<StreamId, EngineError> {
+        let admit_started = Instant::now();
         if self.rows.len() >= self.scheduler.config().max_admitted_streams {
             return Err(EngineError::Busy);
         }
         request.cancellation.checkpoint()?;
         let layout = PacketLayout::new(&request.decoder, request.packet_frames)?
             .with_cohort_scratch(&request.decoder, request.packet_frames)?;
+        let initial_frames = match initial_packet_frames {
+            None => request.packet_frames,
+            Some(frames) if frames >= 1 && frames <= request.packet_frames => frames,
+            Some(_) => {
+                return Err(EngineError::InvalidConfiguration(
+                    "initial_packet_frames must be in 1..=packet_frames",
+                ));
+            }
+        };
         let mut policy = self.engine.config.admission;
         policy.ring_buffer_bytes = policy
             .ring_buffer_bytes
@@ -151,20 +261,34 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             self.rows.values().map(|row| row.plan).chain([plan]),
             self.engine.config.admission.budget_bytes,
         )?;
+        let queue_time = admit_started.saturating_duration_since(enqueued_at);
         let mut row = LiveRow {
             progress: LiveProgress {
                 cancellation: request.cancellation,
-                started: Instant::now(),
+                enqueued_at,
+                started: admit_started,
                 work: ActiveWork::default(),
                 stalled_total: Duration::ZERO,
                 waiting_since: None,
                 stall_started: None,
+                backpressure_total: Duration::ZERO,
+                backpressure_since: None,
                 frame_credits: Cell::new(0),
                 start_mode: request.start_mode,
                 normalization: request.prepared.normalization_trace.summary(),
                 token_count: request.prepared.token_ids.len() as u64,
             },
-            packet: OwnedPacket::new(request.decoder, request.packet_frames, layout),
+            packet: OwnedPacket::new(
+                request.decoder,
+                request.packet_frames,
+                initial_frames,
+                layout,
+            ),
+            telemetry: LivePcmStreamTelemetry {
+                queue_time,
+                ..LivePcmStreamTelemetry::default()
+            },
+            first_audio_delivered_at: None,
             plan,
             text_finished: request.start_mode == UtteranceStart::Fresh,
             terminal: None,
@@ -172,6 +296,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             pending_credit: 0,
             flush: false,
         };
+        let prefill_started = Instant::now();
         let wall = || row.progress.check_wall(&self.engine.config);
         let work = WorkCheckpoint::tracked(&wall, &row.progress.work, &self.engine.config, 1);
         let checkpoint = || work.check();
@@ -187,6 +312,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             .and_then(|()| row.packet.begin(&checkpoint))
             .and_then(|()| checkpoint());
         drop(scope);
+        row.telemetry.prefill_time = prefill_started.elapsed();
         if let Err(error) = initialized {
             row.packet.end();
             self.scheduler.cancel(id);
@@ -336,12 +462,18 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
     /// This does not cancel its caller-supplied token, which may also be shared
     /// with other requests. Buffered, undelivered PCM is discarded.
     pub fn cancel(&mut self, id: StreamId) -> Option<LivePcmCompletion> {
+        self.cancel_with_telemetry(id).map(|item| item.completion)
+    }
+
+    /// Cancel and retire one request immediately, returning both its completion receipt and
+    /// partial stage telemetry captured up to cancellation.
+    pub fn cancel_with_telemetry(&mut self, id: StreamId) -> Option<LivePcmTelemetryCompletion> {
         if !self.rows.contains_key(&id) {
             return None;
         }
         let was_poisoned = self.poisoned;
         self.poisoned = true;
-        let result = self.retire(id, Err(EngineError::Cancelled));
+        let result = self.retire_with_telemetry(id, Err(EngineError::Cancelled));
         self.poisoned = was_poisoned;
         Some(result)
     }
@@ -355,6 +487,27 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         &mut self,
         mut consume_pcm: impl FnMut(StreamId, &[f32], usize) -> Result<(), GenerationError>,
     ) -> Result<Vec<LivePcmCompletion>, EngineError> {
+        let completed = self.step_with_backpressure(|id, pcm, frames| {
+            consume_pcm(id, pcm, frames).map(|()| LivePcmDeliveryOutcome::Accepted)
+        })?;
+        Ok(completed.into_iter().map(|item| item.completion).collect())
+    }
+
+    /// Advance one ready generation cohort with non-blocking per-stream backpressure isolation
+    /// and full per-stream stage telemetry.
+    ///
+    /// Returning [`LivePcmDeliveryOutcome::Backpressured`] retains that stream's single decoded
+    /// packet without blocking or stalling healthy peer streams. The paused stream's generator is
+    /// skipped until a subsequent step returns [`LivePcmDeliveryOutcome::Accepted`] or the stream
+    /// is cancelled.
+    pub fn step_with_backpressure(
+        &mut self,
+        mut consume_pcm: impl FnMut(
+            StreamId,
+            &[f32],
+            usize,
+        ) -> Result<LivePcmDeliveryOutcome, GenerationError>,
+    ) -> Result<Vec<LivePcmTelemetryCompletion>, EngineError> {
         self.ensure_usable()?;
         self.poisoned = true;
         let completed = self.step_inner(&mut consume_pcm);
@@ -401,6 +554,21 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
     #[must_use]
     pub fn stream_status(&self, id: StreamId) -> Option<StreamStatus> {
         self.scheduler.stream_status(id)
+    }
+
+    /// Snapshot current stage telemetry for an active or backpressured stream.
+    #[must_use]
+    pub fn stream_telemetry(&self, id: StreamId) -> Option<LivePcmStreamTelemetry> {
+        self.rows.get(&id).map(LiveRow::telemetry_snapshot)
+    }
+
+    /// Count of streams currently paused awaiting consumer drain.
+    #[must_use]
+    pub fn backpressured_stream_count(&self) -> usize {
+        self.rows
+            .values()
+            .filter(|row| row.packet.pending_pcm)
+            .count()
     }
 
     /// Check whether an admitted continuation can accept another text control.
@@ -462,8 +630,12 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
 
     fn step_inner(
         &mut self,
-        consume_pcm: &mut impl FnMut(StreamId, &[f32], usize) -> Result<(), GenerationError>,
-    ) -> Vec<LivePcmCompletion> {
+        consume_pcm: &mut impl FnMut(
+            StreamId,
+            &[f32],
+            usize,
+        ) -> Result<LivePcmDeliveryOutcome, GenerationError>,
+    ) -> Vec<LivePcmTelemetryCompletion> {
         let mut completed = Vec::new();
         let ids: Vec<_> = self.rows.keys().copied().collect();
         for id in ids {
@@ -473,7 +645,56 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                 .take()
                 .or_else(|| row.progress.checkpoint(&self.engine.config).err());
             if let Some(error) = error {
-                completed.push(self.retire(id, Err(error)));
+                completed.push(self.retire_with_telemetry(id, Err(error)));
+                continue;
+            }
+            if row.packet.pending_pcm {
+                let deliver_start = Instant::now();
+                let outcome = consume_pcm(id, &row.packet.pcm, row.packet.buffered_frames)
+                    .map_err(EngineError::Generation);
+                row.telemetry.delivery_time = row
+                    .telemetry
+                    .delivery_time
+                    .saturating_add(deliver_start.elapsed());
+                match outcome {
+                    Ok(LivePcmDeliveryOutcome::Accepted) => {
+                        row.stop_backpressure();
+                        row.record_packet_accepted(row.packet.buffered_frames);
+                        row.packet.packet_count += 1;
+                        row.packet.sample_count += row.packet.pcm.len() as u64;
+                        row.packet.codes.clear();
+                        row.packet.pcm.clear();
+                        row.packet.buffered_frames = 0;
+                        row.packet.pending_pcm = false;
+                        row.progress
+                            .frame_credits
+                            .set(row.progress.frame_credits.get() + row.pending_credit);
+                        row.pending_credit = 0;
+                        let post_check = row.progress.checkpoint(&self.engine.config);
+                        if let Err(error) = post_check {
+                            completed.push(self.retire_with_telemetry(id, Err(error)));
+                        } else if let Some(reason) = row.terminal {
+                            completed.push(self.retire_with_telemetry(id, Ok(reason)));
+                        } else {
+                            let _ = self.scheduler.resume_backpressured(id);
+                        }
+                    }
+                    Ok(LivePcmDeliveryOutcome::Backpressured) => {
+                        row.telemetry.backpressure_events =
+                            row.telemetry.backpressure_events.saturating_add(1);
+                        if let Err(error) = row.progress.checkpoint(&self.engine.config) {
+                            completed.push(self.retire_with_telemetry(id, Err(error)));
+                        }
+                    }
+                    Err(error) => {
+                        let final_err = row
+                            .progress
+                            .checkpoint(&self.engine.config)
+                            .err()
+                            .unwrap_or(error);
+                        completed.push(self.retire_with_telemetry(id, Err(final_err)));
+                    }
+                }
                 continue;
             }
             if row
@@ -482,7 +703,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                 .is_some_and(|start| start.elapsed() >= self.engine.config.text_stall_timeout)
                 && let Err(error) = self.finish_text_inner(id)
             {
-                completed.push(self.retire(id, Err(error)));
+                completed.push(self.retire_with_telemetry(id, Err(error)));
             }
         }
         if self.rows.is_empty() {
@@ -507,6 +728,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                 )
             })
             .collect();
+        let gen_start = Instant::now();
         let _ = self.scheduler.step_quantum_with_checkpoints(&|id| {
             controls
                 .iter()
@@ -514,9 +736,24 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                 .expect("scheduled row has a progress clock")
                 .1
         });
+        let gen_elapsed = gen_start.elapsed();
         drop(controls);
         drop(wall_checks);
+        let cohort_ids: Vec<StreamId> = self.scheduler.last_cohort_ids().to_vec();
+        if !cohort_ids.is_empty() {
+            let share_nanos = gen_elapsed.as_nanos() / (cohort_ids.len() as u128);
+            let share = Duration::from_nanos(u64::try_from(share_nanos).unwrap_or(u64::MAX));
+            for id in cohort_ids {
+                if let Some(row) = self.rows.get_mut(&id) {
+                    row.telemetry.token_generation_time =
+                        row.telemetry.token_generation_time.saturating_add(share);
+                }
+            }
+        }
         for (&id, row) in &mut self.rows {
+            if row.packet.pending_pcm {
+                continue;
+            }
             row.pending_credit = 0;
             row.flush = false;
             row.pending_error = (|| {
@@ -532,7 +769,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                     let _scope = work.scope();
                     row.packet.buffer(frame)?;
                     work.check()?;
-                    if row.packet.buffered_frames == row.packet.packet_frames {
+                    if row.packet.buffered_frames == row.packet.target_packet_frames() {
                         row.pending_credit += 1;
                     } else {
                         work.record_progress()?;
@@ -552,7 +789,9 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                         ));
                     }
                     Some(StreamStatus::AwaitingText) => row.flush = true,
-                    Some(StreamStatus::Active | StreamStatus::Queued) => {}
+                    Some(
+                        StreamStatus::Active | StreamStatus::Queued | StreamStatus::Backpressured,
+                    ) => {}
                     Some(StreamStatus::Cancelled) => return Err(EngineError::Cancelled),
                     Some(StreamStatus::Failed) | None => {
                         return Err(live_error("live stream has no recorded terminal outcome"));
@@ -568,7 +807,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         let mut bindings: Vec<_> = self
             .rows
             .iter_mut()
-            .filter(|(_, row)| row.pending_error.is_none())
+            .filter(|(_, row)| row.pending_error.is_none() && !row.packet.pending_pcm)
             .map(|(&id, row)| {
                 (
                     id,
@@ -594,7 +833,7 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         {
             let packet = &mut **packet;
             if packet.buffered_frames == 0
-                || (!*flush && packet.buffered_frames != packet.packet_frames)
+                || (!*flush && packet.buffered_frames != packet.target_packet_frames())
             {
                 continue;
             }
@@ -619,9 +858,14 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             ));
             packets.len()
         ];
-        if !packets.is_empty() {
+        let codec_elapsed = if !packets.is_empty() {
+            let start = Instant::now();
             D::decode_packets(&mut packets, &mut decoded);
-        }
+            start.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        let decoded_count = packets.len();
         drop(packets);
         let mut outcomes: Vec<Option<Result<(), EngineError>>> =
             (0..bindings.len()).map(|_| None).collect();
@@ -634,6 +878,10 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             .zip(outcomes)
             .map(
                 |(((id, progress, packet, _, credits), checkpoint), decoded)| {
+                    let had_decoded = decoded.is_some();
+                    let mut delivery_elapsed = Duration::ZERO;
+                    let mut accepted_frames: Option<usize> = None;
+                    let mut backpressured = false;
                     let result = (|| {
                         let work = WorkCheckpoint::tracked(
                             checkpoint,
@@ -647,38 +895,87 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                             let _scope = work.scope();
                             packet.validate_pcm()?;
                             work.check()?;
+                            let deliver_start = Instant::now();
                             let delivered = consume_pcm(*id, &packet.pcm, packet.buffered_frames)
                                 .map_err(EngineError::Generation);
-                            if delivered.is_ok() {
-                                // Accepted audio remains caller-owned even when
-                                // cancellation or expiry prevents more work.
-                                packet.packet_count += 1;
-                                packet.sample_count += packet.pcm.len() as u64;
-                                packet.codes.clear();
-                                packet.buffered_frames = 0;
+                            delivery_elapsed = deliver_start.elapsed();
+                            match delivered {
+                                Ok(LivePcmDeliveryOutcome::Accepted) => {
+                                    accepted_frames = Some(packet.buffered_frames);
+                                    // Accepted audio remains caller-owned even when
+                                    // cancellation or expiry prevents more work.
+                                    packet.packet_count += 1;
+                                    packet.sample_count += packet.pcm.len() as u64;
+                                    packet.codes.clear();
+                                    packet.buffered_frames = 0;
+                                    work.check()?;
+                                    work.record_progress()?;
+                                    progress
+                                        .frame_credits
+                                        .set(progress.frame_credits.get() + *credits);
+                                }
+                                Ok(LivePcmDeliveryOutcome::Backpressured) => {
+                                    packet.pending_pcm = true;
+                                    backpressured = true;
+                                    work.check()?;
+                                }
+                                Err(error) => {
+                                    // Check failed callbacks too: cancellation or expiry
+                                    // wins over a racing sink error, before any time credit.
+                                    work.check()?;
+                                    return Err(error);
+                                }
                             }
-                            // Check failed callbacks too: cancellation or expiry
-                            // wins over a racing sink error, before any time credit.
-                            work.check().and(delivered)?;
-                            work.record_progress()?;
-                            progress
-                                .frame_credits
-                                .set(progress.frame_credits.get() + *credits);
                         }
                         Ok(())
                     })();
-                    (*id, result)
+                    (
+                        *id,
+                        had_decoded,
+                        delivery_elapsed,
+                        accepted_frames,
+                        backpressured,
+                        result,
+                    )
                 },
             )
             .collect();
         drop(checkpoints);
         drop(bindings);
-        for (id, result) in deliveries {
-            if let Err(error) = result {
-                self.rows
-                    .get_mut(&id)
-                    .expect("borrowed live row")
-                    .pending_error = Some(error);
+        let codec_share = if decoded_count > 0 {
+            let share_nanos = codec_elapsed.as_nanos() / (decoded_count as u128);
+            Duration::from_nanos(u64::try_from(share_nanos).unwrap_or(u64::MAX))
+        } else {
+            Duration::ZERO
+        };
+        for (id, had_decoded, delivery_elapsed, accepted_frames, backpressured, result) in
+            deliveries
+        {
+            if let Some(row) = self.rows.get_mut(&id) {
+                if had_decoded {
+                    row.telemetry.codec_time = row.telemetry.codec_time.saturating_add(codec_share);
+                }
+                row.telemetry.delivery_time =
+                    row.telemetry.delivery_time.saturating_add(delivery_elapsed);
+                if let Some(frames) = accepted_frames {
+                    // `sample_count` was already incremented for this packet; subtract it to get
+                    // the playable audio emitted prior to this packet's delivery.
+                    let prev_samples = row
+                        .packet
+                        .sample_count
+                        .saturating_sub((frames * SAMPLES_PER_FRAME) as u64);
+                    row.record_packet_accepted_with_prior(frames, prev_samples);
+                    row.pending_credit = 0;
+                }
+                if backpressured {
+                    row.start_backpressure();
+                    row.telemetry.backpressure_events =
+                        row.telemetry.backpressure_events.saturating_add(1);
+                    let _ = self.scheduler.pause_backpressured(id);
+                }
+                if let Err(error) = result {
+                    row.pending_error = Some(error);
+                }
             }
         }
         let ids: Vec<_> = self.rows.keys().copied().collect();
@@ -691,10 +988,14 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
                 .take()
                 .or_else(|| row.progress.checkpoint(&self.engine.config).err());
             if let Some(error) = error {
-                completed.push(self.retire(id, Err(error)));
-            } else if let Some(reason) = row.terminal {
-                completed.push(self.retire(id, Ok(reason)));
-            } else if self.scheduler.stream_status(id) == Some(StreamStatus::AwaitingText) {
+                completed.push(self.retire_with_telemetry(id, Err(error)));
+            } else if !row.packet.pending_pcm
+                && let Some(reason) = row.terminal
+            {
+                completed.push(self.retire_with_telemetry(id, Ok(reason)));
+            } else if !row.packet.pending_pcm
+                && self.scheduler.stream_status(id) == Some(StreamStatus::AwaitingText)
+            {
                 // Codec work and callbacks preceded the excluded wait.
                 row.progress.start_stall();
             }
@@ -702,22 +1003,21 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
         completed
     }
 
-    fn retire(
+    fn retire_with_telemetry(
         &mut self,
         id: StreamId,
         outcome: Result<StopReason, EngineError>,
-    ) -> LivePcmCompletion {
+    ) -> LivePcmTelemetryCompletion {
         // Keep the reservation visible until request-local model state is gone.
-        self.rows
-            .get_mut(&id)
-            .expect("retiring live row")
-            .packet
-            .end();
+        let retiring_row = self.rows.get_mut(&id).expect("retiring live row");
+        retiring_row.stop_backpressure();
+        retiring_row.packet.end();
         self.scheduler.cancel(id);
         drop(self.scheduler.retire(id));
         let row = self.rows.remove(&id).expect("retiring live row");
         let packet_count = row.packet.packet_count;
         let sample_count = row.packet.sample_count;
+        let telemetry = row.telemetry_snapshot();
         let result = outcome.map(|stop_reason| PcmSynthesisResult {
             synthesis: SynthesisResult {
                 stop_reason,
@@ -733,11 +1033,14 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
             sample_count,
         });
         drop(row);
-        LivePcmCompletion {
-            stream_id: id,
-            result,
-            packet_count,
-            sample_count,
+        LivePcmTelemetryCompletion {
+            completion: LivePcmCompletion {
+                stream_id: id,
+                result,
+                packet_count,
+                sample_count,
+            },
+            telemetry,
         }
     }
 }
@@ -789,11 +1092,14 @@ fn unknown_stream() -> EngineError {
 
 struct LiveProgress {
     cancellation: CancellationToken,
+    enqueued_at: Instant,
     started: Instant,
     work: ActiveWork,
     stalled_total: Duration,
     waiting_since: Option<Instant>,
     stall_started: Option<Instant>,
+    backpressure_total: Duration,
+    backpressure_since: Option<Instant>,
     frame_credits: Cell<u64>,
     start_mode: UtteranceStart,
     normalization: NormalizationTraceSummary,
@@ -813,10 +1119,17 @@ impl LiveProgress {
             .checked_mul(u32::try_from(self.frame_credits.get()).unwrap_or(u32::MAX))
             .and_then(|duration| duration.checked_add(config.synthesis_stage_budget))
             .unwrap_or(Duration::MAX);
-        let excluded = self.stalled_total.saturating_add(
-            self.waiting_since
-                .map_or(Duration::ZERO, |start| start.elapsed()),
-        );
+        let excluded = self
+            .stalled_total
+            .saturating_add(
+                self.waiting_since
+                    .map_or(Duration::ZERO, |start| start.elapsed()),
+            )
+            .saturating_add(self.backpressure_total)
+            .saturating_add(
+                self.backpressure_since
+                    .map_or(Duration::ZERO, |start| start.elapsed()),
+            );
         if self.started.elapsed().saturating_sub(excluded) > earned {
             return Err(EngineError::BudgetExceeded(EngineStage::Synthesis));
         }
@@ -850,6 +1163,8 @@ impl LiveProgress {
 struct LiveRow<D: CodecDecoder> {
     progress: LiveProgress,
     packet: OwnedPacket<D>,
+    telemetry: LivePcmStreamTelemetry,
+    first_audio_delivered_at: Option<Instant>,
     plan: AdmissionPlan,
     text_finished: bool,
     terminal: Option<StopReason>,
@@ -858,31 +1173,114 @@ struct LiveRow<D: CodecDecoder> {
     flush: bool,
 }
 
+impl<D: CodecDecoder> LiveRow<D> {
+    fn start_backpressure(&mut self) {
+        self.progress
+            .backpressure_since
+            .get_or_insert_with(Instant::now);
+    }
+
+    fn stop_backpressure(&mut self) {
+        if let Some(start) = self.progress.backpressure_since.take() {
+            let elapsed = start.elapsed();
+            self.progress.backpressure_total =
+                self.progress.backpressure_total.saturating_add(elapsed);
+            self.telemetry.backpressure_wait_time = self
+                .telemetry
+                .backpressure_wait_time
+                .saturating_add(elapsed);
+        }
+    }
+
+    fn record_packet_accepted(&mut self, frames: usize) {
+        let prior_samples = self.packet.sample_count;
+        self.record_packet_accepted_with_prior(frames, prior_samples);
+    }
+
+    fn record_packet_accepted_with_prior(&mut self, frames: usize, prior_samples: u64) {
+        let now = Instant::now();
+        if self.first_audio_delivered_at.is_none() {
+            self.first_audio_delivered_at = Some(now);
+            self.telemetry.first_audio_latency =
+                Some(now.saturating_duration_since(self.progress.enqueued_at));
+            self.telemetry.first_packet_frames = Some(frames);
+            return;
+        }
+        let first_at = self.first_audio_delivered_at.expect("checked present");
+        let elapsed_since_first = now
+            .saturating_duration_since(first_at)
+            .saturating_sub(self.telemetry.backpressure_wait_time);
+        let prior_playout =
+            Duration::from_secs_f64(prior_samples as f64 / f64::from(SAMPLE_RATE_HZ));
+        if elapsed_since_first > prior_playout {
+            let stall = elapsed_since_first.saturating_sub(prior_playout);
+            self.telemetry.underrun_count = self.telemetry.underrun_count.saturating_add(1);
+            self.telemetry.total_underrun_stall =
+                self.telemetry.total_underrun_stall.saturating_add(stall);
+            self.telemetry.max_underrun_stall = self.telemetry.max_underrun_stall.max(stall);
+        }
+    }
+
+    fn telemetry_snapshot(&self) -> LivePcmStreamTelemetry {
+        let mut snap = self.telemetry;
+        if let Some(start) = self.progress.backpressure_since {
+            snap.backpressure_wait_time =
+                snap.backpressure_wait_time.saturating_add(start.elapsed());
+        }
+        snap.total_wall_time = Instant::now().saturating_duration_since(self.progress.enqueued_at);
+        snap.audio_duration =
+            Duration::from_secs_f64(self.packet.sample_count as f64 / f64::from(SAMPLE_RATE_HZ));
+        snap
+    }
+}
+
 struct OwnedPacket<D: CodecDecoder> {
     decoder: D,
     layout: PacketLayout,
     packet_frames: usize,
+    initial_packet_frames: usize,
     codes: Vec<u32>,
     pcm: Vec<f32>,
     buffered_frames: usize,
+    pending_pcm: bool,
     packet_count: u64,
     sample_count: u64,
     begun: bool,
 }
 
 impl<D: CodecDecoder> OwnedPacket<D> {
-    fn new(decoder: D, packet_frames: usize, layout: PacketLayout) -> Self {
+    fn new(
+        decoder: D,
+        packet_frames: usize,
+        initial_packet_frames: usize,
+        layout: PacketLayout,
+    ) -> Self {
         Self {
             decoder,
             layout,
             packet_frames,
+            initial_packet_frames,
             codes: Vec::new(),
             pcm: Vec::new(),
             buffered_frames: 0,
+            pending_pcm: false,
             packet_count: 0,
             sample_count: 0,
             begun: false,
         }
+    }
+
+    fn target_packet_frames(&self) -> usize {
+        if self.initial_packet_frames >= self.packet_frames {
+            return self.packet_frames;
+        }
+        // Geometric packet ramp (e.g. 1 -> 2 -> 4) gives low-latency first audio on packet #0
+        // while keeping packet #1's synthesis time safely within packet #0's 80 ms playout runway
+        // under multi-stream concurrency, then reaches full `packet_frames` steady-state sizing.
+        let shift = u32::try_from(self.packet_count.min(16)).unwrap_or(16);
+        self.initial_packet_frames
+            .saturating_mul(1_usize.checked_shl(shift).unwrap_or(usize::MAX))
+            .min(self.packet_frames)
     }
 
     fn begin(
@@ -2425,5 +2823,166 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn backpressure_isolates_slow_consumer_without_stalling_healthy_peers_or_losing_pcm() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+
+        let enqueued = Instant::now();
+        let slow = session
+            .admit_scheduled(
+                request(10, 6, 2, UtteranceStart::Fresh, &trace),
+                enqueued,
+                Some(1),
+            )
+            .unwrap();
+        let fast = session
+            .admit_scheduled(
+                request(20, 6, 2, UtteranceStart::Fresh, &trace),
+                enqueued,
+                Some(1),
+            )
+            .unwrap();
+
+        let mut slow_rejections_remaining = 4_usize;
+        let mut slow_pcm = Vec::new();
+        let mut fast_pcm = Vec::new();
+        let mut fast_finished_before_slow = false;
+        let mut completions = BTreeMap::new();
+
+        while !session.is_empty() {
+            let done = session
+                .step_with_backpressure(|id, pcm, _frames| {
+                    if id == slow {
+                        if slow_rejections_remaining > 0 {
+                            slow_rejections_remaining -= 1;
+                            return Ok(LivePcmDeliveryOutcome::Backpressured);
+                        }
+                        slow_pcm.extend_from_slice(pcm);
+                        Ok(LivePcmDeliveryOutcome::Accepted)
+                    } else {
+                        fast_pcm.extend_from_slice(pcm);
+                        Ok(LivePcmDeliveryOutcome::Accepted)
+                    }
+                })
+                .unwrap();
+            for item in done {
+                if item.completion.stream_id == fast && !completions.contains_key(&slow) {
+                    fast_finished_before_slow = true;
+                }
+                completions.insert(item.completion.stream_id, item);
+            }
+        }
+
+        assert!(
+            fast_finished_before_slow,
+            "healthy peer must complete without waiting on backpressured slow consumer"
+        );
+        let slow_done = &completions[&slow];
+        let fast_done = &completions[&fast];
+        assert!(slow_done.completion.result.is_ok());
+        assert!(fast_done.completion.result.is_ok());
+        assert_eq!(slow_pcm.len(), 6 * SAMPLES_PER_FRAME);
+        assert_eq!(fast_pcm.len(), 6 * SAMPLES_PER_FRAME);
+        assert_eq!(slow_done.telemetry.first_packet_frames, Some(1));
+        assert_eq!(fast_done.telemetry.first_packet_frames, Some(1));
+        assert!(slow_done.telemetry.backpressure_events >= 4);
+        assert_eq!(fast_done.telemetry.backpressure_events, 0);
+        assert!(slow_done.telemetry.first_audio_latency.is_some());
+        assert!(fast_done.telemetry.first_audio_latency.is_some());
+        assert!(fast_done.telemetry.rtf().is_some());
+    }
+
+    #[test]
+    fn backpressured_stream_cancellation_retires_cleanly_with_partial_telemetry() {
+        let trace = Arc::new(Trace::default());
+        let engine = TtsEngine::new(config()).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+
+        let slow_req = request(10, 6, 1, UtteranceStart::Fresh, &trace);
+        let slow_cancel = slow_req.cancellation.clone();
+        let slow = session
+            .admit_scheduled(slow_req, Instant::now(), Some(1))
+            .unwrap();
+        let peer = session
+            .admit_scheduled(
+                request(20, 4, 1, UtteranceStart::Fresh, &trace),
+                Instant::now(),
+                Some(1),
+            )
+            .unwrap();
+
+        // Step 1: accept peer, backpressure slow.
+        let done = session
+            .step_with_backpressure(|id, _, _| {
+                if id == slow {
+                    Ok(LivePcmDeliveryOutcome::Backpressured)
+                } else {
+                    Ok(LivePcmDeliveryOutcome::Accepted)
+                }
+            })
+            .unwrap();
+        assert!(done.is_empty());
+        assert_eq!(session.backpressured_stream_count(), 1);
+        assert_eq!(
+            session.stream_status(slow),
+            Some(StreamStatus::Backpressured)
+        );
+
+        // Cancel slow while paused -> next step retires slow as Cancelled and keeps peer healthy.
+        slow_cancel.cancel();
+        let mut slow_cancelled = false;
+        let mut peer_completed = false;
+        while !session.is_empty() {
+            let done = session
+                .step_with_backpressure(|_, _, _| Ok(LivePcmDeliveryOutcome::Accepted))
+                .unwrap();
+            for item in done {
+                if item.completion.stream_id == slow {
+                    assert_eq!(item.completion.result, Err(EngineError::Cancelled));
+                    assert!(item.telemetry.backpressure_events >= 1);
+                    slow_cancelled = true;
+                } else if item.completion.stream_id == peer {
+                    assert!(item.completion.result.is_ok());
+                    peer_completed = true;
+                }
+            }
+        }
+        assert!(slow_cancelled);
+        assert!(peer_completed);
+        assert_eq!(session.backpressured_stream_count(), 0);
+    }
+
+    #[test]
+    fn geometric_packet_ramp_emits_1_2_4_schedule_without_changing_pcm() {
+        let trace = Arc::new(Trace::default());
+        let mut engine_cfg = config();
+        engine_cfg.admission.max_new_tokens = 16;
+        let engine = TtsEngine::new(engine_cfg).unwrap();
+        let mut session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let id = session
+            .admit_scheduled(
+                request(30, 11, 4, UtteranceStart::Fresh, &trace),
+                Instant::now(),
+                Some(1),
+            )
+            .unwrap();
+        let mut packet_sizes = Vec::new();
+        let mut ramped_pcm = Vec::new();
+        while !session.is_empty() {
+            let _ = session
+                .step_with_backpressure(|sid, pcm, frames| {
+                    assert_eq!(sid, id);
+                    packet_sizes.push(frames);
+                    ramped_pcm.extend_from_slice(pcm);
+                    Ok(LivePcmDeliveryOutcome::Accepted)
+                })
+                .unwrap();
+        }
+        assert_eq!(packet_sizes, vec![1, 2, 4, 4]);
+        assert_eq!(ramped_pcm.len(), 11 * SAMPLES_PER_FRAME);
     }
 }
