@@ -204,8 +204,9 @@ impl<G: FrameGenerator, D: CodecDecoder> LivePcmSession<'_, G, D> {
 
     /// Admit one request with an explicit enqueue timestamp (for queue-wait instrumentation) and
     /// an optional `initial_packet_frames` override (`1..=request.packet_frames`) that flushes
-    /// packet #0 early and ramps geometrically (`initial -> 2*initial -> ... -> packet_frames`)
-    /// for lower Time-To-First-Audio without starving packet #1's playout runway under concurrency.
+    /// packet #0 early and ramps with a two-step warmup (`initial -> initial -> 2*initial -> ... ->
+    /// packet_frames`) for lower Time-To-First-Audio without starving packet #1's playout runway
+    /// under heavy multi-stream concurrency.
     ///
     /// Because the streaming codec is bit-identical across all packet schedules, ramping packet
     /// sizes changes zero PCM sample bits while reducing first-audio latency and avoiding post-
@@ -1274,10 +1275,11 @@ impl<D: CodecDecoder> OwnedPacket<D> {
         if self.initial_packet_frames >= self.packet_frames {
             return self.packet_frames;
         }
-        // Geometric packet ramp (e.g. 1 -> 2 -> 4) gives low-latency first audio on packet #0
-        // while keeping packet #1's synthesis time safely within packet #0's 80 ms playout runway
-        // under multi-stream concurrency, then reaches full `packet_frames` steady-state sizing.
-        let shift = u32::try_from(self.packet_count.min(16)).unwrap_or(16);
+        // Two-step warmup geometric packet ramp (e.g. 1 -> 1 -> 2 -> 4) delivers packet #0 with
+        // minimal first-audio latency, keeps packet #1 at the same 1-frame size so its synthesis
+        // finishes well inside packet #0's 80 ms playout runway even under heavy multi-stream CPU
+        // contention, and then doubles cleanly up to steady-state `packet_frames`.
+        let shift = u32::try_from(self.packet_count.saturating_sub(1).min(16)).unwrap_or(16);
         self.initial_packet_frames
             .saturating_mul(1_usize.checked_shl(shift).unwrap_or(usize::MAX))
             .min(self.packet_frames)
@@ -2982,7 +2984,32 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(packet_sizes, vec![1, 2, 4, 4]);
+        assert_eq!(packet_sizes, vec![1, 1, 2, 4, 3]);
         assert_eq!(ramped_pcm.len(), 11 * SAMPLES_PER_FRAME);
+        drop(session);
+
+        // Verify the two-step warmup ramp produces bit-identical PCM to uniform packet_frames=4.
+        let mut uniform_session = engine.live_pcm_session(scheduler_config()).unwrap();
+        let uniform_id = uniform_session
+            .admit_scheduled(
+                request(30, 11, 4, UtteranceStart::Fresh, &trace),
+                Instant::now(),
+                None,
+            )
+            .unwrap();
+        let mut uniform_pcm = Vec::new();
+        while !uniform_session.is_empty() {
+            let _ = uniform_session
+                .step_with_backpressure(|sid, pcm, _frames| {
+                    assert_eq!(sid, uniform_id);
+                    uniform_pcm.extend_from_slice(pcm);
+                    Ok(LivePcmDeliveryOutcome::Accepted)
+                })
+                .unwrap();
+        }
+        assert_eq!(ramped_pcm.len(), uniform_pcm.len());
+        for (a, b) in ramped_pcm.iter().zip(uniform_pcm.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }
