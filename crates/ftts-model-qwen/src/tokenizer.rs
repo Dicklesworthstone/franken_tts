@@ -509,7 +509,7 @@ fn parse_added_tokens(
     Ok((by_id, by_text))
 }
 
-fn byte_maps() -> ([char; 256], HashMap<char, u8>) {
+pub(crate) fn byte_maps() -> ([char; 256], HashMap<char, u8>) {
     let mut bytes: Vec<u8> = (b'!'..=b'~')
         .chain(0xA1..=0xAC)
         .chain(0xAE..=0xFF)

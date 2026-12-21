@@ -6,6 +6,7 @@ pub mod af3;
 pub mod checkpoint;
 pub mod codec;
 pub mod drafter_ladder;
+pub mod driver;
 pub mod enrollment;
 pub mod generate;
 pub mod hot_pack;

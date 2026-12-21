@@ -533,6 +533,18 @@ pub enum FttsqError {
         /// The OS error text.
         detail: String,
     },
+    /// A caller-supplied pinned SHA-256 digest was not a valid 64-character lowercase hex string.
+    MalformedPinnedDigest {
+        /// Reason the pinned digest string was rejected.
+        detail: String,
+    },
+    /// The mapped artifact's whole-file SHA-256 did not match the caller's pinned digest.
+    ArtifactDigestMismatch {
+        /// Pinned digest supplied by the caller.
+        expected: String,
+        /// Digest computed over the mapped bytes.
+        actual: String,
+    },
 }
 
 impl fmt::Display for FttsqError {
@@ -637,6 +649,13 @@ impl fmt::Display for FttsqError {
                 path,
                 detail,
             } => write!(f, "{operation} failed for `{path}`: {detail}"),
+            Self::MalformedPinnedDigest { detail } => {
+                write!(f, "pinned artifact SHA-256 is malformed: {detail}")
+            }
+            Self::ArtifactDigestMismatch { expected, actual } => write!(
+                f,
+                "pinned artifact SHA-256 mismatch: expected {expected}, computed {actual}"
+            ),
         }
     }
 }
@@ -782,7 +801,70 @@ impl MappedFttsq {
         let reader = FttsqReader::parse_directory(mapping.as_slice());
         checkpoint()?;
         let reader = reader?;
-        let page_advice = apply_page_in_plan(&mapping, &reader);
+        let page_advice = apply_page_in_plan(&mapping, &reader, true);
+        checkpoint()?;
+        reader.verify_digests_with_checkpoint(mapping.as_slice(), checkpoint)?;
+        checkpoint()?;
+        Ok(Self {
+            mapping,
+            reader,
+            page_advice,
+            absent_sections: Vec::new(),
+        })
+    }
+
+    /// Map read-only and verify both every section digest AND the whole-file pinned SHA-256.
+    ///
+    /// When `allow_prefetch` is `false`, no section is sent `MADV_WILLNEED` (hot sections remain
+    /// on-demand while cold embeddings still receive `MADV_RANDOM`). Any digest mismatch,
+    /// structural error, or caller checkpoint refusal drops the mapping before returning so no
+    /// partially verified artifact can escape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FttsqError::MalformedPinnedDigest`] for invalid digest syntax,
+    /// [`FttsqError::ArtifactDigestMismatch`] when the mapped bytes disagree with
+    /// `expected_sha256`, or any structural/section/IO/checkpoint error.
+    pub fn open_pinned_with_checkpoint<E: From<FttsqError>>(
+        path: impl AsRef<std::path::Path>,
+        expected_sha256: &str,
+        allow_prefetch: bool,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        checkpoint()?;
+        if expected_sha256.len() != 64
+            || !expected_sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(FttsqError::MalformedPinnedDigest {
+                detail: "expected 64 lowercase hexadecimal characters".to_owned(),
+            }
+            .into());
+        }
+        let path = path.as_ref();
+        let mapping = MappedFile::open(path).map_err(|error| FttsqError::Io {
+            operation: "memory-map pinned artifact".to_owned(),
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        });
+        checkpoint()?;
+        let mapping = mapping?;
+        // Verify the whole-file pinned digest BEFORE exposing or trusting any directory bytes.
+        let actual_digest = crate::sha256::digest_with_checkpoint(mapping.as_slice(), checkpoint)?;
+        let actual_hex = to_hex(&actual_digest);
+        if actual_hex != expected_sha256 {
+            return Err(FttsqError::ArtifactDigestMismatch {
+                expected: expected_sha256.to_owned(),
+                actual: actual_hex,
+            }
+            .into());
+        }
+        checkpoint()?;
+        let reader = FttsqReader::parse_directory(mapping.as_slice());
+        checkpoint()?;
+        let reader = reader?;
+        let page_advice = apply_page_in_plan(&mapping, &reader, allow_prefetch);
         checkpoint()?;
         reader.verify_digests_with_checkpoint(mapping.as_slice(), checkpoint)?;
         checkpoint()?;
@@ -823,7 +905,7 @@ impl MappedFttsq {
         let reader = FttsqReader::parse_directory(mapping.as_slice());
         checkpoint()?;
         let reader = reader?;
-        let page_advice = apply_page_in_plan(&mapping, &reader);
+        let page_advice = apply_page_in_plan(&mapping, &reader, true);
         checkpoint()?;
         reader.verify_digests_with_checkpoint(mapping.as_slice(), checkpoint)?;
         checkpoint()?;
@@ -896,7 +978,7 @@ impl MappedFttsq {
 
         let absent_sections = reader.absent_sections_in_prefix(available)?;
         checkpoint()?;
-        let page_advice = apply_page_in_plan(&mapping, &reader);
+        let page_advice = apply_page_in_plan(&mapping, &reader, true);
         checkpoint()?;
         reader.verify_digests_of_present_with_checkpoint(mapping.as_slice(), checkpoint)?;
         checkpoint()?;
@@ -941,6 +1023,29 @@ impl MappedFttsq {
         self.reader.tensor_bytes(name, self.mapping.as_slice())
     }
 
+    /// Borrow one verified section's payload bytes without copying the mapped payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FttsqError::UnknownSection`] if the section is not declared or was omitted from
+    /// a prefix load, or [`FttsqError::RangeOutOfBounds`] if its span leaves the mapped buffer.
+    pub fn section_bytes(&self, name: &str) -> Result<&[u8], FttsqError> {
+        if self.absent_sections.iter().any(|absent| absent == name) {
+            return Err(FttsqError::UnknownSection {
+                tensor: name.to_owned(),
+                section: name.to_owned(),
+            });
+        }
+        let section = self
+            .reader
+            .section(name)
+            .ok_or_else(|| FttsqError::UnknownSection {
+                tensor: name.to_owned(),
+                section: name.to_owned(),
+            })?;
+        self.reader.section_bytes(section, self.mapping.as_slice())
+    }
+
     /// Hash the bytes held by this mapping without re-opening its original path.
     /// On a deliberate prefix load this is the digest of the prefix alone.
     /// Native execution caches call this only for whole-file mappings.
@@ -977,12 +1082,21 @@ impl MappedFttsq {
     }
 }
 
-fn apply_page_in_plan(mapping: &MappedFile, reader: &FttsqReader) -> Vec<PageAdviceApplication> {
+fn apply_page_in_plan(
+    mapping: &MappedFile,
+    reader: &FttsqReader,
+    allow_prefetch: bool,
+) -> Vec<PageAdviceApplication> {
     reader
         .page_in_plan()
         .into_iter()
         .map(|(section, policy)| {
-            let requested = match policy {
+            let effective_policy = if !allow_prefetch && policy == PagePolicy::Resident {
+                PagePolicy::OnDemand
+            } else {
+                policy
+            };
+            let requested = match effective_policy {
                 PagePolicy::Resident => Some(MemoryAdvice::WillNeed),
                 PagePolicy::LazyRowGranular => Some(MemoryAdvice::Random),
                 PagePolicy::OnDemand => None,
@@ -990,9 +1104,10 @@ fn apply_page_in_plan(mapping: &MappedFile, reader: &FttsqReader) -> Vec<PageAdv
 
             // This is intentionally a runtime assertion rather than a documentation promise. A
             // future policy refactor must fail immediately if it ever routes the 622 MB cold text
-            // embedding through `MADV_WILLNEED`.
+            // embedding through `MADV_WILLNEED`, or prefetches when the caller forbade it.
             assert!(
-                policy.may_prefetch() || requested != Some(MemoryAdvice::WillNeed),
+                (allow_prefetch && effective_policy.may_prefetch())
+                    || requested != Some(MemoryAdvice::WillNeed),
                 "a non-prefetch policy must never issue MADV_WILLNEED"
             );
 
@@ -1010,7 +1125,7 @@ fn apply_page_in_plan(mapping: &MappedFile, reader: &FttsqReader) -> Vec<PageAdv
 
             PageAdviceApplication {
                 section: section.name.clone(),
-                policy,
+                policy: effective_policy,
                 requested,
                 residency_before,
                 outcome,
@@ -3893,5 +4008,83 @@ mod tests {
         }
         assert_eq!(AccessClass::parse("HOT_SOMETHING"), None);
         assert_eq!(StoredDtype::parse("f16"), None);
+    }
+
+    #[test]
+    fn open_pinned_verifies_digest_prefetch_policy_and_section_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "fttsq-pinned-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("pinned.fttsq");
+        let meta_payload = br#"{"kind":"pinned-meta"}"#.to_vec();
+        let hot_payload = vec![0x42u8; 64];
+        FttsqWriter::new("pinned-test", "a".repeat(64))
+            .license_notice("Apache-2.0 test fixture")
+            .section("meta", AccessClass::Metadata, meta_payload.clone())
+            .section("hot", AccessClass::HotRecurrentTalker, hot_payload)
+            .write_to_path(&path)
+            .expect("write pinned artifact");
+
+        let raw = std::fs::read(&path).expect("read artifact");
+        let digest = hex_digest(&raw);
+
+        // Valid pinned open with prefetch disabled must never issue MADV_WILLNEED.
+        let on_demand = MappedFttsq::open_pinned_with_checkpoint(&path, &digest, false, &|| {
+            Ok::<(), FttsqError>(())
+        })
+        .expect("valid pinned open");
+        assert_eq!(on_demand.mapped_sha256(), digest);
+        assert_eq!(
+            on_demand.section_bytes("meta").expect("meta section"),
+            meta_payload.as_slice()
+        );
+        assert!(
+            on_demand
+                .page_advice()
+                .iter()
+                .all(|advice| advice.requested != Some(MemoryAdvice::WillNeed)),
+            "on-demand pinned open must never issue MADV_WILLNEED"
+        );
+
+        // Malformed pinned digest is rejected fail-closed.
+        let malformed =
+            MappedFttsq::open_pinned_with_checkpoint(&path, "NOT-A-DIGEST", true, &|| {
+                Ok::<(), FttsqError>(())
+            });
+        assert!(matches!(
+            malformed,
+            Err(FttsqError::MalformedPinnedDigest { .. })
+        ));
+
+        // Wrong pinned digest is rejected fail-closed with actual digest.
+        let wrong_digest = "0".repeat(64);
+        let mismatched =
+            MappedFttsq::open_pinned_with_checkpoint(&path, &wrong_digest, true, &|| {
+                Ok::<(), FttsqError>(())
+            });
+        assert!(matches!(
+            mismatched,
+            Err(FttsqError::ArtifactDigestMismatch { expected, actual })
+                if expected == wrong_digest && actual == digest
+        ));
+
+        // Tampering with 1 byte on disk fails closed immediately.
+        let mut tampered = raw.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        std::fs::write(&path, &tampered).expect("write tampered bytes");
+        let tampered_open = MappedFttsq::open_pinned_with_checkpoint(&path, &digest, true, &|| {
+            Ok::<(), FttsqError>(())
+        });
+        assert!(matches!(
+            tampered_open,
+            Err(FttsqError::ArtifactDigestMismatch { .. })
+        ));
     }
 }
