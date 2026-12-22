@@ -243,6 +243,90 @@ impl FixtureProvenance {
     }
 }
 
+/// Identifies the actual arithmetic backend, platform, and build profile that executed an
+/// oracle comparison so platform-specific rounding pins (e.g. Apple Accelerate BLAS vs Linux
+/// scalar fallback) cannot be silently conflated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArithmeticBackendIdentity {
+    /// Active reference arithmetic backend (`"apple_accelerate_blas"` or `"scalar_fallback"`).
+    pub backend: &'static str,
+    /// Target OS (`std::env::consts::OS`).
+    pub target_os: &'static str,
+    /// Target architecture (`std::env::consts::ARCH`).
+    pub target_arch: &'static str,
+    /// Whether `ftts-kernels` linked Apple Accelerate SGEMM for this build.
+    pub accelerate_sgemm_linked: bool,
+    /// Whether `ftts_kernels::route::pin_reference()` is active.
+    pub reference_pinned: bool,
+    /// Build profile (`"debug"` or `"release"`).
+    pub build_profile: &'static str,
+    /// Crate version string.
+    pub crate_version: &'static str,
+    /// Optional backend for which a ratchet's divergence pins were recorded.
+    pub pinned_backend: Option<&'static str>,
+}
+
+impl ArithmeticBackendIdentity {
+    /// Backend label when Apple Accelerate SGEMM is active.
+    pub const APPLE_ACCELERATE_BLAS: &'static str = "apple_accelerate_blas";
+    /// Backend label when pure-Rust scalar fallback arithmetic runs.
+    pub const SCALAR_FALLBACK: &'static str = "scalar_fallback";
+
+    /// Inspects the actual compiled `ftts-kernels` profile and active route state.
+    #[must_use]
+    pub fn current() -> Self {
+        let profile = ftts_kernels::profile::KernelBuildProfile::inspect();
+        let accelerate_sgemm_linked = profile.external_native_math_linked;
+        let backend = if accelerate_sgemm_linked {
+            Self::APPLE_ACCELERATE_BLAS
+        } else {
+            Self::SCALAR_FALLBACK
+        };
+        Self {
+            backend,
+            target_os: profile.target_os,
+            target_arch: profile.target_arch,
+            accelerate_sgemm_linked,
+            reference_pinned: ftts_kernels::route::reference_pinned(),
+            build_profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            crate_version: env!("CARGO_PKG_VERSION"),
+            pinned_backend: None,
+        }
+    }
+
+    /// Annotates which backend the ratchet's pinned divergence table was measured on.
+    #[must_use]
+    pub const fn with_pinned_backend(mut self, pinned_backend: &'static str) -> Self {
+        self.pinned_backend = Some(pinned_backend);
+        self
+    }
+
+    /// Returns `true` when this runtime's active backend matches `pinned_backend`.
+    #[must_use]
+    pub fn matches_pinned_backend(&self) -> bool {
+        self.pinned_backend
+            .is_some_and(|expected| expected == self.backend)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "backend": self.backend,
+            "target_os": self.target_os,
+            "target_arch": self.target_arch,
+            "accelerate_sgemm_linked": self.accelerate_sgemm_linked,
+            "reference_pinned": self.reference_pinned,
+            "build_profile": self.build_profile,
+            "crate_version": self.crate_version,
+            "pinned_backend": self.pinned_backend,
+            "backend_matches_pin": self.matches_pinned_backend(),
+        })
+    }
+}
+
 /// One receipt for one contract check.
 ///
 /// Build it with the setters, then [`Receipt::emit`]. Every field is optional except the test name
@@ -261,6 +345,7 @@ pub struct Receipt {
     elapsed: Option<Duration>,
     detail: Option<Value>,
     oracle_tier: Option<OracleTier>,
+    arithmetic_backend: Option<ArithmeticBackendIdentity>,
     floor_sha256: Option<String>,
     fixture_manifest_sha256: Option<String>,
 }
@@ -285,6 +370,7 @@ impl Receipt {
             elapsed: None,
             detail: None,
             oracle_tier: None,
+            arithmetic_backend: None,
             floor_sha256: None,
             fixture_manifest_sha256: None,
         }
@@ -357,6 +443,14 @@ impl Receipt {
         self
     }
 
+    /// Records the active arithmetic backend, platform, and build profile that produced the
+    /// comparison result.
+    #[must_use]
+    pub fn arithmetic_backend(mut self, backend: ArithmeticBackendIdentity) -> Self {
+        self.arithmetic_backend = Some(backend);
+        self
+    }
+
     /// Binds a ladder receipt to the exact floor and fixture manifest it consumed.
     ///
     /// Both hashes are SHA-256 digests of whole artifacts, not the fast diagnostic FNV hashes
@@ -389,6 +483,10 @@ impl Receipt {
             "elapsed_ms": self.elapsed.map(|d| d.as_secs_f64() * 1000.0),
             "detail": self.detail,
             "oracle_tier": self.oracle_tier.map(OracleTier::as_str),
+            "arithmetic_backend": self
+                .arithmetic_backend
+                .as_ref()
+                .map(ArithmeticBackendIdentity::to_json),
             "floor_sha256": self.floor_sha256,
             "fixture_manifest_sha256": self.fixture_manifest_sha256,
         })
@@ -631,5 +729,32 @@ mod tests {
         // The algorithm is named in the value so nobody reads it as a content digest.
         assert!(bytes_hash(b"abc").starts_with("fnv1a64:"));
         assert_eq!(bytes_hash(b"").len(), "fnv1a64:".len() + 16);
+    }
+
+    #[test]
+    fn arithmetic_backend_identity_distinguishes_platform_blas_from_scalar_fallback() {
+        let current = ArithmeticBackendIdentity::current()
+            .with_pinned_backend(ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS);
+        let receipt = Receipt::new("contract_a_l2_backend_id", Outcome::ExpectedFailure)
+            .arithmetic_backend(current.clone())
+            .to_json();
+        let emitted = &receipt["arithmetic_backend"];
+        assert_eq!(emitted["backend"], current.backend);
+        assert_eq!(emitted["target_os"], std::env::consts::OS);
+        assert_eq!(emitted["target_arch"], std::env::consts::ARCH);
+        assert_eq!(
+            emitted["pinned_backend"],
+            ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS
+        );
+        assert_eq!(
+            emitted["backend_matches_pin"],
+            current.accelerate_sgemm_linked
+        );
+        if current.accelerate_sgemm_linked {
+            assert_eq!(current.backend, ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS);
+        } else {
+            assert_eq!(current.backend, ArithmeticBackendIdentity::SCALAR_FALLBACK);
+            assert!(!current.matches_pinned_backend());
+        }
     }
 }

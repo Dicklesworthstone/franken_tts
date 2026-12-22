@@ -26,7 +26,7 @@ use ftts_conformance::{
     oracle::{
         CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE, OracleFixtures, SeamRef, compare_exactly,
     },
-    report::{OracleTier, Outcome, Receipt},
+    report::{ArithmeticBackendIdentity, OracleTier, Outcome, Receipt},
 };
 use ftts_kernels::f32ref;
 use ftts_model_qwen::codec::{
@@ -171,12 +171,15 @@ fn checkpoint_path() -> PathBuf {
 }
 
 fn skip(reason: &str) {
+    let backend = ArithmeticBackendIdentity::current()
+        .with_pinned_backend(ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS);
     Receipt::new(TEST_NAME, Outcome::Skipped)
         .contract("ConformanceExact/L2")
         .seam("codec_decode")
         .reason(reason)
         .tolerance(CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE)
         .oracle_tier(OracleTier::CpuFp32Fallback)
+        .arithmetic_backend(backend)
         .emit();
 }
 
@@ -667,13 +670,23 @@ fn seam<'a>(mode: &'a str, name: &'a str) -> SeamRef<'a> {
 /// reports every stage. Shape mismatches still panic inside the comparator — those are wiring
 /// bugs, not tolerance questions.
 fn check(failures: &mut Vec<String>, name: &str, expected: &NpyArray, actual: &[f32]) {
+    let backend = ArithmeticBackendIdentity::current()
+        .with_pinned_backend(ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS);
+    assert!(
+        actual.iter().all(|v| v.is_finite()),
+        "{name}: non-finite value produced on backend={} ({}/{})",
+        backend.backend,
+        backend.target_os,
+        backend.target_arch,
+    );
     let comparison = compare_f32(&expected.data, actual, CPU_TIER_TOLERANCE);
     if comparison.holds() {
         compare_exactly(name, expected, actual)
             .expect("a zero-difference summary must satisfy the exact comparator");
-        if PINNED_DIVERGENCE
-            .iter()
-            .any(|(pinned, _, _)| *pinned == name)
+        if backend.matches_pinned_backend()
+            && PINNED_DIVERGENCE
+                .iter()
+                .any(|(pinned, _, _)| *pinned == name)
         {
             Receipt::new(TEST_NAME, Outcome::Failed)
                 .contract("ConformanceExact/L2")
@@ -684,6 +697,7 @@ fn check(failures: &mut Vec<String>, name: &str, expected: &NpyArray, actual: &[
                 )
                 .tolerance(CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE)
                 .oracle_tier(OracleTier::CpuFp32Fallback)
+                .arithmetic_backend(backend)
                 .detail(comparison.to_json())
                 .emit();
             failures.push(format!(
@@ -691,8 +705,8 @@ fn check(failures: &mut Vec<String>, name: &str, expected: &NpyArray, actual: &[
             ));
         } else {
             eprintln!(
-                "codec L2 parity: {name} — {} elements, exact",
-                comparison.len
+                "codec L2 parity: {name} [backend={}] — {} elements, exact",
+                backend.backend, comparison.len
             );
         }
         return;
@@ -700,15 +714,41 @@ fn check(failures: &mut Vec<String>, name: &str, expected: &NpyArray, actual: &[
     Receipt::new(TEST_NAME, Outcome::ExpectedFailure)
         .contract("ConformanceExact/L2")
         .seam(name)
-        .reason("observed CPU-fp32 arithmetic divergence; exact parity remains open")
+        .reason(format!(
+            "observed CPU-fp32 arithmetic divergence on backend={} ({}/{}); exact parity remains open",
+            backend.backend, backend.target_os, backend.target_arch
+        ))
         .tolerance(CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE)
         .oracle_tier(OracleTier::CpuFp32Fallback)
+        .arithmetic_backend(backend.clone())
         .detail(comparison.to_json())
         .emit();
     eprintln!(
-        "XFAIL[{name}]: max_abs={:.16e} over_tolerance={}/{} cosine={:.12}",
-        comparison.max_abs_diff, comparison.over_tolerance, comparison.len, comparison.cosine,
+        "XFAIL[{name} backend={} os={} arch={}]: max_abs={:.16e} over_tolerance={}/{} cosine={:.12}",
+        backend.backend,
+        backend.target_os,
+        backend.target_arch,
+        comparison.max_abs_diff,
+        comparison.over_tolerance,
+        comparison.len,
+        comparison.cosine,
     );
+    if !backend.matches_pinned_backend() {
+        failures.push(format!(
+            "{name}: active backend `{}` ({}/{}) has no pinned divergence table \
+             (PINNED_DIVERGENCE is calibrated for `{}`); observed zero-tolerance divergence \
+             max_abs={:.16e}, over_tolerance={}/{}, cosine={:.12}",
+            backend.backend,
+            backend.target_os,
+            backend.target_arch,
+            ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS,
+            comparison.max_abs_diff,
+            comparison.over_tolerance,
+            comparison.len,
+            comparison.cosine,
+        ));
+        return;
+    }
     match PINNED_DIVERGENCE
         .iter()
         .find(|(pinned, _, _)| *pinned == name)
@@ -716,13 +756,13 @@ fn check(failures: &mut Vec<String>, name: &str, expected: &NpyArray, actual: &[
         Some((_, max_abs, over))
             if *max_abs == comparison.max_abs_diff && *over == comparison.over_tolerance => {}
         Some((_, max_abs, over)) => failures.push(format!(
-            "{name}: divergence moved off its pin — pinned (max_abs {max_abs:.16e}, over \
+            "{name}: divergence moved off its `{}` pin — pinned (max_abs {max_abs:.16e}, over \
              {over}), observed (max_abs {:.16e}, over {})",
-            comparison.max_abs_diff, comparison.over_tolerance,
+            backend.backend, comparison.max_abs_diff, comparison.over_tolerance,
         )),
         None => failures.push(format!(
-            "{name}: no pinned divergence — observed (\"{name}\", {:.16e}, {})",
-            comparison.max_abs_diff, comparison.over_tolerance,
+            "{name}: no `{}` pinned divergence — observed (\"{name}\", {:.16e}, {})",
+            backend.backend, comparison.max_abs_diff, comparison.over_tolerance,
         )),
     }
 }

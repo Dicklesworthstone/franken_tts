@@ -121,6 +121,68 @@ async function opfsRoot() {
   return navigator.storage.getDirectory();
 }
 
+/**
+ * Collect non-sensitive OPFS quota/persistence metadata for download diagnostics.
+ * Never throws if a browser omits `estimate()` or `persisted()` or denies them.
+ */
+export async function storageDiagnostics() {
+  const info = { usage: null, quota: null, available: null, persisted: null };
+  const storage = globalThis.navigator?.storage;
+  if (!storage) return info;
+  if (typeof storage.estimate === "function") {
+    try {
+      const est = await storage.estimate();
+      if (Number.isFinite(est?.usage)) info.usage = est.usage;
+      if (Number.isFinite(est?.quota)) info.quota = est.quota;
+      if (info.usage !== null && info.quota !== null) {
+        info.available = Math.max(0, info.quota - info.usage);
+      }
+    } catch {
+      /* optional diagnostic */
+    }
+  }
+  if (typeof storage.persisted === "function") {
+    try {
+      const persisted = await storage.persisted();
+      if (typeof persisted === "boolean") info.persisted = persisted;
+    } catch {
+      /* optional diagnostic */
+    }
+  }
+  return info;
+}
+
+function formatStorageDiagnostics(info) {
+  const parts = [];
+  if (info.usage !== null) parts.push(`usage=${info.usage}`);
+  if (info.quota !== null) parts.push(`quota=${info.quota}`);
+  if (info.available !== null) parts.push(`available=${info.available}`);
+  if (info.persisted !== null) parts.push(`persisted=${info.persisted}`);
+  return parts.join(", ");
+}
+
+async function annotateTransferFailure(error, { asset, offset, bytes, writerMode, closeError }) {
+  if (error?.name === "AbortError") return error;
+  const storage = await storageDiagnostics();
+  const storageSummary = formatStorageDiagnostics(storage);
+  const closeSuffix = closeError
+    ? `; close also failed: ${closeError?.message ?? closeError}`
+    : "";
+  const storageSuffix = storageSummary ? ` [storage: ${storageSummary}]` : "";
+  const wrapped = new Error(
+    `${error?.message ?? error} (asset=${asset}, offset=${offset}/${bytes}, writer=${writerMode}${closeSuffix})${storageSuffix}`,
+    { cause: error },
+  );
+  if (error?.name && error.name !== "Error") wrapped.originalName = error.name;
+  wrapped.asset = asset;
+  wrapped.offset = offset;
+  wrapped.bytes = bytes;
+  wrapped.writerMode = writerMode;
+  wrapped.storageDiagnostics = storage;
+  if (closeError) wrapped.closeError = closeError;
+  return wrapped;
+}
+
 // Verification reads the file in slices rather than through crypto.subtle, which needs one
 // contiguous buffer: hashing a 1.3 GB asset that way allocates 1.3 GB in the JS heap and is what
 // killed the tab on iOS before the download could finish. Peak memory here is one slice.
@@ -427,6 +489,8 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly, signal) {
       // writable also throws (notably WebKit's closed/errored stream exception).
       // A successful transfer still treats a close/flush failure as fatal.
       let transferError = null;
+      let closeError = null;
+      const writerMode = sync ? "sync-access-handle" : "writable-stream";
       try {
         while (offset < file.bytes) {
           signal?.throwIfAborted();
@@ -447,7 +511,6 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly, signal) {
         }
       } catch (error) {
         transferError = error;
-        throw error;
       } finally {
         try {
           if (sync) {
@@ -455,11 +518,27 @@ async function downloadAndVerify(onProgress, fullVerify, cacheOnly, signal) {
           } else {
             await writable.close();
           }
-        } catch (closeError) {
-          if (!transferError) throw closeError;
-          // The original transport/OPFS write error is the actionable cause.
-          // A secondary close failure must not overwrite it.
+        } catch (err) {
+          closeError = err;
         }
+      }
+      if (transferError) {
+        throw await annotateTransferFailure(transferError, {
+          asset: file.asset,
+          offset,
+          bytes: file.bytes,
+          writerMode,
+          closeError,
+        });
+      }
+      if (closeError) {
+        throw await annotateTransferFailure(closeError, {
+          asset: file.asset,
+          offset,
+          bytes: file.bytes,
+          writerMode,
+          closeError: null,
+        });
       }
       // The live hash is only valid for a download that started at zero; a resume leaves it null
       // and falls through to the one-off read below.

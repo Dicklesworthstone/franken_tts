@@ -1014,3 +1014,108 @@ console.log("PASS  Z: a queued cache-lock request cancels before any storage mut
     FIXTURE.MODEL_FILES[0].sha256);
 }
 console.log("PASS AA: cancelled verification preserves bytes and cannot publish late trust");
+
+// GH#10: when OPFS writable.write fails AND writable.close subsequently throws WebKit's
+// "Cannot close a writable stream that is closed or errored", the original write error
+// must stay primary while attaching closeError and non-sensitive storage diagnostics.
+{
+  store = makeStore({ syncWrites: false });
+  installFetch(CONTENT, []);
+  const getFileHandle = store.root.getFileHandle;
+  store.root.getFileHandle = async (name, options) => {
+    const handle = await getFileHandle(name, options);
+    if (name !== "test.bin") return handle;
+    const origCreateWritable = handle.createWritable;
+    handle.createWritable = async (opts) => {
+      const w = await origCreateWritable(opts);
+      let writes = 0;
+      return {
+        async write(chunk) {
+          writes++;
+          if (writes === 2) {
+            const quotaErr = new Error("QuotaExceededError: origin storage full");
+            quotaErr.name = "QuotaExceededError";
+            throw quotaErr;
+          }
+          return w.write(chunk);
+        },
+        async close() {
+          throw new TypeError("Cannot close a writable stream that is closed or errored");
+        },
+      };
+    };
+    return handle;
+  };
+  navigator.storage.estimate = async () => ({ usage: 970_000_000, quota: 1_000_000_000 });
+  navigator.storage.persisted = async () => false;
+  try {
+    let caught = null;
+    try {
+      await ensureModel(quiet);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, "AB: download failure must reject");
+    assert.match(caught.message, /QuotaExceededError: origin storage full/);
+    assert.match(caught.message, /close also failed: Cannot close a writable stream/);
+    assert.match(caught.message, /usage=970000000/);
+    assert.match(caught.message, /quota=1000000000/);
+    assert.match(caught.message, /available=30000000/);
+    assert.match(caught.message, /persisted=false/);
+    assert.equal(caught.cause?.name, "QuotaExceededError");
+    assert.equal(caught.closeError?.name, "TypeError");
+    assert.equal(caught.writerMode, "writable-stream");
+    assert.deepEqual(caught.storageDiagnostics, {
+      usage: 970_000_000,
+      quota: 1_000_000_000,
+      available: 30_000_000,
+      persisted: false,
+    });
+  } finally {
+    delete navigator.storage.estimate;
+    delete navigator.storage.persisted;
+  }
+}
+console.log("PASS AB: errored writable close preserves original write cause and storage diagnostics");
+
+// GH#10: when every write succeeds and only writable.close fails, the close error stays fatal
+// and still carries non-sensitive storage estimate/persistence metadata.
+{
+  store = makeStore({ syncWrites: false });
+  installFetch(CONTENT, []);
+  const getFileHandle = store.root.getFileHandle;
+  store.root.getFileHandle = async (name, options) => {
+    const handle = await getFileHandle(name, options);
+    if (name !== "test.bin") return handle;
+    const origCreateWritable = handle.createWritable;
+    handle.createWritable = async (opts) => {
+      const w = await origCreateWritable(opts);
+      return {
+        write: (chunk) => w.write(chunk),
+        async close() {
+          throw new TypeError("Cannot close a writable stream that is closed or errored");
+        },
+      };
+    };
+    return handle;
+  };
+  navigator.storage.estimate = async () => ({ usage: 500_000, quota: 2_000_000 });
+  navigator.storage.persisted = async () => true;
+  try {
+    let caught = null;
+    try {
+      await ensureModel(quiet);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, "AC: close failure on otherwise complete download must still reject");
+    assert.match(caught.message, /Cannot close a writable stream/);
+    assert.match(caught.message, /persisted=true/);
+    assert.equal(caught.closeError, undefined);
+    assert.equal(caught.storageDiagnostics?.available, 1_500_000);
+  } finally {
+    delete navigator.storage.estimate;
+    delete navigator.storage.persisted;
+  }
+}
+console.log("PASS AC: close-only failure stays fatal with storage estimate/persistence metadata");

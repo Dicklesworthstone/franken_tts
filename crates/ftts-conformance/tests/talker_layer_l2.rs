@@ -17,7 +17,7 @@ use ftts_conformance::{
     oracle::{
         CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE, OracleFixtures, SeamRef, compare_exactly,
     },
-    report::{OracleTier, Outcome, Receipt},
+    report::{ArithmeticBackendIdentity, OracleTier, Outcome, Receipt},
 };
 use ftts_kernels::f32ref::{
     F32LinearAccumulation, F32RmsNormArithmetic, F32SiluArithmetic, F32SoftmaxArithmetic,
@@ -54,12 +54,15 @@ fn checkpoint_path() -> PathBuf {
 }
 
 fn skip(reason: &str) {
+    let backend = ArithmeticBackendIdentity::current()
+        .with_pinned_backend(ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS);
     Receipt::new(TEST_NAME, Outcome::Skipped)
         .contract("ConformanceExact/L2")
         .seam("talker.layer_00.output")
         .reason(reason)
         .tolerance(CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE)
         .oracle_tier(OracleTier::CpuFp32Fallback)
+        .arithmetic_backend(backend)
         .emit();
 }
 
@@ -452,10 +455,22 @@ fn contract_a_l2_talker_layer_00_cpu_fp32_exact() {
         );
     }
 
+    let backend = ArithmeticBackendIdentity::current()
+        .with_pinned_backend(ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS);
+    assert!(
+        hidden.iter().all(|v| v.is_finite()),
+        "talker layer 00 produced non-finite output on backend={} ({}/{})",
+        backend.backend,
+        backend.target_os,
+        backend.target_arch,
+    );
     let comparison = compare_f32(&expected.data, &hidden, CPU_TIER_TOLERANCE);
     eprintln!(
-        "ft7 CPU fp32 stage={} max_abs={:.16e} over_tolerance={}/{} cosine={:.12}",
+        "ft7 CPU fp32 stage={} backend={} os={} arch={} max_abs={:.16e} over_tolerance={}/{} cosine={:.12}",
         output_seam.describe(),
+        backend.backend,
+        backend.target_os,
+        backend.target_arch,
         comparison.max_abs_diff,
         comparison.over_tolerance,
         comparison.len,
@@ -470,6 +485,7 @@ fn contract_a_l2_talker_layer_00_cpu_fp32_exact() {
             .reason("unexpected exact pass: remove the recorded XFAIL only after reviewing the arithmetic change")
             .tolerance(CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE)
             .oracle_tier(OracleTier::CpuFp32Fallback)
+            .arithmetic_backend(backend.clone())
             .detail(comparison.to_json())
             .emit();
         assert!(
@@ -498,26 +514,34 @@ fn contract_a_l2_talker_layer_00_cpu_fp32_exact() {
 
     let report = compare_exactly(&output_seam.describe(), &expected, &hidden)
         .expect_err("a nonzero exact comparison must return its localized report");
-    // The divergence is attributed, not left open: 9.54e-6 against a scale of 16.37 is 5.83e-7
-    // relative, i.e. 4.9 ULP of f32 and 0.15x the sqrt(K)*eps a K=1024 accumulation costs. The
-    // same cause, at the same scale, is measured at the microdecoder head seam (0.72x budget) and
-    // across microdecoder layers 00..04 (0.05x budget) — three independent seams, all rounding.
-    // `over_tolerance = 27166` is an artefact of comparing against a tolerance of exactly 0.0,
-    // not evidence of breadth.
     Receipt::new(TEST_NAME, Outcome::ExpectedFailure)
         .contract("ConformanceExact/L2")
         .seam(output_seam.describe())
-        .reason(
-            "CPU-fp32 accumulation rounding: max_abs 9.54e-6 / scale 16.37 = 5.83e-7 relative \
-             (4.9 ULP, 0.15x the sqrt(1024)*eps budget), cosine 0.9999999999999. Exact compare is \
-             not achievable in f32 at this tier; the scale-relative bound and cosine floor are \
-             the acceptance criteria that gate wiring.",
-        )
+        .reason(format!(
+            "CPU-fp32 accumulation rounding on backend={} ({}/{}): exact compare is not \
+             achievable in f32 at this tier; the scale-relative bound and cosine floor gate wiring",
+            backend.backend, backend.target_os, backend.target_arch
+        ))
         .tolerance(CPU_TIER_TOLERANCE, CPU_TIER_TOLERANCE_SOURCE)
         .oracle_tier(OracleTier::CpuFp32Fallback)
+        .arithmetic_backend(backend.clone())
         .detail(comparison.to_json())
         .emit();
-    eprintln!("XFAIL[{TEST_NAME}]: {report}");
+    eprintln!("XFAIL[{TEST_NAME} backend={}]: {report}", backend.backend);
+    assert!(
+        backend.matches_pinned_backend(),
+        "talker layer 00 active backend `{}` ({}/{}) has no pinned divergence baseline \
+         (FIRST_OBSERVED_* is calibrated for `{}`); observed zero-tolerance divergence \
+         max_abs={:.16e}, over_tolerance={}/{}, cosine={:.12}",
+        backend.backend,
+        backend.target_os,
+        backend.target_arch,
+        ArithmeticBackendIdentity::APPLE_ACCELERATE_BLAS,
+        comparison.max_abs_diff,
+        comparison.over_tolerance,
+        comparison.len,
+        comparison.cosine,
+    );
     assert_eq!(comparison.max_abs_diff, FIRST_OBSERVED_MAX_ABS);
     assert_eq!(comparison.over_tolerance, FIRST_OBSERVED_OVER_TOLERANCE);
 }
