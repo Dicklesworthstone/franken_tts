@@ -23,6 +23,12 @@ brew install dicklesworthstone/tap/franken-tts
 
 Sibling of [franken_ocr](https://github.com/Dicklesworthstone/franken_ocr) and franken_whisper: one fixed model revision, model-specific kernels, and no pretense of being a general speech framework.
 
+### Companion skill
+
+The [ftts skill](https://jeffreys-skills.md/skills/ftts?utm_source=github&utm_campaign=franken_tts) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to make speech with ftts, enroll voices and read its robot output.
+It needs a paid subscription; ftts works without it.
+
 ---
 
 ## TL;DR
